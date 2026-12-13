@@ -92,13 +92,8 @@ pub(super) struct SlideDevice {
 
 struct Thumbnail(isize);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ScenePhase {
-    /// Initial static 1:1 frame committed; waiting for WGC GPU redraw before launching motion.
-    PendingStart {
-        wait_deadline_ns: u64,
-        waiting_tiles: Vec<WindowId>,
-    },
     /// DirectComposition animations committed on the GPU clock.
     Animating,
     /// Static per-tick fallback (when DComp animation commit failed or before `after_placement`).
@@ -108,19 +103,6 @@ pub(super) enum ScenePhase {
 impl ScenePhase {
     pub(super) fn is_animating(&self) -> bool {
         matches!(self, Self::Animating)
-    }
-
-    pub(super) fn is_pending_start(&self) -> bool {
-        matches!(self, Self::PendingStart { .. })
-    }
-
-    pub(super) fn mark_tile_ready(&mut self, id: WindowId) -> bool {
-        let Self::PendingStart { waiting_tiles, .. } = self else {
-            return false;
-        };
-        let before = waiting_tiles.len();
-        waiting_tiles.retain(|&w| w != id);
-        waiting_tiles.len() != before
     }
 }
 
@@ -145,7 +127,6 @@ struct ResizeTile {
     still: Option<Still>,
     fresh_still: bool,
     still_covers_end: bool,
-    gpu_ready: bool,
     fade: Option<IDCompositionEffectGroup>,
     handoff: Option<HandoffState>,
     kind: ResizeKind,
@@ -159,15 +140,6 @@ struct ResizeTile {
 impl ResizeTile {
     fn handoff_policy(&self) -> HandoffPolicy {
         tile_handoff_policy(self.kind, self.still_covers_end)
-    }
-
-    pub(super) fn needs_gpu_wait(&self) -> bool {
-        tile_needs_gpu_wait(
-            self.kind,
-            self.still.is_some(),
-            self.fade.is_some(),
-            self.still_covers_end,
-        )
     }
 }
 
@@ -183,31 +155,15 @@ fn tile_handoff_policy(kind: ResizeKind, still_covers_end: bool) -> HandoffPolic
     }
 }
 
-fn tile_needs_gpu_wait(
-    kind: ResizeKind,
-    has_still: bool,
-    has_fade: bool,
-    still_covers_end: bool,
-) -> bool {
-    has_still
-        && has_fade
-        && matches!(
-            tile_handoff_policy(kind, still_covers_end),
-            HandoffPolicy::Grow | HandoffPolicy::Reshape
-        )
+/// Returns whether a tile's frozen `still` is stacked behind `_live` so usable
+/// previous window content remains visible without drawing an interior DWM
+/// border over the expanding live surface.
+fn still_behind_live(kind: ResizeKind, still_covers_end: bool) -> bool {
+    matches!(kind, ResizeKind::Reshape) || (kind == ResizeKind::Live && !still_covers_end)
 }
 
 const DEFAULT_RESHAPE_BACKDROP_BGRA: [u8; 4] = [30, 30, 30, 255];
 const RESHAPE_BORDER_INSET_PX: i32 = 2;
-
-/// Returns whether a tile's frozen `still` may remain visible on top of `_live`
-/// once motion launches. Only `Shrink` and `GrowCached` guarantee that `still`
-/// covers `tile.clip(t)` for all `t`; `Grow` and `Reshape` hold a smaller
-/// snapshot whose right/bottom DWM border would appear inside the expanding
-/// tile if kept visible during motion.
-fn still_visible_during_motion(policy: HandoffPolicy) -> bool {
-    matches!(policy, HandoffPolicy::Shrink | HandoffPolicy::GrowCached)
-}
 
 /// Returns the `(right, bottom)` clip bounds for `_live` during a `Reshape`
 /// transition. Any shrinking axis (`from > to`) is inset by 2 px so `_live`'s
@@ -269,6 +225,8 @@ fn shrink_opacity_ramp(duration_ns: u64) -> Option<(f64, f64, f32)> {
 struct ReshapeBackdrop {
     surface: IDCompositionSurface,
     scale: IDCompositionScaleTransform,
+    fade: IDCompositionEffectGroup,
+    colored: bool,
 }
 
 fn fill_solid_surface_with(
@@ -327,15 +285,26 @@ fn create_solid_backdrop_with(
     fill_solid_surface_with(gpu, &surface, bgra)?;
     let visual = unsafe { device.CreateVisual()? };
     let scale = unsafe { device.CreateScaleTransform()? };
+    let fade = unsafe { device.CreateEffectGroup()? };
     unsafe {
         scale.SetScaleX2(width.max(1) as f32)?;
         scale.SetScaleY2(height.max(1) as f32)?;
+        fade.SetOpacity2(0.0)?;
         visual.SetContent(&surface)?;
         visual.SetTransform(&scale)?;
+        visual.SetEffect(&fade)?;
         visual
             .SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR)?;
     }
-    Ok((visual, ReshapeBackdrop { surface, scale }))
+    Ok((
+        visual,
+        ReshapeBackdrop {
+            surface,
+            scale,
+            fade,
+            colored: false,
+        },
+    ))
 }
 
 struct Still {
@@ -366,9 +335,16 @@ fn should_capture_still(
             || frame.height.abs_diff(end.height) > 2)
 }
 
-fn tile_waits_for_pixels(motion: TileMotion, frame: Rect, end: Rect, has_still: bool) -> bool {
-    !has_still
-        && (motion == TileMotion::Enter || frame.width < end.width || frame.height < end.height)
+fn tile_waits_for_pixels(
+    motion: TileMotion,
+    frame: Rect,
+    end: Rect,
+    still_covers_end: bool,
+) -> bool {
+    motion == TileMotion::Enter
+        || (motion == TileMotion::Resize
+            && !still_covers_end
+            && (frame.width < end.width || frame.height < end.height))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -383,47 +359,24 @@ impl ResizeScene {
         self.tiles.values().any(|tile| tile.fresh_still)
     }
 
-    pub(super) fn waiting_gpu_tiles(&self) -> Vec<WindowId> {
-        self.tiles
-            .iter()
-            .filter_map(|(&window, tile)| {
-                (tile.needs_gpu_wait() && !tile.gpu_ready).then_some(window)
-            })
-            .collect()
-    }
-
-    pub(super) fn mark_pending_gpu_ready(&mut self, id: WindowId) -> bool {
-        if !self.phase.is_pending_start() {
-            return false;
-        }
-        let Some(tile) = self.tiles.get_mut(&id) else {
-            return false;
-        };
-        tile.gpu_ready = true;
-        self.phase.mark_tile_ready(id)
-    }
-
     pub(super) fn probe_targets(
         &self,
         hwnd_by_window: &HashMap<WindowId, isize>,
         deadline_ns: u64,
     ) -> Vec<ProbeTarget> {
+        if !self.phase.is_animating() {
+            return Vec::new();
+        }
         self.tiles
             .iter()
             .filter_map(|(&window, tile)| {
                 let saved = tile.still.as_ref()?;
-                tile.fade.as_ref()?;
-                if tile.handoff_policy() == HandoffPolicy::Shrink || tile.gpu_ready {
+                if tile.handoff_policy() == HandoffPolicy::Shrink {
                     return None;
                 }
-                let should_probe = match &self.phase {
-                    ScenePhase::PendingStart { .. } => true,
-                    ScenePhase::Animating => {
-                        tile.handoff.as_ref().is_some_and(HandoffState::is_waiting)
-                    }
-                    ScenePhase::StaticFallback => false,
-                };
-                if !should_probe {
+                let needs_handoff = tile.handoff.as_ref().is_some_and(HandoffState::is_waiting);
+                let needs_backdrop_color = tile.backdrop.as_ref().is_some_and(|b| !b.colored);
+                if !needs_handoff && !needs_backdrop_color {
                     return None;
                 }
                 let &hwnd = hwnd_by_window.get(&window)?;
@@ -484,21 +437,15 @@ impl ResizeScene {
                 live_clip.SetBottom2(bottom as f32)?;
             }
             if let Some(effect) = &tile.fade {
-                let policy = tile.handoff_policy();
-                let expanding_past_still = !still_visible_during_motion(policy)
-                    && tile.still.as_ref().is_some_and(|saved| {
-                        rect.width > saved.frame.width || rect.height > saved.frame.height
-                    });
-                if expanding_past_still || (tile.gpu_ready && policy != HandoffPolicy::Shrink) {
-                    tile.handoff = Some(HandoffState::Live);
-                    effect.SetOpacity2(0.0)?;
-                } else {
-                    let handoff = tile
-                        .handoff
-                        .get_or_insert_with(|| HandoffState::new(now_ns, duration_ns, policy));
-                    let _ = handoff.poll_transition(now_ns);
-                    effect.SetOpacity2(handoff.opacity(now_ns))?;
-                }
+                let policy = match tile.handoff_policy() {
+                    HandoffPolicy::Reshape => HandoffPolicy::Shrink,
+                    other => other,
+                };
+                let handoff = tile
+                    .handoff
+                    .get_or_insert_with(|| HandoffState::new(now_ns, duration_ns, policy));
+                let _ = handoff.poll_transition(now_ns);
+                effect.SetOpacity2(handoff.opacity(now_ns))?;
             }
         }
         Ok(())
@@ -617,39 +564,6 @@ impl SlideDevice {
             }
             group_fade = Some(effect);
         }
-        if !popin && !leaving && kind == ResizeKind::Reshape {
-            let bd_w = frame.width.max(start.rect.width).max(end.rect.width);
-            let bd_h = frame.height.max(start.rect.height).max(end.rect.height);
-            if let Ok((bd_visual, bd)) =
-                self.create_solid_backdrop(DEFAULT_RESHAPE_BACKDROP_BGRA, bd_w, bd_h)
-            {
-                unsafe { group.AddVisual(&bd_visual, false, None)? };
-                backdrop = Some(bd);
-            }
-        }
-        let live = if leaving {
-            None
-        } else {
-            let (base, handle) = image(end.rect, false)?;
-            if popin {
-                let transform = unsafe { self.device.CreateScaleTransform()? };
-                unsafe { base.SetTransform(&transform)? };
-                popin_scale = Some(transform);
-            } else if kind == ResizeKind::Reshape {
-                let clip = unsafe { self.device.CreateRectangleClip()? };
-                unsafe {
-                    clip.SetLeft2(0.0)?;
-                    clip.SetTop2(0.0)?;
-                    clip.SetRight2(end.rect.width as f32)?;
-                    clip.SetBottom2(end.rect.height as f32)?;
-                    base.SetClip(&clip)?;
-                }
-                live_clip = Some(clip);
-            }
-            unsafe { group.AddVisual(&base, false, None)? };
-            Some(handle)
-        };
-
         // Reversing a shrink before WM_DPICHANGED finishes can leave the
         // live image too small. Reuse this display's original full-size image.
         let mut still = None;
@@ -677,22 +591,71 @@ impl SlideDevice {
             });
             fresh_still = true;
         }
-        if let Some(saved) = &still {
+        let still_covers_end = still
+            .as_ref()
+            .is_some_and(|saved| still_covers_end_rect(saved.frame, end.rect));
+        let behind_live = !leaving && still_behind_live(kind, still_covers_end);
+
+        // Layer 0 (Reshape only): transparent backdrop until real WGC color arrives.
+        if !popin && !leaving && kind == ResizeKind::Reshape {
+            let bd_w = frame.width.max(start.rect.width).max(end.rect.width);
+            let bd_h = frame.height.max(start.rect.height).max(end.rect.height);
+            if let Ok((bd_visual, bd)) =
+                self.create_solid_backdrop(DEFAULT_RESHAPE_BACKDROP_BGRA, bd_w, bd_h)
+            {
+                unsafe { group.AddVisual(&bd_visual, false, None)? };
+                backdrop = Some(bd);
+            }
+        }
+        // Layer 1 (fresh Grow & Reshape): 1:1 frozen still BEHIND `_live`.
+        if behind_live && let Some(saved) = &still {
+            unsafe {
+                group.AddVisual(&saved.visual, false, None)?;
+                let effect = self.device.CreateEffectGroup()?;
+                effect.SetOpacity2(1.0)?;
+                saved.visual.SetEffect(&effect)?;
+                fade = Some(effect);
+            }
+        }
+        // Layer 2: live 1:1 thumbnail.
+        let live = if leaving {
+            None
+        } else {
+            let (base, handle) = image(end.rect, false)?;
+            if popin {
+                let transform = unsafe { self.device.CreateScaleTransform()? };
+                unsafe { base.SetTransform(&transform)? };
+                popin_scale = Some(transform);
+            } else if kind == ResizeKind::Reshape {
+                let clip = unsafe { self.device.CreateRectangleClip()? };
+                unsafe {
+                    clip.SetLeft2(0.0)?;
+                    clip.SetTop2(0.0)?;
+                    clip.SetRight2(end.rect.width as f32)?;
+                    clip.SetBottom2(end.rect.height as f32)?;
+                    base.SetClip(&clip)?;
+                }
+                live_clip = Some(clip);
+            }
+            unsafe { group.AddVisual(&base, false, None)? };
+            Some(handle)
+        };
+        // Layer 3 (Shrink, GrowCached, Leave): 1:1 frozen still ON TOP of `_live`.
+        if !behind_live && let Some(saved) = &still {
             unsafe {
                 group.AddVisual(&saved.visual, false, None)?;
                 if leaving {
                     saved.visual.SetEffect(None)?;
                 } else {
                     let effect = self.device.CreateEffectGroup()?;
+                    effect.SetOpacity2(1.0)?;
                     saved.visual.SetEffect(&effect)?;
                     fade = Some(effect);
                 }
             }
         }
-        let still_covers_end = still
-            .as_ref()
-            .is_some_and(|saved| still_covers_end_rect(saved.frame, end.rect));
-        scene.waiting_for_pixels |= tile_waits_for_pixels(motion, frame, end.rect, still.is_some());
+        scene.waiting_for_pixels |=
+            tile_waits_for_pixels(motion, frame, end.rect, still_covers_end);
         scene.tiles.insert(
             id,
             ResizeTile {
@@ -704,7 +667,6 @@ impl SlideDevice {
                 still,
                 fresh_still,
                 still_covers_end,
-                gpu_ready: false,
                 fade,
                 handoff: None,
                 kind,
@@ -928,19 +890,6 @@ impl SlideDevice {
         Ok(())
     }
 
-    pub(super) fn on_pending_tile_ready(
-        &self,
-        scene: &mut ResizeScene,
-        ready: RedrawReady,
-    ) -> bool {
-        if let Some(tile) = scene.tiles.get(&ready.window)
-            && let (Some(backdrop), Some(bgra)) = (&tile.backdrop, ready.fill_bgra)
-        {
-            let _ = self.fill_solid_surface(&backdrop.surface, bgra);
-        }
-        scene.mark_pending_gpu_ready(ready.window)
-    }
-
     pub(super) fn mark_tile_ready(
         &self,
         scene: &mut ResizeScene,
@@ -951,9 +900,11 @@ impl SlideDevice {
             return Ok(false);
         };
         let mut dirty = false;
-        if let (Some(backdrop), Some(bgra)) = (&tile.backdrop, ready.fill_bgra)
+        if let (Some(backdrop), Some(bgra)) = (&mut tile.backdrop, ready.fill_bgra)
             && self.fill_solid_surface(&backdrop.surface, bgra).is_ok()
         {
+            unsafe { backdrop.fade.SetOpacity2(1.0)? };
+            backdrop.colored = true;
             dirty = true;
         }
         if let (Some(handoff), Some(effect)) = (&mut tile.handoff, &tile.fade)
@@ -1031,16 +982,25 @@ impl SlideDevice {
         begin: i64,
     ) -> Result<()> {
         let tile = scene.tiles.get_mut(&id).ok_or(E_FAIL)?;
-        let tween = |a: i32, b: i32| self.animation(timing, begin, a as f32, b as f32);
+        let (x_timing, y_timing) = if tile.kind == ResizeKind::Reshape {
+            (
+                timing.with_reshape_axis(from.width > to.width),
+                timing.with_reshape_axis(from.height > to.height),
+            )
+        } else {
+            (timing, timing)
+        };
+        let tween =
+            |axis: SlideTiming, a: i32, b: i32| self.animation(axis, begin, a as f32, b as f32);
         let area = scene.area;
         unsafe {
             if from.x != to.x {
                 tile.group
-                    .SetOffsetX(&tween(from.x - area.x, to.x - area.x)?)?;
+                    .SetOffsetX(&tween(x_timing, from.x - area.x, to.x - area.x)?)?;
             }
             if from.y != to.y {
                 tile.group
-                    .SetOffsetY(&tween(from.y - area.y, to.y - area.y)?)?;
+                    .SetOffsetY(&tween(y_timing, from.y - area.y, to.y - area.y)?)?;
             }
             if tile.popin_scale.is_some() {
                 tile.clip
@@ -1049,10 +1009,12 @@ impl SlideDevice {
                     .SetBottom2(from.height.max(to.height).max(tile.end_rect.height) as f32)?;
             } else {
                 if from.width != to.width {
-                    tile.clip.SetRight(&tween(from.width, to.width)?)?;
+                    tile.clip
+                        .SetRight(&tween(x_timing, from.width, to.width)?)?;
                 }
                 if from.height != to.height {
-                    tile.clip.SetBottom(&tween(from.height, to.height)?)?;
+                    tile.clip
+                        .SetBottom(&tween(y_timing, from.height, to.height)?)?;
                 }
             }
             if let Some(transform) = &tile.popin_scale {
@@ -1115,7 +1077,7 @@ impl SlideDevice {
             }
             if let Some(effect) = &tile.fade {
                 let policy = tile.handoff_policy();
-                if policy == HandoffPolicy::Shrink {
+                if matches!(policy, HandoffPolicy::Shrink | HandoffPolicy::Reshape) {
                     if let Some((hold_s, dur_s, slope)) = shrink_opacity_ramp(timing.duration_ns) {
                         let opacity = self.device.CreateAnimation()?;
                         opacity.SetAbsoluteBeginTime(begin)?;
@@ -1127,9 +1089,6 @@ impl SlideDevice {
                         effect.SetOpacity2(0.0)?;
                     }
                     tile.handoff = None;
-                } else if !still_visible_during_motion(policy) || tile.gpu_ready {
-                    effect.SetOpacity2(0.0)?;
-                    tile.handoff = Some(HandoffState::Live);
                 } else {
                     effect.SetOpacity2(1.0)?;
                     tile.handoff = Some(HandoffState::new(
@@ -1361,28 +1320,92 @@ mod tests {
     }
 
     #[test]
-    fn growth_captures_frozen_still_and_avoids_pixel_wait() {
+    fn pixel_wait_uses_one_refresh_for_fresh_growth_and_reshape_and_zero_for_shrink_or_cached() {
         let small = Rect::new(1494, 32, 1354, 1736);
         let large = Rect::new(119, 32, 2729, 1736);
+        let column = Rect::new(1953, 32, 895, 1736);
+        let row = Rect::new(119, 32, 2729, 858);
 
-        // Single-monitor growing tile captures a fresh still and does not stall for pixels.
-        let capture = should_capture_still(false, TileMotion::Resize, small, large, false);
-        assert!(capture);
+        // Fresh growth captures a frozen still behind live and waits one refresh for pixels.
+        assert!(should_capture_still(
+            false,
+            TileMotion::Resize,
+            small,
+            large,
+            false
+        ));
+        assert!(tile_waits_for_pixels(
+            TileMotion::Resize,
+            small,
+            large,
+            false
+        ));
+
+        // Cached reversal (`still_covers_end == true`) has zero pixel wait.
         assert!(!tile_waits_for_pixels(
             TileMotion::Resize,
             small,
             large,
-            capture
+            true
+        ));
+
+        // Pure shrink has zero pixel wait.
+        assert!(should_capture_still(
+            false,
+            TileMotion::Resize,
+            large,
+            small,
+            false
+        ));
+        assert!(!tile_waits_for_pixels(
+            TileMotion::Resize,
+            large,
+            small,
+            false
+        ));
+
+        // Reshape in both directions waits one refresh for the growing axis to paint.
+        assert!(tile_waits_for_pixels(
+            TileMotion::Resize,
+            column,
+            row,
+            false
+        ));
+        assert!(tile_waits_for_pixels(
+            TileMotion::Resize,
+            row,
+            column,
+            false
         ));
 
         // Cross-monitor entering tile skips frozen still and waits one refresh for pixels.
-        let enter_capture = should_capture_still(false, TileMotion::Enter, small, large, false);
-        assert!(!enter_capture);
+        assert!(!should_capture_still(
+            false,
+            TileMotion::Enter,
+            small,
+            large,
+            false
+        ));
         assert!(tile_waits_for_pixels(
             TileMotion::Enter,
             small,
             large,
-            enter_capture
+            false
+        ));
+
+        // Leaving tile captures frozen still and never waits for pixels.
+        assert!(should_capture_still(
+            false,
+            TileMotion::Leave,
+            small,
+            large,
+            false
+        ));
+        assert!(!tile_waits_for_pixels(
+            TileMotion::Leave,
+            small,
+            large,
+            false
         ));
 
         // Opening pop-in skips frozen still.
@@ -1396,14 +1419,18 @@ mod tests {
 
         // Pure translation (<=2px size delta) skips frozen still and does not wait for pixels.
         let translated = Rect::new(119, 32, 1354, 1736);
-        let move_capture =
-            should_capture_still(false, TileMotion::Resize, small, translated, false);
-        assert!(!move_capture);
+        assert!(!should_capture_still(
+            false,
+            TileMotion::Resize,
+            small,
+            translated,
+            false
+        ));
         assert!(!tile_waits_for_pixels(
             TileMotion::Resize,
             small,
             translated,
-            move_capture
+            false
         ));
     }
 
@@ -1484,11 +1511,84 @@ mod tests {
     }
 
     #[test]
-    fn grow_and_reshape_never_leave_smaller_still_on_top_during_motion() {
-        assert!(!still_visible_during_motion(HandoffPolicy::Grow));
-        assert!(!still_visible_during_motion(HandoffPolicy::Reshape));
-        assert!(still_visible_during_motion(HandoffPolicy::Shrink));
-        assert!(still_visible_during_motion(HandoffPolicy::GrowCached));
+    fn reshape_preserves_still_behind_live_and_bounds_uncovered_corner() {
+        assert!(still_behind_live(ResizeKind::Reshape, false));
+        assert!(still_behind_live(ResizeKind::Live, false));
+        assert!(!still_behind_live(ResizeKind::Shrink, false));
+        assert!(!still_behind_live(ResizeKind::Live, true));
+
+        let mut timeline = MotionTimeline::with_capacity(1);
+        timeline.set_motion(MotionSection {
+            compositor_slides: true,
+            window_easing: Easing::Balanced,
+            reflow_or_swap_ms: 300,
+            ..MotionSection::DEFAULT
+        });
+        let column = Rect::new(1953, 32, 895, 1736);
+        let row = Rect::new(119, 32, 2729, 858);
+        assert_eq!(column.right(), row.right());
+        let work_area = f64::from(row.width) * f64::from(column.height);
+
+        for (from, to) in [(column, row), (row, column)] {
+            timeline.start_or_retarget(
+                1,
+                0,
+                TransitionKind::ReflowOrSwap,
+                &[TrackTarget {
+                    window: WindowId(1),
+                    start: Pose::opaque(from),
+                    end: Pose::opaque(to),
+                    native_scale: false,
+                }],
+            );
+            let base = timeline.resize_timing().unwrap();
+            let x_timing = base.with_reshape_axis(from.width > to.width);
+            let y_timing = base.with_reshape_axis(from.height > to.height);
+
+            let min_w = f64::from(from.width.min(to.width));
+            let min_h = f64::from(from.height.min(to.height));
+            let mut max_uncovered_frac = 0.0f64;
+            let mut sum_uncovered_frac = 0.0f64;
+
+            for step in 0..=100 {
+                let t = step as f64 / 100.0;
+                let px = x_timing.sample(t);
+                let py = y_timing.sample(t);
+                let x = f64::from(from.x) + f64::from(to.x - from.x) * px;
+                let w = f64::from(from.width) + f64::from(to.width - from.width) * px;
+                let h = f64::from(from.height) + f64::from(to.height - from.height) * py;
+
+                // Right edge stays locked to 0.00 px because x and w share x_timing.
+                assert!(
+                    ((x + w) - f64::from(from.right())).abs() < 0.01,
+                    "step={step} right={} expected={}",
+                    x + w,
+                    from.right()
+                );
+
+                // Both 1:1 `still` (`from`) and 1:1 `_live` (`to`) are anchored at (0, 0),
+                // leaving only `(min_w..w) x (min_h..h)` uncovered inside the tile clip.
+                let uncovered = (w - min_w).max(0.0) * (h - min_h).max(0.0);
+                let uncovered_frac = uncovered / work_area;
+                max_uncovered_frac = max_uncovered_frac.max(uncovered_frac);
+                sum_uncovered_frac += uncovered_frac;
+                assert!(
+                    1.0 - uncovered_frac > 0.977,
+                    "step={step} covered={:.4}%",
+                    (1.0 - uncovered_frac) * 100.0
+                );
+            }
+            assert!(
+                max_uncovered_frac < 0.023,
+                "max_uncovered_frac={:.4}%",
+                max_uncovered_frac * 100.0
+            );
+            assert!(
+                sum_uncovered_frac / 101.0 < 0.011,
+                "mean_uncovered_frac={:.4}%",
+                (sum_uncovered_frac / 101.0) * 100.0
+            );
+        }
     }
 
     #[cfg(windows)]
@@ -1507,11 +1607,15 @@ mod tests {
         let (_visual, backdrop) =
             create_solid_backdrop_with(&gpu, &device, [30, 30, 30, 255], 2729, 1736)
                 .expect("create_solid_backdrop_with initial color");
+        assert!(!backdrop.colored);
         unsafe { device.Commit() }.expect("initial DComp commit");
 
         fill_solid_surface_with(&gpu, &backdrop.surface, [77, 179, 51, 255])
             .expect("fill_solid_surface_with updated color");
-        unsafe { device.Commit() }.expect("updated DComp commit");
+        unsafe {
+            backdrop.fade.SetOpacity2(1.0).expect("backdrop opacity");
+            device.Commit().expect("updated DComp commit");
+        }
 
         // Verify the exact BGRA texel lands at (offset.x, offset.y) inside the DComp atlas.
         let mut offset = POINT::default();
@@ -1925,12 +2029,18 @@ mod tests {
 
     #[test]
     fn shrink_handoff_holds_full_opacity_until_86_percent_for_full_portrait_motion() {
-        // Shrink tiles never gate on WGC GPU readiness.
+        // Shrink tiles keep `still` on top and never wait for pixels or WGC probes.
         assert_eq!(
             tile_handoff_policy(ResizeKind::Shrink, false),
             HandoffPolicy::Shrink
         );
-        assert!(!tile_needs_gpu_wait(ResizeKind::Shrink, true, true, false));
+        assert!(!still_behind_live(ResizeKind::Shrink, false));
+        assert!(!tile_waits_for_pixels(
+            TileMotion::Resize,
+            Rect::new(119, 32, 2729, 1736),
+            Rect::new(1494, 32, 1354, 1736),
+            false
+        ));
 
         // Simulate a 60 Hz portrait shrink across typical durations (e.g. 520 ms = ~31 frames).
         for duration_ms in [120u64, 300, 520] {
@@ -1985,91 +2095,31 @@ mod tests {
     }
 
     #[test]
-    fn pending_start_waits_for_gpu_ready_and_launches_on_shared_deadline() {
-        let mut timeline = MotionTimeline::with_capacity(2);
-        timeline.set_motion(MotionSection {
-            compositor_slides: true,
-            window_easing: Easing::Balanced,
-            reflow_or_swap_ms: 300,
-            ..MotionSection::DEFAULT
-        });
-        let grow = TrackTarget {
-            window: WindowId(1),
-            start: Pose::opaque(Rect::new(1494, 32, 1354, 1736)),
-            end: Pose::opaque(Rect::new(119, 32, 2729, 1736)),
-            native_scale: false,
-        };
-        let shrink = TrackTarget {
-            window: WindowId(2),
-            start: Pose::opaque(Rect::new(119, 32, 2729, 1736)),
-            end: Pose::opaque(Rect::new(119, 32, 1354, 1736)),
-            native_scale: false,
-        };
-        let t0 = 10_000_000u64;
-        timeline.start_or_retarget(7, t0, TransitionKind::ReflowOrSwap, &[grow, shrink]);
-
-        let initial = timeline.resize_timing().unwrap();
-        let original_end_ns = initial.start_ns + initial.duration_ns;
-        let wait_deadline_ns = initial
-            .start_ns
-            .saturating_add(HandoffState::wait_cap_ns(initial.duration_ns));
-        assert_eq!(wait_deadline_ns, t0 + 60_000_000);
-
-        let mut phase = ScenePhase::PendingStart {
-            wait_deadline_ns,
-            waiting_tiles: vec![WindowId(1), WindowId(3)],
-        };
-        assert!(phase.is_pending_start());
-        assert!(!phase.is_animating());
-
-        // Non-waiting tile does not unblock launch.
-        assert!(!phase.mark_tile_ready(WindowId(2)));
-        // First waiting tile clears itself but second is still pending.
-        assert!(phase.mark_tile_ready(WindowId(1)));
-        assert!(matches!(
-            &phase,
-            ScenePhase::PendingStart { waiting_tiles, .. } if waiting_tiles == &[WindowId(3)]
-        ));
-        // Final waiting tile completes PendingStart; timeline shifts start while preserving end_ns.
-        assert!(phase.mark_tile_ready(WindowId(3)));
-        assert!(matches!(
-            &phase,
-            ScenePhase::PendingStart { waiting_tiles, .. } if waiting_tiles.is_empty()
-        ));
-
-        let ready_ns = t0 + 28_000_000;
-        timeline.shift_start_keeping_deadline(ready_ns);
-        let launched = timeline.resize_timing().unwrap();
-        assert_eq!(launched.start_ns, ready_ns);
-        assert_eq!(launched.start_ns + launched.duration_ns, original_end_ns);
-        phase = ScenePhase::Animating;
-        assert!(phase.is_animating());
-        assert!(!phase.is_pending_start());
-    }
-
-    #[test]
-    fn growth_with_cached_reversal_still_skips_gpu_wait_while_fresh_growth_waits() {
+    fn growth_and_reshape_stacking_and_policy_match_cached_vs_fresh_stills() {
         let small = Rect::new(1494, 32, 1354, 1736);
         let large = Rect::new(119, 32, 2729, 1736);
         let near_large = Rect::new(119, 32, 2727, 1738);
         let column = Rect::new(1953, 32, 895, 1736);
         let row = Rect::new(119, 32, 2729, 858);
 
-        // Fresh growth still is captured at `small` (does NOT cover `large`) -> Grow, waits for GPU.
+        // Fresh growth still is captured at `small` (does NOT cover `large`):
+        // stacked behind `_live` with 1-refresh pixel wait.
         let fresh_covers_end = still_covers_end_rect(small, large);
         assert!(!fresh_covers_end);
         assert_eq!(
             tile_handoff_policy(ResizeKind::Live, fresh_covers_end),
             HandoffPolicy::Grow
         );
-        assert!(tile_needs_gpu_wait(
-            ResizeKind::Live,
-            true,
-            true,
+        assert!(still_behind_live(ResizeKind::Live, fresh_covers_end));
+        assert!(tile_waits_for_pixels(
+            TileMotion::Resize,
+            small,
+            large,
             fresh_covers_end
         ));
 
-        // Cached reversal still matches `large` (within <= 2 px) -> GrowCached, skips GPU wait.
+        // Cached reversal still matches `large` (within <= 2 px):
+        // stacked on top of `_live` with zero pixel wait.
         for cached in [large, near_large] {
             let covers_end = still_covers_end_rect(cached, large);
             assert!(covers_end);
@@ -2077,21 +2127,28 @@ mod tests {
                 tile_handoff_policy(ResizeKind::Live, covers_end),
                 HandoffPolicy::GrowCached
             );
-            assert!(!tile_needs_gpu_wait(
-                ResizeKind::Live,
-                true,
-                true,
+            assert!(!still_behind_live(ResizeKind::Live, covers_end));
+            assert!(!tile_waits_for_pixels(
+                TileMotion::Resize,
+                small,
+                large,
                 covers_end
             ));
         }
 
-        // Reshape waits for GPU; pure move / pop-in / leave (no still or no fade) never wait.
+        // Reshape stacks `still` behind `_live` and waits one refresh for the growing axis.
+        let reshape_covers_end = still_covers_end_rect(column, row);
+        assert!(!reshape_covers_end);
         assert_eq!(
-            tile_handoff_policy(ResizeKind::Reshape, still_covers_end_rect(column, row)),
+            tile_handoff_policy(ResizeKind::Reshape, reshape_covers_end),
             HandoffPolicy::Reshape
         );
-        assert!(tile_needs_gpu_wait(ResizeKind::Reshape, true, true, false));
-        assert!(!tile_needs_gpu_wait(ResizeKind::Live, false, false, false));
-        assert!(!tile_needs_gpu_wait(ResizeKind::Live, true, false, false));
+        assert!(still_behind_live(ResizeKind::Reshape, reshape_covers_end));
+        assert!(tile_waits_for_pixels(
+            TileMotion::Resize,
+            column,
+            row,
+            reshape_covers_end
+        ));
     }
 }

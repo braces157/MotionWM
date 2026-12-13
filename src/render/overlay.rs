@@ -1,5 +1,5 @@
 #[cfg(windows)]
-use super::readiness::{HandoffState, ProbeTarget, RedrawReady};
+use super::readiness::{ProbeTarget, RedrawReady};
 #[cfg(windows)]
 use super::shared_slide::{ResizeScene, ScenePhase, SharedSlide, SlideDevice, TileMotion};
 use std::collections::HashMap;
@@ -348,34 +348,6 @@ impl OverlayPresenter {
         if !self.overlays.iter().any(|o| o.resize.is_some()) {
             return Vec::new();
         }
-        let any_gpu_wait = self.overlays.iter().any(|overlay| {
-            overlay
-                .resize
-                .as_ref()
-                .is_some_and(|scene| !scene.waiting_gpu_tiles().is_empty())
-        });
-        if any_gpu_wait {
-            let Some(timing) = timeline.resize_timing() else {
-                return Vec::new();
-            };
-            let wait_deadline_ns = timing
-                .start_ns
-                .saturating_add(HandoffState::wait_cap_ns(timing.duration_ns));
-            let probe_deadline_ns = timing.start_ns.saturating_add(timing.duration_ns);
-            let mut targets = Vec::new();
-            for overlay in &mut self.overlays {
-                let Some(scene) = &mut overlay.resize else {
-                    continue;
-                };
-                let waiting_tiles = scene.waiting_gpu_tiles();
-                scene.phase = ScenePhase::PendingStart {
-                    wait_deadline_ns,
-                    waiting_tiles,
-                };
-                targets.extend(scene.probe_targets(hwnd_by_window, probe_deadline_ns));
-            }
-            return targets;
-        }
         let slowest = self
             .overlays
             .iter()
@@ -404,42 +376,7 @@ impl OverlayPresenter {
         targets
     }
 
-    pub fn on_redraw_ready(
-        &mut self,
-        ready: RedrawReady,
-        timeline: &mut MotionTimeline,
-        now_ns: u64,
-    ) {
-        let mut handled_pending = false;
-        for overlay in &mut self.overlays {
-            let Some(scene) = overlay.resize.as_mut() else {
-                continue;
-            };
-            if scene.phase.is_pending_start() && scene.generation == ready.generation {
-                if let Some(device) = &self.slide_device {
-                    let _ = device.on_pending_tile_ready(scene, ready);
-                } else {
-                    let _ = scene.mark_pending_gpu_ready(ready.window);
-                }
-                handled_pending = true;
-            }
-        }
-        if handled_pending {
-            let still_waiting = self.overlays.iter().any(|overlay| {
-                overlay.resize.as_ref().is_some_and(|scene| {
-                    matches!(
-                        &scene.phase,
-                        ScenePhase::PendingStart { waiting_tiles, .. } if !waiting_tiles.is_empty()
-                    )
-                })
-            });
-            if !still_waiting && timeline.generation() == ready.generation {
-                timeline.shift_start_keeping_deadline(now_ns);
-                let _ = self.commit_resize_scenes(timeline);
-            }
-            return;
-        }
-
+    pub fn on_redraw_ready(&mut self, ready: RedrawReady, now_ns: u64) {
         let Some(device) = &self.slide_device else {
             return;
         };
@@ -720,30 +657,6 @@ impl OverlayPresenter {
         now_ns: u64,
         workspace_area: Option<Rect>,
     ) {
-        if workspace_area.is_none() {
-            let pending_deadline = self.overlays.iter().find_map(|overlay| {
-                overlay.resize.as_ref().and_then(|scene| match scene.phase {
-                    ScenePhase::PendingStart {
-                        wait_deadline_ns, ..
-                    } => Some(wait_deadline_ns),
-                    _ => None,
-                })
-            });
-            if let Some(wait_deadline_ns) = pending_deadline {
-                if !timeline.is_active() {
-                    self.hide_preview(workspace_area);
-                    return;
-                }
-                if now_ns < wait_deadline_ns {
-                    // Static 1:1 `from` frame is already committed on screen; stay parked
-                    // until WGC confirms GPU redraw or the bounded wait cap expires.
-                    return;
-                }
-                timeline.shift_start_keeping_deadline(now_ns);
-                let _ = self.commit_resize_scenes(timeline);
-            }
-        }
-
         let status = timeline.evaluate_frame(now_ns, &mut self.frame_buf);
         if let FrameStatus::Active { dirty_count } = status {
             self.poll_handoffs(now_ns);

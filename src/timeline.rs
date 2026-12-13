@@ -356,6 +356,16 @@ impl SlideTiming {
     pub fn derivative(self, t: f64) -> f64 {
         self.curve.derivative(t)
     }
+    pub(crate) fn with_reshape_axis(self, shrinking: bool) -> Self {
+        Self {
+            curve: if shrinking {
+                SlideCurve::Preset(Easing::EaseOut)
+            } else {
+                SlideCurve::Expansion
+            },
+            ..self
+        }
+    }
 }
 
 /// Zero-steady-state-allocation interruptible animation timeline shared across all displays.
@@ -430,21 +440,6 @@ impl MotionTimeline {
             .min(self.duration_ns / 4);
         self.started_ns = self.started_ns.saturating_add(delay);
         self.duration_ns -= delay;
-    }
-
-    /// Advances the transition start timestamp after a bounded pre-expansion
-    /// readiness wait while preserving the exact wall-clock deadline.
-    #[cfg(windows)]
-    pub(crate) fn shift_start_keeping_deadline(&mut self, new_start_ns: u64) {
-        if !self.active || new_start_ns <= self.started_ns {
-            return;
-        }
-        let end_ns = self.started_ns.saturating_add(self.duration_ns);
-        let max_start = end_ns.saturating_sub(1_000_000).max(self.started_ns);
-        let shifted = new_start_ns.min(max_start);
-        self.started_ns = shifted;
-        self.duration_ns = end_ns.saturating_sub(shifted).max(1);
-        self.composed_ns = None;
     }
 
     pub(crate) fn interrupted_slide(
@@ -1165,65 +1160,4 @@ fn redirected_resize_aligns_timing_to_composed_frame_with_continuous_velocity() 
         (old_w_speed - new_w_speed).abs() < 1e-12,
         "old_w_speed={old_w_speed} new_w_speed={new_w_speed}"
     );
-}
-
-#[cfg(windows)]
-#[test]
-fn shift_start_keeping_deadline_preserves_end_time_and_never_underflows() {
-    let mut timeline = MotionTimeline::with_capacity(1);
-    timeline.set_motion(MotionSection {
-        compositor_slides: true,
-        window_easing: Easing::Linear,
-        reflow_or_swap_ms: 300,
-        ..MotionSection::DEFAULT
-    });
-    let grow = TrackTarget {
-        window: WindowId(1),
-        start: Pose::opaque(Rect::new(0, 0, 1000, 1000)),
-        end: Pose::opaque(Rect::new(0, 0, 2000, 1000)),
-        native_scale: false,
-    };
-
-    // Inactive timeline is a no-op.
-    timeline.shift_start_keeping_deadline(50_000_000);
-    assert!(!timeline.is_active());
-
-    // Normal mid-wait shift keeps started_ns + duration_ns exact and clears composed_ns.
-    let start_ns = 100_000_000;
-    let end_ns = start_ns + 300_000_000;
-    timeline.start_or_retarget(1, start_ns, TransitionKind::ReflowOrSwap, &[grow]);
-    timeline.sync_composed_pose(start_ns + 10_000_000, start_ns + 15_000_000);
-    timeline.shift_start_keeping_deadline(start_ns + 40_000_000);
-    let timing = timeline.resize_timing().unwrap();
-    assert_eq!(timing.start_ns, start_ns + 40_000_000);
-    assert_eq!(timing.duration_ns, 260_000_000);
-    assert_eq!(timing.start_ns + timing.duration_ns, end_ns);
-
-    // Shifting backward or equal is a no-op.
-    timeline.shift_start_keeping_deadline(start_ns + 20_000_000);
-    timeline.shift_start_keeping_deadline(start_ns + 40_000_000);
-    let unchanged = timeline.resize_timing().unwrap();
-    assert_eq!(unchanged.start_ns, start_ns + 40_000_000);
-    assert_eq!(unchanged.start_ns + unchanged.duration_ns, end_ns);
-
-    // Shifting past end_ns clamps so at least 1 ms remains and never underflows.
-    timeline.shift_start_keeping_deadline(end_ns + 50_000_000);
-    let clamped = timeline.resize_timing().unwrap();
-    assert_eq!(clamped.start_ns, end_ns - 1_000_000);
-    assert_eq!(clamped.duration_ns, 1_000_000);
-    assert_eq!(clamped.start_ns + clamped.duration_ns, end_ns);
-
-    // Sub-millisecond duration never moves start backwards or underflows.
-    timeline.set_motion(MotionSection {
-        compositor_slides: true,
-        window_easing: Easing::Linear,
-        reflow_or_swap_ms: 1,
-        ..MotionSection::DEFAULT
-    });
-    timeline.start_or_retarget(2, 50_000_000, TransitionKind::ReflowOrSwap, &[grow]);
-    timeline.shift_start_keeping_deadline(50_500_000);
-    let sub_ms = timeline.resize_timing().unwrap();
-    assert_eq!(sub_ms.start_ns, 50_000_000);
-    assert_eq!(sub_ms.duration_ns, 1_000_000);
-    assert_eq!(sub_ms.start_ns + sub_ms.duration_ns, 51_000_000);
 }

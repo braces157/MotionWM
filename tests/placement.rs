@@ -26,6 +26,8 @@ struct MockWindow {
 struct MockBackend {
     windows: HashMap<isize, MockWindow>,
     foreground: Option<isize>,
+    desktop_focus_calls: usize,
+    event_log: Vec<String>,
     reject_visibility: bool,
     denied_handles: Vec<isize>,
     journal_path: Option<std::path::PathBuf>,
@@ -94,6 +96,7 @@ impl PlatformBackend for MockBackend {
     }
 
     fn set_cloaked(&mut self, fp: HandleFingerprint, cloaked: bool) -> Result<(), PlatformError> {
+        self.event_log.push(format!("cloak:{}:{cloaked}", fp.hwnd));
         if let Some(path) = &self.journal_path {
             let disk = RecoveryJournal::with_file(path.clone());
             self.visibility_log
@@ -121,11 +124,18 @@ impl PlatformBackend for MockBackend {
             return Err(PlatformError::HandleInvalidOrReused(fp));
         }
         self.foreground = Some(fp.hwnd);
+        self.event_log.push(format!("focus:{}", fp.hwnd));
         Ok(())
     }
 
     fn foreground_hwnd(&self) -> Option<isize> {
         self.foreground
+    }
+
+    fn focus_desktop(&mut self) {
+        self.desktop_focus_calls += 1;
+        self.foreground = None;
+        self.event_log.push("focus_desktop".to_string());
     }
 }
 
@@ -1180,8 +1190,8 @@ fn workspace_batch_records_every_hide_before_mutating_and_retires_after_reveals(
     assert!(ctrl.execute_command(switch(4), 1_500_000_000).is_err());
     let calls = &ctrl.backend().visibility_log;
     assert_eq!(calls.len(), 6);
-    assert!(calls[..3].iter().all(|&(_, hide, _)| hide));
-    assert!(calls[3..].iter().all(|&(_, hide, _)| !hide));
+    assert!(calls[..3].iter().all(|&(_, hide, _)| !hide));
+    assert!(calls[3..].iter().all(|&(_, hide, _)| hide));
     assert!(calls.iter().all(|&(_, _, count)| count == 6), "{calls:?}");
     let finger = |hwnd| HandleFingerprint {
         hwnd,
@@ -1615,4 +1625,137 @@ fn swaps_move_each_app_once_with_focus_above_and_reverse_in_place() {
         assert!(coordinate(returning[1]) > coordinate(current[1]));
         assert_eq!(poses(&mut ctrl, interrupted + 500_000_000), [first, second]);
     }
+}
+
+#[test]
+fn move_and_follow_resizes_hidden_workspace_survivor_immediately_so_switch_back_needs_no_resize() {
+    let mut ctrl = controller();
+    ctrl.execute_command(switch(2), 0).unwrap();
+    open(&mut ctrl, 1, 1, 100_000_000);
+    open(&mut ctrl, 2, 1, 200_000_000);
+    assert_eq!(ctrl.backend().windows[&1].bounds.width, 1354);
+    assert_eq!(ctrl.backend().windows[&2].bounds.width, 1354);
+
+    ctrl.execute_command(
+        ManagerCommand::MoveAndFollow {
+            window: Some(WindowId(2)),
+            monitor: None,
+            workspace: 4,
+        },
+        1_000_000_000,
+    )
+    .unwrap();
+    assert!(ctrl.backend().windows[&1].cloaked);
+    assert_eq!(ctrl.backend().windows[&1].bounds.width, 2729);
+    let calls_before_switch_back = ctrl.backend().windows[&1].set_bounds_calls;
+
+    ctrl.execute_command(switch(2), 2_000_000_000).unwrap();
+    assert!(!ctrl.backend().windows[&1].cloaked);
+    assert_eq!(ctrl.backend().windows[&1].bounds.width, 2729);
+    assert_eq!(
+        ctrl.backend().windows[&1].set_bounds_calls,
+        calls_before_switch_back
+    );
+}
+
+#[test]
+fn workspace_switch_reveals_and_focuses_incoming_before_cloaking_outgoing() {
+    let mut ctrl = controller();
+    open(&mut ctrl, 1, 1, 0);
+    ctrl.execute_command(switch(2), 500_000_000).unwrap();
+    open(&mut ctrl, 2, 1, 1_000_000_000);
+    ctrl.backend_mut().foreground = Some(2);
+    ctrl.backend_mut().event_log.clear();
+
+    ctrl.execute_command(switch(4), 1_500_000_000).unwrap();
+    assert_eq!(ctrl.backend().foreground, Some(1));
+    let log = &ctrl.backend().event_log;
+    let reveal_idx = log
+        .iter()
+        .position(|e| e == "cloak:1:false")
+        .expect("incoming uncloak");
+    let focus_idx = log
+        .iter()
+        .position(|e| e == "focus:1")
+        .expect("incoming focus");
+    let cloak_idx = log
+        .iter()
+        .position(|e| e == "cloak:2:true")
+        .expect("outgoing cloak");
+    assert!(
+        reveal_idx < focus_idx,
+        "expected reveal before focus: {log:?}"
+    );
+    assert!(
+        focus_idx < cloak_idx,
+        "expected focus before cloak: {log:?}"
+    );
+}
+
+#[test]
+fn switching_to_empty_workspace_focuses_desktop_before_cloaking_outgoing() {
+    let mut ctrl = controller();
+    open(&mut ctrl, 1, 0, 0);
+    open(&mut ctrl, 2, 1, 500_000_000);
+    ctrl.backend_mut().foreground = Some(2);
+    ctrl.backend_mut().event_log.clear();
+
+    ctrl.execute_command(switch(2), 1_000_000_000).unwrap();
+    assert_eq!(ctrl.backend().desktop_focus_calls, 1);
+    assert_eq!(ctrl.backend().foreground, None);
+    let log = &ctrl.backend().event_log;
+    let desktop_idx = log
+        .iter()
+        .position(|e| e == "focus_desktop")
+        .expect("desktop focus");
+    let cloak_idx = log
+        .iter()
+        .position(|e| e == "cloak:2:true")
+        .expect("outgoing cloak");
+    assert!(
+        desktop_idx < cloak_idx,
+        "expected focus_desktop before cloak: {log:?}"
+    );
+}
+
+#[test]
+fn closing_or_minimizing_focused_window_focuses_surviving_sibling() {
+    let mut ctrl = controller();
+    open(&mut ctrl, 1, 1, 0);
+    open(&mut ctrl, 2, 1, 500_000_000);
+    ctrl.backend_mut().foreground = Some(2);
+
+    ctrl.execute_command(
+        ManagerCommand::CloseWindow {
+            window: Some(WindowId(2)),
+        },
+        1_000_000_000,
+    )
+    .unwrap();
+    assert_eq!(ctrl.model().focused_window(), Some(WindowId(1)));
+    assert_eq!(ctrl.backend().foreground, Some(1));
+
+    open(&mut ctrl, 3, 1, 1_500_000_000);
+    ctrl.backend_mut().foreground = Some(3);
+    ctrl.execute_command(
+        ManagerCommand::MinimizeWindow {
+            window: WindowId(3),
+        },
+        2_000_000_000,
+    )
+    .unwrap();
+    assert_eq!(ctrl.model().focused_window(), Some(WindowId(1)));
+    assert_eq!(ctrl.backend().foreground, Some(1));
+
+    // Closing an unfocused window on another monitor must not steal foreground.
+    open(&mut ctrl, 4, 0, 2_500_000_000);
+    ctrl.backend_mut().foreground = Some(4);
+    ctrl.execute_command(
+        ManagerCommand::CloseWindow {
+            window: Some(WindowId(1)),
+        },
+        3_000_000_000,
+    )
+    .unwrap();
+    assert_eq!(ctrl.backend().foreground, Some(4));
 }

@@ -1290,36 +1290,60 @@ impl WorkspaceModel {
         self.generation
     }
 
+    pub fn collect_workspace_placements(
+        &self,
+        monitor: usize,
+        workspace: u8,
+        out: &mut Vec<TilePlacement>,
+    ) {
+        out.clear();
+        let Ok(ws_idx) = ws_index(workspace) else {
+            return;
+        };
+        if monitor < self.monitors.len() {
+            self.append_workspace_placements(monitor, ws_idx, out);
+        }
+    }
+
     pub fn collect_visible_placements(&self, out: &mut Vec<TilePlacement>) {
         out.clear();
         for (m_idx, mon) in self.monitors.iter().enumerate() {
-            let ws_idx = mon.active_workspace;
-            let ws_num = (ws_idx + 1) as u8;
-            let ws = &mon.workspaces[ws_idx];
+            self.append_workspace_placements(m_idx, mon.active_workspace, out);
+        }
+    }
 
-            if let Some(fs_id) = ws.fullscreen {
+    fn append_workspace_placements(
+        &self,
+        m_idx: usize,
+        ws_idx: usize,
+        out: &mut Vec<TilePlacement>,
+    ) {
+        let mon = &self.monitors[m_idx];
+        let ws_num = (ws_idx + 1) as u8;
+        let ws = &mon.workspaces[ws_idx];
+
+        if let Some(fs_id) = ws.fullscreen {
+            out.push(TilePlacement {
+                window: fs_id,
+                monitor: m_idx,
+                workspace: ws_num,
+                rect: mon.spec.monitor_rect,
+            });
+            return;
+        }
+
+        ws.emit_tiles(m_idx, ws_num, mon.usable_rect, mon.inner_gap_px, out);
+
+        for &fl_id in &ws.floating {
+            if let Some(managed) = self.windows.get(&fl_id)
+                && let WindowMode::Floating { rect, .. } = managed.mode
+            {
                 out.push(TilePlacement {
-                    window: fs_id,
+                    window: fl_id,
                     monitor: m_idx,
                     workspace: ws_num,
-                    rect: mon.spec.monitor_rect,
+                    rect,
                 });
-                continue;
-            }
-
-            ws.emit_tiles(m_idx, ws_num, mon.usable_rect, mon.inner_gap_px, out);
-
-            for &fl_id in &ws.floating {
-                if let Some(managed) = self.windows.get(&fl_id)
-                    && let WindowMode::Floating { rect, .. } = managed.mode
-                {
-                    out.push(TilePlacement {
-                        window: fl_id,
-                        monitor: m_idx,
-                        workspace: ws_num,
-                        rect,
-                    });
-                }
             }
         }
     }

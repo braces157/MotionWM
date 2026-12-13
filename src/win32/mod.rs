@@ -84,6 +84,11 @@ pub trait PlatformBackend {
     fn focus_window(&mut self, fp: HandleFingerprint) -> Result<(), PlatformError>;
     fn foreground_hwnd(&self) -> Option<isize>;
 
+    /// Moves OS foreground to the desktop shell when switching to an empty workspace
+    /// so keystrokes never target an invisible cloaked window and Windows does not
+    /// fall back to an unrelated monitor.
+    fn focus_desktop(&mut self) {}
+
     /// Applies Windows 11 DWM border color (`#RRGGBB`) and rounded corner preference.
     /// Default implementation is a no-op for mock backends.
     fn apply_decorations(

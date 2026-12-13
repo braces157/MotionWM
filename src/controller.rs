@@ -305,6 +305,22 @@ impl<B: PlatformBackend> Controller<B> {
                 .and_then(|id| self.model.window(id).copied()),
             _ => None,
         };
+        let source_workspace = match command {
+            ManagerCommand::MoveAndFollow { window, .. } => window
+                .or_else(|| self.model.focused_window())
+                .and_then(|id| self.model.window(id))
+                .map(|w| (w.monitor, w.workspace)),
+            ManagerCommand::CloseWindow { .. } => closing.map(|w| (w.monitor, w.workspace)),
+            ManagerCommand::MinimizeWindow { window } => {
+                self.model.window(window).map(|w| (w.monitor, w.workspace))
+            }
+            ManagerCommand::ToggleMinimized => self
+                .model
+                .focused_window()
+                .and_then(|id| self.model.window(id))
+                .map(|w| (w.monitor, w.workspace)),
+            _ => None,
+        };
         let release = if matches!(
             command,
             ManagerCommand::EndUserDrag | ManagerCommand::DropTile { .. }
@@ -455,15 +471,9 @@ impl<B: PlatformBackend> Controller<B> {
             .map_err(|e| ControllerError::Journal(e.kind()))?;
         let mut released = Vec::new();
         let mut visibility_error = None;
-        for (window, fp) in outgoing {
-            if let Err(err) = self.backend.set_cloaked(fp, true) {
-                if added.contains(&fp) {
-                    released.push(fp);
-                }
-                visibility_error.get_or_insert(err);
-            }
-            self.settle_queue.remove(&window);
-        }
+
+        // Reveal incoming windows and switch OS focus BEFORE cloaking outgoing windows
+        // so Windows never falls back foreground to an unrelated monitor.
         for change in &transition.visibility_changes {
             if change.after == Visibility::Visible
                 && let Some(fp) = self.model.window(change.window).and_then(|w| w.handle)
@@ -477,6 +487,53 @@ impl<B: PlatformBackend> Controller<B> {
                     }
                 }
             }
+        }
+
+        // Native focus events, startup discovery and background reflows must not
+        // promote a window. Only explicit navigation or focus-changing commands request OS focus.
+        let moved_tile = matches!(command, ManagerCommand::DropTile { .. })
+            && kind != TransitionKind::SmallAdjustment;
+        let should_focus = moved_tile
+            || matches!(
+                command,
+                ManagerCommand::SwitchWorkspace { .. }
+                    | ManagerCommand::MoveAndFollow { .. }
+                    | ManagerCommand::FocusDirection { .. }
+                    | ManagerCommand::MoveDirection { .. }
+                    | ManagerCommand::SwapDirection { .. }
+                    | ManagerCommand::ToggleFloating
+                    | ManagerCommand::ToggleFullscreen
+                    | ManagerCommand::ToggleMinimized
+                    | ManagerCommand::FocusWindow { .. }
+            )
+            || (matches!(
+                command,
+                ManagerCommand::CloseWindow { .. } | ManagerCommand::MinimizeWindow { .. }
+            ) && transition.focused_window_after != transition.focused_window_before);
+        if should_focus {
+            if let Some(fw) = transition.focused_window_after {
+                if let Some(managed) = self.model.window(fw)
+                    && let Some(fp) = managed.handle
+                    && self.backend.foreground_hwnd() != Some(fp.hwnd)
+                    && self.backend.is_window_valid(fp)
+                    && let Err(err) = self.backend.focus_window(fp)
+                {
+                    // The workspace transition already happened. Keep preview and bar state in sync.
+                    eprintln!("MotionWM focus request failed: {err}");
+                }
+            } else if matches!(command, ManagerCommand::SwitchWorkspace { .. }) {
+                self.backend.focus_desktop();
+            }
+        }
+
+        for (window, fp) in outgoing {
+            if let Err(err) = self.backend.set_cloaked(fp, true) {
+                if added.contains(&fp) {
+                    released.push(fp);
+                }
+                visibility_error.get_or_insert(err);
+            }
+            self.settle_queue.remove(&window);
         }
         self.recovery.record_visible_batch(&released);
 
@@ -523,27 +580,44 @@ impl<B: PlatformBackend> Controller<B> {
             }
         }
 
-        // Native focus events, startup discovery and background reflows must not
-        // promote a window. Only explicit navigation requests keyboard focus.
-        let moved_tile = matches!(command, ManagerCommand::DropTile { .. })
-            && kind != TransitionKind::SmallAdjustment;
-        if (moved_tile
-            || matches!(
-                command,
-                ManagerCommand::SwitchWorkspace { .. }
-                    | ManagerCommand::MoveAndFollow { .. }
-                    | ManagerCommand::FocusDirection { .. }
-                    | ManagerCommand::MoveDirection { .. }
-            ))
-            && let Some(fw) = transition.focused_window_after
-            && let Some(managed) = self.model.window(fw)
-            && let Some(fp) = managed.handle
-            && self.backend.foreground_hwnd() != Some(fp.hwnd)
-            && self.backend.is_window_valid(fp)
-            && let Err(err) = self.backend.focus_window(fp)
+        // Step 3b: Resize surviving tiled windows on affected now-hidden background workspace(s)
+        // while cloaked so switching back later needs no resize.
+        let mut bg_workspaces = Vec::new();
+        if let Some((bg_mon, bg_ws)) = source_workspace
+            && self.model.active_workspace(bg_mon) != Some(bg_ws)
         {
-            // The workspace transition already happened. Keep preview and bar state in sync.
-            eprintln!("MotionWM focus request failed: {err}");
+            bg_workspaces.push((bg_mon, bg_ws));
+        }
+        if let ManagerCommand::RemoveMonitor { monitor } = command {
+            let fallback_idx = if monitor == 0 { 0 } else { monitor - 1 };
+            for ws in 1..=(crate::layout::LOCAL_WORKSPACES as u8) {
+                if self.model.active_workspace(fallback_idx) != Some(ws) {
+                    bg_workspaces.push((fallback_idx, ws));
+                }
+            }
+        }
+        if !bg_workspaces.is_empty() {
+            let mut bg_placements = Vec::new();
+            for (bg_mon, bg_ws) in bg_workspaces {
+                self.model
+                    .collect_workspace_placements(bg_mon, bg_ws, &mut bg_placements);
+                for p in &bg_placements {
+                    if self.model.dragging_window() == Some(p.window) {
+                        continue;
+                    }
+                    if let Some(managed) = self.model.window(p.window)
+                        && matches!(managed.mode, WindowMode::Tiling)
+                        && let Some(fp) = managed.handle
+                        && self.backend.is_window_valid(fp)
+                        && !self.hidden_by_app(fp)
+                        && !self.backend.is_window_minimized(fp.hwnd)
+                        && !self.backend.is_window_maximized(fp.hwnd)
+                        && self.backend.extended_frame_bounds(fp.hwnd) != Some(p.rect)
+                    {
+                        let _ = self.backend.set_bounds(fp, p.rect);
+                    }
+                }
+            }
         }
 
         match visibility_error {

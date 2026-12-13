@@ -534,7 +534,12 @@ pub mod live {
 
             // 5. Apply redraw-readiness notifications and render compositor-clock-paced frames.
             while let Ok(ready) = ready_rx.try_recv() {
-                overlays.on_redraw_ready(ready, origin.elapsed().as_nanos() as u64);
+                let ready_ns = origin.elapsed().as_nanos() as u64;
+                controller.for_each_preview(|area, timeline| {
+                    if area.is_none() {
+                        overlays.on_redraw_ready(ready, timeline, ready_ns);
+                    }
+                });
             }
             if tick_rx.try_recv().is_ok() {
                 let frame_ns = origin.elapsed().as_nanos() as u64;

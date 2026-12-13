@@ -86,10 +86,42 @@ pub(super) struct SlideDevice {
 
 struct Thumbnail(isize);
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ScenePhase {
+    /// Initial static 1:1 frame committed; waiting for WGC GPU redraw before launching motion.
+    PendingStart {
+        wait_deadline_ns: u64,
+        waiting_tiles: Vec<WindowId>,
+    },
+    /// DirectComposition animations committed on the GPU clock.
+    Animating,
+    /// Static per-tick fallback (when DComp animation commit failed or before `after_placement`).
+    StaticFallback,
+}
+
+impl ScenePhase {
+    pub(super) fn is_animating(&self) -> bool {
+        matches!(self, Self::Animating)
+    }
+
+    pub(super) fn is_pending_start(&self) -> bool {
+        matches!(self, Self::PendingStart { .. })
+    }
+
+    pub(super) fn mark_tile_ready(&mut self, id: WindowId) -> bool {
+        let Self::PendingStart { waiting_tiles, .. } = self else {
+            return false;
+        };
+        let before = waiting_tiles.len();
+        waiting_tiles.retain(|&w| w != id);
+        waiting_tiles.len() != before
+    }
+}
+
 pub(super) struct ResizeScene {
     pub(super) generation: u64,
     pub(super) waiting_for_pixels: bool,
-    pub(super) animated: bool,
+    pub(super) phase: ScenePhase,
     target: Rc<CompositionTarget>,
     root: IDCompositionVisual2,
     _wallpaper: Thumbnail,
@@ -104,6 +136,8 @@ struct ResizeTile {
     _live: Option<Thumbnail>,
     still: Option<Still>,
     fresh_still: bool,
+    still_covers_end: bool,
+    gpu_ready: bool,
     fade: Option<IDCompositionEffectGroup>,
     handoff: Option<HandoffState>,
     kind: ResizeKind,
@@ -113,6 +147,70 @@ struct ResizeTile {
     end_rect: Rect,
     group_fade: Option<IDCompositionEffectGroup>,
     popin_scale: Option<IDCompositionScaleTransform>,
+}
+
+impl ResizeTile {
+    fn handoff_policy(&self) -> HandoffPolicy {
+        tile_handoff_policy(self.kind, self.still_covers_end)
+    }
+
+    pub(super) fn needs_gpu_wait(&self) -> bool {
+        tile_needs_gpu_wait(
+            self.kind,
+            self.still.is_some(),
+            self.fade.is_some(),
+            self.still_covers_end,
+        )
+    }
+}
+
+fn still_covers_end_rect(still_frame: Rect, end_rect: Rect) -> bool {
+    still_frame.width.abs_diff(end_rect.width) <= 2
+        && still_frame.height.abs_diff(end_rect.height) <= 2
+}
+
+fn tile_handoff_policy(kind: ResizeKind, still_covers_end: bool) -> HandoffPolicy {
+    match kind {
+        ResizeKind::Live if still_covers_end => HandoffPolicy::GrowCached,
+        other => other.handoff_policy(),
+    }
+}
+
+fn tile_needs_gpu_wait(
+    kind: ResizeKind,
+    has_still: bool,
+    has_fade: bool,
+    still_covers_end: bool,
+) -> bool {
+    has_still
+        && has_fade
+        && matches!(
+            tile_handoff_policy(kind, still_covers_end),
+            HandoffPolicy::Grow | HandoffPolicy::Reshape
+        )
+}
+
+/// Frozen stills are never enlarged during growth or shrink so native 1:1 text
+/// size is preserved. Only `Reshape` scales a fallback still when one axis
+/// grows while the other shrinks.
+fn should_scale_still(kind: ResizeKind) -> bool {
+    matches!(kind, ResizeKind::Reshape)
+}
+
+/// Returns `(hold_s, dur_s, slope)` for a DirectComposition `Shrink` still
+/// opacity ramp: `1.0` across `0..0.86*dur`, then linear `1.0 -> 0.0` across
+/// `0.86*dur..1.0*dur`.
+fn shrink_opacity_ramp(duration_ns: u64) -> Option<(f64, f64, f32)> {
+    if duration_ns == 0 {
+        return None;
+    }
+    let dur_s = duration_ns as f64 / 1e9;
+    let hold_s = dur_s * 0.86;
+    let fade_s = dur_s - hold_s;
+    if hold_s <= 0.0 || fade_s <= 0.0 {
+        return None;
+    }
+    Some((hold_s, dur_s, (-1.0 / fade_s) as f32))
 }
 
 struct Still {
@@ -170,6 +268,26 @@ impl ResizeScene {
         self.tiles.values().any(|tile| tile.fresh_still)
     }
 
+    pub(super) fn waiting_gpu_tiles(&self) -> Vec<WindowId> {
+        self.tiles
+            .iter()
+            .filter_map(|(&window, tile)| {
+                (tile.needs_gpu_wait() && !tile.gpu_ready).then_some(window)
+            })
+            .collect()
+    }
+
+    pub(super) fn mark_pending_gpu_ready(&mut self, id: WindowId) -> bool {
+        if !self.phase.is_pending_start() {
+            return false;
+        }
+        let Some(tile) = self.tiles.get_mut(&id) else {
+            return false;
+        };
+        tile.gpu_ready = true;
+        self.phase.mark_tile_ready(id)
+    }
+
     pub(super) fn probe_targets(
         &self,
         hwnd_by_window: &HashMap<WindowId, isize>,
@@ -178,7 +296,19 @@ impl ResizeScene {
         self.tiles
             .iter()
             .filter_map(|(&window, tile)| {
-                if !tile.handoff.as_ref().is_some_and(HandoffState::is_waiting) {
+                let saved = tile.still.as_ref()?;
+                tile.fade.as_ref()?;
+                if tile.handoff_policy() == HandoffPolicy::Shrink || tile.gpu_ready {
+                    return None;
+                }
+                let should_probe = match &self.phase {
+                    ScenePhase::PendingStart { .. } => true,
+                    ScenePhase::Animating => {
+                        tile.handoff.as_ref().is_some_and(HandoffState::is_waiting)
+                    }
+                    ScenePhase::StaticFallback => false,
+                };
+                if !should_probe {
                     return None;
                 }
                 let &hwnd = hwnd_by_window.get(&window)?;
@@ -186,8 +316,8 @@ impl ResizeScene {
                     generation: self.generation,
                     window,
                     hwnd,
-                    old_width: tile.still.as_ref().map_or(0, |s| s.frame.width),
-                    old_height: tile.still.as_ref().map_or(0, |s| s.frame.height),
+                    old_width: saved.frame.width,
+                    old_height: saved.frame.height,
                     target_width: tile.end_rect.width,
                     target_height: tile.end_rect.height,
                     deadline_ns,
@@ -226,7 +356,11 @@ impl ResizeScene {
                 effect.SetOpacity2(f32::from(alpha) / 255.0)?;
             }
             if let Some(saved) = &tile.still {
-                let zoom = cover_scale(saved.frame, rect);
+                let zoom = if should_scale_still(tile.kind) {
+                    cover_scale(saved.frame, rect)
+                } else {
+                    1.0
+                };
                 saved.scale.SetScaleX2(zoom)?;
                 saved.scale.SetScaleY2(zoom)?;
             }
@@ -236,11 +370,17 @@ impl ResizeScene {
                 transform.SetScaleY2(zoom)?;
             }
             if let Some(effect) = &tile.fade {
-                let handoff = tile.handoff.get_or_insert_with(|| {
-                    HandoffState::new(now_ns, duration_ns, tile.kind.handoff_policy())
-                });
-                let _ = handoff.poll_transition(now_ns);
-                effect.SetOpacity2(handoff.opacity(now_ns))?;
+                let policy = tile.handoff_policy();
+                if tile.gpu_ready && policy != HandoffPolicy::Shrink {
+                    tile.handoff = Some(HandoffState::Live);
+                    effect.SetOpacity2(0.0)?;
+                } else {
+                    let handoff = tile
+                        .handoff
+                        .get_or_insert_with(|| HandoffState::new(now_ns, duration_ns, policy));
+                    let _ = handoff.poll_transition(now_ns);
+                    effect.SetOpacity2(handoff.opacity(now_ns))?;
+                }
             }
         }
         Ok(())
@@ -289,7 +429,7 @@ impl SlideDevice {
         Ok(ResizeScene {
             generation,
             waiting_for_pixels: false,
-            animated: false,
+            phase: ScenePhase::StaticFallback,
             root,
             target,
             _wallpaper: thumb,
@@ -422,6 +562,9 @@ impl SlideDevice {
                 }
             }
         }
+        let still_covers_end = still
+            .as_ref()
+            .is_some_and(|saved| still_covers_end_rect(saved.frame, end.rect));
         scene.waiting_for_pixels |= tile_waits_for_pixels(motion, frame, end.rect, still.is_some());
         scene.tiles.insert(
             id,
@@ -431,6 +574,8 @@ impl SlideDevice {
                 _live: live,
                 still,
                 fresh_still,
+                still_covers_end,
+                gpu_ready: false,
                 fade,
                 handoff: None,
                 kind,
@@ -773,24 +918,60 @@ impl SlideDevice {
                     effect.SetOpacity2(a1)?;
                 }
             }
-            let still = tile.still.as_ref().map(|s| (s.frame, &s.scale));
-            let live = tile.live_scale.as_ref().map(|(r, s)| (*r, s));
-            for (frame, transform) in still.into_iter().chain(live) {
-                let a = cover_scale(frame, from);
-                let b = cover_scale(frame, to);
+            if let Some(saved) = &tile.still {
+                if should_scale_still(tile.kind) {
+                    let a = cover_scale(saved.frame, from);
+                    let b = cover_scale(saved.frame, to);
+                    if a != b {
+                        let scale = self.animation(timing, begin, a, b)?;
+                        saved.scale.SetScaleX(&scale)?;
+                        saved.scale.SetScaleY(&scale)?;
+                    } else {
+                        saved.scale.SetScaleX2(a)?;
+                        saved.scale.SetScaleY2(a)?;
+                    }
+                } else {
+                    saved.scale.SetScaleX2(1.0)?;
+                    saved.scale.SetScaleY2(1.0)?;
+                }
+            }
+            if let Some((end, transform)) = &tile.live_scale {
+                let a = cover_scale(*end, from);
+                let b = cover_scale(*end, to);
                 if a != b {
                     let scale = self.animation(timing, begin, a, b)?;
                     transform.SetScaleX(&scale)?;
                     transform.SetScaleY(&scale)?;
+                } else {
+                    transform.SetScaleX2(a)?;
+                    transform.SetScaleY2(a)?;
                 }
             }
             if let Some(effect) = &tile.fade {
-                effect.SetOpacity2(1.0)?;
-                tile.handoff = Some(HandoffState::new(
-                    timing.start_ns,
-                    timing.duration_ns,
-                    tile.kind.handoff_policy(),
-                ));
+                let policy = tile.handoff_policy();
+                if policy == HandoffPolicy::Shrink {
+                    if let Some((hold_s, dur_s, slope)) = shrink_opacity_ramp(timing.duration_ns) {
+                        let opacity = self.device.CreateAnimation()?;
+                        opacity.SetAbsoluteBeginTime(begin)?;
+                        opacity.AddCubic(0.0, 1.0, 0.0, 0.0, 0.0)?;
+                        opacity.AddCubic(hold_s, 1.0, slope, 0.0, 0.0)?;
+                        opacity.End(dur_s, 0.0)?;
+                        effect.SetOpacity(&opacity)?;
+                    } else {
+                        effect.SetOpacity2(0.0)?;
+                    }
+                    tile.handoff = None;
+                } else if tile.gpu_ready {
+                    effect.SetOpacity2(0.0)?;
+                    tile.handoff = Some(HandoffState::Live);
+                } else {
+                    effect.SetOpacity2(1.0)?;
+                    tile.handoff = Some(HandoffState::new(
+                        timing.start_ns,
+                        timing.duration_ns,
+                        policy,
+                    ));
+                }
             }
         }
         Ok(())
@@ -1483,5 +1664,184 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn still_is_never_enlarged_during_growth_or_shrink() {
+        assert!(!should_scale_still(ResizeKind::Live));
+        assert!(!should_scale_still(ResizeKind::Shrink));
+        assert!(should_scale_still(ResizeKind::Reshape));
+    }
+
+    #[test]
+    fn shrink_handoff_holds_full_opacity_until_86_percent_for_full_portrait_motion() {
+        // Shrink tiles never gate on WGC GPU readiness.
+        assert_eq!(
+            tile_handoff_policy(ResizeKind::Shrink, false),
+            HandoffPolicy::Shrink
+        );
+        assert!(!tile_needs_gpu_wait(ResizeKind::Shrink, true, true, false));
+
+        // Simulate a 60 Hz portrait shrink across typical durations (e.g. 520 ms = ~31 frames).
+        for duration_ms in [120u64, 300, 520] {
+            let duration_ns = duration_ms * 1_000_000;
+            let (hold_s, dur_s, slope) = shrink_opacity_ramp(duration_ns).unwrap();
+            assert!((hold_s - dur_s * 0.86).abs() < 1e-12);
+            assert!((dur_s - duration_ms as f64 / 1000.0).abs() < 1e-12);
+
+            let eval_ramp = |t_s: f64| -> f32 {
+                if t_s < hold_s {
+                    1.0
+                } else if t_s >= dur_s {
+                    0.0
+                } else {
+                    (1.0 + slope * (t_s - hold_s) as f32).clamp(0.0, 1.0)
+                }
+            };
+
+            let mut state = HandoffState::new(0, duration_ns, HandoffPolicy::Shrink);
+            // Early readiness signals during Shrink are ignored until 86%.
+            assert_eq!(state.mark_ready(16_000_000), None);
+            assert_eq!(state.mark_ready(duration_ns * 85 / 100), None);
+
+            let hold_ns = duration_ns * 86 / 100;
+            let frame_ns = 1_000_000_000u64 / 60;
+            let mut full_opacity_frames = 0u32;
+            let mut prev_opacity = 1.0f32;
+            let mut t_ns = 0u64;
+            while t_ns < hold_ns {
+                let ramp_op = eval_ramp(t_ns as f64 / 1e9);
+                assert_eq!(state.poll_transition(t_ns), None);
+                assert_eq!(ramp_op, 1.0);
+                assert_eq!(state.opacity(t_ns), 1.0);
+                full_opacity_frames += 1;
+                t_ns += frame_ns;
+            }
+            assert!(state.poll_transition(hold_ns).is_some());
+            while t_ns < duration_ns {
+                let ramp_op = eval_ramp(t_ns as f64 / 1e9);
+                let state_op = state.opacity(t_ns);
+                assert!((ramp_op - state_op).abs() < 1e-3);
+                assert!(ramp_op <= prev_opacity + 1e-5);
+                prev_opacity = ramp_op;
+                t_ns += frame_ns;
+            }
+            assert_eq!(eval_ramp(dur_s), 0.0);
+            if duration_ms == 520 {
+                // At 60 Hz over 520 ms, >=27 frames stay at opacity 1.0 before the 86%..100% ramp.
+                assert!(full_opacity_frames >= 27, "frames={full_opacity_frames}");
+            }
+        }
+    }
+
+    #[test]
+    fn pending_start_waits_for_gpu_ready_and_launches_on_shared_deadline() {
+        let mut timeline = MotionTimeline::with_capacity(2);
+        timeline.set_motion(MotionSection {
+            compositor_slides: true,
+            window_easing: Easing::Balanced,
+            reflow_or_swap_ms: 300,
+            ..MotionSection::DEFAULT
+        });
+        let grow = TrackTarget {
+            window: WindowId(1),
+            start: Pose::opaque(Rect::new(1494, 32, 1354, 1736)),
+            end: Pose::opaque(Rect::new(119, 32, 2729, 1736)),
+            native_scale: false,
+        };
+        let shrink = TrackTarget {
+            window: WindowId(2),
+            start: Pose::opaque(Rect::new(119, 32, 2729, 1736)),
+            end: Pose::opaque(Rect::new(119, 32, 1354, 1736)),
+            native_scale: false,
+        };
+        let t0 = 10_000_000u64;
+        timeline.start_or_retarget(7, t0, TransitionKind::ReflowOrSwap, &[grow, shrink]);
+
+        let initial = timeline.resize_timing().unwrap();
+        let original_end_ns = initial.start_ns + initial.duration_ns;
+        let wait_deadline_ns = initial
+            .start_ns
+            .saturating_add(HandoffState::wait_cap_ns(initial.duration_ns));
+        assert_eq!(wait_deadline_ns, t0 + 95_000_000);
+
+        let mut phase = ScenePhase::PendingStart {
+            wait_deadline_ns,
+            waiting_tiles: vec![WindowId(1), WindowId(3)],
+        };
+        assert!(phase.is_pending_start());
+        assert!(!phase.is_animating());
+
+        // Non-waiting tile does not unblock launch.
+        assert!(!phase.mark_tile_ready(WindowId(2)));
+        // First waiting tile clears itself but second is still pending.
+        assert!(phase.mark_tile_ready(WindowId(1)));
+        assert!(matches!(
+            &phase,
+            ScenePhase::PendingStart { waiting_tiles, .. } if waiting_tiles == &[WindowId(3)]
+        ));
+        // Final waiting tile completes PendingStart; timeline shifts start while preserving end_ns.
+        assert!(phase.mark_tile_ready(WindowId(3)));
+        assert!(matches!(
+            &phase,
+            ScenePhase::PendingStart { waiting_tiles, .. } if waiting_tiles.is_empty()
+        ));
+
+        let ready_ns = t0 + 28_000_000;
+        timeline.shift_start_keeping_deadline(ready_ns);
+        let launched = timeline.resize_timing().unwrap();
+        assert_eq!(launched.start_ns, ready_ns);
+        assert_eq!(launched.start_ns + launched.duration_ns, original_end_ns);
+        phase = ScenePhase::Animating;
+        assert!(phase.is_animating());
+        assert!(!phase.is_pending_start());
+    }
+
+    #[test]
+    fn growth_with_cached_reversal_still_skips_gpu_wait_while_fresh_growth_waits() {
+        let small = Rect::new(1494, 32, 1354, 1736);
+        let large = Rect::new(119, 32, 2729, 1736);
+        let near_large = Rect::new(119, 32, 2727, 1738);
+        let column = Rect::new(1953, 32, 895, 1736);
+        let row = Rect::new(119, 32, 2729, 858);
+
+        // Fresh growth still is captured at `small` (does NOT cover `large`) -> Grow, waits for GPU.
+        let fresh_covers_end = still_covers_end_rect(small, large);
+        assert!(!fresh_covers_end);
+        assert_eq!(
+            tile_handoff_policy(ResizeKind::Live, fresh_covers_end),
+            HandoffPolicy::Grow
+        );
+        assert!(tile_needs_gpu_wait(
+            ResizeKind::Live,
+            true,
+            true,
+            fresh_covers_end
+        ));
+
+        // Cached reversal still matches `large` (within <= 2 px) -> GrowCached, skips GPU wait.
+        for cached in [large, near_large] {
+            let covers_end = still_covers_end_rect(cached, large);
+            assert!(covers_end);
+            assert_eq!(
+                tile_handoff_policy(ResizeKind::Live, covers_end),
+                HandoffPolicy::GrowCached
+            );
+            assert!(!tile_needs_gpu_wait(
+                ResizeKind::Live,
+                true,
+                true,
+                covers_end
+            ));
+        }
+
+        // Reshape waits for GPU; pure move / pop-in / leave (no still or no fade) never wait.
+        assert_eq!(
+            tile_handoff_policy(ResizeKind::Reshape, still_covers_end_rect(column, row)),
+            HandoffPolicy::Reshape
+        );
+        assert!(tile_needs_gpu_wait(ResizeKind::Reshape, true, true, false));
+        assert!(!tile_needs_gpu_wait(ResizeKind::Live, false, false, false));
+        assert!(!tile_needs_gpu_wait(ResizeKind::Live, true, false, false));
     }
 }

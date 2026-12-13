@@ -1,7 +1,7 @@
 #[cfg(windows)]
-use super::readiness::{ProbeTarget, RedrawReady};
+use super::readiness::{HandoffState, ProbeTarget, RedrawReady};
 #[cfg(windows)]
-use super::shared_slide::{ResizeScene, SharedSlide, SlideDevice, TileMotion};
+use super::shared_slide::{ResizeScene, ScenePhase, SharedSlide, SlideDevice, TileMotion};
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -244,7 +244,10 @@ impl OverlayPresenter {
     ) {
         if self.overlays.iter().any(|overlay| {
             (overlay.shared.is_some()
-                || overlay.resize.as_ref().is_some_and(|scene| scene.animated))
+                || overlay
+                    .resize
+                    .as_ref()
+                    .is_some_and(|scene| scene.phase.is_animating()))
                 && match area {
                     Some(rect) => overlay.workspace_slide && overlay.area == rect,
                     None => !overlay.workspace_slide,
@@ -259,7 +262,11 @@ impl OverlayPresenter {
             // virtual-desktop track. Reverse from each display's painted pose.
             if area.is_none() {
                 for overlay in &mut self.overlays {
-                    if overlay.resize.as_ref().is_some_and(|scene| scene.animated) {
+                    if overlay
+                        .resize
+                        .as_ref()
+                        .is_some_and(|scene| scene.phase.is_animating())
+                    {
                         for preview in overlay.thumbnails.values_mut() {
                             if let Some(path) = preview.path {
                                 preview.current = path.at(timeline.window_progress());
@@ -277,32 +284,14 @@ impl OverlayPresenter {
         })
     }
 
-    pub fn after_placement(
-        &mut self,
-        timeline: &mut MotionTimeline,
-        hwnd_by_window: &HashMap<WindowId, isize>,
-    ) -> Vec<ProbeTarget> {
-        if !self.overlays.iter().any(|o| o.resize.is_some()) {
-            return Vec::new();
-        }
-        let slowest = self
-            .overlays
-            .iter()
-            .filter(|overlay| {
-                overlay
-                    .resize
-                    .as_ref()
-                    .is_some_and(|scene| scene.waiting_for_pixels)
-            })
-            .filter_map(|overlay| overlay.refresh_hz)
-            .filter(|&hz| hz > 1)
-            .min();
-        if let Some(hz) = slowest {
-            let placed = self.origin.elapsed().as_nanos() as u64;
-            timeline.wait_for_resize_frame(placed, hz);
-        }
+    fn commit_resize_scenes(&mut self, timeline: &mut MotionTimeline) -> Option<u64> {
         let (Some(device), Some(timing)) = (&self.slide_device, timeline.resize_timing()) else {
-            return Vec::new();
+            for overlay in &mut self.overlays {
+                if let Some(scene) = &mut overlay.resize {
+                    scene.phase = ScenePhase::StaticFallback;
+                }
+            }
+            return None;
         };
         // Commit all monitor paths together after the initial stills and real
         // placements are ready. Do not re-submit their COM properties per tick.
@@ -330,25 +319,123 @@ impl OverlayPresenter {
         })();
         if let Err(err) = schedule {
             SlideDevice::fallback(err);
-            // Replace any partially assigned animations with static values.
-            let now_ns = self.origin.elapsed().as_nanos() as u64;
-            self.submit_dirty_tracks(None, timeline, now_ns, true);
-            Vec::new()
-        } else {
-            timeline.commit_slide_timing(timing);
-            let deadline_ns = timing.start_ns.saturating_add(timing.duration_ns);
-            let mut targets = Vec::new();
             for overlay in &mut self.overlays {
                 if let Some(scene) = &mut overlay.resize {
-                    scene.animated = true;
-                    targets.extend(scene.probe_targets(hwnd_by_window, deadline_ns));
+                    scene.phase = ScenePhase::StaticFallback;
                 }
             }
-            targets
+            // Replace any partially assigned animations with static values.
+            let now_ns = self.origin.elapsed().as_nanos() as u64;
+            let _ = timeline.evaluate_frame(now_ns, &mut self.frame_buf);
+            self.submit_dirty_tracks(None, timeline, now_ns, true);
+            None
+        } else {
+            timeline.commit_slide_timing(timing);
+            for overlay in &mut self.overlays {
+                if let Some(scene) = &mut overlay.resize {
+                    scene.phase = ScenePhase::Animating;
+                }
+            }
+            Some(timing.start_ns.saturating_add(timing.duration_ns))
         }
     }
 
-    pub fn on_redraw_ready(&mut self, ready: RedrawReady, now_ns: u64) {
+    pub fn after_placement(
+        &mut self,
+        timeline: &mut MotionTimeline,
+        hwnd_by_window: &HashMap<WindowId, isize>,
+    ) -> Vec<ProbeTarget> {
+        if !self.overlays.iter().any(|o| o.resize.is_some()) {
+            return Vec::new();
+        }
+        let any_gpu_wait = self.overlays.iter().any(|overlay| {
+            overlay
+                .resize
+                .as_ref()
+                .is_some_and(|scene| !scene.waiting_gpu_tiles().is_empty())
+        });
+        if any_gpu_wait {
+            let Some(timing) = timeline.resize_timing() else {
+                return Vec::new();
+            };
+            let wait_deadline_ns = timing
+                .start_ns
+                .saturating_add(HandoffState::wait_cap_ns(timing.duration_ns));
+            let probe_deadline_ns = timing.start_ns.saturating_add(timing.duration_ns);
+            let mut targets = Vec::new();
+            for overlay in &mut self.overlays {
+                let Some(scene) = &mut overlay.resize else {
+                    continue;
+                };
+                let waiting_tiles = scene.waiting_gpu_tiles();
+                scene.phase = ScenePhase::PendingStart {
+                    wait_deadline_ns,
+                    waiting_tiles,
+                };
+                targets.extend(scene.probe_targets(hwnd_by_window, probe_deadline_ns));
+            }
+            return targets;
+        }
+        let slowest = self
+            .overlays
+            .iter()
+            .filter(|overlay| {
+                overlay
+                    .resize
+                    .as_ref()
+                    .is_some_and(|scene| scene.waiting_for_pixels)
+            })
+            .filter_map(|overlay| overlay.refresh_hz)
+            .filter(|&hz| hz > 1)
+            .min();
+        if let Some(hz) = slowest {
+            let placed = self.origin.elapsed().as_nanos() as u64;
+            timeline.wait_for_resize_frame(placed, hz);
+        }
+        let Some(deadline_ns) = self.commit_resize_scenes(timeline) else {
+            return Vec::new();
+        };
+        let mut targets = Vec::new();
+        for overlay in &self.overlays {
+            if let Some(scene) = &overlay.resize {
+                targets.extend(scene.probe_targets(hwnd_by_window, deadline_ns));
+            }
+        }
+        targets
+    }
+
+    pub fn on_redraw_ready(
+        &mut self,
+        ready: RedrawReady,
+        timeline: &mut MotionTimeline,
+        now_ns: u64,
+    ) {
+        let mut handled_pending = false;
+        for overlay in &mut self.overlays {
+            let Some(scene) = overlay.resize.as_mut() else {
+                continue;
+            };
+            if scene.phase.is_pending_start() && scene.generation == ready.generation {
+                let _ = scene.mark_pending_gpu_ready(ready.window);
+                handled_pending = true;
+            }
+        }
+        if handled_pending {
+            let still_waiting = self.overlays.iter().any(|overlay| {
+                overlay.resize.as_ref().is_some_and(|scene| {
+                    matches!(
+                        &scene.phase,
+                        ScenePhase::PendingStart { waiting_tiles, .. } if !waiting_tiles.is_empty()
+                    )
+                })
+            });
+            if !still_waiting && timeline.generation() == ready.generation {
+                timeline.shift_start_keeping_deadline(now_ns);
+                let _ = self.commit_resize_scenes(timeline);
+            }
+            return;
+        }
+
         let Some(device) = &self.slide_device else {
             return;
         };
@@ -357,7 +444,7 @@ impl OverlayPresenter {
             let Some(scene) = overlay.resize.as_mut() else {
                 continue;
             };
-            if !scene.animated || scene.generation != ready.generation {
+            if !scene.phase.is_animating() || scene.generation != ready.generation {
                 continue;
             }
             match device.mark_tile_ready(scene, ready.window, now_ns) {
@@ -382,7 +469,7 @@ impl OverlayPresenter {
             let Some(scene) = overlay.resize.as_mut() else {
                 continue;
             };
-            if !scene.animated {
+            if !scene.phase.is_animating() {
                 continue;
             }
             match device.poll_scene_handoffs(scene, now_ns) {
@@ -629,12 +716,39 @@ impl OverlayPresenter {
         now_ns: u64,
         workspace_area: Option<Rect>,
     ) {
+        if workspace_area.is_none() {
+            let pending_deadline = self.overlays.iter().find_map(|overlay| {
+                overlay.resize.as_ref().and_then(|scene| match scene.phase {
+                    ScenePhase::PendingStart {
+                        wait_deadline_ns, ..
+                    } => Some(wait_deadline_ns),
+                    _ => None,
+                })
+            });
+            if let Some(wait_deadline_ns) = pending_deadline {
+                if !timeline.is_active() {
+                    self.hide_preview(workspace_area);
+                    return;
+                }
+                if now_ns < wait_deadline_ns {
+                    // Static 1:1 `from` frame is already committed on screen; stay parked
+                    // until WGC confirms GPU redraw or the bounded wait cap expires.
+                    return;
+                }
+                timeline.shift_start_keeping_deadline(now_ns);
+                let _ = self.commit_resize_scenes(timeline);
+            }
+        }
+
         let status = timeline.evaluate_frame(now_ns, &mut self.frame_buf);
         if let FrameStatus::Active { dirty_count } = status {
             self.poll_handoffs(now_ns);
             if self.overlays.iter().any(|overlay| {
                 workspace_area.is_none_or(|area| area == overlay.area)
-                    && (overlay.resize.as_ref().is_some_and(|scene| !scene.animated)
+                    && (overlay
+                        .resize
+                        .as_ref()
+                        .is_some_and(|scene| matches!(scene.phase, ScenePhase::StaticFallback))
                         || ((dirty_count > 0 || overlay.skipped_dirty)
                             && overlay.desktop_bg.is_some()))
             }) {
@@ -663,7 +777,10 @@ impl OverlayPresenter {
                 continue;
             }
             if overlay.shared.is_some()
-                || overlay.resize.as_ref().is_some_and(|scene| scene.animated)
+                || overlay
+                    .resize
+                    .as_ref()
+                    .is_some_and(|scene| !matches!(scene.phase, ScenePhase::StaticFallback))
             {
                 continue;
             }

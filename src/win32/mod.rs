@@ -338,7 +338,7 @@ impl PlatformBackend for Win32Backend {
     ) -> Result<(), PlatformError> {
         use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, HWND};
         use windows::Win32::UI::WindowsAndMessaging::{
-            SWP_NOACTIVATE, SWP_NOSENDCHANGING, SWP_NOZORDER, SetWindowPos,
+            SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSENDCHANGING, SWP_NOZORDER, SetWindowPos,
         };
 
         if !self.is_window_valid(fp) {
@@ -372,8 +372,10 @@ impl PlatformBackend for Win32Backend {
                 adjusted.y,
                 adjusted.width,
                 adjusted.height,
-                // Apply the tile directly. Windows Terminal otherwise expands narrow columns.
-                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSENDCHANGING,
+                // Apply the tile directly (Windows Terminal otherwise expands narrow columns)
+                // and asynchronously so a hung/slow app thread cannot stall UI animation commits;
+                // settle_queue verifies final bounds asynchronously.
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSENDCHANGING | SWP_ASYNCWINDOWPOS,
             )
         }
         .map_err(|e| {

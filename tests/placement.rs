@@ -1759,3 +1759,67 @@ fn closing_or_minimizing_focused_window_focuses_surviving_sibling() {
     .unwrap();
     assert_eq!(ctrl.backend().foreground, Some(4));
 }
+
+#[test]
+fn cross_monitor_transfer_corrects_dpi_drift_promptly_on_late_resize_and_recheck() {
+    use motionwm::layout::Direction;
+    let mut ctrl = controller();
+    open(&mut ctrl, 1, 0, 0);
+
+    // Move from portrait (monitor 0) to primary (monitor 1) at t = 1000 ms.
+    ctrl.execute_command(
+        ManagerCommand::MoveDirection {
+            direction: Direction::Right,
+        },
+        1_000_000_000,
+    )
+    .unwrap();
+    let target = Rect::new(119, 32, 2729, 1736);
+    assert_eq!(ctrl.backend().windows[&1].bounds, target);
+
+    // Simulate WM_DPICHANGED shrinking the window at t = 1015 ms and emitting LateAppResize.
+    ctrl.backend_mut().windows.get_mut(&1).unwrap().bounds = Rect::new(119, 32, 1389, 1736);
+    ctrl.handle_external_event(
+        ExternalWindowEvent::LateAppResize {
+            window: WindowId(1),
+        },
+        1_015,
+    );
+    // Correction triggers promptly at 1015 + 16 = 1031 ms (before TRANSFER_SETTLE_DELAY_MS = 40 ms).
+    assert!(matches!(
+        ctrl.poll_settle_checks(1_031).as_slice(),
+        [SettleAction::Corrected {
+            window: WindowId(1),
+            ..
+        }]
+    ));
+    assert_eq!(ctrl.backend().windows[&1].bounds, target);
+
+    // Second transfer: initial 40 ms check matches before WM_DPICHANGED arrives,
+    // so it re-arms once and still catches late drift at +75 ms.
+    ctrl.execute_command(
+        ManagerCommand::MoveDirection {
+            direction: Direction::Left,
+        },
+        2_000_000_000,
+    )
+    .unwrap();
+    let portrait = Rect::new(-1012, 20, 992, 1880);
+    assert!(matches!(
+        ctrl.poll_settle_checks(2_000 + TRANSFER_SETTLE_DELAY_MS)
+            .as_slice(),
+        [SettleAction::Matched {
+            window: WindowId(1),
+        }]
+    ));
+    ctrl.backend_mut().windows.get_mut(&1).unwrap().bounds = Rect::new(-1012, 20, 1400, 1880);
+    assert!(matches!(
+        ctrl.poll_settle_checks(2_000 + TRANSFER_SETTLE_DELAY_MS + 75)
+            .as_slice(),
+        [SettleAction::Corrected {
+            window: WindowId(1),
+            ..
+        }]
+    ));
+    assert_eq!(ctrl.backend().windows[&1].bounds, portrait);
+}

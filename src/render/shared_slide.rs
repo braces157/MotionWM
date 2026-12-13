@@ -135,6 +135,7 @@ struct ResizeTile {
     fade: Option<IDCompositionEffectGroup>,
     handoff: Option<HandoffState>,
     kind: ResizeKind,
+    motion: TileMotion,
     start_alpha: u8,
     end_alpha: u8,
     source_frame: Rect,
@@ -315,17 +316,31 @@ fn reshape_edge_restore_ramp(
 /// opacity ramp: `1.0` across `0..0.86*dur`, then linear `1.0 -> 0.0` across
 /// `0.86*dur..1.0*dur`.
 fn shrink_opacity_ramp(duration_ns: u64) -> Option<(f64, f64, f32)> {
+    still_opacity_ramp(duration_ns, 0.86)
+}
+
+/// Returns `(hold_s, dur_s, slope)` for a cached cross-monitor `Enter` still:
+/// holds `1.0` across `0..0.95*dur` on DWM's clock so early pre-`WM_DPICHANGED`
+/// WGC frames can never drop the full-resolution still mid-slide, then fades
+/// linearly `1.0 -> 0.0` across the final `5%`.
+fn enter_cached_opacity_ramp(duration_ns: u64) -> Option<(f64, f64, f32)> {
+    still_opacity_ramp(duration_ns, 0.95)
+}
+
+fn still_opacity_ramp(duration_ns: u64, hold_fraction: f64) -> Option<(f64, f64, f32)> {
     if duration_ns == 0 {
         return None;
     }
     let dur_s = duration_ns as f64 / 1e9;
-    let hold_s = dur_s * 0.86;
+    let hold_s = dur_s * hold_fraction;
     let fade_s = dur_s - hold_s;
     if hold_s <= 0.0 || fade_s <= 0.0 {
         return None;
     }
     Some((hold_s, dur_s, (-1.0 / fade_s) as f32))
 }
+
+const COLD_ENTER_MIN_HOLD_NS: u64 = 120 * 1_000_000;
 
 struct ReshapeBackdrop {
     surface: IDCompositionSurface,
@@ -497,7 +512,9 @@ impl ResizeScene {
             .iter()
             .filter_map(|(&window, tile)| {
                 let _saved = tile.still.as_ref()?;
-                if tile.handoff_policy() == HandoffPolicy::Shrink {
+                if tile.handoff_policy() == HandoffPolicy::Shrink
+                    || (tile.motion == TileMotion::Enter && tile.still_covers_end)
+                {
                     return None;
                 }
                 let needs_handoff = tile.handoff.as_ref().is_some_and(HandoffState::is_waiting);
@@ -569,9 +586,15 @@ impl ResizeScene {
             }
             if let Some(live_fade) = &tile.live_fade {
                 let policy = tile.handoff_policy();
-                let live_handoff = tile
-                    .live_handoff
-                    .get_or_insert_with(|| HandoffState::new(now_ns, duration_ns, policy));
+                let motion = tile.motion;
+                let live_handoff = tile.live_handoff.get_or_insert_with(|| {
+                    let state = HandoffState::new(now_ns, duration_ns, policy);
+                    if motion == TileMotion::Enter {
+                        state.with_min_hold(COLD_ENTER_MIN_HOLD_NS)
+                    } else {
+                        state
+                    }
+                });
                 let _ = live_handoff.poll_transition(now_ns);
                 let revealed = !live_handoff.is_waiting();
                 live_fade.SetOpacity2(if revealed { 1.0 } else { 0.0 })?;
@@ -585,9 +608,13 @@ impl ResizeScene {
             if tile.live_fade.is_none()
                 && let Some(effect) = &tile.fade
             {
-                let policy = match tile.handoff_policy() {
-                    HandoffPolicy::Reshape => HandoffPolicy::Shrink,
-                    other => other,
+                let policy = if tile.motion == TileMotion::Enter && tile.still_covers_end {
+                    HandoffPolicy::Shrink
+                } else {
+                    match tile.handoff_policy() {
+                        HandoffPolicy::Reshape => HandoffPolicy::Shrink,
+                        other => other,
+                    }
                 };
                 let handoff = tile
                     .handoff
@@ -904,6 +931,7 @@ impl SlideDevice {
                 fade,
                 handoff: None,
                 kind,
+                motion,
                 start_alpha: start.alpha,
                 end_alpha: end.alpha,
                 source_frame: frame,
@@ -1381,11 +1409,11 @@ impl SlideDevice {
             let policy = tile.handoff_policy();
             if let Some(live_fade) = &tile.live_fade {
                 live_fade.SetOpacity2(0.0)?;
-                tile.live_handoff = Some(HandoffState::new(
-                    timing.start_ns,
-                    timing.duration_ns,
-                    policy,
-                ));
+                let mut state = HandoffState::new(timing.start_ns, timing.duration_ns, policy);
+                if tile.motion == TileMotion::Enter {
+                    state = state.with_min_hold(COLD_ENTER_MIN_HOLD_NS);
+                }
+                tile.live_handoff = Some(state);
                 if let Some(effect) = &tile.fade {
                     if policy == HandoffPolicy::Reshape {
                         if let Some((hold_s, dur_s, slope)) =
@@ -1406,8 +1434,15 @@ impl SlideDevice {
                 }
                 tile.handoff = None;
             } else if let Some(effect) = &tile.fade {
-                if matches!(policy, HandoffPolicy::Shrink | HandoffPolicy::Reshape) {
-                    if let Some((hold_s, dur_s, slope)) = shrink_opacity_ramp(timing.duration_ns) {
+                let ramp = if tile.motion == TileMotion::Enter && tile.still_covers_end {
+                    Some(enter_cached_opacity_ramp(timing.duration_ns))
+                } else if matches!(policy, HandoffPolicy::Shrink | HandoffPolicy::Reshape) {
+                    Some(shrink_opacity_ramp(timing.duration_ns))
+                } else {
+                    None
+                };
+                if let Some(ramp) = ramp {
+                    if let Some((hold_s, dur_s, slope)) = ramp {
                         let opacity = self.device.CreateAnimation()?;
                         opacity.SetAbsoluteBeginTime(begin)?;
                         opacity.AddCubic(0.0, 1.0, 0.0, 0.0, 0.0)?;
@@ -2534,5 +2569,27 @@ mod tests {
         let tiny = Rect::new(0, 0, 4, 4);
         assert_eq!(compute_edge_fill_strips(tiny, 100, 100), (None, None, None));
         assert_eq!(still_growing_edge_clip(tiny, 100, 100), None);
+    }
+
+    #[test]
+    fn enter_cached_ramp_holds_95_percent_and_cold_enter_enforces_min_hold() {
+        let dur_ns = 520 * 1_000_000;
+        let (hold_s, dur_s, slope) =
+            enter_cached_opacity_ramp(dur_ns).expect("non-zero cached Enter ramp");
+        assert!((hold_s - 0.494).abs() < 1e-6);
+        assert!((dur_s - 0.520).abs() < 1e-6);
+        assert!((1.0 + slope * (dur_s - hold_s) as f32).abs() < 1e-5);
+
+        let mut cold =
+            HandoffState::new(0, dur_ns, HandoffPolicy::Grow).with_min_hold(COLD_ENTER_MIN_HOLD_NS);
+        // Stale pre-WM_DPICHANGED readiness at 18 ms must not reveal live early.
+        assert_eq!(cold.mark_ready(18 * 1_000_000), None);
+        assert!(cold.is_waiting());
+        // Once min_hold (120 ms) elapses, queued readiness cuts cleanly.
+        assert_eq!(
+            cold.poll_transition(COLD_ENTER_MIN_HOLD_NS),
+            Some((COLD_ENTER_MIN_HOLD_NS, 0))
+        );
+        assert!(!cold.is_waiting());
     }
 }

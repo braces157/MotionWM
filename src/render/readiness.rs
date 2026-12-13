@@ -95,6 +95,20 @@ impl HandoffState {
         }
     }
 
+    /// Enforces a minimum hold floor (clamped to `max_hold_ns`) so cross-monitor
+    /// `WM_DPICHANGED` transitions cannot false-fire on a stale pre-transfer frame.
+    pub fn with_min_hold(mut self, floor_ns: u64) -> Self {
+        if let Self::Waiting {
+            min_hold_ns,
+            max_hold_ns,
+            ..
+        } = &mut self
+        {
+            *min_hold_ns = (*min_hold_ns).max(floor_ns).min(*max_hold_ns);
+        }
+        self
+    }
+
     /// Maximum pre-expansion `PendingStart` wait budget so slow apps never
     /// stall animation start indefinitely.
     pub fn wait_cap_ns(transition_duration_ns: u64) -> u64 {

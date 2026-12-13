@@ -13,8 +13,17 @@ use crate::win32::{PlatformBackend, PlatformError};
 /// Normal settle delay (ms) before rechecking extended frame bounds (from docs/EXPERIMENTS.md).
 pub const NORMAL_SETTLE_DELAY_MS: u64 = 250;
 
-/// Faster settle delay (ms) after cross-monitor DPI transfers (from docs/EXPERIMENTS.md).
-pub const TRANSFER_SETTLE_DELAY_MS: u64 = 105;
+/// Faster settle delay (ms) after cross-monitor DPI transfers so WM_DPICHANGED
+/// size drift is corrected early enough for slow Electron apps to finish
+/// relayout before the transfer slide ends.
+pub const TRANSFER_SETTLE_DELAY_MS: u64 = 40;
+
+/// Follow-up check (ms) when the first transfer check ran before WM_DPICHANGED.
+const TRANSFER_RECHECK_DELAY_MS: u64 = 75;
+
+/// Prompt correction delay (ms) when `EVENT_OBJECT_LOCATIONCHANGE` fires during
+/// an active cross-monitor transfer (`WM_DPICHANGED` resized the window).
+const TRANSFER_LATE_RESIZE_DELAY_MS: u64 = 16;
 
 /// Allowed error in each physical position and size component.
 pub const SETTLE_TOLERANCE_PX: u32 = 2;
@@ -55,6 +64,8 @@ struct SettleTarget {
     target_rect: Rect,
     due_ms: u64,
     corrected_once: bool,
+    transferred: bool,
+    rechecked_transfer: bool,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -574,6 +585,8 @@ impl<B: PlatformBackend> Controller<B> {
                             target_rect: after_p.rect,
                             due_ms: now_ms.saturating_add(delay),
                             corrected_once: false,
+                            transferred,
+                            rechecked_transfer: false,
                         },
                     );
                 }
@@ -697,12 +710,19 @@ impl<B: PlatformBackend> Controller<B> {
                                 e.target_rect = p.rect;
                                 e.corrected_once = false;
                             }
-                            e.due_ms = e.due_ms.min(now_ms.saturating_add(NORMAL_SETTLE_DELAY_MS));
+                            let delay = if e.transferred && !e.corrected_once {
+                                TRANSFER_LATE_RESIZE_DELAY_MS
+                            } else {
+                                NORMAL_SETTLE_DELAY_MS
+                            };
+                            e.due_ms = e.due_ms.min(now_ms.saturating_add(delay));
                         })
                         .or_insert(SettleTarget {
                             target_rect: p.rect,
                             due_ms: now_ms.saturating_add(NORMAL_SETTLE_DELAY_MS),
                             corrected_once: false,
+                            transferred: false,
+                            rechecked_transfer: false,
                         });
                 }
             }
@@ -818,6 +838,11 @@ impl<B: PlatformBackend> Controller<B> {
                 && target.width.abs_diff(observed.width) <= SETTLE_TOLERANCE_PX
                 && target.height.abs_diff(observed.height) <= SETTLE_TOLERANCE_PX
             {
+                if entry.transferred && !entry.corrected_once && !entry.rechecked_transfer {
+                    entry.rechecked_transfer = true;
+                    entry.due_ms = now_ms.saturating_add(TRANSFER_RECHECK_DELAY_MS);
+                    self.settle_queue.insert(id, entry);
+                }
                 actions.push(SettleAction::Matched { window: id });
                 continue;
             }

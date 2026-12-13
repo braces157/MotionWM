@@ -783,7 +783,12 @@ pub mod live {
                     }
                 }
             }
-            if last_settle_poll.elapsed() >= Duration::from_millis(25) {
+            let settle_interval_ms = if controller.has_pending_settle() {
+                12
+            } else {
+                25
+            };
+            if last_settle_poll.elapsed() >= Duration::from_millis(settle_interval_ms) {
                 last_settle_poll = Instant::now();
                 let _ = controller.poll_settle_checks(now_ms);
                 if overlays.is_visible() {
@@ -799,10 +804,9 @@ pub mod live {
             if shutdown_flag.load(Ordering::Acquire) {
                 break;
             }
-            let wait_ms = if overlays.is_visible()
-                || controller.has_pending_settle()
-                || pending_focus.is_some()
-            {
+            let wait_ms = if controller.has_pending_settle() {
+                12
+            } else if overlays.is_visible() || pending_focus.is_some() {
                 25
             } else {
                 250

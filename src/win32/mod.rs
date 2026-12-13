@@ -291,6 +291,112 @@ impl Win32Backend {
 }
 
 #[cfg(windows)]
+struct ThreadInputAttach {
+    from: u32,
+    to: u32,
+    attached: bool,
+}
+
+#[cfg(windows)]
+impl ThreadInputAttach {
+    fn attach(from: u32, to: u32) -> Self {
+        use windows::Win32::System::Threading::AttachThreadInput;
+
+        let attached = from != 0
+            && to != 0
+            && from != to
+            && unsafe { AttachThreadInput(from, to, true) }.as_bool();
+        Self { from, to, attached }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ThreadInputAttach {
+    fn drop(&mut self) {
+        use windows::Win32::System::Threading::AttachThreadInput;
+
+        if self.attached {
+            let _ = unsafe { AttachThreadInput(self.from, self.to, false) };
+        }
+    }
+}
+
+#[cfg(windows)]
+fn activate_hwnd(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+        KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_MENU,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, GetForegroundWindow,
+        GetWindowThreadProcessId, SetForegroundWindow,
+    };
+
+    if unsafe { GetForegroundWindow() } == hwnd {
+        return true;
+    }
+
+    let _ = unsafe { SetForegroundWindow(hwnd) };
+    if unsafe { GetForegroundWindow() } == hwnd {
+        return true;
+    }
+
+    let our_tid = unsafe { GetCurrentThreadId() };
+    let fg_hwnd = unsafe { GetForegroundWindow() };
+    let fg_tid = if fg_hwnd.0.is_null() {
+        0
+    } else {
+        unsafe { GetWindowThreadProcessId(fg_hwnd, None) }
+    };
+    let target_tid = unsafe { GetWindowThreadProcessId(hwnd, None) };
+    {
+        let _fg_attach = ThreadInputAttach::attach(our_tid, fg_tid);
+        let _target_attach = if target_tid != fg_tid {
+            Some(ThreadInputAttach::attach(our_tid, target_tid))
+        } else {
+            None
+        };
+        let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+        let _ = unsafe { BringWindowToTop(hwnd) };
+        let _ = unsafe { SetForegroundWindow(hwnd) };
+    }
+    if unsafe { GetForegroundWindow() } == hwnd {
+        return true;
+    }
+
+    // Pairing VK_MENU with unassigned 0xE8 suppresses app menu-bar activation while unlocking
+    // Windows' foreground lock; LLKHF_INJECTED ensures hooks.rs ignores the synthetic chord.
+    const MASK_VK: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
+    let key = |vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: flags,
+                dwExtraInfo: 0,
+                time: 0,
+            },
+        },
+    };
+    let inputs = [
+        key(VK_MENU, KEYEVENTF_EXTENDEDKEY),
+        key(MASK_VK, KEYBD_EVENT_FLAGS(0)),
+        key(MASK_VK, KEYEVENTF_KEYUP),
+        key(VK_MENU, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
+    ];
+    let _ = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    {
+        let _target_attach = ThreadInputAttach::attach(our_tid, target_tid);
+        let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+        let _ = unsafe { BringWindowToTop(hwnd) };
+        let _ = unsafe { SetForegroundWindow(hwnd) };
+    }
+    unsafe { GetForegroundWindow() == hwnd }
+}
+
+#[cfg(windows)]
 impl PlatformBackend for Win32Backend {
     fn is_uncloaked(&self, hwnd: isize) -> bool {
         use windows::Win32::Foundation::HWND;
@@ -481,38 +587,26 @@ impl PlatformBackend for Win32Backend {
 
     fn focus_window(&mut self, fp: HandleFingerprint) -> Result<(), PlatformError> {
         use windows::Win32::Foundation::HWND;
-        use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_MOUSE, SendInput};
-        use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
 
         if !self.is_window_valid(fp) {
             return Err(PlatformError::HandleInvalidOrReused(fp));
         }
-        let hwnd = HWND(fp.hwnd as *mut _);
-        if self.foreground_hwnd() == Some(fp.hwnd) {
-            return Ok(());
-        }
         if !self.is_revealed(fp) {
             return Err(PlatformError::AccessDenied(fp.hwnd));
         }
-        if unsafe { SetForegroundWindow(hwnd) }.as_bool() || self.foreground_hwnd() == Some(fp.hwnd)
-        {
-            return Ok(());
+        if activate_hwnd(HWND(fp.hwnd as *mut _)) {
+            Ok(())
+        } else {
+            Err(PlatformError::AccessDenied(fp.hwnd))
         }
+    }
 
-        // Windows can deny activation after a workspace switch. Retry once with
-        // a mouse input record carrying no movement, buttons or wheel flags.
-        let input = INPUT {
-            r#type: INPUT_MOUSE,
-            ..Default::default()
-        };
-        if unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) } == 1
-            && self.is_revealed(fp)
-            && (self.foreground_hwnd() == Some(fp.hwnd)
-                || unsafe { SetForegroundWindow(hwnd) }.as_bool())
-        {
-            return Ok(());
+    fn focus_desktop(&mut self) {
+        use windows::Win32::UI::WindowsAndMessaging::GetShellWindow;
+        let shell = unsafe { GetShellWindow() };
+        if !shell.0.is_null() {
+            let _ = activate_hwnd(shell);
         }
-        Err(PlatformError::AccessDenied(fp.hwnd))
     }
 
     fn foreground_hwnd(&self) -> Option<isize> {

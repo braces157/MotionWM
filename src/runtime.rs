@@ -65,6 +65,69 @@ pub mod live {
     // after their show/minimize events have had a chance to arrive.
     const HIDE_GRACE_MS: u64 = 50;
 
+    // Grace window after a manager-initiated focus change so stale OS foreground
+    // events from cloaked windows or another monitor cannot hijack focus back.
+    const FOCUS_GRACE_MS: u64 = 160;
+    const FOCUS_RETRY_MS: u64 = 25;
+
+    #[derive(Copy, Clone, Eq, PartialEq, Debug)]
+    enum FocusPollAction {
+        IgnoreStale,
+        Retry,
+        Resolved,
+        Expired,
+    }
+
+    #[derive(Copy, Clone, Eq, PartialEq, Debug)]
+    struct PendingFocus {
+        expected_hwnd: Option<isize>,
+        expected_window: Option<WindowId>,
+        started_ms: u64,
+        until_ms: u64,
+        retried: bool,
+    }
+
+    impl PendingFocus {
+        fn new(
+            expected_hwnd: Option<isize>,
+            expected_window: Option<WindowId>,
+            now_ms: u64,
+        ) -> Self {
+            Self {
+                expected_hwnd,
+                expected_window,
+                started_ms: now_ms,
+                until_ms: now_ms.saturating_add(FOCUS_GRACE_MS),
+                retried: false,
+            }
+        }
+
+        fn poll(
+            &mut self,
+            observed_hwnd: Option<isize>,
+            now_ms: u64,
+            user_mouse_pressed: bool,
+        ) -> FocusPollAction {
+            if user_mouse_pressed {
+                return FocusPollAction::Expired;
+            }
+            if self.expected_hwnd.is_some() && observed_hwnd == self.expected_hwnd {
+                return FocusPollAction::Resolved;
+            }
+            if self.expected_hwnd.is_none() && observed_hwnd.is_none() {
+                return FocusPollAction::Resolved;
+            }
+            if now_ms >= self.until_ms {
+                return FocusPollAction::Expired;
+            }
+            if !self.retried && now_ms >= self.started_ms.saturating_add(FOCUS_RETRY_MS) {
+                self.retried = true;
+                return FocusPollAction::Retry;
+            }
+            FocusPollAction::IgnoreStale
+        }
+    }
+
     #[derive(Default)]
     struct PendingHides(HashMap<isize, (WindowId, u64)>);
 
@@ -303,6 +366,7 @@ pub mod live {
 
         let mut last_resize_mode = false;
         let mut last_foreground = None;
+        let mut pending_focus: Option<PendingFocus> = None;
         let mut last_settle_poll = Instant::now();
         let mut pending_hides = PendingHides::default();
 
@@ -312,33 +376,73 @@ pub mod live {
             let now_ms = now_ns / 1_000_000;
 
             // Alt+Tab can reveal a shell-cloaked HWND before the workspace changes.
-            // Ignore a stale foreground handle still cloaked by our own switch.
+            // Ignore stale foreground handles during our own focus transition grace window.
             let foreground = controller.backend().foreground_hwnd();
-            if let Some(hwnd) = foreground
-                && let Some(meta) = by_hwnd.get(&hwnd)
-                && !controller.model().is_paused()
-                && controller.model().focused_window() != Some(meta.window_id)
-                && (foreground != last_foreground
-                    || controller.recovery().contains(meta.fingerprint))
-                && controller.backend().is_revealed(meta.fingerprint)
-            {
-                execute_and_animate(
-                    &mut controller,
-                    &mut overlays,
-                    &pacer,
-                    &redraw_probe,
-                    &hwnd_by_win,
-                    &by_hwnd,
-                    &config,
-                    bar_ws.as_ref(),
-                    kb_hook.in_resize_mode(),
-                    ManagerCommand::FocusWindow {
-                        window: meta.window_id,
-                    },
-                    now_ns,
-                );
+            let run_os_focus_sync = if let Some(mut pf) = pending_focus {
+                match pf.poll(foreground, now_ms, mouse_pressed()) {
+                    FocusPollAction::Resolved => {
+                        pending_focus = None;
+                        last_foreground = foreground;
+                        false
+                    }
+                    FocusPollAction::Retry => {
+                        pending_focus = Some(pf);
+                        if let Some(id) = pf.expected_window {
+                            if controller.model().focused_window() == Some(id)
+                                && let Some(fp) =
+                                    controller.model().window(id).and_then(|w| w.handle)
+                            {
+                                let _ = controller.backend_mut().focus_window(fp);
+                            }
+                        } else if controller.model().focused_window().is_none() {
+                            controller.backend_mut().focus_desktop();
+                        }
+                        last_foreground = controller.backend().foreground_hwnd();
+                        false
+                    }
+                    FocusPollAction::IgnoreStale => {
+                        pending_focus = Some(pf);
+                        last_foreground = foreground;
+                        false
+                    }
+                    FocusPollAction::Expired => {
+                        pending_focus = None;
+                        true
+                    }
+                }
+            } else {
+                true
+            };
+            if run_os_focus_sync {
+                if let Some(hwnd) = foreground
+                    && let Some(meta) = by_hwnd.get(&hwnd)
+                    && !controller.model().is_paused()
+                    && controller.model().focused_window() != Some(meta.window_id)
+                    && (foreground != last_foreground
+                        || controller.recovery().contains(meta.fingerprint))
+                    && controller.backend().is_revealed(meta.fingerprint)
+                {
+                    execute_and_animate(
+                        &mut controller,
+                        &mut overlays,
+                        &pacer,
+                        &redraw_probe,
+                        &hwnd_by_win,
+                        &by_hwnd,
+                        &config,
+                        bar_ws.as_ref(),
+                        kb_hook.in_resize_mode(),
+                        ManagerCommand::FocusWindow {
+                            window: meta.window_id,
+                        },
+                        now_ns,
+                        &mut pending_focus,
+                        &mut last_foreground,
+                    );
+                } else {
+                    last_foreground = foreground;
+                }
             }
-            last_foreground = foreground;
 
             let mut reload_requested = false;
             // 1. Drain keyboard actions (highest priority: immediate response).
@@ -348,14 +452,26 @@ pub mod live {
                         if config.input.route_launcher_to_cursor_monitor
                             && let Some((cx, cy)) = cursor_position()
                             && let Some(mon_idx) = monitor_for_point(controller.model(), cx, cy)
+                            && mon_idx != controller.model().focused_monitor()
                         {
                             let ws = controller.model().active_workspace(mon_idx).unwrap_or(1);
-                            let _ = controller.execute_command(
+                            execute_and_animate(
+                                &mut controller,
+                                &mut overlays,
+                                &pacer,
+                                &redraw_probe,
+                                &hwnd_by_win,
+                                &by_hwnd,
+                                &config,
+                                bar_ws.as_ref(),
+                                kb_hook.in_resize_mode(),
                                 ManagerCommand::SwitchWorkspace {
                                     monitor: Some(mon_idx),
                                     workspace: ws,
                                 },
                                 now_ns,
+                                &mut pending_focus,
+                                &mut last_foreground,
                             );
                         }
                         let _ = broadcast_wincast_toggle(&config.input.bare_win_message);
@@ -373,6 +489,8 @@ pub mod live {
                             kb_hook.in_resize_mode(),
                             cmd,
                             now_ns,
+                            &mut pending_focus,
+                            &mut last_foreground,
                         );
                     }
                     InputAction::Redraw => {
@@ -476,6 +594,8 @@ pub mod live {
                     in_resize,
                     command,
                     now_ns,
+                    &mut pending_focus,
+                    &mut last_foreground,
                 );
             }
 
@@ -495,6 +615,8 @@ pub mod live {
                     &mut by_hwnd,
                     &mut hwnd_by_win,
                     now_ns,
+                    &mut pending_focus,
+                    &mut last_foreground,
                 );
             }
 
@@ -565,7 +687,10 @@ pub mod live {
             if shutdown_flag.load(Ordering::Acquire) {
                 break;
             }
-            let wait_ms = if overlays.is_visible() || controller.has_pending_settle() {
+            let wait_ms = if overlays.is_visible()
+                || controller.has_pending_settle()
+                || pending_focus.is_some()
+            {
                 25
             } else {
                 250
@@ -602,6 +727,8 @@ pub mod live {
         in_resize_mode: bool,
         command: ManagerCommand,
         now_ns: u64,
+        pending_focus: &mut Option<PendingFocus>,
+        last_foreground: &mut Option<isize>,
     ) {
         if matches!(command, ManagerCommand::ToggleMinimized) {
             // Keep minimized apps in the taskbar. Workspace hiding would make them unreachable.
@@ -763,6 +890,36 @@ pub mod live {
             }
             ws.publish_event(event_name, payload);
         }
+
+        if matches!(
+            command,
+            ManagerCommand::SwitchWorkspace { .. }
+                | ManagerCommand::MoveAndFollow { .. }
+                | ManagerCommand::FocusDirection { .. }
+                | ManagerCommand::MoveDirection { .. }
+                | ManagerCommand::SwapDirection { .. }
+                | ManagerCommand::DropTile { .. }
+                | ManagerCommand::ToggleFloating
+                | ManagerCommand::ToggleFullscreen
+                | ManagerCommand::ToggleMinimized
+                | ManagerCommand::CloseWindow { .. }
+                | ManagerCommand::MinimizeWindow { .. }
+        ) && (transition.focused_window_after != transition.focused_window_before
+            || transition.focused_monitor_after != transition.focused_monitor_before
+            || matches!(
+                command,
+                ManagerCommand::SwitchWorkspace { .. } | ManagerCommand::MoveAndFollow { .. }
+            ))
+        {
+            let target_win = transition.focused_window_after;
+            let target_hwnd = target_win.and_then(|id| hwnd_by_win.get(&id).copied());
+            *pending_focus = Some(PendingFocus::new(
+                target_hwnd,
+                target_win,
+                now_ns / 1_000_000,
+            ));
+        }
+        *last_foreground = controller.backend().foreground_hwnd();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -780,6 +937,8 @@ pub mod live {
         by_hwnd: &mut HashMap<isize, ManagedMeta>,
         hwnd_by_win: &mut HashMap<WindowId, isize>,
         now_ns: u64,
+        pending_focus: &mut Option<PendingFocus>,
+        last_foreground: &mut Option<isize>,
     ) {
         let now_ms = now_ns / 1_000_000;
         // WinEvents are hints. A destroyed HWND may already belong to a new
@@ -811,6 +970,8 @@ pub mod live {
                     in_resize_mode,
                     ManagerCommand::CloseWindow { window: Some(id) },
                     now_ns,
+                    pending_focus,
+                    last_foreground,
                 );
                 if let Some(ws) = bar_ws {
                     ws.publish_event("window_unmanaged", json!({ "handle": hwnd }));
@@ -840,6 +1001,8 @@ pub mod live {
                                 window: meta.window_id,
                             },
                             now_ns,
+                            pending_focus,
+                            last_foreground,
                         );
                     }
                     return;
@@ -892,6 +1055,8 @@ pub mod live {
                         in_resize_mode,
                         command,
                         now_ns,
+                        pending_focus,
+                        last_foreground,
                     );
                     if controller.model().window(win_id).is_none() {
                         hwnd_by_win.remove(&win_id);
@@ -922,6 +1087,8 @@ pub mod live {
                             window: meta.window_id,
                         },
                         now_ns,
+                        pending_focus,
+                        last_foreground,
                     );
                 }
             }
@@ -982,6 +1149,8 @@ pub mod live {
                         in_resize_mode,
                         command,
                         now_ns,
+                        pending_focus,
+                        last_foreground,
                     );
                 }
             }
@@ -1308,6 +1477,59 @@ pub mod live {
                 assert_eq!(pending.next_event(&rx, &managed, HIDE_GRACE_MS), None);
                 assert_eq!(pending.wait_ms(HIDE_GRACE_MS, 250), 250);
             }
+        }
+
+        #[test]
+        fn pending_focus_suppresses_stale_monitor_fallback_and_resolves_on_target() {
+            let mut pf = PendingFocus::new(Some(200), Some(WindowId(2)), 1_000);
+            assert_eq!(
+                pf.poll(Some(100), 1_005, false),
+                FocusPollAction::IgnoreStale
+            );
+            assert_eq!(
+                pf.poll(Some(100), 1_020, false),
+                FocusPollAction::IgnoreStale
+            );
+            assert_eq!(pf.poll(Some(200), 1_030, false), FocusPollAction::Resolved);
+
+            let mut empty = PendingFocus::new(None, None, 2_000);
+            assert_eq!(
+                empty.poll(Some(100), 2_010, false),
+                FocusPollAction::IgnoreStale
+            );
+            assert_eq!(empty.poll(None, 2_015, false), FocusPollAction::Resolved);
+        }
+
+        #[test]
+        fn pending_focus_bypasses_immediately_on_mouse_click() {
+            let mut pf = PendingFocus::new(Some(200), Some(WindowId(2)), 1_000);
+            assert_eq!(pf.poll(Some(100), 1_005, true), FocusPollAction::Expired);
+            assert_eq!(pf.poll(Some(200), 1_005, true), FocusPollAction::Expired);
+        }
+
+        #[test]
+        fn pending_focus_retries_once_and_expires_cleanly() {
+            let mut pf = PendingFocus::new(Some(200), Some(WindowId(2)), 1_000);
+            assert_eq!(
+                pf.poll(Some(100), 1_000 + FOCUS_RETRY_MS - 1, false),
+                FocusPollAction::IgnoreStale
+            );
+            assert_eq!(
+                pf.poll(Some(100), 1_000 + FOCUS_RETRY_MS, false),
+                FocusPollAction::Retry
+            );
+            assert_eq!(
+                pf.poll(Some(100), 1_000 + FOCUS_RETRY_MS + 1, false),
+                FocusPollAction::IgnoreStale
+            );
+            assert_eq!(
+                pf.poll(Some(100), 1_000 + FOCUS_GRACE_MS - 1, false),
+                FocusPollAction::IgnoreStale
+            );
+            assert_eq!(
+                pf.poll(Some(100), 1_000 + FOCUS_GRACE_MS, false),
+                FocusPollAction::Expired
+            );
         }
     }
 }

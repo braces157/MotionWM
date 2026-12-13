@@ -1,0 +1,32 @@
+# Local sessions, private captures and desktop-specific experiments
+/local-only/
+/artifacts/
+/reference/
+/config.toml
+/.env
+/.env.*
+*.log
+*.dmp
+*.lnk
+
+# Build outputs
+/target/
+*.exe
+*.pdb
+
+# Local project handoff and historical lab notes
+/AGENTS.md
+/NEXT_CHAT.md
+/PLAN.md
+/docs/DESKTOP.md
+/docs/EXPERIMENTS.md
+/docs/IMPLEMENTATION-STATUS.md
+/docs/P01-PROGRESS.md
+/docs/TESTS.md
+
+# Keep the public logo variants, omit design exports
+/assets/brand/*
+!/assets/brand/svg/
+/assets/brand/svg/*
+!/assets/brand/svg/motionwm-horizontal-color.svg
+!/assets/brand/svg/motionwm-horizontal-dark.svg

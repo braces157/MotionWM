@@ -1,0 +1,1255 @@
+//! DirectComposition workspace slides and clipped window resize previews.
+//! The normal timeline still owns redirection, deadlines and source lifetimes.
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::rc::Rc;
+use std::time::Instant;
+
+use windows::Wdk::System::SystemServices::RtlGetVersion;
+use windows::Win32::Foundation::{E_FAIL, HWND, RECT};
+use windows::Win32::Graphics::DirectComposition::{
+    DCompositionCreateDevice3, IDCompositionAnimation, IDCompositionDesktopDevice,
+    IDCompositionEffectGroup, IDCompositionRectangleClip, IDCompositionScaleTransform,
+    IDCompositionTarget, IDCompositionVisual2,
+};
+use windows::Win32::Graphics::Dwm::{
+    DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_RECTSOURCE,
+    DWM_TNP_VISIBLE, DwmUnregisterThumbnail,
+};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
+use windows::Win32::UI::WindowsAndMessaging::GetShellWindow;
+use windows::core::{HRESULT, IUnknown, Interface, PCSTR, Result, w};
+
+use super::d3d11::D3d11Context;
+use crate::layout::{Rect, WindowId};
+use crate::timeline::{MotionTimeline, SlideTiming, compute_desktop_background_crop};
+use crate::win32::{PlatformBackend, Win32Backend};
+
+// Private DWM ABI. See TFMain/{DwmThumbnailAPI.hpp,FlyoutAnimation.cpp,DXHelper.cpp} at
+// https://github.com/ALTaleX531/TranslucentFlyouts/tree/017970cbac7b77758ab6217628912a8d551fcf7c/TFMain
+type CreateShared = unsafe extern "system" fn(
+    HWND,
+    HWND,
+    u32,
+    *mut DWM_THUMBNAIL_PROPERTIES,
+    *mut c_void,
+    *mut *mut c_void,
+    *mut isize,
+) -> HRESULT;
+const DWM_TNP_FREEZE: u32 = 0x0010_0000;
+const DWM_TNP_ENABLE3D: u32 = 0x04000000;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ResizeKind {
+    Live,
+    Shrink,
+    Reshape,
+}
+
+impl ResizeKind {
+    fn between(from: Rect, to: Rect, motion: TileMotion) -> Self {
+        if motion == TileMotion::Enter || (to.width >= from.width && to.height >= from.height) {
+            Self::Live
+        } else if to.width <= from.width && to.height <= from.height {
+            Self::Shrink
+        } else {
+            Self::Reshape
+        }
+    }
+
+    fn reuse(self, saved: Rect, frame: Rect, end: Rect, leaving: bool) -> bool {
+        // On a reversal this display may already have the final image at
+        // native resolution. Never enlarge a smaller snapshot to fill it.
+        if !leaving && self == Self::Live {
+            return saved.width == end.width && saved.height == end.height;
+        }
+        saved.max_boundary_delta(frame) <= 2 || (!leaving && saved.max_boundary_delta(end) <= 2)
+    }
+}
+
+// Keep the previous surface through the initial redraw. A column turning
+// into a row magnifies much faster than a one-axis expansion.
+#[derive(Clone, Copy)]
+struct Handoff {
+    start: f64,
+    end: f64,
+}
+
+impl Handoff {
+    fn new(duration_ns: u64, kind: ResizeKind) -> Self {
+        let duration_ms = duration_ns.max(1) as f64 / 1e6;
+        let (end, width) = match kind {
+            ResizeKind::Shrink => (1., 0.14),
+            ResizeKind::Live => ((156. / duration_ms).min(1.), 44. / duration_ms),
+            ResizeKind::Reshape => ((92. / duration_ms).min(1.), 32. / duration_ms),
+        };
+        Self {
+            start: end - width.min(end * 0.35),
+            end,
+        }
+    }
+
+    fn opacity(self, fraction: f64) -> f32 {
+        ((self.end - fraction) / (self.end - self.start)).clamp(0., 1.) as f32
+    }
+}
+
+pub(super) struct SlideDevice {
+    device: IDCompositionDesktopDevice,
+    create: CreateShared,
+    origin: Instant,
+}
+
+struct Thumbnail(isize);
+
+pub(super) struct ResizeScene {
+    pub(super) waiting_for_pixels: bool,
+    pub(super) animated: bool,
+    target: Rc<CompositionTarget>,
+    root: IDCompositionVisual2,
+    _wallpaper: Thumbnail,
+    destination: HWND,
+    area: Rect,
+    tiles: HashMap<WindowId, ResizeTile>,
+}
+
+struct ResizeTile {
+    group: IDCompositionVisual2,
+    clip: IDCompositionRectangleClip,
+    _live: Option<Thumbnail>,
+    still: Option<Still>,
+    fade: Option<IDCompositionEffectGroup>,
+    kind: ResizeKind,
+    live_scale: Option<(Rect, IDCompositionScaleTransform)>,
+}
+
+struct Still {
+    frame: Rect,
+    visual: IDCompositionVisual2,
+    scale: IDCompositionScaleTransform,
+    _image: Thumbnail,
+}
+
+// A GPU-backed app can return its new bounds several frames before the
+// larger client surface is painted. Keep one complete image in the moving
+// clip. Scale both axes together and crop excess pixels at the clip edge.
+fn cover_scale(source: Rect, clip: Rect) -> f32 {
+    (clip.width as f32 / source.width.max(1) as f32)
+        .max(clip.height as f32 / source.height.max(1) as f32)
+        .max(1.0)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum TileMotion {
+    Enter,
+    Leave,
+    Resize,
+}
+
+impl ResizeScene {
+    pub(super) fn needs_snapshot(&self) -> bool {
+        self.tiles.values().any(|tile| {
+            tile.still.is_some() && (tile.fade.is_none() || tile.kind == ResizeKind::Reshape)
+        })
+    }
+
+    pub(super) fn position(
+        &self,
+        id: WindowId,
+        rect: Rect,
+        duration_ns: u64,
+        elapsed_fraction: f64,
+    ) -> Result<()> {
+        let tile = self.tiles.get(&id).ok_or(E_FAIL)?;
+        unsafe {
+            tile.group.SetOffsetX2((rect.x - self.area.x) as f32)?;
+            tile.group.SetOffsetY2((rect.y - self.area.y) as f32)?;
+            tile.clip.SetRight2(rect.width as f32)?;
+            tile.clip.SetBottom2(rect.height as f32)?;
+            if let Some(saved) = &tile.still {
+                let zoom = cover_scale(saved.frame, rect);
+                saved.scale.SetScaleX2(zoom)?;
+                saved.scale.SetScaleY2(zoom)?;
+            }
+            if let Some((end, transform)) = &tile.live_scale {
+                let zoom = cover_scale(*end, rect);
+                transform.SetScaleX2(zoom)?;
+                transform.SetScaleY2(zoom)?;
+            }
+            if let Some(effect) = &tile.fade {
+                // Use elapsed time, since the easing curve approaches the
+                // final position long before the app has finished drawing.
+                effect
+                    .SetOpacity2(Handoff::new(duration_ns, tile.kind).opacity(elapsed_fraction))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn commit(&self) -> Result<()> {
+        unsafe {
+            self.target.handle.SetRoot(&self.root)?;
+            self.target.device.Commit()
+        }
+    }
+}
+
+impl SlideDevice {
+    pub(super) fn resize_scene(
+        &self,
+        dest: isize,
+        area: Rect,
+        previous: Option<&ResizeScene>,
+        slide: Option<&SharedSlide>,
+    ) -> Result<ResizeScene> {
+        let dest = HWND(dest as *mut _);
+        let target = match (previous, slide) {
+            (Some(old), _) => old.target.clone(),
+            (_, Some(slide)) => slide.target.clone(),
+            _ => self.new_target(dest)?,
+        };
+        let shell = unsafe { GetShellWindow() };
+        let bounds = Win32Backend::new()
+            .extended_frame_bounds(shell.0 as isize)
+            .ok_or(E_FAIL)?;
+        let crop = compute_desktop_background_crop(bounds, area).ok_or(E_FAIL)?;
+        let (wallpaper, thumb) = self.thumbnail(
+            dest,
+            shell,
+            crop.source_crop,
+            area.width,
+            area.height,
+            false,
+        )?;
+        let root = unsafe { self.device.CreateVisual() }?;
+        unsafe {
+            root.AddVisual(&wallpaper, false, None)?;
+        }
+        Ok(ResizeScene {
+            waiting_for_pixels: false,
+            animated: false,
+            root,
+            target,
+            _wallpaper: thumb,
+            destination: dest,
+            area,
+            tiles: HashMap::new(),
+        })
+    }
+
+    pub(super) fn attach_tile(
+        &self,
+        scene: &mut ResizeScene,
+        previous: Option<&mut ResizeScene>,
+        source: isize,
+        id: WindowId,
+        end: Rect,
+        motion: TileMotion,
+    ) -> Result<()> {
+        let raw = Win32Backend::raw_window_rect(source).ok_or(E_FAIL)?;
+        let frame = Win32Backend::new()
+            .extended_frame_bounds(source)
+            .ok_or(E_FAIL)?;
+        if frame.is_empty() || end.is_empty() {
+            return Err(E_FAIL.into());
+        }
+        let group = unsafe { self.device.CreateVisual() }?;
+        let clip = unsafe { self.device.CreateRectangleClip() }?;
+        let image = |rect: Rect, frozen| {
+            let crop = Rect::new(
+                (frame.x - raw.x).max(0),
+                (frame.y - raw.y).max(0),
+                rect.width,
+                rect.height,
+            );
+            self.thumbnail(
+                scene.destination,
+                HWND(source as *mut _),
+                crop,
+                rect.width,
+                rect.height,
+                frozen,
+            )
+        };
+        unsafe {
+            clip.SetLeft2(0.0)?;
+            clip.SetTop2(0.0)?;
+            group.SetClip(&clip)?;
+            // With a null reference, false appends above existing children.
+            // The controller submits the focused tile last.
+            scene.root.AddVisual(&group, false, None)?;
+        }
+        let leaving = motion == TileMotion::Leave;
+        let kind = ResizeKind::between(frame, end, motion);
+        let mut fade = None;
+        let mut live_scale = None;
+        let live = if leaving {
+            None
+        } else {
+            let (base, handle) = image(end, false)?;
+            // When one axis shrinks while the other grows, neither image
+            // covers the intermediate clip at native size. Scale the live
+            // image back to 1:1 as its short edge reaches the final size.
+            if kind == ResizeKind::Reshape {
+                let transform = unsafe { self.device.CreateScaleTransform()? };
+                unsafe { base.SetTransform(&transform)? };
+                live_scale = Some((end, transform));
+            }
+            unsafe { group.AddVisual(&base, false, None)? };
+            Some(handle)
+        };
+
+        // Reversing a shrink before WM_DPICHANGED finishes can leave the
+        // live image too small. Reuse this display's original full-size image.
+        let mut still = None;
+        if let Some(old) = previous.and_then(|tree| tree.tiles.get_mut(&id))
+            && old
+                .still
+                .as_ref()
+                .is_some_and(|saved| kind.reuse(saved.frame, frame, end, leaving))
+            && let Some(saved) = old.still.take()
+        {
+            unsafe {
+                old.group.RemoveVisual(&saved.visual)?;
+            }
+            still = Some(saved);
+        }
+        // DWM ignores crop updates on frozen sources. Clip the parent instead.
+        if (leaving || kind != ResizeKind::Live)
+            && still.is_none()
+            && (leaving
+                || frame.width.abs_diff(end.width) > 2
+                || frame.height.abs_diff(end.height) > 2)
+        {
+            let (visual, handle) = image(frame, true)?;
+            let scale = unsafe { self.device.CreateScaleTransform()? };
+            unsafe {
+                visual.SetTransform(&scale)?;
+            }
+            still = Some(Still {
+                frame,
+                visual,
+                scale,
+                _image: handle,
+            });
+        }
+        if let Some(saved) = &still {
+            unsafe {
+                group.AddVisual(&saved.visual, false, None)?;
+                if leaving {
+                    saved.visual.SetEffect(None)?;
+                } else {
+                    let effect = self.device.CreateEffectGroup()?;
+                    saved.visual.SetEffect(&effect)?;
+                    fade = Some(effect);
+                }
+            }
+        }
+        scene.waiting_for_pixels |=
+            motion == TileMotion::Resize && (frame.width < end.width || frame.height < end.height);
+        scene.tiles.insert(
+            id,
+            ResizeTile {
+                group,
+                clip,
+                _live: live,
+                still,
+                fade,
+                kind,
+                live_scale,
+            },
+        );
+        Ok(())
+    }
+}
+
+impl Drop for Thumbnail {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            let _ = unsafe { DwmUnregisterThumbnail(self.0) };
+        }
+    }
+}
+
+pub(super) struct SharedSlide {
+    target: Rc<CompositionTarget>,
+    wallpaper: Thumbnail,
+    strip: IDCompositionVisual2,
+    sources: Vec<(WindowId, IDCompositionVisual2, Thumbnail)>,
+}
+
+impl SharedSlide {
+    pub(super) fn remove_source(&mut self, window: WindowId) -> Result<bool> {
+        if let Some(index) = self.sources.iter().position(|(id, _, _)| *id == window) {
+            let (_, visual, _thumbnail) = self.sources.swap_remove(index);
+            if self.sources.is_empty() {
+                return Ok(false);
+            }
+            unsafe {
+                self.strip.RemoveVisual(&visual)?;
+                self.target.device.Commit()?;
+            }
+        }
+        Ok(true)
+    }
+}
+
+// Windows accepts only one target per overlay. Slides and resizes can
+// interrupt each other while the old visual tree is still on screen.
+struct CompositionTarget {
+    device: IDCompositionDesktopDevice,
+    handle: IDCompositionTarget,
+}
+
+impl Drop for CompositionTarget {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.handle.SetRoot(None);
+            let _ = self.device.Commit();
+        }
+    }
+}
+
+impl SlideDevice {
+    fn new_target(&self, dest: HWND) -> Result<Rc<CompositionTarget>> {
+        Ok(Rc::new(CompositionTarget {
+            device: self.device.clone(),
+            handle: unsafe { self.device.CreateTargetForHwnd(dest, true) }?,
+        }))
+    }
+
+    pub(super) fn fallback(err: windows::core::Error) {
+        static WARN: std::sync::Once = std::sync::Once::new();
+        WARN.call_once(|| {
+            eprintln!("DirectComposition slide unavailable, using DWM thumbnails: {err}")
+        });
+    }
+
+    pub(super) fn new(origin: Instant) -> Result<Self> {
+        let mut version = OSVERSIONINFOW {
+            dwOSVersionInfoSize: size_of::<OSVERSIONINFOW>() as u32,
+            ..Default::default()
+        };
+        unsafe { RtlGetVersion(&mut version) }.ok()?;
+        if !cfg!(target_arch = "x86_64") || version.dwBuildNumber != 26300 {
+            return Err(E_FAIL.into());
+        }
+        // dwmapi is already imported by the regular thumbnail renderer.
+        let dwm = unsafe { GetModuleHandleW(w!("dwmapi.dll")) }?;
+        let proc = unsafe { GetProcAddress(dwm, PCSTR(147usize as *const u8)) }.ok_or(E_FAIL)?;
+        let create = unsafe {
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, CreateShared>(proc)
+        };
+        let gpu = D3d11Context::new().map_err(|_| E_FAIL)?;
+        let device = unsafe { DCompositionCreateDevice3(gpu.dxgi_device()) }?;
+        Ok(Self {
+            device,
+            create,
+            origin,
+        })
+    }
+
+    fn thumbnail(
+        &self,
+        dest: HWND,
+        source: HWND,
+        crop: Rect,
+        width: i32,
+        height: i32,
+        frozen: bool,
+    ) -> Result<(IDCompositionVisual2, Thumbnail)> {
+        let mut props = DWM_THUMBNAIL_PROPERTIES {
+            dwFlags: DWM_TNP_VISIBLE
+                | DWM_TNP_RECTDESTINATION
+                | DWM_TNP_RECTSOURCE
+                | DWM_TNP_OPACITY
+                | DWM_TNP_ENABLE3D
+                | if frozen { DWM_TNP_FREEZE } else { 0 },
+            rcSource: RECT {
+                left: crop.x,
+                top: crop.y,
+                right: crop.right(),
+                bottom: crop.bottom(),
+            },
+            rcDestination: RECT {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: height,
+            },
+            opacity: 255,
+            fVisible: true.into(),
+            fSourceClientAreaOnly: false.into(),
+        };
+        let mut thumb = Thumbnail(0);
+        let mut raw = std::ptr::null_mut();
+        let hr = unsafe {
+            (self.create)(
+                dest,
+                source,
+                0,
+                &mut props,
+                self.device.as_raw(),
+                &mut raw,
+                &mut thumb.0,
+            )
+        };
+        hr.ok()?;
+        if raw.is_null() {
+            return Err(E_FAIL.into());
+        }
+        // The private ABI returns an owned COM pointer without an IID.
+        // Query the interface rather than assuming a particular visual vtable.
+        let visual = unsafe { IUnknown::from_raw(raw) };
+        if thumb.0 == 0 {
+            return Err(E_FAIL.into());
+        }
+        Ok((visual.cast()?, thumb))
+    }
+
+    pub(super) fn last_frame_ns(&self) -> Option<u64> {
+        let stats = unsafe { self.device.GetFrameStatistics() }.ok()?;
+        frame_time_ns(
+            self.origin.elapsed().as_nanos() as u64,
+            stats.timeFrequency,
+            stats.currentTime,
+            stats.lastFrameTime,
+        )
+    }
+
+    pub(super) fn begin_time(&self, timing: SlideTiming) -> Result<i64> {
+        let stats = unsafe { self.device.GetFrameStatistics() }?;
+        let now = self.origin.elapsed().as_nanos() as u64;
+        if stats.timeFrequency <= 0
+            || stats.currentTime <= 0
+            || now.saturating_sub(timing.start_ns) >= timing.duration_ns
+        {
+            return Err(E_FAIL.into());
+        }
+        let delta_ns = i128::from(timing.start_ns) - i128::from(now);
+        let ticks = (delta_ns as f64 * stats.timeFrequency as f64 / 1e9).round() as i64;
+        stats.currentTime.checked_add(ticks).ok_or(E_FAIL.into())
+    }
+
+    pub(super) fn commit(&self) -> Result<()> {
+        unsafe { self.device.Commit() }
+    }
+
+    pub(super) fn finish_snapshot(&self) -> Result<()> {
+        unsafe { self.device.WaitForCommitCompletion() }
+    }
+
+    fn animation(
+        &self,
+        timing: SlideTiming,
+        begin: i64,
+        from: f32,
+        to: f32,
+    ) -> Result<IDCompositionAnimation> {
+        let animation = unsafe { self.device.CreateAnimation() }?;
+        unsafe {
+            animation.SetAbsoluteBeginTime(begin)?;
+        }
+        for i in 0..SEGMENTS {
+            let (offset, [c0, c1, c2, c3]) = segment(timing, from, to, i);
+            unsafe {
+                animation.AddCubic(offset, c0, c1, c2, c3)?;
+            }
+        }
+        unsafe {
+            animation.End(timing.duration_ns as f64 / 1e9, to)?;
+        }
+        Ok(animation)
+    }
+
+    fn translation(
+        &self,
+        timing: SlideTiming,
+        begin: i64,
+        delta: i32,
+    ) -> Result<IDCompositionAnimation> {
+        self.animation(timing, begin, 0.0, delta as f32)
+    }
+
+    // The static first frame has already been committed. Bind only values
+    // that move, and let every tile and display share the same QPC epoch.
+    pub(super) fn animate_tile(
+        &self,
+        scene: &ResizeScene,
+        id: WindowId,
+        from: Rect,
+        to: Rect,
+        timing: SlideTiming,
+        begin: i64,
+    ) -> Result<()> {
+        let tile = scene.tiles.get(&id).ok_or(E_FAIL)?;
+        let tween = |a: i32, b: i32| self.animation(timing, begin, a as f32, b as f32);
+        let area = scene.area;
+        unsafe {
+            if from.x != to.x {
+                tile.group
+                    .SetOffsetX(&tween(from.x - area.x, to.x - area.x)?)?;
+            }
+            if from.y != to.y {
+                tile.group
+                    .SetOffsetY(&tween(from.y - area.y, to.y - area.y)?)?;
+            }
+            if from.width != to.width {
+                tile.clip.SetRight(&tween(from.width, to.width)?)?;
+            }
+            if from.height != to.height {
+                tile.clip.SetBottom(&tween(from.height, to.height)?)?;
+            }
+            let still = tile.still.as_ref().map(|s| (s.frame, &s.scale));
+            let live = tile.live_scale.as_ref().map(|(r, s)| (*r, s));
+            for (frame, transform) in still.into_iter().chain(live) {
+                let a = cover_scale(frame, from);
+                let b = cover_scale(frame, to);
+                if a != b {
+                    let scale = self.animation(timing, begin, a, b)?;
+                    transform.SetScaleX(&scale)?;
+                    transform.SetScaleY(&scale)?;
+                }
+            }
+            if let Some(effect) = &tile.fade {
+                let opacity = self.device.CreateAnimation()?;
+                let duration = timing.duration_ns as f64 / 1e9;
+                let handoff = Handoff::new(timing.duration_ns, tile.kind);
+                opacity.SetAbsoluteBeginTime(begin)?;
+                opacity.AddCubic(0., 1., 0., 0., 0.)?;
+                opacity.AddCubic(
+                    duration * handoff.start,
+                    1.,
+                    (-1. / (duration * (handoff.end - handoff.start))) as f32,
+                    0.,
+                    0.,
+                )?;
+                opacity.End(duration * handoff.end, 0.)?;
+                effect.SetOpacity(&opacity)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Workspace slides share a parent transform. Swaps share only a clock.
+    pub(super) fn start(
+        &self,
+        dest: isize,
+        area: Rect,
+        timeline: &MotionTimeline,
+        handles: &HashMap<WindowId, isize>,
+        timing: SlideTiming,
+        current: &mut Option<SharedSlide>,
+    ) -> Result<bool> {
+        let swap = !timeline.is_workspace_slide();
+        let first = timeline.slide_targets().next().ok_or(E_FAIL)?;
+        let dx = first
+            .end
+            .rect
+            .x
+            .checked_sub(first.start.rect.x)
+            .ok_or(E_FAIL)?;
+        if !swap
+            && (dx == 0
+                || timeline
+                    .slide_targets()
+                    .any(|t| t.start.alpha != 255 || t.start.shifted(dx, 0) != t.end))
+        {
+            return Ok(false);
+        }
+        let dest = HWND(dest as *mut _);
+        let device = &self.device;
+        // Keep the previous tree attached until its replacement can be committed.
+        let target = match current.as_ref() {
+            Some(slide) => slide.target.clone(),
+            None => self.new_target(dest)?,
+        };
+        let mut sources = Vec::with_capacity(timeline.track_count());
+        let backend = Win32Backend::new();
+        let shell = unsafe { GetShellWindow() };
+        let bounds = backend
+            .extended_frame_bounds(shell.0 as isize)
+            .ok_or(E_FAIL)?;
+        let crop = compute_desktop_background_crop(bounds, area).ok_or(E_FAIL)?;
+        let (wallpaper, background) = self.thumbnail(
+            dest,
+            shell,
+            crop.source_crop,
+            area.width,
+            area.height,
+            false,
+        )?;
+        let root = unsafe { device.CreateVisual() }?;
+        let strip = unsafe { device.CreateVisual() }?;
+        unsafe {
+            root.AddVisual(&wallpaper, false, None)?;
+            root.AddVisual(&strip, true, &wallpaper)?;
+        }
+        let begin = self.begin_time(timing)?;
+        for track in timeline.slide_targets() {
+            let &hwnd = handles.get(&track.window).ok_or(E_FAIL)?;
+            let raw = Win32Backend::raw_window_rect(hwnd).ok_or(E_FAIL)?;
+            let visible = backend.extended_frame_bounds(hwnd).ok_or(E_FAIL)?;
+            let start = track.start.rect;
+            let crop = Rect::new(
+                (visible.x - raw.x).max(0),
+                (visible.y - raw.y).max(0),
+                visible.width,
+                visible.height,
+            );
+            if crop.is_empty() || start.is_empty() {
+                return Err(E_FAIL.into());
+            }
+            let (visual, thumb) = self.thumbnail(
+                dest,
+                HWND(hwnd as *mut _),
+                crop,
+                start.width,
+                start.height,
+                false,
+            )?;
+            unsafe {
+                visual.SetOffsetX2((start.x - area.x) as f32)?;
+                visual.SetOffsetY2((start.y - area.y) as f32)?;
+            }
+            // A swap translates each app independently. A workspace slide
+            // animates their shared parent instead.
+            let layer = if swap {
+                let layer = unsafe { device.CreateVisual() }?;
+                unsafe {
+                    layer.AddVisual(&visual, false, None)?;
+                }
+                let dx = track.end.rect.x - start.x;
+                let dy = track.end.rect.y - start.y;
+                if dx != 0 {
+                    let motion = self.translation(timing, begin, dx)?;
+                    unsafe {
+                        layer.SetOffsetX(&motion)?;
+                    }
+                }
+                if dy != 0 {
+                    let motion = self.translation(timing, begin, dy)?;
+                    unsafe {
+                        layer.SetOffsetY(&motion)?;
+                    }
+                }
+                layer
+            } else {
+                visual
+            };
+            unsafe {
+                strip.AddVisual(&layer, false, None)?;
+            }
+            sources.push((track.window, layer, thumb));
+        }
+
+        if !swap {
+            let animation = self.translation(timing, begin, dx)?;
+            unsafe {
+                strip.SetOffsetX(&animation)?;
+            }
+        }
+        unsafe {
+            target.handle.SetRoot(&root)?;
+            device.Commit()?;
+        }
+        if let Some(slide) = current {
+            slide.sources = sources;
+            slide.strip = strip;
+            slide.wallpaper = background;
+        } else {
+            *current = Some(SharedSlide {
+                target,
+                wallpaper: background,
+                strip,
+                sources,
+            });
+        }
+        Ok(true)
+    }
+}
+
+// The last composed frame can target a future presentation. Convert the signed
+// QPC delta, discarding stale samples outside two 60 Hz refresh intervals.
+fn frame_time_ns(elapsed_ns: u64, frequency: i64, current: i64, frame: i64) -> Option<u64> {
+    if frequency <= 0 || current <= 0 || frame <= 0 {
+        return None;
+    }
+    let offset = i128::from(frame - current) * 1_000_000_000 / i128::from(frequency);
+    if offset.abs() > 33_333_334 {
+        return None;
+    }
+    elapsed_ns.checked_add_signed(offset as i64)
+}
+
+// DComp takes cubics in seconds. Match position and velocity at each knot.
+const SEGMENTS: usize = 32;
+
+fn segment(timing: SlideTiming, from: f32, to: f32, i: usize) -> (f64, [f32; 4]) {
+    let dx = f64::from(to) - f64::from(from);
+    let duration = timing.duration_ns as f64 / 1e9;
+    let step = duration / SEGMENTS as f64;
+    let a = i as f64 / SEGMENTS as f64;
+    let b = (i + 1) as f64 / SEGMENTS as f64;
+    let x = timing.sample(a) * dx;
+    let delta = timing.sample(b) * dx - x;
+    let v0 = timing.derivative(a) * dx / duration;
+    let v1 = timing.derivative(b) * dx / duration;
+    let c2 = (3.0 * delta / step - 2.0 * v0 - v1) / step;
+    let c3 = (v0 + v1 - 2.0 * delta / step) / (step * step);
+    (
+        a * duration,
+        [
+            (f64::from(from) + x) as f32,
+            v0 as f32,
+            c2 as f32,
+            c3 as f32,
+        ],
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Easing, MotionConfig, MotionSection};
+    use crate::timeline::{FrameStatus, Pose, TrackTarget, TransitionKind};
+
+    #[test]
+    fn handoff_finishes_inside_the_move_and_matches_the_compositor_ramp() {
+        for ms in [1, 50, 105, 240, 310, 520, 2000] {
+            for kind in [ResizeKind::Live, ResizeKind::Shrink, ResizeKind::Reshape] {
+                let fade = Handoff::new(ms * 1_000_000, kind);
+                assert!(0. < fade.start && fade.start < fade.end && fade.end <= 1.);
+                assert_eq!(fade.opacity(0.), 1.);
+                assert_eq!(fade.opacity(1.), 0.);
+                let duration = ms as f64 / 1000.;
+                let slope = (-1. / (duration * (fade.end - fade.start))) as f32;
+                for step in 0..=100 {
+                    let t = step as f64 / 100.;
+                    let ramp = 1. + slope * ((t - fade.start) * duration) as f32;
+                    assert!((fade.opacity(t) - ramp.clamp(0., 1.)).abs() < 1e-5);
+                }
+                let end_ms = (fade.end * ms as f64).round() as u64;
+                match kind {
+                    ResizeKind::Live => assert_eq!(end_ms, ms.min(156)),
+                    ResizeKind::Reshape => assert_eq!(end_ms, ms.min(92)),
+                    ResizeKind::Shrink => assert_eq!(end_ms, ms),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn growth_uses_live_pixels_and_only_reuses_a_matching_reversal() {
+        let end = Rect::new(119, 32, 2729, 1736);
+        for old in [
+            Rect::new(1494, 32, 1354, 1736),
+            Rect::new(119, 32, 2729, 858),
+            Rect::new(119, 32, 895, 858),
+        ] {
+            let kind = ResizeKind::between(old, end, TileMotion::Resize);
+            assert_eq!(kind, ResizeKind::Live);
+            assert!(!kind.reuse(old, old, end, false));
+            assert!(kind.reuse(end, old, end, false));
+            assert!(!kind.reuse(end, old, end, true));
+        }
+    }
+
+    #[test]
+    fn column_and_row_cover_the_clip_in_both_directions() {
+        let column = Rect::new(1953, 32, 895, 1736);
+        let row = Rect::new(119, 32, 2729, 858);
+        for (from, to) in [(column, row), (row, column)] {
+            assert_eq!(
+                ResizeKind::between(from, to, TileMotion::Resize),
+                ResizeKind::Reshape
+            );
+            assert_eq!(
+                ResizeKind::between(from, to, TileMotion::Enter),
+                ResizeKind::Live
+            );
+            for i in 0..=60 {
+                let t = i as f64 / 60.;
+                let clip = Pose::interpolate(Pose::opaque(from), Pose::opaque(to), t).rect;
+                for image in [from, to] {
+                    let a = cover_scale(image, from);
+                    let b = cover_scale(image, to);
+                    let scale = a + (b - a) * t as f32;
+                    assert!((image.width as f32 * scale).round() + 1. >= clip.width as f32);
+                    assert!((image.height as f32 * scale).round() + 1. >= clip.height as f32);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_partial_redraw_keeps_the_old_surface_proportional_and_fills_the_clip() {
+        for (width, height, w, h) in [
+            (1354, 1736, 2729, 1736),
+            (489, 1880, 1354, 1736),
+            (2729, 858, 1354, 1736),
+            (1354, 1736, 1354, 1736),
+        ] {
+            let old = Rect::new(0, 0, width, height);
+            let end = Rect::new(0, 0, w, h);
+            for i in 0..=60 {
+                let clip =
+                    Pose::interpolate(Pose::opaque(old), Pose::opaque(end), i as f64 / 60.).rect;
+                let scale = cover_scale(old, clip);
+                assert!(scale >= 1.);
+                assert!((width as f32 * scale).round() >= clip.width as f32);
+                assert!((height as f32 * scale).round() >= clip.height as f32);
+                if i == 0 {
+                    assert_eq!(scale, 1.);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compositor_swaps_follow_the_window_curve_and_reverse_at_the_composed_position() {
+        let mut timeline = MotionTimeline::with_capacity(2);
+        timeline.set_motion(MotionSection {
+            compositor_slides: true,
+            window_easing: Easing::Linear,
+            workspace_easing: Easing::EaseOut,
+            reflow_or_swap_ms: 300,
+            ..MotionSection::DEFAULT
+        });
+        let area = Rect::new(105, 18, 2757, 1764);
+        let a = Pose::opaque(Rect::new(119, 32, 1354, 1736));
+        let b = Pose::opaque(Rect::new(1494, 32, 1354, 1736));
+        let tile = |id, start, end| TrackTarget {
+            window: WindowId(id),
+            start,
+            end,
+            native_scale: false,
+        };
+        timeline.start_or_retarget(
+            1,
+            0,
+            TransitionKind::ReflowOrSwap,
+            &[tile(1, a, b), tile(2, b, a)],
+        );
+        let timing = timeline.swap_timing(area, Some(120), true).unwrap();
+        assert_eq!(timing.sample(0.25), 0.25);
+        assert!(
+            timeline
+                .swap_timing(Rect::new(-1022, 10, 1012, 1900), Some(60), false)
+                .is_none()
+        );
+        timeline.sync_composed_pose(70_000_000, 75_000_000);
+        timeline.start_or_retarget(
+            2,
+            70_000_000,
+            TransitionKind::ReflowOrSwap,
+            &[tile(1, b, a), tile(2, a, b)],
+        );
+        let start: Vec<_> = timeline.slide_targets().map(|t| t.start).collect();
+        assert_eq!(
+            start,
+            [Pose::interpolate(a, b, 0.25), Pose::interpolate(b, a, 0.25)]
+        );
+        let mut frame = Vec::new();
+        timeline.evaluate_frame(370_000_000, &mut frame);
+        assert_eq!([frame[0].pose, frame[1].pose], [a, b]);
+        timeline.start_or_retarget(
+            3,
+            380_000_000,
+            TransitionKind::ReflowOrSwap,
+            &[
+                tile(1, a, b),
+                tile(2, b, Pose::opaque(Rect::new(119, 32, 2729, 858))),
+            ],
+        );
+        assert!(timeline.swap_timing(area, Some(120), true).is_none());
+    }
+
+    #[test]
+    fn resize_segments_keep_the_mixed_dpi_clip_and_edges_on_one_clock() {
+        let mut timeline = MotionTimeline::with_capacity(1);
+        let start = Rect::new(1494, 32, 1354, 1736);
+        let end = Rect::new(119, 32, 2729, 1736);
+        let grow = TrackTarget {
+            window: WindowId(1),
+            start: Pose::opaque(start),
+            end: Pose::opaque(end),
+            native_scale: true,
+        };
+        timeline.set_motion(MotionSection {
+            compositor_slides: true,
+            window_easing: Easing::Balanced,
+            monitor_transfer_ms: 520,
+            ..MotionSection::DEFAULT
+        });
+        timeline.start_or_retarget(1, 0, TransitionKind::MonitorTransfer, &[grow]);
+        timeline.wait_for_resize_frame(4_000_000, 60);
+        let clock = timeline.resize_timing().unwrap();
+        assert_eq!(clock.start_ns + clock.duration_ns, 520_000_000);
+        for i in 0..120 {
+            let t = i as f64 / 120.;
+            let value = |a: f32, b: f32| {
+                let (offset, coeffs) = segment(clock, a, b, i * SEGMENTS / 120);
+                let [x, v, c, d] = coeffs.map(f64::from);
+                let dt = t * clock.duration_ns as f64 / 1e9 - offset;
+                x + dt * (v + dt * (c + dt * d))
+            };
+            let left = value(1494., 119.);
+            let width = value(1354., 2729.);
+            let incoming = value(2757., 14.);
+            let outgoing = value(503., 1012.);
+            assert!((left + width - 2848.).abs() < 0.01);
+            assert!((1354. - 0.01..=2729. + 0.01).contains(&width));
+            assert_eq!(
+                cover_scale(end, Rect::new(0, 0, width.round() as i32, 1736)),
+                1.
+            );
+            assert!((incoming - (2757. - 2743. * clock.sample(t))).abs() < 0.01);
+            assert!((outgoing - (503. + 509. * clock.sample(t))).abs() < 0.01);
+        }
+        timeline.sync_composed_pose(150_000_000, 155_000_000);
+        let visible = Pose::interpolate(
+            grow.start,
+            grow.end,
+            clock.sample((155_000_000 - clock.start_ns) as f64 / clock.duration_ns as f64),
+        );
+        timeline.start_or_retarget(
+            2,
+            150_000_000,
+            TransitionKind::MonitorTransfer,
+            &[TrackTarget {
+                start: grow.end,
+                end: grow.start,
+                ..grow
+            }],
+        );
+        assert_eq!(timeline.slide_targets().next().unwrap().start, visible);
+        timeline.cancel();
+        assert!(timeline.resize_timing().is_none());
+    }
+
+    #[test]
+    fn growth_waits_for_the_slow_display_without_moving_the_deadline() {
+        let mut timeline = MotionTimeline::with_capacity(1);
+        let kind = TransitionKind::MonitorTransfer;
+        let mut grow = tile(0);
+        grow.start.rect.width = 488;
+        timeline.start_or_retarget(1, 0, kind, &[grow]);
+        timeline.wait_for_resize_frame(4_000_000, 60);
+        let mut frame = Vec::new();
+        timeline.evaluate_frame(20_000_000, &mut frame);
+        assert_eq!(frame[0].pose, grow.start);
+        timeline.evaluate_frame(30_000_000, &mut frame);
+        assert!(frame[0].pose.rect.width > 488);
+        assert!(matches!(
+            timeline.evaluate_frame(kind.duration_ns(), &mut frame),
+            FrameStatus::Completed { .. }
+        ));
+        assert_eq!(frame[0].pose, grow.end);
+    }
+
+    fn tile(dx: i32) -> TrackTarget {
+        TrackTarget {
+            window: WindowId(1),
+            start: Pose::opaque(Rect::new(0, 0, 2757, 1764)),
+            end: Pose::opaque(Rect::new(dx, 0, 2757, 1764)),
+            native_scale: false,
+        }
+    }
+
+    fn slide(easing: Easing, duration_ms: u64) -> MotionTimeline {
+        let mut timeline = MotionTimeline::with_capacity(1);
+        timeline.set_motion(MotionSection {
+            workspace_easing: easing,
+            workspace_switch_ms: duration_ms,
+            compositor_slides: true,
+            ..MotionSection::default()
+        });
+        timeline.start_or_retarget(1, 0, TransitionKind::WorkspaceSwitch, &[tile(2757)]);
+        timeline.set_slide_refresh(Some(120));
+        timeline
+    }
+
+    #[test]
+    fn composition_clock_accepts_signed_lead_and_rejects_stale_or_invalid_samples() {
+        let ns = |frame| frame_time_ns(100_000_000, 10_000_000, 1_000_000, frame);
+        assert_eq!(ns(1_168_424), Some(116_842_400));
+        assert_eq!(ns(950_000), Some(95_000_000));
+        assert_eq!(ns(1_000_000), Some(100_000_000));
+        assert_eq!(ns(0), None);
+        assert_eq!(ns(1_400_000), None);
+        assert_eq!(ns(600_000), None);
+        assert_eq!(frame_time_ns(0, 10_000_000, 2, 1), None);
+        assert_eq!(frame_time_ns(u64::MAX, 10_000_000, 1, 2), None);
+        assert_eq!(frame_time_ns(1, 0, 1, 2), None);
+        assert_eq!(frame_time_ns(1, 100, -1, 2), None);
+    }
+
+    #[test]
+    fn native_redirect_uses_the_composed_pose_and_preserves_deadline_and_speed() {
+        // A measured reversal arrived 139.6268 ms into a 120 Hz slide. The
+        // previous tree already had a frame in flight for 156.4692 ms.
+        let command = 139_626_800;
+        let composed = frame_time_ns(command, 10_000_000, 1_000_000, 1_168_424).unwrap();
+        for destination in [0, 5514] {
+            let mut tl = slide(Easing::Balanced, 500);
+            let original = tl.compositor_timing(Some(120)).unwrap();
+            tl.commit_slide_timing(original);
+            let mut frame = Vec::new();
+            tl.evaluate_frame(command - 8_333_333, &mut frame);
+            let stale = frame[0].pose.rect.x;
+            tl.sync_composed_pose(command, composed);
+            tl.start_or_retarget(
+                2,
+                command,
+                TransitionKind::WorkspaceSwitch,
+                &[tile(destination)],
+            );
+            let after = tl.compositor_timing(Some(120)).unwrap();
+            assert_eq!(after.start_ns, composed);
+            assert_eq!(after.start_ns + after.duration_ns, command + 500_000_000);
+            let t = (composed - original.start_ns) as f64 / original.duration_ns as f64;
+            let start_x = tl.slide_targets().next().unwrap().start.rect.x;
+            assert_eq!(start_x, (2757.0 * original.sample(t)).round() as i32);
+            assert!(start_x - stale > 240);
+            if destination == 5514 {
+                let old_speed = original.derivative(t) * 2757.0 / original.duration_ns as f64;
+                let new_speed = after.derivative(0.0) * (destination - start_x) as f64
+                    / after.duration_ns as f64;
+                assert!((old_speed - new_speed).abs() < 1e-12);
+            }
+            tl.commit_slide_timing(after);
+            tl.evaluate_frame(composed, &mut frame);
+            assert_eq!(frame[0].pose.rect.x, start_x);
+            tl.evaluate_frame(composed + 8_333_333, &mut frame);
+            let dx = frame[0].pose.rect.x - start_x;
+            assert!(if destination == 0 {
+                (-4..0).contains(&dx)
+            } else {
+                (65..=100).contains(&dx)
+            });
+            tl.evaluate_frame(command + 500_000_000, &mut frame);
+            assert_eq!(frame[0].pose.rect.x, destination);
+            assert!(!tl.is_active());
+        }
+    }
+
+    #[test]
+    fn future_sample_near_completion_keeps_native_tree_until_the_real_deadline() {
+        let mut tl = slide(Easing::Balanced, 500);
+        tl.commit_slide_timing(tl.compositor_timing(Some(120)).unwrap());
+        tl.sync_composed_pose(495_000_000, 510_000_000);
+        assert!(tl.is_active());
+        assert_eq!(
+            tl.interrupted_slide(495_000_000).next().unwrap().1,
+            tile(2757).end
+        );
+        let mut frame = Vec::new();
+        tl.evaluate_frame(500_000_000, &mut frame);
+        assert!(!tl.is_active());
+    }
+
+    #[test]
+    fn opt_out_cancels_the_existing_slide_and_leaves_fallback_enabled() {
+        let off = MotionConfig::from_toml_str("[motion]").unwrap().motion;
+        assert!(!off.compositor_slides);
+        let mut timeline = slide(Easing::Balanced, 500);
+        timeline.set_motion(off);
+        assert!(!timeline.is_active());
+        timeline.start_or_retarget(2, 0, TransitionKind::WorkspaceSwitch, &[tile(2757)]);
+        timeline.set_slide_refresh(Some(120));
+        assert!(timeline.compositor_timing(Some(120)).is_none());
+        let mut frame = Vec::new();
+        timeline.evaluate_frame(0, &mut frame);
+        assert!(frame[0].pose.rect.x > 0);
+        let on = MotionConfig::from_toml_str("[motion]\ncompositor_slides = true")
+            .unwrap()
+            .motion;
+        timeline.set_motion(on);
+        timeline.start_or_retarget(3, 0, TransitionKind::WorkspaceSwitch, &[tile(2757)]);
+        assert!(timeline.compositor_timing(Some(120)).is_some());
+    }
+
+    #[test]
+    fn presentation_offset_is_bounded_and_keeps_the_native_and_model_deadlines_equal() {
+        for (duration_ms, hz) in [
+            (500, Some(120)),
+            (500, Some(60)),
+            (40, Some(30)),
+            (1, Some(120)),
+            (500, None),
+        ] {
+            let mut timeline = slide(Easing::Balanced, duration_ms);
+            let timing = timeline.compositor_timing(hz).unwrap();
+            let end_ns = duration_ms * 1_000_000;
+            assert_eq!(timing.start_ns + timing.duration_ns, end_ns);
+            assert!(timing.start_ns <= (end_ns / 20).min(16_666_667));
+            if hz.is_none() {
+                assert_eq!(timing.start_ns, 0);
+            }
+            timeline.commit_slide_timing(timing);
+            let mut frame = Vec::new();
+            if duration_ms == 500 && hz == Some(120) {
+                timeline.evaluate_frame(16_666_667, &mut frame);
+                assert!((40..=45).contains(&frame[0].pose.rect.x));
+            }
+            assert!(matches!(
+                timeline.evaluate_frame(end_ns - 1, &mut frame),
+                FrameStatus::Active { .. }
+            ));
+            assert!(matches!(
+                timeline.evaluate_frame(end_ns, &mut frame),
+                FrameStatus::Completed { .. }
+            ));
+            assert_eq!(frame[0].pose, tile(2757).end);
+        }
+    }
+
+    #[test]
+    fn native_cubics_follow_the_timeline_on_fresh_and_redirected_slides() {
+        for easing in [
+            Easing::Balanced,
+            Easing::EaseOut,
+            Easing::Linear,
+            Easing::Smooth,
+        ] {
+            let mut timeline = slide(easing, 500);
+            let mut frame = Vec::new();
+            let mut previous = None;
+            for (generation, dest_x) in [(1, 2757), (2, 5514), (3, 0)] {
+                let start_ns = (generation - 1) * 100_000_000;
+                if generation > 1 {
+                    timeline.start_or_retarget(
+                        generation,
+                        start_ns,
+                        TransitionKind::WorkspaceSwitch,
+                        &[tile(dest_x)],
+                    );
+                    timeline.set_slide_refresh(Some(120));
+                }
+                let timing = timeline.compositor_timing(Some(120)).unwrap();
+                timeline.commit_slide_timing(timing);
+                let track = timeline.slide_targets().next().unwrap();
+                if let Some(last) = previous {
+                    assert_eq!(track.start, last);
+                    assert_eq!(timing.start_ns, start_ns);
+                }
+                let dx = track.end.rect.x - track.start.rect.x;
+                for tick in 0..=12 {
+                    let now_ns = start_ns + tick * 1_000_000_000 / 120;
+                    timeline.evaluate_frame(now_ns, &mut frame);
+                    let elapsed = now_ns.saturating_sub(timing.start_ns);
+                    let i = elapsed * SEGMENTS as u64 / timing.duration_ns;
+                    let (offset, coeffs) = segment(timing, 0., dx as f32, i as usize);
+                    let t = elapsed as f64 / 1e9 - offset;
+                    let [a, b, c, d] = coeffs.map(f64::from);
+                    let expected = f64::from(track.start.rect.x) + a + t * (b + t * (c + t * d));
+                    assert!((expected - f64::from(frame[0].pose.rect.x)).abs() < 0.51);
+                    previous = Some(frame[0].pose);
+                }
+            }
+        }
+    }
+}

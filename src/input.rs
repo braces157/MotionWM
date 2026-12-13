@@ -1,0 +1,465 @@
+use crate::commands::ManagerCommand;
+use crate::layout::{Direction, ResizeAxis};
+
+/// Win32 virtual key codes used by the native keyboard router (matching docs/DESKTOP.md).
+pub mod vk {
+    pub const LWIN: u16 = 0x5B;
+    pub const RWIN: u16 = 0x5C;
+    pub const SHIFT: u16 = 0x10;
+    pub const LSHIFT: u16 = 0xA0;
+    pub const RSHIFT: u16 = 0xA1;
+    pub const CTRL: u16 = 0x11;
+    pub const LCTRL: u16 = 0xA2;
+    pub const RCTRL: u16 = 0xA3;
+    pub const ALT: u16 = 0x12;
+    pub const LALT: u16 = 0xA4;
+    pub const RALT: u16 = 0xA5;
+    pub const TAB: u16 = 0x09;
+    pub const ESCAPE: u16 = 0x1B;
+    pub const RETURN: u16 = 0x0D;
+    pub const LEFT: u16 = 0x25;
+    pub const UP: u16 = 0x26;
+    pub const RIGHT: u16 = 0x27;
+    pub const DOWN: u16 = 0x28;
+    pub const KEY_1: u16 = 0x31;
+    pub const KEY_2: u16 = 0x32;
+    pub const KEY_3: u16 = 0x33;
+    pub const KEY_4: u16 = 0x34;
+    pub const KEY_E: u16 = 0x45;
+    pub const KEY_F: u16 = 0x46;
+    pub const KEY_H: u16 = 0x48;
+    pub const KEY_J: u16 = 0x4A;
+    pub const KEY_K: u16 = 0x4B;
+    pub const KEY_L: u16 = 0x4C;
+    pub const KEY_M: u16 = 0x4D;
+    pub const KEY_O: u16 = 0x4F;
+    pub const KEY_P: u16 = 0x50;
+    pub const KEY_Q: u16 = 0x51;
+    pub const KEY_R: u16 = 0x52;
+    pub const KEY_T: u16 = 0x54;
+    pub const KEY_V: u16 = 0x56;
+    pub const KEY_X: u16 = 0x58;
+    pub const OEM_4: u16 = 0xDB; // [
+    pub const OEM_6: u16 = 0xDD; // ]
+    pub const OEM_PLUS: u16 = 0xBB;
+    pub const OEM_MINUS: u16 = 0xBD;
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct KeyEvent {
+    pub vk: u16,
+    pub is_key_down: bool,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum InputAction {
+    /// Pass keystroke through untouched to Windows / focused app.
+    PassThrough,
+    /// Consume keystroke silently (e.g., modifier state transition).
+    Consume,
+    /// Bare Left Win tapped alone -> toggle Wincast via `RegisterWindowMessageW("Wincast_Toggle")`.
+    ToggleWincast,
+    /// Dispatch a workspace/window manager command.
+    Command(ManagerCommand),
+    /// Request redraw (Alt + Shift + R).
+    Redraw,
+    /// Reload TOML configuration (Alt + Shift + O).
+    ReloadConfig,
+    /// Exit MotionWM cleanly and restore all hidden windows (Alt + Shift + Q).
+    ExitManager,
+}
+
+/// Mask Start only when MotionWM owns the shortcut. Windows always sees Left Win down.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum StartMask {
+    None,
+    Chord,
+    Release,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct KeyDecision {
+    pub action: InputAction,
+    pub mask: StartMask,
+}
+
+impl KeyDecision {
+    fn plain(action: InputAction) -> Self {
+        Self {
+            action,
+            mask: StartMask::None,
+        }
+    }
+
+    /// Never swallow a physical Win up unless its replacement was queued.
+    pub fn consume(self, mask_sent: bool) -> bool {
+        match self.mask {
+            StartMask::Release => mask_sent,
+            _ => self.action != InputAction::PassThrough,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum WinGesture {
+    Up,
+    Bare,
+    Used,
+    MaskPending,
+    Masked,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum KeyState {
+    Up,
+    Passed,
+    Consumed,
+    Resize,
+}
+
+/// Remember which side owned each key down until its matching release.
+#[derive(Clone, Debug)]
+pub struct HotkeyRouter {
+    win: WinGesture,
+    keys: [KeyState; 256],
+    resize_mode: bool,
+    resize_step_percent: i32,
+}
+
+impl Default for HotkeyRouter {
+    fn default() -> Self {
+        Self::new(2)
+    }
+}
+
+impl HotkeyRouter {
+    pub fn new(resize_step_percent: i32) -> Self {
+        Self {
+            win: WinGesture::Up,
+            keys: [KeyState::Up; 256],
+            resize_mode: false,
+            resize_step_percent: resize_step_percent.clamp(1, 25),
+        }
+    }
+
+    pub fn in_resize_mode(&self) -> bool {
+        self.resize_mode
+    }
+
+    pub fn set_resize_step_percent(&mut self, step: i32) {
+        self.resize_step_percent = step.clamp(1, 25);
+    }
+
+    pub fn reset_modifiers(&mut self) {
+        *self = Self::new(self.resize_step_percent);
+    }
+
+    pub fn win_down(&self) -> bool {
+        self.win != WinGesture::Up
+    }
+
+    pub fn mask_delivered(&mut self) {
+        if self.win == WinGesture::MaskPending {
+            self.win = WinGesture::Masked;
+        }
+    }
+
+    pub fn on_key(&mut self, ev: KeyEvent) -> InputAction {
+        self.route(ev).action
+    }
+
+    pub fn route(&mut self, ev: KeyEvent) -> KeyDecision {
+        let pass = KeyDecision::plain(InputAction::PassThrough);
+        if ev.vk == vk::LWIN {
+            if ev.is_key_down {
+                if !self.win_down() {
+                    self.win = if self.keys.iter().all(|&key| key == KeyState::Up) {
+                        WinGesture::Bare
+                    } else {
+                        WinGesture::Used
+                    };
+                }
+                return pass;
+            }
+            return match std::mem::replace(&mut self.win, WinGesture::Up) {
+                WinGesture::Bare => KeyDecision {
+                    action: InputAction::ToggleWincast,
+                    mask: StartMask::Release,
+                },
+                WinGesture::MaskPending => KeyDecision {
+                    action: InputAction::PassThrough,
+                    mask: StartMask::Release,
+                },
+                _ => pass,
+            };
+        }
+
+        if self.win == WinGesture::Bare {
+            self.win = WinGesture::Used;
+        }
+        let index = usize::from(ev.vk);
+        let Some(&state) = self.keys.get(index) else {
+            return pass;
+        };
+        if !ev.is_key_down {
+            self.keys[index] = KeyState::Up;
+            return match state {
+                KeyState::Consumed | KeyState::Resize => KeyDecision::plain(InputAction::Consume),
+                _ => pass,
+            };
+        }
+
+        match state {
+            KeyState::Passed => return pass,
+            KeyState::Consumed => return KeyDecision::plain(InputAction::Consume),
+            KeyState::Resize => {
+                let action = self.binding(ev.vk);
+                return KeyDecision::plain(
+                    if matches!(action, InputAction::Command(ManagerCommand::Resize { .. })) {
+                        action
+                    } else {
+                        InputAction::Consume
+                    },
+                );
+            }
+            KeyState::Up => {}
+        }
+
+        let action = self.binding(ev.vk);
+        self.keys[index] = match action {
+            InputAction::PassThrough => KeyState::Passed,
+            InputAction::Command(ManagerCommand::Resize { .. }) => KeyState::Resize,
+            _ => KeyState::Consumed,
+        };
+        if action != InputAction::PassThrough && self.win == WinGesture::Used {
+            self.win = WinGesture::MaskPending;
+            KeyDecision {
+                action,
+                mask: StartMask::Chord,
+            }
+        } else {
+            KeyDecision::plain(action)
+        }
+    }
+
+    fn binding(&mut self, key: u16) -> InputAction {
+        let held = |vk: u16| self.keys[usize::from(vk)] == KeyState::Passed;
+        let shift = held(vk::SHIFT) || held(vk::LSHIFT) || held(vk::RSHIFT);
+        let alt = held(vk::ALT) || held(vk::LALT) || held(vk::RALT);
+        if alt && key == vk::TAB {
+            self.resize_mode = false;
+            return InputAction::PassThrough;
+        }
+        if held(vk::RWIN)
+            || held(vk::CTRL)
+            || held(vk::LCTRL)
+            || held(vk::RCTRL)
+            || matches!(
+                key,
+                vk::CTRL
+                    | vk::LCTRL
+                    | vk::RCTRL
+                    | vk::SHIFT
+                    | vk::LSHIFT
+                    | vk::RSHIFT
+                    | vk::ALT
+                    | vk::LALT
+                    | vk::RALT
+                    | vk::RWIN
+            )
+        {
+            return InputAction::PassThrough;
+        }
+
+        if self.win_down() {
+            if alt {
+                return InputAction::PassThrough;
+            }
+            if let Some(ws) = vk_to_local_workspace(key) {
+                return if shift {
+                    InputAction::Command(ManagerCommand::MoveAndFollow {
+                        window: None,
+                        monitor: None,
+                        workspace: ws,
+                    })
+                } else {
+                    InputAction::Command(ManagerCommand::SwitchWorkspace {
+                        monitor: None,
+                        workspace: ws,
+                    })
+                };
+            }
+
+            if let Some(direction) = vk_arrow_direction(key) {
+                return InputAction::Command(if shift {
+                    ManagerCommand::SwapDirection { direction }
+                } else {
+                    ManagerCommand::MoveDirection { direction }
+                });
+            }
+
+            if !shift {
+                if let Some(dir) = vk_hjkl_direction(key) {
+                    return InputAction::Command(ManagerCommand::FocusDirection { direction: dir });
+                }
+                match key {
+                    vk::OEM_4 | vk::OEM_6 => {
+                        return InputAction::Command(ManagerCommand::CycleLayout {
+                            reverse: key == vk::OEM_4,
+                        });
+                    }
+                    vk::KEY_Q => {
+                        return InputAction::Command(ManagerCommand::CloseWindow { window: None });
+                    }
+                    vk::KEY_M => {
+                        return InputAction::Command(ManagerCommand::ToggleMinimized);
+                    }
+                    _ => {}
+                }
+            }
+            return InputAction::PassThrough;
+        }
+
+        // Resize mode (Alt + Shift + E): H/J/K/L or arrows resize; Esc/Enter exits.
+        if self.resize_mode && !shift && !alt {
+            let step = self.resize_step_percent;
+            return match key {
+                vk::ESCAPE | vk::RETURN => {
+                    self.resize_mode = false;
+                    InputAction::Consume
+                }
+                vk::KEY_H | vk::LEFT => InputAction::Command(ManagerCommand::Resize {
+                    axis: ResizeAxis::Width,
+                    delta_percent: -step,
+                }),
+                vk::KEY_L | vk::RIGHT => InputAction::Command(ManagerCommand::Resize {
+                    axis: ResizeAxis::Width,
+                    delta_percent: step,
+                }),
+                vk::KEY_K | vk::UP => InputAction::Command(ManagerCommand::Resize {
+                    axis: ResizeAxis::Height,
+                    delta_percent: step,
+                }),
+                vk::KEY_J | vk::DOWN => InputAction::Command(ManagerCommand::Resize {
+                    axis: ResizeAxis::Height,
+                    delta_percent: -step,
+                }),
+                _ => InputAction::Consume,
+            };
+        }
+
+        // Alt / Alt+Shift chords.
+        if alt {
+            let step = self.resize_step_percent;
+            if shift {
+                return match key {
+                    vk::KEY_F => InputAction::Command(ManagerCommand::ToggleFullscreen),
+                    vk::OEM_PLUS => InputAction::Command(ManagerCommand::Resize {
+                        axis: ResizeAxis::Height,
+                        delta_percent: step,
+                    }),
+                    vk::OEM_MINUS => InputAction::Command(ManagerCommand::Resize {
+                        axis: ResizeAxis::Height,
+                        delta_percent: -step,
+                    }),
+                    vk::KEY_E => {
+                        self.resize_mode = true;
+                        InputAction::Consume
+                    }
+                    vk::KEY_R => InputAction::Redraw,
+                    vk::KEY_O => InputAction::ReloadConfig,
+                    vk::KEY_Q => InputAction::ExitManager,
+                    _ => InputAction::PassThrough,
+                };
+            }
+            return match key {
+                vk::KEY_T => InputAction::Command(ManagerCommand::ToggleFloating),
+                vk::KEY_X => InputAction::Command(ManagerCommand::ToggleSplitAxis),
+                vk::KEY_P => InputAction::Command(ManagerCommand::TogglePause),
+                vk::OEM_PLUS => InputAction::Command(ManagerCommand::Resize {
+                    axis: ResizeAxis::Width,
+                    delta_percent: step,
+                }),
+                vk::OEM_MINUS => InputAction::Command(ManagerCommand::Resize {
+                    axis: ResizeAxis::Width,
+                    delta_percent: -step,
+                }),
+                _ => InputAction::PassThrough,
+            };
+        }
+
+        InputAction::PassThrough
+    }
+}
+
+fn vk_to_local_workspace(key: u16) -> Option<u8> {
+    match key {
+        vk::KEY_1 => Some(1),
+        vk::KEY_2 => Some(2),
+        vk::KEY_3 => Some(3),
+        vk::KEY_4 => Some(4),
+        _ => None,
+    }
+}
+
+fn vk_hjkl_direction(key: u16) -> Option<Direction> {
+    match key {
+        vk::KEY_H => Some(Direction::Left),
+        vk::KEY_J => Some(Direction::Down),
+        vk::KEY_K => Some(Direction::Up),
+        vk::KEY_L => Some(Direction::Right),
+        _ => None,
+    }
+}
+
+fn vk_arrow_direction(key: u16) -> Option<Direction> {
+    match key {
+        vk::LEFT => Some(Direction::Left),
+        vk::DOWN => Some(Direction::Down),
+        vk::UP => Some(Direction::Up),
+        vk::RIGHT => Some(Direction::Right),
+        _ => None,
+    }
+}
+
+/// Wincast listens on a message-only window, which HWND_BROADCAST does not reach.
+/// Only invoked during an explicitly opt-in MotionWM session after WorkspaceHotkeys has yielded.
+#[cfg(windows)]
+pub fn broadcast_wincast_toggle(message_name: &str) -> Result<(), String> {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowExW, HWND_MESSAGE, PostMessageW, RegisterWindowMessageW,
+    };
+    use windows::core::{PCWSTR, w};
+
+    let wide: Vec<u16> = message_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let msg = unsafe { RegisterWindowMessageW(PCWSTR(wide.as_ptr())) };
+    if msg == 0 {
+        return Err(format!("RegisterWindowMessageW('{message_name}') failed"));
+    }
+    let hwnd = unsafe {
+        FindWindowExW(
+            Some(HWND_MESSAGE),
+            None,
+            w!("WincastMessageWindow"),
+            w!("Wincast"),
+        )
+    }
+    .map_err(|err| format!("Wincast message window unavailable: {err}"))?;
+    unsafe { PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0)) }
+        .map_err(|e| format!("Wincast toggle failed: {e}"))
+}
+
+/// Queries the current cursor position in physical pixels for cursor-monitor launcher routing.
+#[cfg(windows)]
+pub fn cursor_position() -> Option<(i32, i32)> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+    let mut pt = POINT::default();
+    unsafe { GetCursorPos(&mut pt) }.ok()?;
+    Some((pt.x, pt.y))
+}

@@ -1,0 +1,631 @@
+use motionwm::layout::{
+    Direction, MonitorSpec, Rect, ResizeAxis, SplitAxis, TilePlacement, WindowId,
+};
+use motionwm::model::{LayoutMode, ModelError, WorkspaceModel};
+
+fn setup(mode: LayoutMode, count: u32) -> WorkspaceModel {
+    setup_with_neighbor(mode, count, Rect::new(-900, 0, 900, 1600))
+}
+
+fn setup_with_neighbor(mode: LayoutMode, count: u32, other: Rect) -> WorkspaceModel {
+    let monitor = |id: &str, rect: Rect| MonitorSpec {
+        id: id.into(),
+        monitor_rect: rect,
+        work_rect: rect,
+        dpi: 96,
+        inner_gap_logical_px: 10,
+        outer_gap_logical_px: 5,
+        initial_workspace: 1,
+    };
+    let mut model = WorkspaceModel::new(
+        vec![
+            monitor("neighbor", other),
+            monitor("main", Rect::new(0, 0, 1220, 820)),
+        ],
+        1,
+    )
+    .unwrap();
+    model
+        .open_window(WindowId(99), None, Some(0), None, None)
+        .unwrap();
+    model.set_workspace_layout_mode(1, 1, mode).unwrap();
+    for id in 1..=count {
+        model
+            .open_window(WindowId(id), None, Some(1), None, None)
+            .unwrap();
+    }
+    model
+}
+
+fn placements(model: &WorkspaceModel) -> Vec<TilePlacement> {
+    let mut out = Vec::new();
+    model.collect_visible_placements(&mut out);
+    out
+}
+
+fn tile(model: &WorkspaceModel, id: u32) -> Rect {
+    placements(model)
+        .into_iter()
+        .find(|p| p.window == WindowId(id))
+        .unwrap()
+        .rect
+}
+
+#[test]
+fn layout_names_cycle_and_toggle_in_the_current_workspace() {
+    assert_eq!(
+        serde_json::from_str::<LayoutMode>(r#""columns""#).unwrap(),
+        LayoutMode::EqualColumns
+    );
+    let mut mode = LayoutMode::EqualColumns;
+    for expected in LayoutMode::ALL {
+        assert_eq!(mode, expected);
+        assert_eq!(serde_json::to_value(mode).unwrap(), mode.as_str());
+        assert_eq!(mode.cycle(false).cycle(true), mode);
+        mode = mode.cycle(false);
+    }
+    assert_eq!(mode, LayoutMode::EqualColumns);
+    let mut model = setup(LayoutMode::RightMainVerticalStack, 3);
+    model.toggle_split_axis();
+    assert_eq!(
+        model.workspace_layout_mode(1, 1),
+        Some(LayoutMode::BottomMainHorizontalStack)
+    );
+    assert_eq!(
+        model.workspace_layout_mode(1, 2),
+        Some(LayoutMode::EqualColumns)
+    );
+    assert_eq!(
+        model.workspace_layout_mode(0, 1),
+        Some(LayoutMode::EqualColumns)
+    );
+    model.toggle_split_axis();
+    assert_eq!(
+        model.workspace_layout_mode(1, 1).unwrap().axis(),
+        SplitAxis::Horizontal
+    );
+}
+
+#[test]
+fn every_profile_fits_one_through_five_tiles_and_survives_closes() {
+    for mode in LayoutMode::ALL {
+        let mut model = setup(mode, 5);
+        let usable = Rect::new(5, 5, 1210, 810);
+        for count in (1..=5).rev() {
+            let tiles: Vec<_> = placements(&model)
+                .into_iter()
+                .filter(|p| p.monitor == 1)
+                .collect();
+            assert_eq!(tiles.len(), count);
+            for (i, t) in tiles.iter().enumerate() {
+                let r = t.rect;
+                assert!(
+                    !r.is_empty()
+                        && r.left() >= 5
+                        && r.top() >= 5
+                        && r.right() <= 1215
+                        && r.bottom() <= 815
+                );
+                for other in &tiles[i + 1..] {
+                    assert_ne!(t.window, other.window);
+                    assert!(!r.overlaps(other.rect), "{mode:?}, {t:?}, {other:?}");
+                }
+            }
+            if count == 1 {
+                assert_eq!(tiles[0].rect, usable);
+            }
+            model.close_window(None).unwrap();
+        }
+    }
+}
+
+#[test]
+fn movement_splits_the_requested_edge_and_repeating_it_is_stable() {
+    for (mode, direction, expected, main) in [
+        (
+            LayoutMode::EqualColumns,
+            Direction::Up,
+            LayoutMode::HorizontalStack,
+            Rect::new(5, 5, 1210, 400),
+        ),
+        (
+            LayoutMode::EqualColumns,
+            Direction::Down,
+            LayoutMode::BottomMainHorizontalStack,
+            Rect::new(5, 415, 1210, 400),
+        ),
+        (
+            LayoutMode::Rows,
+            Direction::Left,
+            LayoutMode::VerticalStack,
+            Rect::new(5, 5, 600, 810),
+        ),
+        (
+            LayoutMode::Rows,
+            Direction::Right,
+            LayoutMode::RightMainVerticalStack,
+            Rect::new(615, 5, 600, 810),
+        ),
+    ] {
+        // The edge must be free for promotion, with no adjacent display there.
+        let mut model = if direction == Direction::Left {
+            setup_with_neighbor(mode, 3, Rect::new(1220, 0, 900, 1600))
+        } else {
+            setup(mode, 3)
+        };
+        model.focus_window(WindowId(2)).unwrap();
+        let left = tile(&model, 99);
+        model.move_direction(direction).unwrap();
+        let first = placements(&model);
+        model.move_direction(direction).unwrap();
+        assert_eq!(placements(&model), first);
+        assert_eq!(tile(&model, 2), main);
+        assert_eq!(tile(&model, 99), left);
+        assert_eq!(model.focused_window(), Some(WindowId(2)));
+        assert_eq!(model.workspace_layout_mode(1, 1), Some(expected));
+        let a = tile(&model, 1);
+        let b = tile(&model, 3);
+        if main.width == 1210 {
+            assert_eq!((a.width, a.height, b.x, b.y), (600, 400, 615, a.y));
+        } else {
+            assert_eq!((a.width, a.height, b.x, b.y), (600, 400, a.x, 415));
+        }
+    }
+}
+
+#[test]
+fn focus_and_swap_follow_geometry_in_every_layout() {
+    for mode in LayoutMode::ALL {
+        let mut model = setup(mode, 4);
+        model.focus_window(WindowId(1)).unwrap();
+        let origin = tile(&model, 1);
+        let (direction, target) = match mode {
+            LayoutMode::Rows => (Direction::Down, 2),
+            LayoutMode::Grid => (Direction::Down, 3),
+            LayoutMode::HorizontalStack => (Direction::Down, 3),
+            LayoutMode::BottomMainHorizontalStack => (Direction::Up, 3),
+            LayoutMode::RightMainVerticalStack => (Direction::Left, 3),
+            LayoutMode::VerticalStack => (Direction::Right, 3),
+            LayoutMode::EqualColumns => (Direction::Right, 2),
+            LayoutMode::Dwindle => (Direction::Right, 2),
+        };
+        let destination = tile(&model, target);
+        model.focus_direction(direction).unwrap();
+        assert_eq!(model.focused_window(), Some(WindowId(target)), "{mode:?}");
+        model.focus_window(WindowId(1)).unwrap();
+        model.swap_direction(direction).unwrap();
+        assert_eq!(tile(&model, 1), destination, "{mode:?}");
+        assert_eq!(tile(&model, target), origin);
+        assert_eq!(model.focused_window(), Some(WindowId(1)));
+    }
+}
+
+#[test]
+fn plain_arrow_swaps_locally_and_only_transfers_across_a_facing_edge() {
+    let mut model = setup(LayoutMode::Rows, 3);
+    let old = tile(&model, 2);
+    model.move_direction(Direction::Up).unwrap();
+    assert_eq!(tile(&model, 3), old);
+    assert_eq!(model.workspace_layout_mode(1, 1), Some(LayoutMode::Rows));
+    let mut model = setup(LayoutMode::EqualColumns, 1);
+    let before = placements(&model);
+    for direction in [Direction::Up, Direction::Down, Direction::Right] {
+        model.move_direction(direction).unwrap();
+        assert_eq!(placements(&model), before);
+    }
+    model.focus_direction(Direction::Down).unwrap();
+    model.swap_direction(Direction::Down).unwrap();
+    assert_eq!(model.focused_monitor(), 1);
+    model.move_direction(Direction::Left).unwrap();
+    assert_eq!(model.focused_monitor(), 0);
+    assert_eq!(model.window(WindowId(1)).unwrap().monitor, 0);
+}
+
+#[test]
+fn stack_resize_grows_the_focused_side_and_enforces_minimums() {
+    let mut model = setup(LayoutMode::VerticalStack, 3);
+    model.resize_focused(ResizeAxis::Width, 10).unwrap();
+    assert_eq!(tile(&model, 1).width, 480);
+    assert_eq!(tile(&model, 3).width, 720);
+    model.resize_focused(ResizeAxis::Height, 10).unwrap();
+    assert_eq!(tile(&model, 3).height, 480);
+    model.focus_window(WindowId(1)).unwrap();
+    model.resize_focused(ResizeAxis::Width, 10).unwrap();
+    assert_eq!(tile(&model, 1).width, 600);
+    model.set_min_size(WindowId(2), Some((550, 250))).unwrap();
+    let before = placements(&model);
+    assert!(matches!(
+        model.resize_focused(ResizeAxis::Width, 10),
+        Err(ModelError::MinSizeRefused {
+            window: WindowId(2),
+            ..
+        })
+    ));
+    assert_eq!(placements(&model), before);
+}
+
+#[test]
+fn floating_window_aligns_to_an_edge_without_moving_its_sibling() {
+    let mut model = setup(LayoutMode::Rows, 1);
+    model
+        .open_window(
+            WindowId(2),
+            None,
+            None,
+            None,
+            Some(Rect::new(90, 100, 300, 200)),
+        )
+        .unwrap();
+    let before = tile(&model, 1);
+    model.move_direction(Direction::Up).unwrap();
+    model.move_direction(Direction::Right).unwrap();
+    assert_eq!(tile(&model, 2), Rect::new(915, 5, 300, 200));
+    assert_eq!(tile(&model, 1), before);
+}
+
+#[test]
+fn arrow_and_cycle_shortcuts_rearrange_only_the_active_workspace() {
+    use motionwm::commands::{CommandDispatcher, ManagerCommand};
+    use motionwm::input::{HotkeyRouter, InputAction, KeyEvent, vk};
+    let mut model = setup(LayoutMode::EqualColumns, 3);
+    let mut router = HotkeyRouter::new(2);
+    let mut key = |vk, is_key_down| router.on_key(KeyEvent { vk, is_key_down });
+    assert_eq!(key(vk::LWIN, true), InputAction::PassThrough);
+    for (button, expected) in [
+        (
+            vk::UP,
+            ManagerCommand::MoveDirection {
+                direction: Direction::Up,
+            },
+        ),
+        (vk::OEM_6, ManagerCommand::CycleLayout { reverse: false }),
+        (vk::OEM_4, ManagerCommand::CycleLayout { reverse: true }),
+    ] {
+        let InputAction::Command(cmd) = key(button, true) else {
+            panic!("shortcut was not handled")
+        };
+        assert_eq!(cmd, expected);
+        CommandDispatcher::dispatch(&mut model, cmd, 0).unwrap();
+        key(button, false);
+    }
+    assert_eq!(key(vk::LWIN, false), InputAction::PassThrough);
+    assert_eq!(
+        model.workspace_layout_mode(1, 1),
+        Some(LayoutMode::HorizontalStack)
+    );
+    assert_eq!(tile(&model, 3), Rect::new(5, 5, 1210, 400));
+    assert_eq!(
+        model.workspace_layout_mode(0, 1),
+        Some(LayoutMode::EqualColumns)
+    );
+    assert_eq!(
+        model.workspace_layout_mode(1, 2),
+        Some(LayoutMode::EqualColumns)
+    );
+}
+
+#[test]
+fn workspace_layout_defaults_and_bar_commands_use_the_same_names() {
+    use motionwm::compat_ws::{BarStateSnapshot, CompatCommand, parse_compat_command};
+    use motionwm::config::MotionConfig;
+    let cfg = MotionConfig::from_toml_str(
+        r#"[layout]
+default_mode = "grid"
+workspace_modes = ["horizontal_stack", "rows", "grid", "dwindle"]"#,
+    )
+    .unwrap();
+    assert_eq!(
+        cfg.layout.modes(),
+        [
+            LayoutMode::HorizontalStack,
+            LayoutMode::Rows,
+            LayoutMode::Grid,
+            LayoutMode::Dwindle
+        ]
+    );
+    assert!(MotionConfig::from_toml_str("[layout]\nworkspace_modes = [\"rows\"]").is_err());
+    for mode in LayoutMode::ALL {
+        assert_eq!(
+            parse_compat_command(&["layout", mode.as_str()]),
+            Some(CompatCommand::SetLayout(mode))
+        );
+        let model = setup(mode, 3);
+        let snap = BarStateSnapshot::from_model(&model, false, &|_| None);
+        assert_eq!(
+            snap.workspaces_json()["workspaces"][4]["layout"],
+            mode.as_str()
+        );
+        assert_eq!(
+            snap.tiling_direction_json()["tilingDirection"],
+            serde_json::to_value(mode.axis()).unwrap()
+        );
+    }
+    assert_eq!(
+        parse_compat_command(&["move", "--direction", "up"]),
+        Some(CompatCommand::MoveDirection(Direction::Up))
+    );
+    assert_eq!(parse_compat_command(&["layout", "diagonal"]), None);
+}
+
+#[test]
+fn native_alt_tab_remains_available_in_resize_mode() {
+    use motionwm::input::{HotkeyRouter, InputAction, KeyEvent, vk};
+    let mut router = HotkeyRouter::new(2);
+    for key in [vk::LALT, vk::LSHIFT, vk::KEY_E] {
+        router.on_key(KeyEvent {
+            vk: key,
+            is_key_down: true,
+        });
+    }
+    assert!(router.in_resize_mode());
+    assert_eq!(
+        router.on_key(KeyEvent {
+            vk: 9,
+            is_key_down: true
+        }),
+        InputAction::PassThrough
+    );
+    assert!(!router.in_resize_mode());
+}
+
+#[test]
+fn selecting_a_sibling_behind_fullscreen_makes_it_visible() {
+    let mut model = setup(LayoutMode::Rows, 2);
+    model.toggle_fullscreen().unwrap();
+    model.switch_workspace(Some(1), 2).unwrap();
+    model.focus_window(WindowId(1)).unwrap();
+    assert_eq!(model.active_workspace(1), Some(1));
+    assert_eq!(model.focused_window(), Some(WindowId(1)));
+    assert!(placements(&model).iter().any(|p| p.window == WindowId(1)));
+}
+
+#[test]
+fn restoring_after_monitor_removal_uses_the_surviving_monitor() {
+    let mut model = setup(LayoutMode::Rows, 2);
+    model.minimize_window(WindowId(2)).unwrap();
+    assert_eq!(model.remove_monitor(1).unwrap(), 2);
+    model.focus_window(WindowId(2)).unwrap();
+    assert_eq!(model.focused_monitor(), 0);
+    assert!(tile(&model, 2).x < 0);
+}
+
+fn order(model: &WorkspaceModel, monitor: usize) -> Vec<u32> {
+    placements(model)
+        .iter()
+        .filter(|p| p.monitor == monitor)
+        .map(|p| p.window.0)
+        .collect()
+}
+
+#[test]
+fn arrows_cross_into_the_nearest_column_independent_of_previous_focus() {
+    for shifted in [false, true] {
+        let mut model = setup(LayoutMode::EqualColumns, 3);
+        model.focus_window(WindowId(1)).unwrap();
+        model.focus_window(WindowId(99)).unwrap();
+        let step = |model: &mut WorkspaceModel, direction| {
+            if shifted {
+                model.swap_direction(direction)
+            } else {
+                model.move_direction(direction)
+            }
+            .unwrap()
+        };
+        step(&mut model, Direction::Right);
+        assert_eq!(order(&model, 1), [99, 1, 2, 3]);
+        assert!(order(&model, 0).is_empty());
+        assert_eq!(model.focused_window(), Some(WindowId(99)));
+        step(&mut model, Direction::Right);
+        assert_eq!(order(&model, 1), [1, 99, 2, 3]);
+        step(&mut model, Direction::Left);
+        assert_eq!(order(&model, 1), [99, 1, 2, 3]);
+        model
+            .open_window(WindowId(4), None, Some(0), None, None)
+            .unwrap();
+        model
+            .open_window(WindowId(5), None, Some(0), None, None)
+            .unwrap();
+        model.focus_window(WindowId(4)).unwrap();
+        model.focus_window(WindowId(99)).unwrap();
+        step(&mut model, Direction::Left);
+        assert_eq!(order(&model, 0), [4, 5, 99]);
+        assert_eq!(order(&model, 1), [1, 2, 3]);
+        assert_eq!(model.focused_monitor(), 0);
+        assert_eq!(model.focused_window(), Some(WindowId(99)));
+    }
+}
+
+#[test]
+fn vertical_transfers_choose_the_facing_row_and_keep_workspace_selection() {
+    let mut model = setup_with_neighbor(LayoutMode::Rows, 3, Rect::new(0, -800, 1220, 800));
+    model
+        .set_workspace_layout_mode(0, 3, LayoutMode::Rows)
+        .unwrap();
+    for id in [4, 5] {
+        model
+            .open_window(WindowId(id), None, Some(0), Some(3), None)
+            .unwrap();
+    }
+    model.focus_window(WindowId(1)).unwrap();
+    model.move_direction(Direction::Up).unwrap();
+    assert_eq!(order(&model, 0), [4, 5, 1]);
+    assert_eq!(model.active_workspace(0), Some(3));
+    assert_eq!(model.window(WindowId(1)).unwrap().workspace, 3);
+    assert_eq!(model.workspace_layout_mode(0, 3), Some(LayoutMode::Rows));
+    model.swap_direction(Direction::Down).unwrap();
+    assert_eq!(order(&model, 1), [1, 2, 3]);
+    assert_eq!(model.focused_monitor(), 1);
+    assert_eq!(model.focused_window(), Some(WindowId(1)));
+}
+
+#[test]
+fn entering_a_grid_uses_the_closest_row_at_the_near_edge() {
+    let mut model = setup(LayoutMode::Grid, 3);
+    model
+        .set_workspace_layout_mode(0, 1, LayoutMode::Rows)
+        .unwrap();
+    model
+        .open_window(WindowId(4), None, Some(0), None, None)
+        .unwrap();
+    model.focus_window(WindowId(4)).unwrap();
+    model.move_direction(Direction::Right).unwrap();
+    assert_eq!(order(&model, 1), [1, 2, 4, 3]);
+    assert_eq!(tile(&model, 4).left(), 5);
+    assert_eq!(tile(&model, 4).bottom(), 815);
+    assert_eq!(model.workspace_layout_mode(1, 1), Some(LayoutMode::Grid));
+}
+
+#[test]
+fn dropping_into_a_row_inserts_at_either_edge_or_swaps_in_the_middle() {
+    let mut model = setup(LayoutMode::Rows, 3);
+    model.resize_focused(ResizeAxis::Height, 10).unwrap();
+    let before = [tile(&model, 1), tile(&model, 2), tile(&model, 3)];
+    model.drop_tile(WindowId(3), 610, 0).unwrap();
+    assert_eq!(order(&model, 1), [3, 1, 2]);
+    assert_eq!(model.focused_window(), Some(WindowId(3)));
+    assert_eq!(model.workspace_layout_mode(1, 1), Some(LayoutMode::Rows));
+    assert_eq!([tile(&model, 3), tile(&model, 1), tile(&model, 2)], before);
+    model.drop_tile(WindowId(3), 610, 814).unwrap();
+    assert_eq!(order(&model, 1), [1, 2, 3]);
+    let first = tile(&model, 1);
+    model
+        .drop_tile(WindowId(3), 610, first.y + first.height / 2)
+        .unwrap();
+    assert_eq!(order(&model, 1), [3, 2, 1]);
+    assert_eq!([tile(&model, 3), tile(&model, 2), tile(&model, 1)], before);
+    model
+        .drop_tile(WindowId(1), 610, first.bottom() - 1)
+        .unwrap();
+    assert_eq!(order(&model, 1), [3, 1, 2]);
+}
+
+#[test]
+fn edge_promotions_are_explicit_and_keep_other_tiles_in_order() {
+    for (mode, x, y, expected, rect) in [
+        (
+            LayoutMode::EqualColumns,
+            1100,
+            0,
+            LayoutMode::HorizontalStack,
+            Rect::new(5, 5, 1210, 400),
+        ),
+        (
+            LayoutMode::EqualColumns,
+            500,
+            819,
+            LayoutMode::BottomMainHorizontalStack,
+            Rect::new(5, 415, 1210, 400),
+        ),
+        (
+            LayoutMode::Rows,
+            0,
+            300,
+            LayoutMode::VerticalStack,
+            Rect::new(5, 5, 600, 810),
+        ),
+        (
+            LayoutMode::Rows,
+            1219,
+            300,
+            LayoutMode::RightMainVerticalStack,
+            Rect::new(615, 5, 600, 810),
+        ),
+    ] {
+        let mut model = setup(mode, 3);
+        let other = tile(&model, 99);
+        model.drop_tile(WindowId(3), x, y).unwrap();
+        assert_eq!(order(&model, 1), [3, 1, 2]);
+        assert_eq!(tile(&model, 3), rect);
+        assert_eq!(tile(&model, 99), other);
+        assert_eq!(model.workspace_layout_mode(1, 1), Some(expected));
+        assert_eq!(model.focused_window(), Some(WindowId(3)));
+    }
+}
+
+#[test]
+fn cross_monitor_drop_inserts_at_the_pointer_without_exchanging_windows() {
+    let mut model = setup(LayoutMode::Rows, 2);
+    model.drop_tile(WindowId(99), 600, 400).unwrap();
+    assert_eq!(order(&model, 1), [1, 99, 2]);
+    assert!(order(&model, 0).is_empty());
+    assert_eq!(model.focused_window(), Some(WindowId(99)));
+    assert_eq!(model.workspace_layout_mode(1, 1), Some(LayoutMode::Rows));
+    model.drop_tile(WindowId(99), -410, 500).unwrap();
+    assert_eq!(order(&model, 1), [1, 2]);
+    assert_eq!(order(&model, 0), [99]);
+    assert_eq!(model.focused_monitor(), 0);
+    assert_eq!(model.focused_window(), Some(WindowId(99)));
+}
+
+#[test]
+fn insertion_keeps_dwindle_splits_and_flat_slot_order_in_sync() {
+    let mut model = setup(LayoutMode::Dwindle, 4);
+    model.focus_window(WindowId(1)).unwrap();
+    model.resize_focused(ResizeAxis::Width, 5).unwrap();
+    let before: Vec<_> = placements(&model)
+        .into_iter()
+        .filter(|p| p.monitor == 1)
+        .map(|p| p.rect)
+        .collect();
+    let first = before[0];
+    model
+        .drop_tile(WindowId(4), first.x + 3, first.y + first.height / 2)
+        .unwrap();
+    assert_eq!(model.workspace_layout_mode(1, 1), Some(LayoutMode::Dwindle));
+    assert_eq!(order(&model, 1), [4, 1, 2, 3]);
+    assert_eq!(model.focused_window(), Some(WindowId(4)));
+    for (id, r) in [4, 1, 2, 3].into_iter().zip(before) {
+        assert_eq!(tile(&model, id), r);
+    }
+    model
+        .set_workspace_layout_mode(1, 1, LayoutMode::EqualColumns)
+        .unwrap();
+    assert_eq!(order(&model, 1), [4, 1, 2, 3]);
+    let r = tile(&model, 2);
+    model
+        .drop_tile(WindowId(4), r.x + r.width / 2, r.y + r.height / 2)
+        .unwrap();
+    assert_eq!(order(&model, 1), [2, 1, 4, 3]);
+    model
+        .set_workspace_layout_mode(1, 1, LayoutMode::Dwindle)
+        .unwrap();
+    assert_eq!(order(&model, 1), [2, 1, 4, 3]);
+    assert_eq!(model.focused_window(), Some(WindowId(4)));
+}
+
+#[test]
+fn invalid_drops_and_local_singletons_leave_the_model_unchanged() {
+    let mut model = setup(LayoutMode::EqualColumns, 1);
+    let before = placements(&model);
+    for (x, y) in [(1100, 0), (610, 500), (1500, 0), (0, 1500)] {
+        model.drop_tile(WindowId(1), x, y).unwrap();
+        assert_eq!(placements(&model), before);
+    }
+    model.set_paused(true);
+    model.drop_tile(WindowId(1), -30, 50).unwrap();
+    assert_eq!(placements(&model), before);
+    model.set_paused(false);
+    model
+        .open_window(
+            WindowId(2),
+            None,
+            Some(1),
+            None,
+            Some(Rect::new(30, 30, 400, 400)),
+        )
+        .unwrap();
+    let before = placements(&model);
+    model.drop_tile(WindowId(2), -30, 50).unwrap();
+    model.drop_tile(WindowId(99), 150, 150).unwrap();
+    assert_eq!(placements(&model), before);
+    model.focus_window(WindowId(1)).unwrap();
+    model.toggle_fullscreen().unwrap();
+    let before = placements(&model);
+    model.drop_tile(WindowId(99), 150, 150).unwrap();
+    model.drop_tile(WindowId(1), -150, 150).unwrap();
+    assert_eq!(placements(&model), before);
+    model.switch_workspace(Some(0), 2).unwrap();
+    let before = placements(&model);
+    model.drop_tile(WindowId(99), 550, 550).unwrap();
+    assert_eq!(placements(&model), before);
+}

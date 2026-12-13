@@ -1,0 +1,374 @@
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use motionwm::config::MotionConfig;
+use motionwm::displays::{GapConfig, format_display_report, inspect_displays};
+use motionwm::ipc::{DEFAULT_IPC_PIPE, IpcRequest, send_request};
+use motionwm::layout::{ReplayFixture, Visibility, run_replay};
+use motionwm::recovery::{RecoveryJournal, signal_emergency_stop};
+use motionwm::win32::Win32Backend;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("inspect") => cmd_inspect(&args[1..]),
+        Some("replay") => cmd_replay(&args[1..]),
+        Some("config-check") => cmd_config_check(&args[1..]),
+        Some("session") => cmd_session(&args[1..]),
+        Some("status") => cmd_ipc(IpcRequest::Status),
+        Some("reload") => cmd_ipc(IpcRequest::Reload),
+        Some("pause") => cmd_ipc(IpcRequest::TogglePause),
+        Some("stop") => cmd_stop(),
+        Some("recover") => cmd_recover(),
+        Some("--help" | "-h" | "help") | None => {
+            print_usage();
+            ExitCode::SUCCESS
+        }
+        Some(other) => {
+            eprintln!("error: unknown command '{other}'");
+            print_usage();
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn print_usage() {
+    println!("motionwm — standalone Windows 11 tiling window manager (P01–P07)");
+    println!();
+    println!("Usage:");
+    println!(
+        "  motionwm inspect [--json]                      Read-only Win32 display & workspace report"
+    );
+    println!("  motionwm replay <fixture.json>                 Deterministic pure-layout replay");
+    println!("  motionwm config-check <file.toml>              Validate TOML configuration");
+    println!(
+        "  motionwm session --opt-in [--config file.toml] Start opt-in native Rust session (see docs/rollback.md)"
+    );
+    println!(
+        "  motionwm status | reload | pause | stop        Control a running MotionWM session over local IPC"
+    );
+    println!(
+        "  motionwm recover                               Idempotently uncloak windows in recovery journal"
+    );
+}
+
+fn cmd_inspect(args: &[String]) -> ExitCode {
+    let as_json = args.iter().any(|a| a == "--json");
+    if let Some(unknown) = args.iter().find(|a| a.as_str() != "--json") {
+        eprintln!("error: unknown option '{unknown}' for inspect");
+        return ExitCode::FAILURE;
+    }
+
+    match inspect_displays(GapConfig::default()) {
+        Ok(report) => {
+            if as_json {
+                match serde_json::to_string_pretty(&report) {
+                    Ok(text) => println!("{text}"),
+                    Err(err) => {
+                        eprintln!("error: failed to serialize display report: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                print!("{}", format_display_report(&report));
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn cmd_replay(args: &[String]) -> ExitCode {
+    let Some(path_str) = args.first() else {
+        eprintln!("error: missing fixture path");
+        print_usage();
+        return ExitCode::FAILURE;
+    };
+    if args.len() > 1 {
+        eprintln!("error: unexpected extra arguments to replay");
+        return ExitCode::FAILURE;
+    }
+
+    let path = Path::new(path_str);
+    let raw = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("error: failed to read '{}': {err}", path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let fixture = match ReplayFixture::from_json_str(&raw) {
+        Ok(f) => f,
+        Err(err) => {
+            eprintln!("error: failed to parse fixture '{}': {err}", path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let compiled = match fixture.compile() {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("error: failed to compile fixture '{}': {err}", fixture.name);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let report = match run_replay(&compiled) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("error: replay failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    println!("MotionWM Deterministic Replay [fixture-only]");
+    println!("============================================");
+    println!("Fixture     : {} ({})", compiled.name, path.display());
+    println!("Description : {}", compiled.description);
+    if !compiled.source_note.is_empty() {
+        println!("Source note : {}", compiled.source_note);
+    }
+    println!();
+    println!("Monitors [fixture-only]:");
+    for (idx, (spec, fm)) in compiled
+        .monitor_specs
+        .iter()
+        .zip(fixture.monitors.iter())
+        .enumerate()
+    {
+        let glazewm_note = fm
+            .reference_glazewm_names
+            .as_ref()
+            .map(|names| format!(", reference GlazeWM names 1..4 -> {names:?} [fixture-only]"))
+            .unwrap_or_default();
+        println!(
+            "  [{idx}] {} monitor={} work={} usable={} dpi={} gaps={}/{} px init_ws={}{glazewm_note}",
+            spec.id,
+            spec.monitor_rect,
+            spec.work_rect,
+            spec.usable_rect(),
+            spec.dpi,
+            spec.inner_gap_px(),
+            spec.outer_gap_px(),
+            spec.initial_workspace
+        );
+    }
+
+    println!();
+    println!("Steps:");
+    for step in &report.steps {
+        let t = &step.transition;
+        let focus_mon = compiled
+            .monitor_specs
+            .get(t.focused_monitor_after)
+            .map_or("?", |m| m.id.as_str());
+        let focus_win = t
+            .focused_window_after
+            .map_or("none", |w| compiled.window_label(w));
+        let delta_str = step
+            .max_boundary_delta_px
+            .map_or_else(|| "n/a".to_owned(), |d| format!("{d} px"));
+        let status = if step.mismatches.is_empty() {
+            "PASS"
+        } else {
+            "FAIL"
+        };
+
+        println!(
+            "  [gen {:02}] {:<36} status={status} focus={focus_mon}:{focus_win} max_delta={delta_str}",
+            t.generation, step.label
+        );
+        for p in &t.after {
+            let mon_name = compiled
+                .monitor_specs
+                .get(p.monitor)
+                .map_or("?", |m| m.id.as_str());
+            println!(
+                "           tile {} on {}:ws{} -> {}",
+                compiled.window_label(p.window),
+                mon_name,
+                p.workspace,
+                p.rect
+            );
+        }
+        if !t.visibility_changes.is_empty() {
+            let changes: Vec<String> = t
+                .visibility_changes
+                .iter()
+                .map(|vc| {
+                    let dir = match vc.after {
+                        Visibility::Visible => "show",
+                        Visibility::Hidden => "hide",
+                    };
+                    format!("{dir}({})", compiled.window_label(vc.window))
+                })
+                .collect();
+            println!("           visibility: {}", changes.join(", "));
+        }
+        for msg in &step.mismatches {
+            println!("           MISMATCH: {msg}");
+        }
+    }
+
+    println!();
+    println!(
+        "Summary: {} steps, {} errors, checksum=0x{:016x}",
+        report.steps.len(),
+        report.error_count,
+        report.checksum
+    );
+
+    if report.error_count == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn cmd_config_check(args: &[String]) -> ExitCode {
+    let Some(path_str) = args.first() else {
+        eprintln!("error: missing TOML config path");
+        return ExitCode::FAILURE;
+    };
+    match MotionConfig::load_file(Path::new(path_str)) {
+        Ok(cfg) => {
+            println!(
+                "Config valid: mode={:?}, gaps={}/{} logical px, rules={} (+ built-in safety exclusions)",
+                cfg.layout.default_mode,
+                cfg.gaps.inner_logical_px,
+                cfg.gaps.outer_logical_px,
+                cfg.rules.len()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(windows)]
+fn cmd_ipc(request: IpcRequest) -> ExitCode {
+    match send_request(DEFAULT_IPC_PIPE, &request) {
+        Ok(resp) => {
+            println!("{}", resp.message);
+            if resp.ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn cmd_ipc(_request: IpcRequest) -> ExitCode {
+    eprintln!("error: local IPC requires Windows");
+    ExitCode::FAILURE
+}
+
+fn cmd_stop() -> ExitCode {
+    let emergency_signaled = signal_emergency_stop();
+    #[cfg(windows)]
+    let ipc_ok = send_request(DEFAULT_IPC_PIPE, &IpcRequest::Stop)
+        .map(|r| r.ok)
+        .unwrap_or(false);
+    #[cfg(not(windows))]
+    let ipc_ok = false;
+
+    if ipc_ok || emergency_signaled {
+        println!("Stop signal delivered (ipc={ipc_ok}, emergency_event={emergency_signaled}).");
+    } else {
+        println!("No running MotionWM session detected.");
+    }
+    ExitCode::SUCCESS
+}
+
+fn cmd_recover() -> ExitCode {
+    let path = RecoveryJournal::default_journal_path();
+    let journal = RecoveryJournal::with_file(path.clone());
+    #[cfg(windows)]
+    {
+        let mut backend = Win32Backend::new();
+        let report = journal.restore_all(&mut backend);
+        println!(
+            "Recovery complete ({}): attempted={}, restored={}, skipped_stale={}, failed={}",
+            path.display(),
+            report.attempted,
+            report.restored,
+            report.skipped_stale,
+            report.failed
+        );
+        if report.failed == 0 {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = journal;
+        eprintln!("error: Win32 recovery requires Windows");
+        ExitCode::FAILURE
+    }
+}
+
+#[cfg(windows)]
+fn cmd_session(args: &[String]) -> ExitCode {
+    let mut opt_in = false;
+    let mut config_path: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--opt-in" => {
+                opt_in = true;
+                i += 1;
+            }
+            "--config" => {
+                if let Some(p) = args.get(i + 1) {
+                    config_path = Some(PathBuf::from(p));
+                    i += 2;
+                } else {
+                    eprintln!("error: --config requires a path");
+                    return ExitCode::FAILURE;
+                }
+            }
+            other => {
+                eprintln!("error: unknown option '{other}' for session");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    if !opt_in {
+        eprintln!(
+            "Refusing to start session without --opt-in. Review docs/rollback.md and stop GlazeWM/WorkspaceHotkeys first."
+        );
+        return ExitCode::FAILURE;
+    }
+
+    match motionwm::runtime::live::run_live_session(config_path) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn cmd_session(_args: &[String]) -> ExitCode {
+    eprintln!("error: session mode requires Windows");
+    ExitCode::FAILURE
+}

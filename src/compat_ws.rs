@@ -1,0 +1,674 @@
+use std::collections::HashSet;
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Sender, TryRecvError};
+use std::sync::{Arc, Mutex, RwLock};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tungstenite::{Message, accept};
+
+use crate::layout::{Direction, LOCAL_WORKSPACES, Rect, SplitAxis, WindowId};
+use crate::model::{LayoutMode, WindowMode, WorkspaceModel};
+
+/// Commands sent from external bars (YASB, Caelestia, Zebar, custom bars) over WebSocket.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub enum CompatCommand {
+    FocusWorkspace { name: String },
+    FocusNextWorkspace,
+    FocusPrevWorkspace,
+    MoveToWorkspace { name: String },
+    ToggleTilingDirection,
+    SetLayout(LayoutMode),
+    CycleLayout { reverse: bool },
+    MoveDirection(Direction),
+    ToggleFloating,
+    ToggleFullscreen,
+    ToggleMinimized,
+    TogglePause,
+    ReloadConfig,
+    Redraw,
+    Exit,
+}
+
+#[derive(Clone, Debug)]
+pub struct BarWindowMeta {
+    pub process_name: String,
+    pub class_name: String,
+    pub title: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct BarWindow {
+    pub id: String,
+    pub window_id: WindowId,
+    pub handle: isize,
+    pub rect: Rect,
+    pub has_focus: bool,
+    pub state_type: &'static str,
+    pub process_name: String,
+    pub class_name: String,
+    pub title: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct BarWorkspace {
+    pub id: String,
+    pub name: String,
+    pub display_name: String,
+    pub monitor_index: usize,
+    pub local_index: u8,
+    pub rect: Rect,
+    pub is_displayed: bool,
+    pub has_focus: bool,
+    pub tiling_direction: &'static str,
+    pub layout: LayoutMode,
+    pub windows: Vec<BarWindow>,
+}
+
+#[derive(Clone, Debug)]
+pub struct BarMonitor {
+    pub id: String,
+    pub device_name: String,
+    pub monitor_rect: Rect,
+    pub work_rect: Rect,
+    pub scale_factor: f64,
+    pub has_focus: bool,
+    pub workspaces: Vec<BarWorkspace>,
+}
+
+/// Immutable snapshot of MotionWM state serialized for GlazeWM v3 compatible bars.
+#[derive(Clone, Default, Debug)]
+pub struct BarStateSnapshot {
+    pub paused: bool,
+    pub in_resize_mode: bool,
+    pub monitors: Vec<BarMonitor>,
+}
+
+impl BarStateSnapshot {
+    pub fn from_model(
+        model: &WorkspaceModel,
+        in_resize_mode: bool,
+        meta_lookup: &dyn Fn(WindowId) -> Option<BarWindowMeta>,
+    ) -> Self {
+        let mut visible = Vec::new();
+        model.collect_visible_placements(&mut visible);
+
+        let focused_mon = model.focused_monitor();
+        let focused_win = model.focused_window();
+        let mut monitors = Vec::with_capacity(model.monitor_count());
+
+        for m_idx in 0..model.monitor_count() {
+            let Some(spec) = model.monitor_spec(m_idx) else {
+                continue;
+            };
+            let usable = model.monitor_usable_rect(m_idx).unwrap_or(spec.work_rect);
+            let active_ws = model.active_workspace(m_idx).unwrap_or(1);
+            let mut workspaces = Vec::with_capacity(LOCAL_WORKSPACES);
+
+            for ws_num in 1..=(LOCAL_WORKSPACES as u8) {
+                let is_displayed = active_ws == ws_num;
+                let ws_has_focus = m_idx == focused_mon && is_displayed;
+                let global_num = m_idx * LOCAL_WORKSPACES + ws_num as usize;
+
+                let mut ws_windows = Vec::new();
+                for managed in model.all_windows() {
+                    if managed.monitor != m_idx || managed.workspace != ws_num {
+                        continue;
+                    }
+                    let rect = visible
+                        .iter()
+                        .find(|p| p.window == managed.id)
+                        .map_or(usable, |p| p.rect);
+                    let state_type = match managed.mode {
+                        WindowMode::Tiling => "tiling",
+                        WindowMode::Floating { .. } => "floating",
+                        WindowMode::Fullscreen { .. } => "fullscreen",
+                        WindowMode::Minimized { .. } => "minimized",
+                    };
+                    let meta = meta_lookup(managed.id);
+                    ws_windows.push(BarWindow {
+                        id: format!("win-{}", managed.id.0),
+                        window_id: managed.id,
+                        handle: managed.handle.map_or(0, |h| h.hwnd),
+                        rect,
+                        has_focus: focused_win == Some(managed.id) && ws_has_focus,
+                        state_type,
+                        process_name: meta
+                            .as_ref()
+                            .map_or_else(String::new, |m| m.process_name.clone()),
+                        class_name: meta
+                            .as_ref()
+                            .map_or_else(String::new, |m| m.class_name.clone()),
+                        title: meta.map_or_else(String::new, |m| m.title),
+                    });
+                }
+                ws_windows.sort_by_key(|w| w.window_id.0);
+
+                let layout = model
+                    .workspace_layout_mode(m_idx, ws_num)
+                    .expect("valid workspace");
+                workspaces.push(BarWorkspace {
+                    id: format!("ws-{m_idx}-{ws_num}"),
+                    name: global_num.to_string(),
+                    display_name: ws_num.to_string(),
+                    monitor_index: m_idx,
+                    local_index: ws_num,
+                    rect: usable,
+                    is_displayed,
+                    has_focus: ws_has_focus,
+                    layout,
+                    tiling_direction: match layout.axis() {
+                        SplitAxis::Horizontal => "horizontal",
+                        SplitAxis::Vertical => "vertical",
+                    },
+                    windows: ws_windows,
+                });
+            }
+
+            monitors.push(BarMonitor {
+                id: format!("mon-{m_idx}"),
+                device_name: spec.id.clone(),
+                monitor_rect: spec.monitor_rect,
+                work_rect: spec.work_rect,
+                scale_factor: (spec.dpi as f64) / 96.0,
+                has_focus: m_idx == focused_mon,
+                workspaces,
+            });
+        }
+
+        Self {
+            paused: model.is_paused(),
+            in_resize_mode,
+            monitors,
+        }
+    }
+
+    pub fn monitors_json(&self) -> Value {
+        let monitors: Vec<Value> = self.monitors.iter().map(monitor_to_json).collect();
+        json!({ "monitors": monitors })
+    }
+
+    pub fn workspaces_json(&self) -> Value {
+        let workspaces: Vec<Value> = self
+            .monitors
+            .iter()
+            .flat_map(|m| m.workspaces.iter())
+            .map(workspace_to_json)
+            .collect();
+        json!({ "workspaces": workspaces })
+    }
+
+    pub fn windows_json(&self) -> Value {
+        let windows: Vec<Value> = self
+            .monitors
+            .iter()
+            .flat_map(|m| m.workspaces.iter())
+            .flat_map(|w| w.windows.iter())
+            .map(window_to_json)
+            .collect();
+        json!({ "windows": windows })
+    }
+
+    pub fn focused_json(&self) -> Value {
+        for m in &self.monitors {
+            for ws in &m.workspaces {
+                if let Some(win) = ws.windows.iter().find(|w| w.has_focus) {
+                    return json!({ "focused": window_to_json(win) });
+                }
+            }
+        }
+        for m in &self.monitors {
+            if let Some(ws) = m.workspaces.iter().find(|w| w.has_focus) {
+                return json!({ "focused": workspace_to_json(ws) });
+            }
+        }
+        json!({ "focused": Value::Null })
+    }
+
+    pub fn binding_modes_json(&self) -> Value {
+        let modes = if self.in_resize_mode {
+            vec![json!({
+                "name": "resize",
+                "displayName": "Resize"
+            })]
+        } else {
+            Vec::new()
+        };
+        json!({ "bindingModes": modes })
+    }
+
+    pub fn tiling_direction_json(&self) -> Value {
+        let dir = self
+            .monitors
+            .iter()
+            .flat_map(|m| m.workspaces.iter())
+            .find(|w| w.has_focus)
+            .map_or("horizontal", |w| w.tiling_direction);
+        json!({ "tilingDirection": dir })
+    }
+
+    /// Resolves a workspace `name` (either global `"1".."8"` or local `"1".."4"`) to `(monitor_idx, local_ws)`.
+    pub fn resolve_workspace_name(&self, name: &str) -> Option<(usize, u8)> {
+        for m in &self.monitors {
+            for ws in &m.workspaces {
+                if ws.name == name {
+                    return Some((ws.monitor_index, ws.local_index));
+                }
+            }
+        }
+        if let Ok(local) = name.parse::<u8>()
+            && (1..=(LOCAL_WORKSPACES as u8)).contains(&local)
+        {
+            let focused_mon = self.monitors.iter().position(|m| m.has_focus).unwrap_or(0);
+            return Some((focused_mon, local));
+        }
+        None
+    }
+}
+
+fn window_to_json(w: &BarWindow) -> Value {
+    json!({
+        "type": "window",
+        "id": w.id,
+        "handle": w.handle,
+        "x": w.rect.x,
+        "y": w.rect.y,
+        "width": w.rect.width,
+        "height": w.rect.height,
+        "hasFocus": w.has_focus,
+        "activeDrag": Value::Null,
+        "state": { "type": w.state_type },
+        "processName": w.process_name,
+        "className": w.class_name,
+        "title": w.title,
+    })
+}
+
+fn workspace_to_json(ws: &BarWorkspace) -> Value {
+    let children: Vec<Value> = ws.windows.iter().map(window_to_json).collect();
+    json!({
+        "type": "workspace",
+        "id": ws.id,
+        "name": ws.name,
+        "displayName": ws.display_name,
+        "x": ws.rect.x,
+        "y": ws.rect.y,
+        "width": ws.rect.width,
+        "height": ws.rect.height,
+        "isDisplayed": ws.is_displayed,
+        "hasFocus": ws.has_focus,
+        "tilingDirection": ws.tiling_direction,
+        "layout": ws.layout,
+        "children": children,
+    })
+}
+
+fn monitor_to_json(m: &BarMonitor) -> Value {
+    let children: Vec<Value> = m.workspaces.iter().map(workspace_to_json).collect();
+    json!({
+        "type": "monitor",
+        "id": m.id,
+        "deviceName": m.device_name,
+        "x": m.monitor_rect.x,
+        "y": m.monitor_rect.y,
+        "width": m.monitor_rect.width,
+        "height": m.monitor_rect.height,
+        "scaleFactor": m.scale_factor,
+        "hasFocus": m.has_focus,
+        "tilingSize": Value::Null,
+        "workingRect": {
+            "left": m.work_rect.left(),
+            "top": m.work_rect.top(),
+            "right": m.work_rect.right(),
+            "bottom": m.work_rect.bottom(),
+        },
+        "children": children,
+    })
+}
+
+struct Subscriber {
+    subscription_id: String,
+    events: HashSet<String>,
+    tx: Sender<String>,
+}
+
+struct SharedHub {
+    snapshot: RwLock<BarStateSnapshot>,
+    subscribers: Mutex<Vec<Subscriber>>,
+    cmd_tx: Option<Sender<CompatCommand>>,
+    wake: Box<dyn Fn() + Send + Sync>,
+    next_sub_id: AtomicU64,
+    shutdown: AtomicBool,
+}
+
+/// GlazeWM v3 compatible WebSocket IPC server for YASB, Caelestia, Zebar, and custom bars.
+/// Runs strictly on background threads off the animation frame path.
+pub struct CompatWsServer {
+    local_addr: SocketAddr,
+    hub: Arc<SharedHub>,
+    accept_thread: Option<JoinHandle<()>>,
+}
+
+impl CompatWsServer {
+    pub fn start(
+        bind_addr: &str,
+        initial_state: BarStateSnapshot,
+        cmd_tx: Option<Sender<CompatCommand>>,
+    ) -> Result<Self, String> {
+        Self::start_with_wake(bind_addr, initial_state, cmd_tx, || {})
+    }
+
+    pub fn start_with_wake(
+        bind_addr: &str,
+        initial_state: BarStateSnapshot,
+        cmd_tx: Option<Sender<CompatCommand>>,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self, String> {
+        let listener =
+            TcpListener::bind(bind_addr).map_err(|e| format!("WebSocket bind {bind_addr}: {e}"))?;
+        let local_addr = listener
+            .local_addr()
+            .map_err(|e| format!("WebSocket local_addr: {e}"))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("set_nonblocking: {e}"))?;
+
+        let hub = Arc::new(SharedHub {
+            snapshot: RwLock::new(initial_state),
+            subscribers: Mutex::new(Vec::new()),
+            cmd_tx,
+            wake: Box::new(wake),
+            next_sub_id: AtomicU64::new(1),
+            shutdown: AtomicBool::new(false),
+        });
+
+        let accept_hub = Arc::clone(&hub);
+        let accept_thread = thread::Builder::new()
+            .name("motionwm-bar-ws-accept".to_owned())
+            .spawn(move || {
+                while !accept_hub.shutdown.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((stream, _peer)) => {
+                            let client_hub = Arc::clone(&accept_hub);
+                            let _ = thread::Builder::new()
+                                .name("motionwm-bar-ws-client".to_owned())
+                                .spawn(move || handle_client(stream, client_hub));
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+            .map_err(|e| format!("spawn ws accept thread: {e}"))?;
+
+        Ok(Self {
+            local_addr,
+            hub,
+            accept_thread: Some(accept_thread),
+        })
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    pub fn update_snapshot(&self, snapshot: BarStateSnapshot) {
+        if let Ok(mut guard) = self.hub.snapshot.write() {
+            *guard = snapshot;
+        }
+    }
+
+    /// Broadcasts a GlazeWM-compatible `event_subscription` payload to all matching bar clients.
+    pub fn publish_event(&self, event_type: &str, mut data: Value) {
+        if let Some(obj) = data.as_object_mut() {
+            obj.insert("eventType".to_owned(), Value::String(event_type.to_owned()));
+        } else {
+            data = json!({ "eventType": event_type });
+        }
+
+        if let Ok(mut subs) = self.hub.subscribers.lock() {
+            subs.retain(|sub| {
+                let interested = sub.events.contains("all") || sub.events.contains(event_type);
+                if !interested {
+                    return true;
+                }
+                let frame = json!({
+                    "messageType": "event_subscription",
+                    "subscriptionId": sub.subscription_id,
+                    "data": data,
+                    "error": Value::Null,
+                    "success": true,
+                })
+                .to_string();
+                sub.tx.send(frame).is_ok()
+            });
+        }
+    }
+}
+
+impl Drop for CompatWsServer {
+    fn drop(&mut self) {
+        self.publish_event("application_exiting", json!({}));
+        self.hub.shutdown.store(true, Ordering::Release);
+        if let Ok(mut subs) = self.hub.subscribers.lock() {
+            subs.clear();
+        }
+        if let Some(handle) = self.accept_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn handle_client(stream: TcpStream, hub: Arc<SharedHub>) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+    let Ok(mut ws) = accept(stream) else {
+        return;
+    };
+
+    let (tx, rx) = mpsc::channel::<String>();
+    let mut owned_sub_ids: Vec<String> = Vec::new();
+
+    while !hub.shutdown.load(Ordering::Acquire) {
+        // Flush any queued subscription push events to this bar client.
+        loop {
+            match rx.try_recv() {
+                Ok(payload) => {
+                    if ws.send(Message::Text(payload.into())).is_err() {
+                        cleanup_client_subs(&hub, &owned_sub_ids);
+                        return;
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    cleanup_client_subs(&hub, &owned_sub_ids);
+                    return;
+                }
+            }
+        }
+
+        match ws.read() {
+            Ok(Message::Text(text)) => {
+                let response = process_client_message(text.trim(), &hub, &tx, &mut owned_sub_ids);
+                if ws.send(Message::Text(response.into())).is_err() {
+                    break;
+                }
+            }
+            Ok(Message::Ping(payload)) => {
+                if ws.send(Message::Pong(payload)).is_err() {
+                    break;
+                }
+            }
+            Ok(Message::Close(_)) => break,
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(ref io_err))
+                if matches!(
+                    io_err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(_) => break,
+        }
+    }
+
+    cleanup_client_subs(&hub, &owned_sub_ids);
+}
+
+fn cleanup_client_subs(hub: &SharedHub, sub_ids: &[String]) {
+    if sub_ids.is_empty() {
+        return;
+    }
+    if let Ok(mut subs) = hub.subscribers.lock() {
+        subs.retain(|s| !sub_ids.contains(&s.subscription_id));
+    }
+}
+
+fn process_client_message(
+    raw: &str,
+    hub: &SharedHub,
+    tx: &Sender<String>,
+    owned_sub_ids: &mut Vec<String>,
+) -> String {
+    let tokens: Vec<&str> = raw.split_whitespace().collect();
+    if tokens.is_empty() {
+        return client_error(raw, "empty message");
+    }
+
+    match tokens[0] {
+        "sub" => {
+            let mut events = HashSet::new();
+            let mut i = 1;
+            while i < tokens.len() {
+                if tokens[i] == "-e" || tokens[i] == "--events" {
+                    i += 1;
+                    while i < tokens.len() && !tokens[i].starts_with('-') {
+                        events.insert(tokens[i].to_owned());
+                        i += 1;
+                    }
+                } else {
+                    events.insert(tokens[i].to_owned());
+                    i += 1;
+                }
+            }
+            if events.is_empty() {
+                events.insert("all".to_owned());
+            }
+            let sub_id = format!("sub-{}", hub.next_sub_id.fetch_add(1, Ordering::Relaxed));
+            if let Ok(mut subs) = hub.subscribers.lock() {
+                subs.push(Subscriber {
+                    subscription_id: sub_id.clone(),
+                    events,
+                    tx: tx.clone(),
+                });
+            }
+            owned_sub_ids.push(sub_id.clone());
+            client_ok(raw, json!({ "subscriptionId": sub_id }))
+        }
+        "unsub" => {
+            if let Some(pos) = tokens.iter().position(|&t| t == "--id")
+                && let Some(&id) = tokens.get(pos + 1)
+            {
+                if let Ok(mut subs) = hub.subscribers.lock() {
+                    subs.retain(|s| s.subscription_id != id);
+                }
+                owned_sub_ids.retain(|s| s != id);
+                return client_ok(raw, Value::Null);
+            }
+            client_error(raw, "unsub requires --id <subscriptionId>")
+        }
+        "query" => {
+            let Some(&what) = tokens.get(1) else {
+                return client_error(raw, "query requires target");
+            };
+            let snap = hub
+                .snapshot
+                .read()
+                .expect("bar snapshot lock poisoned")
+                .clone();
+            match what {
+                "monitors" => client_ok(raw, snap.monitors_json()),
+                "workspaces" => client_ok(raw, snap.workspaces_json()),
+                "windows" => client_ok(raw, snap.windows_json()),
+                "focused" => client_ok(raw, snap.focused_json()),
+                "paused" => client_ok(raw, json!(snap.paused)),
+                "tiling-direction" => client_ok(raw, snap.tiling_direction_json()),
+                "binding-modes" => client_ok(raw, snap.binding_modes_json()),
+                "app-metadata" => client_ok(raw, json!({ "version": "motionwm-0.1.0" })),
+                other => client_error(raw, &format!("unsupported query '{other}'")),
+            }
+        }
+        "command" | "c" => match parse_compat_command(&tokens[1..]) {
+            Some(cmd) => {
+                if let Some(sender) = &hub.cmd_tx {
+                    if sender.send(cmd).is_err() {
+                        return client_error(raw, "session shutting down");
+                    }
+                    (hub.wake)();
+                }
+                client_ok(raw, Value::Null)
+            }
+            None => client_error(raw, &format!("unsupported command '{raw}'")),
+        },
+        other => client_error(raw, &format!("unknown message verb '{other}'")),
+    }
+}
+
+pub fn parse_compat_command(args: &[&str]) -> Option<CompatCommand> {
+    match args {
+        ["focus", "--workspace", name] => Some(CompatCommand::FocusWorkspace {
+            name: (*name).to_owned(),
+        }),
+        ["focus", "--next-workspace"] | ["focus", "--next-active-workspace"] => {
+            Some(CompatCommand::FocusNextWorkspace)
+        }
+        ["focus", "--prev-workspace"] | ["focus", "--prev-active-workspace"] => {
+            Some(CompatCommand::FocusPrevWorkspace)
+        }
+        ["move", "--workspace", name] => Some(CompatCommand::MoveToWorkspace {
+            name: (*name).to_owned(),
+        }),
+        ["layout", "next" | "previous"] => Some(CompatCommand::CycleLayout {
+            reverse: args[1] == "previous",
+        }),
+        ["layout", name] => serde_json::from_value(json!(name))
+            .ok()
+            .map(CompatCommand::SetLayout),
+        ["move", "--direction", dir] => serde_json::from_value(json!(dir))
+            .ok()
+            .map(CompatCommand::MoveDirection),
+        ["toggle-tiling-direction"] => Some(CompatCommand::ToggleTilingDirection),
+        ["toggle-floating"] => Some(CompatCommand::ToggleFloating),
+        ["toggle-fullscreen"] => Some(CompatCommand::ToggleFullscreen),
+        ["toggle-minimized"] => Some(CompatCommand::ToggleMinimized),
+        ["wm-toggle-pause"] => Some(CompatCommand::TogglePause),
+        ["wm-reload-config"] => Some(CompatCommand::ReloadConfig),
+        ["wm-redraw"] => Some(CompatCommand::Redraw),
+        ["wm-exit"] => Some(CompatCommand::Exit),
+        _ => None,
+    }
+}
+
+fn client_ok(client_message: &str, data: Value) -> String {
+    json!({
+        "messageType": "client_response",
+        "clientMessage": client_message,
+        "data": data,
+        "error": Value::Null,
+        "success": true,
+    })
+    .to_string()
+}
+
+fn client_error(client_message: &str, error: &str) -> String {
+    json!({
+        "messageType": "client_response",
+        "clientMessage": client_message,
+        "data": Value::Null,
+        "error": error,
+        "success": false,
+    })
+    .to_string()
+}

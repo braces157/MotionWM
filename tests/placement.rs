@@ -1,0 +1,1618 @@
+use std::collections::HashMap;
+
+use motionwm::commands::ManagerCommand;
+use motionwm::controller::{
+    Controller, ExternalWindowEvent, NORMAL_SETTLE_DELAY_MS, SettleAction, TRANSFER_SETTLE_DELAY_MS,
+};
+use motionwm::layout::{MonitorSpec, Rect, WindowId};
+use motionwm::model::{HandleFingerprint, WorkspaceModel};
+use motionwm::recovery::RecoveryJournal;
+use motionwm::timeline::{EvaluatedTrack, Pose};
+use motionwm::win32::{PlatformBackend, PlatformError};
+
+#[derive(Clone, Debug)]
+struct MockWindow {
+    pid: u32,
+    bounds: Rect,
+    cloaked: bool,
+    hidden: bool,
+    minimized: bool,
+    maximized: bool,
+    set_bounds_calls: usize,
+    refuse_resize_override: Option<Rect>,
+}
+
+#[derive(Default)]
+struct MockBackend {
+    windows: HashMap<isize, MockWindow>,
+    foreground: Option<isize>,
+    reject_visibility: bool,
+    denied_handles: Vec<isize>,
+    journal_path: Option<std::path::PathBuf>,
+    visibility_log: Vec<(isize, bool, usize)>,
+    changes: std::rc::Rc<std::cell::Cell<usize>>,
+}
+
+impl MockBackend {
+    fn register(&mut self, fp: HandleFingerprint, initial: Rect) {
+        self.windows.insert(
+            fp.hwnd,
+            MockWindow {
+                pid: fp.pid,
+                bounds: initial,
+                cloaked: false,
+                hidden: false,
+                minimized: false,
+                maximized: false,
+                set_bounds_calls: 0,
+                refuse_resize_override: None,
+            },
+        );
+    }
+}
+
+impl PlatformBackend for MockBackend {
+    fn is_window_valid(&self, fp: HandleFingerprint) -> bool {
+        self.windows.get(&fp.hwnd).is_some_and(|w| w.pid == fp.pid)
+    }
+
+    fn is_window_minimized(&self, hwnd: isize) -> bool {
+        self.windows.get(&hwnd).is_some_and(|w| w.minimized)
+    }
+
+    fn is_window_hidden(&self, hwnd: isize) -> bool {
+        self.windows.get(&hwnd).is_some_and(|w| w.hidden)
+    }
+
+    fn is_uncloaked(&self, hwnd: isize) -> bool {
+        self.windows.get(&hwnd).is_some_and(|w| !w.cloaked)
+    }
+
+    fn is_window_maximized(&self, hwnd: isize) -> bool {
+        self.windows.get(&hwnd).is_some_and(|w| w.maximized)
+    }
+
+    fn extended_frame_bounds(&self, hwnd: isize) -> Option<Rect> {
+        self.windows.get(&hwnd).map(|w| w.bounds)
+    }
+
+    fn set_bounds(
+        &mut self,
+        fp: HandleFingerprint,
+        target_extended: Rect,
+    ) -> Result<(), PlatformError> {
+        let Some(w) = self.windows.get_mut(&fp.hwnd) else {
+            return Err(PlatformError::HandleInvalidOrReused(fp));
+        };
+        if w.pid != fp.pid {
+            return Err(PlatformError::HandleInvalidOrReused(fp));
+        }
+        w.set_bounds_calls += 1;
+        self.changes.set(self.changes.get() + 1);
+        w.bounds = w.refuse_resize_override.unwrap_or(target_extended);
+        Ok(())
+    }
+
+    fn set_cloaked(&mut self, fp: HandleFingerprint, cloaked: bool) -> Result<(), PlatformError> {
+        if let Some(path) = &self.journal_path {
+            let disk = RecoveryJournal::with_file(path.clone());
+            self.visibility_log
+                .push((fp.hwnd, cloaked, disk.hidden_count()));
+        }
+        if self.reject_visibility || self.denied_handles.contains(&fp.hwnd) {
+            return Err(PlatformError::AccessDenied(fp.hwnd));
+        }
+        self.changes.set(self.changes.get() + 1);
+        let Some(w) = self.windows.get_mut(&fp.hwnd) else {
+            return Err(PlatformError::HandleInvalidOrReused(fp));
+        };
+        if w.pid != fp.pid {
+            return Err(PlatformError::HandleInvalidOrReused(fp));
+        }
+        w.cloaked = cloaked;
+        if !cloaked {
+            w.hidden = false;
+        }
+        Ok(())
+    }
+
+    fn focus_window(&mut self, fp: HandleFingerprint) -> Result<(), PlatformError> {
+        if !self.is_window_valid(fp) {
+            return Err(PlatformError::HandleInvalidOrReused(fp));
+        }
+        self.foreground = Some(fp.hwnd);
+        Ok(())
+    }
+
+    fn foreground_hwnd(&self) -> Option<isize> {
+        self.foreground
+    }
+}
+
+fn open(ctrl: &mut Controller<MockBackend>, id: u32, monitor: usize, now: u64) {
+    let fp = HandleFingerprint {
+        hwnd: id as isize,
+        pid: id,
+    };
+    ctrl.backend_mut().register(fp, Rect::new(0, 0, 640, 480));
+    ctrl.execute_command(
+        ManagerCommand::OpenWindow {
+            window: WindowId(id),
+            handle: Some(fp),
+            monitor: Some(monitor),
+            workspace: None,
+            floating: None,
+        },
+        now,
+    )
+    .unwrap();
+}
+
+fn controller() -> Controller<MockBackend> {
+    Controller::new(
+        WorkspaceModel::new(specs(), 1).unwrap(),
+        MockBackend::default(),
+        RecoveryJournal::in_memory(),
+    )
+}
+
+fn switch(workspace: u8) -> ManagerCommand {
+    ManagerCommand::SwitchWorkspace {
+        monitor: Some(1),
+        workspace,
+    }
+}
+
+fn concurrent_slides() -> Controller<MockBackend> {
+    let mut ctrl = controller();
+    open(&mut ctrl, 1, 1, 0);
+    open(&mut ctrl, 2, 0, 500_000_000);
+    ctrl.execute_command(switch(2), 1_000_000_000).unwrap();
+    ctrl.execute_command(
+        ManagerCommand::SwitchWorkspace {
+            monitor: Some(0),
+            workspace: 3,
+        },
+        1_100_000_000,
+    )
+    .unwrap();
+    ctrl
+}
+
+fn sample_slides(ctrl: &mut Controller<MockBackend>, time_ms: u64) -> [Option<Pose>; 2] {
+    let mut poses = [None; 2];
+    let mut frame = Vec::new();
+    let displays = specs();
+    ctrl.for_each_preview(|area, timeline| {
+        timeline.evaluate_frame(time_ms * 1_000_000, &mut frame);
+        assert_eq!(frame.len(), 1);
+        let index = 2 - frame[0].window.0 as usize;
+        assert_eq!(area, Some(displays[index].work_rect));
+        assert!(poses[index].replace(frame[0].pose).is_none());
+    });
+    poses
+}
+
+#[test]
+fn workspace_slides_finish_at_their_own_deadlines() {
+    let mut ctrl = concurrent_slides();
+    let initial = sample_slides(&mut ctrl, 1100);
+    let later = sample_slides(&mut ctrl, 1200);
+    for i in 0..2 {
+        assert!(later[i].unwrap().rect.x > initial[i].unwrap().rect.x);
+    }
+    let duration = motionwm::timeline::TransitionKind::WorkspaceSwitch.duration_ms();
+    let first_end = sample_slides(&mut ctrl, 1000 + duration);
+    assert_eq!(first_end[1].unwrap().rect.x, 119 + 2757);
+    let second_end = sample_slides(&mut ctrl, 1100 + duration);
+    assert!(second_end[1].is_none());
+    assert_eq!(second_end[0].unwrap().rect.x, -1012 + 1012);
+    assert_eq!(sample_slides(&mut ctrl, 1200 + duration), [None; 2]);
+}
+
+#[test]
+fn reversing_the_first_slide_preserves_both_last_poses_and_the_second_deadline() {
+    let mut ctrl = concurrent_slides();
+    let before = sample_slides(&mut ctrl, 1150);
+    ctrl.execute_command(switch(4), 1_151_000_000).unwrap();
+    let after = sample_slides(&mut ctrl, 1151);
+    assert_eq!(after[1], before[1]);
+    let later = sample_slides(&mut ctrl, 1200);
+    assert!(later[1].unwrap().rect.x < before[1].unwrap().rect.x);
+    assert!(later[0].unwrap().rect.x > before[0].unwrap().rect.x);
+    let duration = motionwm::timeline::TransitionKind::WorkspaceSwitch.duration_ms();
+    sample_slides(&mut ctrl, 1100 + duration);
+    let end = sample_slides(&mut ctrl, 1151 + duration);
+    assert_eq!(end[0], None);
+    assert_eq!(
+        end[1].unwrap(),
+        Pose::opaque(Rect::new(119, 32, 2729, 1736))
+    );
+}
+
+#[test]
+fn watchdog_and_source_removal_retire_only_their_own_monitor() {
+    let mut ctrl = concurrent_slides();
+    let deadline = 1000
+        + motionwm::timeline::TransitionKind::WorkspaceSwitch.duration_ms()
+        + motionwm::lab::WATCHDOG_OVERDUE_GRACE_MS;
+    let mut expired = Vec::new();
+    ctrl.poll_watchdogs(deadline, |area| expired.push(area));
+    assert_eq!(expired, [Some(specs()[1].work_rect)]);
+    let survivor = sample_slides(&mut ctrl, deadline);
+    assert!(survivor[0].is_some() && survivor[1].is_none());
+    let mut ctrl = concurrent_slides();
+    ctrl.handle_external_event(
+        ExternalWindowEvent::Destroyed {
+            window: WindowId(1),
+        },
+        1150,
+    );
+    let after = sample_slides(&mut ctrl, 1151);
+    assert!(after[0].is_some() && after[1].is_none());
+    ctrl.emergency_stop_and_restore();
+    assert_eq!(sample_slides(&mut ctrl, 1160), [None; 2]);
+}
+
+#[test]
+fn a_failed_preview_is_local_and_reflow_supersedes_all_slides() {
+    let mut ctrl = concurrent_slides();
+    ctrl.execute_with_preview(switch(4), 1_150_000_000, |timeline, _| timeline.cancel())
+        .unwrap();
+    let frame = sample_slides(&mut ctrl, 1160);
+    assert!(frame[0].is_some() && frame[1].is_none());
+    ctrl.execute_command(switch(2), 1_180_000_000).unwrap();
+    assert!(sample_slides(&mut ctrl, 1190).iter().all(Option::is_some));
+    open(&mut ctrl, 3, 1, 1_200_000_000);
+    let mut frames = Vec::new();
+    ctrl.for_each_preview(|area, _| frames.push(area));
+    assert_eq!(frames, [None]);
+    ctrl.cancel_previews();
+    assert_eq!(sample_slides(&mut ctrl, 1220), [None; 2]);
+}
+
+#[test]
+fn live_recovery_releases_both_slides_and_accepts_future_switches() {
+    let mut ctrl = concurrent_slides();
+    assert!(ctrl.has_active_previews());
+    assert_eq!(ctrl.recover_windows().restored, 2);
+    assert!(!ctrl.has_active_previews());
+    ctrl.execute_command(switch(4), 1_200_000_000).unwrap();
+    let frame = sample_slides(&mut ctrl, 1210);
+    assert!(frame[0].is_none() && frame[1].is_some());
+}
+
+#[test]
+fn removing_the_first_monitor_retains_the_other_displays_slide_area() {
+    let mut ctrl = concurrent_slides();
+    ctrl.execute_command(ManagerCommand::RemoveMonitor { monitor: 0 }, 1_150_000_000)
+        .unwrap();
+    ctrl.execute_command(
+        ManagerCommand::SwitchWorkspace {
+            monitor: Some(0),
+            workspace: 4,
+        },
+        1_170_000_000,
+    )
+    .unwrap();
+    let mut areas = Vec::new();
+    ctrl.for_each_preview(|area, _| areas.push(area));
+    assert_eq!(areas, [Some(specs()[1].work_rect)]);
+}
+
+#[test]
+fn slide_to_empty_and_reverse_keeps_the_visible_pose_on_one_monitor() {
+    let mut ctrl = controller();
+    open(&mut ctrl, 1, 1, 0);
+    open(&mut ctrl, 2, 0, 500_000_000);
+    let origin = Pose::opaque(Rect::new(119, 32, 2729, 1736));
+    let mut frame = Vec::new();
+    let mut prepared = false;
+    let changes = ctrl.backend().changes.clone();
+    let before = changes.get();
+    ctrl.execute_with_preview(switch(2), 1_000_000_000, |timeline, targets| {
+        assert_eq!(changes.get(), before);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].window, WindowId(1));
+        assert_eq!(targets[0].start, origin);
+        assert_eq!(targets[0].end, origin.shifted(2757, 0));
+        timeline.evaluate_frame(1_000_000_000, &mut frame);
+        assert_eq!(frame[0].pose, origin);
+        prepared = true;
+    })
+    .unwrap();
+    assert!(prepared && ctrl.backend().windows[&1].cloaked);
+    ctrl.timeline_mut()
+        .evaluate_frame(1_100_000_000, &mut frame);
+    let halfway = frame[0].pose;
+    assert!((120..2876).contains(&halfway.rect.x));
+    ctrl.execute_command(switch(4), 1_100_000_000).unwrap();
+    ctrl.timeline_mut()
+        .evaluate_frame(1_100_000_000, &mut frame);
+    assert_eq!(frame[0].pose, halfway);
+    ctrl.timeline_mut()
+        .evaluate_frame(1_600_000_000, &mut frame);
+    assert_eq!(frame[0].pose, origin);
+    assert!(!ctrl.backend().windows[&1].cloaked);
+    ctrl.execute_with_preview(switch(4), 1_700_000_000, |_, _| {
+        panic!("unchanged workspace")
+    })
+    .unwrap();
+}
+
+#[test]
+fn switching_between_populated_workspaces_moves_both_tiles_by_the_same_distance() {
+    let mut ctrl = controller();
+    open(&mut ctrl, 1, 1, 0);
+    ctrl.execute_command(switch(3), 500_000_000).unwrap();
+    open(&mut ctrl, 2, 1, 1_100_000_000);
+    ctrl.execute_command(switch(4), 1_600_000_000).unwrap();
+    let mut frame = Vec::new();
+    ctrl.timeline_mut()
+        .evaluate_frame(1_725_000_000, &mut frame);
+    assert_eq!(frame.len(), 2);
+    let incoming = frame
+        .iter()
+        .find(|f| f.window == WindowId(1))
+        .unwrap()
+        .pose
+        .rect;
+    let outgoing = frame
+        .iter()
+        .find(|f| f.window == WindowId(2))
+        .unwrap()
+        .pose
+        .rect;
+    assert!(outgoing.x < 119 && incoming.x > 119);
+    assert_eq!(incoming.x - outgoing.x, 2757);
+}
+
+#[test]
+fn closing_a_tile_prepares_the_survivor_before_it_expands_and_forgets_hidden_sources() {
+    let mut ctrl = controller();
+    open(&mut ctrl, 1, 1, 0);
+    open(&mut ctrl, 2, 1, 500_000_000);
+    let changes = ctrl.backend().changes.clone();
+    let before = changes.get();
+    ctrl.backend_mut().windows.remove(&2);
+    let close = |id| ManagerCommand::CloseWindow {
+        window: Some(WindowId(id)),
+    };
+    let mut prepared = false;
+    ctrl.execute_with_preview(close(2), 1_000_000_000, |_, targets| {
+        assert_eq!(changes.get(), before);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].window, WindowId(1));
+        assert_eq!(targets[0].start.rect.width, 1354);
+        assert_eq!(targets[0].end.rect.width, 2729);
+        assert!(targets[0].native_scale);
+        prepared = true;
+    })
+    .unwrap();
+    assert!(prepared);
+    assert_eq!(ctrl.backend().windows[&1].bounds.width, 2729);
+    ctrl.execute_command(switch(2), 1_500_000_000).unwrap();
+    assert_eq!(ctrl.recovery().hidden_count(), 1);
+    ctrl.execute_command(ManagerCommand::TogglePause, 1_525_000_000)
+        .unwrap();
+    ctrl.execute_command(close(1), 1_550_000_000).unwrap();
+    assert!(ctrl.model().window(WindowId(1)).is_none());
+    assert_eq!(ctrl.recovery().hidden_count(), 0);
+    assert_eq!(ctrl.timeline().track_count(), 0);
+    ctrl.execute_command(ManagerCommand::TogglePause, 1_575_000_000)
+        .unwrap();
+    assert!(ctrl.poll_settle_checks(2000).is_empty());
+}
+
+#[test]
+fn failed_visibility_changes_preserve_only_real_recovery_obligations() {
+    use motionwm::controller::ControllerError;
+    let mut ctrl = controller();
+    open(&mut ctrl, 1, 1, 0);
+    ctrl.backend_mut().reject_visibility = true;
+    assert!(matches!(
+        ctrl.execute_command(switch(2), 500_000_000),
+        Err(ControllerError::Platform(PlatformError::AccessDenied(1)))
+    ));
+    assert_eq!(ctrl.recovery().hidden_count(), 0);
+    ctrl.backend_mut().reject_visibility = false;
+    ctrl.execute_command(switch(4), 1_000_000_000).unwrap();
+    ctrl.execute_command(switch(2), 1_500_000_000).unwrap();
+    ctrl.backend_mut().reject_visibility = true;
+    assert!(matches!(
+        ctrl.execute_command(switch(4), 2_000_000_000),
+        Err(ControllerError::Platform(PlatformError::AccessDenied(1)))
+    ));
+    assert_eq!(ctrl.recovery().hidden_count(), 1);
+}
+
+fn specs() -> Vec<MonitorSpec> {
+    vec![
+        MonitorSpec {
+            id: "portrait".to_owned(),
+            monitor_rect: Rect::new(-1080, 0, 1080, 1920),
+            work_rect: Rect::from_ltrb(-1022, 10, -10, 1910),
+            dpi: 120,
+            inner_gap_logical_px: 12,
+            outer_gap_logical_px: 8,
+            initial_workspace: 4,
+        },
+        MonitorSpec {
+            id: "primary".to_owned(),
+            monitor_rect: Rect::new(0, 0, 2880, 1800),
+            work_rect: Rect::from_ltrb(105, 18, 2862, 1782),
+            dpi: 168,
+            inner_gap_logical_px: 12,
+            outer_gap_logical_px: 8,
+            initial_workspace: 4,
+        },
+    ]
+}
+
+#[test]
+fn dropping_a_tile_uses_the_dragged_id_and_animates_the_observed_frame() {
+    let mut ctrl = controller();
+    open(&mut ctrl, 1, 1, 0);
+    open(&mut ctrl, 2, 1, 500_000_000);
+    let left = ctrl.backend().windows[&1].bounds;
+    let right = ctrl.backend().windows[&2].bounds;
+    assert_eq!(ctrl.model().focused_window(), Some(WindowId(2)));
+    ctrl.execute_command(
+        ManagerCommand::BeginUserDrag {
+            window: WindowId(1),
+        },
+        1_000_000_000,
+    )
+    .unwrap();
+    let released = Rect::new(1220, 102, left.width, left.height);
+    ctrl.backend_mut().windows.get_mut(&1).unwrap().bounds = released;
+    let before = ctrl.backend().changes.get();
+    let mut preview = false;
+    ctrl.execute_with_preview(
+        ManagerCommand::DropTile { x: 2100, y: 700 },
+        1_300_000_000,
+        |_, tracks| {
+            preview = true;
+            assert_eq!(tracks.len(), 2);
+            let dragged = tracks.iter().find(|t| t.window == WindowId(1)).unwrap();
+            assert_eq!(dragged.start.rect, released);
+            assert_eq!(dragged.end.rect, right);
+        },
+    )
+    .unwrap();
+    assert!(preview);
+    assert_eq!(ctrl.model().dragging_window(), None);
+    assert_eq!(ctrl.model().focused_window(), Some(WindowId(1)));
+    assert_eq!(ctrl.backend().foreground, Some(1));
+    assert_eq!(ctrl.backend().windows[&1].bounds, right);
+    assert_eq!(ctrl.backend().windows[&2].bounds, left);
+    assert_eq!(ctrl.backend().changes.get(), before + 2);
+    assert_release_duration(&mut ctrl, motionwm::timeline::TransitionKind::ReflowOrSwap);
+}
+
+fn assert_release_duration(
+    ctrl: &mut Controller<MockBackend>,
+    expected: motionwm::timeline::TransitionKind,
+) {
+    use motionwm::timeline::FrameStatus;
+    let mut frame = Vec::new();
+    let end = (1300 + expected.duration_ms()) * 1_000_000;
+    assert!(matches!(
+        ctrl.timeline_mut().evaluate_frame(end - 1, &mut frame),
+        FrameStatus::Active { .. }
+    ));
+    assert!(matches!(
+        ctrl.timeline_mut().evaluate_frame(end, &mut frame),
+        FrameStatus::Completed { .. }
+    ));
+}
+
+#[test]
+fn narrowing_the_portrait_tile_preserves_its_left_edge_during_transfer_and_reversal() {
+    use motionwm::layout::Direction;
+    let mut ctrl = controller();
+    open(&mut ctrl, 1, 0, 0);
+    open(&mut ctrl, 2, 1, 500_000_000);
+    let mut frames = Vec::new();
+    for (direction, start) in [
+        (Direction::Left, 1_000_000_000),
+        (Direction::Right, 1_090_000_000),
+    ] {
+        ctrl.execute_command(ManagerCommand::MoveDirection { direction }, start)
+            .unwrap();
+        for ms in (0..90).step_by(8) {
+            ctrl.timeline_mut()
+                .evaluate_frame(start + ms * 1_000_000, &mut frames);
+            let fixed = frames.iter().find(|f| f.window == WindowId(1)).unwrap();
+            assert!(fixed.native_scale);
+            assert_eq!(fixed.pose.rect.x, -1012);
+            assert_eq!(fixed.pose.rect.height, 1880);
+            assert!((488..=992).contains(&fixed.pose.rect.width));
+        }
+    }
+    assert_eq!(
+        ctrl.backend().windows[&1].bounds,
+        Rect::new(-1012, 20, 992, 1880)
+    );
+    assert_eq!(
+        ctrl.backend().windows[&2].bounds,
+        Rect::new(119, 32, 2729, 1736)
+    );
+}
+
+#[test]
+fn drop_and_plain_arrow_cross_to_the_other_dpi_with_transfer_timing() {
+    use motionwm::layout::Direction;
+    for pointer in [true, false] {
+        let mut ctrl = controller();
+        open(&mut ctrl, 1, 0, 0);
+        ctrl.backend_mut().foreground = Some(1);
+        let mut released = ctrl.backend().windows[&1].bounds;
+        let command = if pointer {
+            ctrl.execute_command(
+                ManagerCommand::BeginUserDrag {
+                    window: WindowId(1),
+                },
+                1_000_000_000,
+            )
+            .unwrap();
+            released = Rect::new(220, 90, 1389, 2632);
+            ctrl.backend_mut().windows.get_mut(&1).unwrap().bounds = released;
+            ManagerCommand::DropTile { x: 600, y: 140 }
+        } else {
+            ManagerCommand::MoveDirection {
+                direction: Direction::Right,
+            }
+        };
+        let mut preview = false;
+        ctrl.execute_with_preview(command, 1_300_000_000, |_, tracks| {
+            preview = true;
+            assert!(tracks[0].native_scale);
+            assert_eq!(tracks[0].start.rect, released);
+        })
+        .unwrap();
+        assert!(preview);
+        assert_eq!(ctrl.model().focused_monitor(), 1);
+        assert_eq!(
+            ctrl.backend().windows[&1].bounds,
+            Rect::new(119, 32, 2729, 1736)
+        );
+        assert_release_duration(
+            &mut ctrl,
+            motionwm::timeline::TransitionKind::MonitorTransfer,
+        );
+        ctrl.backend_mut().windows.get_mut(&1).unwrap().bounds.width -= 4;
+        assert!(matches!(
+            ctrl.poll_settle_checks(1300 + TRANSFER_SETTLE_DELAY_MS)
+                .as_slice(),
+            [SettleAction::Corrected { .. }]
+        ));
+    }
+}
+
+#[test]
+fn canceled_or_resized_drag_cannot_swap_with_an_unrelated_pointer_target() {
+    for case in [
+        "cancel",
+        "resize",
+        "keyboard",
+        "same slot",
+        "maximized",
+        "hidden",
+        "cloaked",
+        "paused",
+        "floating",
+    ] {
+        let mut ctrl = controller();
+        open(&mut ctrl, 1, 1, 0);
+        open(&mut ctrl, 2, 1, 500_000_000);
+        if case == "floating" {
+            ctrl.execute_command(ManagerCommand::ToggleFloating, 550_000_000)
+                .unwrap();
+        }
+        let original = ctrl.backend().windows[&2].bounds;
+        let peer = ctrl.backend().windows[&1].bounds;
+        let before = ctrl.backend().changes.get();
+        ctrl.execute_command(
+            ManagerCommand::BeginUserDrag {
+                window: WindowId(2),
+            },
+            1_000_000_000,
+        )
+        .unwrap();
+        let app = ctrl.backend_mut().windows.get_mut(&2).unwrap();
+        if case != "cancel" {
+            app.bounds.x -= 200;
+        }
+        match case {
+            "resize" => app.bounds.width += 200,
+            "maximized" => app.maximized = true,
+            "hidden" => app.hidden = true,
+            "cloaked" => app.cloaked = true,
+            "paused" => ctrl.model_mut().set_paused(true),
+            _ => {}
+        }
+        let cmd = match case {
+            "keyboard" => ManagerCommand::EndUserDrag,
+            "same slot" => ManagerCommand::DropTile { x: 2150, y: 470 },
+            _ => ManagerCommand::DropTile { x: 730, y: 470 },
+        };
+        ctrl.execute_command(cmd, 1_300_000_000).unwrap();
+        assert_eq!(ctrl.model().dragging_window(), None);
+        assert_eq!(ctrl.backend().windows[&1].bounds, peer, "{case}");
+        if matches!(case, "resize" | "keyboard" | "same slot") {
+            assert_eq!(ctrl.backend().windows[&2].bounds, original, "{case}");
+            assert_release_duration(
+                &mut ctrl,
+                motionwm::timeline::TransitionKind::SmallAdjustment,
+            );
+        } else {
+            assert_eq!(ctrl.backend().changes.get(), before, "{case}");
+        }
+    }
+}
+
+#[test]
+fn native_drag_waits_for_release_then_snaps_once_from_observed_frame() {
+    for observed in [
+        Rect::new(-1045, 147, 2729, 1736),
+        Rect::new(119, 32, 900, 720),
+    ] {
+        let mut ctrl = controller();
+        open(&mut ctrl, 2, 0, 0);
+        open(&mut ctrl, 1, 1, 1_000_000_000);
+        let window = WindowId(1);
+        let target = ctrl.backend().windows[&1].bounds;
+        let peer = ctrl.backend().windows[&2].bounds;
+        ctrl.backend_mut().foreground = Some(2);
+        ctrl.execute_command(ManagerCommand::BeginUserDrag { window }, 1_020_000_000)
+            .unwrap();
+        ctrl.backend_mut().windows.get_mut(&1).unwrap().bounds = observed;
+        ctrl.handle_external_event(ExternalWindowEvent::LateAppResize { window }, 1030);
+        assert!(ctrl.poll_settle_checks(1300).is_empty());
+        assert_eq!(ctrl.backend().windows[&1].bounds, observed);
+        let mut frame = Vec::new();
+        let mut prepared = false;
+        let changes = ctrl.backend().changes.clone();
+        let before = changes.get();
+        let transition = ctrl
+            .execute_with_preview(
+                ManagerCommand::EndUserDrag,
+                1_310_000_000,
+                |timeline, targets| {
+                    assert_eq!(changes.get(), before);
+                    assert_eq!(targets.len(), 1);
+                    assert_eq!(targets[0].start, Pose::opaque(observed));
+                    assert_eq!(targets[0].end, Pose::opaque(target));
+                    timeline.evaluate_frame(1_310_000_000, &mut frame);
+                    assert_eq!(frame[0].pose, Pose::opaque(observed));
+                    prepared = true;
+                },
+            )
+            .unwrap();
+        assert!(prepared);
+        assert_eq!(
+            transition
+                .before
+                .iter()
+                .find(|p| p.window == window)
+                .unwrap()
+                .rect,
+            observed
+        );
+        assert_eq!(ctrl.backend().windows[&1].bounds, target);
+        assert_eq!(ctrl.backend().windows[&2].bounds, peer);
+        assert_eq!(ctrl.backend().foreground, Some(2));
+        assert_eq!(changes.get(), before + 1);
+        let duration = motionwm::timeline::TransitionKind::SmallAdjustment.duration_ms();
+        ctrl.timeline_mut()
+            .evaluate_frame((1310 + duration) * 1_000_000, &mut frame);
+        assert_eq!(frame[0].pose, Pose::opaque(target));
+        assert!(!ctrl.timeline().is_active());
+    }
+}
+
+#[test]
+fn native_release_ignores_non_tiles_hidden_and_unavailable_windows() {
+    for case in [
+        "floating",
+        "hidden",
+        "paused",
+        "minimized",
+        "maximized",
+        "reused",
+        "already matched",
+    ] {
+        let mut ctrl = controller();
+        open(&mut ctrl, 1, 1, 0);
+        if case == "floating" {
+            ctrl.execute_command(ManagerCommand::ToggleFloating, 400_000_000)
+                .unwrap();
+        }
+        ctrl.execute_command(
+            ManagerCommand::BeginUserDrag {
+                window: WindowId(1),
+            },
+            500_000_000,
+        )
+        .unwrap();
+        match case {
+            "hidden" => {
+                ctrl.execute_command(switch(2), 600_000_000).unwrap();
+            }
+            "paused" => ctrl.model_mut().set_paused(true),
+            "minimized" => ctrl.backend_mut().windows.get_mut(&1).unwrap().minimized = true,
+            "maximized" => ctrl.backend_mut().windows.get_mut(&1).unwrap().maximized = true,
+            "reused" => ctrl.backend_mut().windows.get_mut(&1).unwrap().pid = 999,
+            _ => {}
+        }
+        if case != "already matched" {
+            ctrl.backend_mut().windows.get_mut(&1).unwrap().bounds.x = -1045;
+        }
+        let before = ctrl.backend().changes.get();
+        ctrl.execute_with_preview(ManagerCommand::EndUserDrag, 800_000_000, |_, _| {
+            panic!("unexpected preview for {case}")
+        })
+        .unwrap();
+        assert_eq!(ctrl.model().dragging_window(), None);
+        ctrl.poll_settle_checks(1200);
+        assert_eq!(ctrl.backend().changes.get(), before, "{case}");
+    }
+}
+
+#[test]
+fn late_move_or_resize_has_two_pixel_tolerance_and_one_correction() {
+    for delta in [
+        [3, 0, 0, 0],
+        [0, -3, 0, 0],
+        [0, 0, 3, 0],
+        [0, 0, 0, -3],
+        [2, -2, 2, -2],
+    ] {
+        let mut ctrl = controller();
+        open(&mut ctrl, 1, 1, 0);
+        ctrl.poll_settle_checks(500);
+        let target = ctrl.backend().windows[&1].bounds;
+        let observed = Rect::new(
+            target.x + delta[0],
+            target.y + delta[1],
+            target.width + delta[2],
+            target.height + delta[3],
+        );
+        let native = ctrl.backend_mut().windows.get_mut(&1).unwrap();
+        native.bounds = observed;
+        native.refuse_resize_override = Some(observed);
+        let event = ExternalWindowEvent::LateAppResize {
+            window: WindowId(1),
+        };
+        ctrl.handle_external_event(event, 600);
+        let actions = ctrl.poll_settle_checks(600 + NORMAL_SETTLE_DELAY_MS);
+        if delta[0] == 2 {
+            assert!(matches!(actions.as_slice(), [SettleAction::Matched { .. }]));
+            assert_eq!(ctrl.backend().windows[&1].set_bounds_calls, 1);
+        } else {
+            assert!(
+                matches!(actions.as_slice(), [SettleAction::Corrected { .. }]),
+                "{delta:?}"
+            );
+            ctrl.handle_external_event(event, 601 + NORMAL_SETTLE_DELAY_MS);
+            let next = ctrl.poll_settle_checks(601 + 2 * NORMAL_SETTLE_DELAY_MS);
+            assert!(matches!(
+                next.as_slice(),
+                [SettleAction::SkippedAlreadyCorrected { .. }]
+            ));
+            assert_eq!(ctrl.backend().windows[&1].set_bounds_calls, 2);
+        }
+    }
+}
+
+#[test]
+fn a_tray_hide_reflows_the_survivor_and_the_same_handle_can_reopen() {
+    let mut ctrl = controller();
+    open(&mut ctrl, 1, 1, 0);
+    open(&mut ctrl, 2, 1, 500_000_000);
+    let fp = ctrl.model().window(WindowId(2)).unwrap().handle.unwrap();
+    ctrl.backend_mut().windows.get_mut(&2).unwrap().hidden = true;
+    assert!(ctrl.should_unmanage_hidden(fp));
+    // A switch can arrive before the deferred hide check. Do not claim or reveal this window.
+    ctrl.execute_command(switch(3), 1_000_000_000).unwrap();
+    assert!(!ctrl.recovery().contains(fp));
+    ctrl.execute_command(switch(4), 1_500_000_000).unwrap();
+    assert!(ctrl.backend().windows[&2].hidden);
+    let mut prepared = false;
+    ctrl.execute_with_preview(
+        ManagerCommand::CloseWindow {
+            window: Some(WindowId(2)),
+        },
+        2_000_000_000,
+        |_, tracks| {
+            prepared = true;
+            assert_eq!(tracks.len(), 1);
+            assert_eq!(tracks[0].window, WindowId(1));
+            assert_eq!(tracks[0].end.rect.width, 2729);
+        },
+    )
+    .unwrap();
+    assert!(prepared && ctrl.backend().windows[&2].hidden);
+    assert_eq!(ctrl.backend().windows[&1].bounds.width, 2729);
+    assert!(ctrl.model().window(WindowId(2)).is_none());
+    ctrl.backend_mut().windows.get_mut(&2).unwrap().hidden = false;
+    assert!(!ctrl.should_unmanage_hidden(fp));
+    ctrl.execute_command(
+        ManagerCommand::OpenWindow {
+            window: WindowId(3),
+            handle: Some(fp),
+            monitor: Some(1),
+            workspace: None,
+            floating: None,
+        },
+        2_500_000_000,
+    )
+    .unwrap();
+    assert_eq!(ctrl.model().all_windows().count(), 2);
+    assert_eq!(ctrl.backend().windows[&1].bounds.width, 1354);
+    assert_eq!(ctrl.model().window(WindowId(3)).unwrap().handle, Some(fp));
+}
+
+#[test]
+fn workspace_fallback_must_still_reveal_a_natively_hidden_tile() {
+    let mut ctrl = controller();
+    open(&mut ctrl, 1, 1, 0);
+    let fp = ctrl.model().window(WindowId(1)).unwrap().handle.unwrap();
+    ctrl.execute_command(switch(3), 500_000_000).unwrap();
+    ctrl.backend_mut().windows.get_mut(&1).unwrap().hidden = true;
+    ctrl.backend_mut().windows.get_mut(&1).unwrap().cloaked = false;
+    assert!(!ctrl.should_unmanage_hidden(fp));
+    ctrl.execute_command(switch(4), 1_000_000_000).unwrap();
+    assert!(!ctrl.backend().windows[&1].hidden);
+    assert!(!ctrl.should_unmanage_hidden(fp));
+    assert_eq!(ctrl.recovery().hidden_count(), 0);
+}
+
+#[test]
+fn minimize_and_virtual_desktop_hides_preserve_membership() {
+    let mut ctrl = controller();
+    open(&mut ctrl, 1, 1, 0);
+    let fp = ctrl.model().window(WindowId(1)).unwrap().handle.unwrap();
+    for (hidden, minimized, cloaked) in [
+        (true, true, false),
+        (true, false, true),
+        (false, false, true),
+        (false, false, false),
+    ] {
+        let app = ctrl.backend_mut().windows.get_mut(&1).unwrap();
+        app.hidden = hidden;
+        app.minimized = minimized;
+        app.cloaked = cloaked;
+        assert!(!ctrl.should_unmanage_hidden(fp));
+    }
+}
+
+#[test]
+fn single_placement_per_command_never_resizes_on_animation_frames() {
+    let mut backend = MockBackend::default();
+    let fp1 = HandleFingerprint {
+        hwnd: 0x1001,
+        pid: 500,
+    };
+    backend.register(fp1, Rect::new(0, 0, 800, 600));
+
+    let model = WorkspaceModel::new(specs(), 1).unwrap();
+    let mut ctrl = Controller::new(model, backend, RecoveryJournal::in_memory());
+
+    ctrl.execute_command(
+        ManagerCommand::OpenWindow {
+            window: WindowId(1),
+            handle: Some(fp1),
+            monitor: Some(1),
+            workspace: Some(4),
+            floating: None,
+        },
+        0,
+    )
+    .unwrap();
+
+    // Real window resized ONCE for the command.
+    assert_eq!(ctrl.backend().windows[&fp1.hwnd].set_bounds_calls, 1);
+
+    // Tick 40 animation frames across 330 ms: ZERO additional SetWindowPos resizes!
+    let mut frame: Vec<EvaluatedTrack> = Vec::with_capacity(8);
+    for i in 1..=40u64 {
+        let _ = ctrl
+            .timeline_mut()
+            .evaluate_frame(i * 8_333_333, &mut frame);
+    }
+    assert_eq!(ctrl.backend().windows[&fp1.hwnd].set_bounds_calls, 1);
+}
+
+#[test]
+fn late_narrow_restore_and_cross_monitor_dpi_error_recover_with_one_bounded_correction() {
+    let mut backend = MockBackend::default();
+    let fp1 = HandleFingerprint {
+        hwnd: 0x2001,
+        pid: 600,
+    };
+    backend.register(fp1, Rect::new(119, 32, 2729, 1736));
+
+    let model = WorkspaceModel::new(specs(), 1).unwrap();
+    let mut ctrl = Controller::new(model, backend, RecoveryJournal::in_memory());
+
+    ctrl.execute_command(
+        ManagerCommand::OpenWindow {
+            window: WindowId(1),
+            handle: Some(fp1),
+            monitor: Some(1),
+            workspace: Some(4),
+            floating: None,
+        },
+        0,
+    )
+    .unwrap();
+
+    // Simulate the documented lateRestore bug: terminal snaps itself to 807 px narrow!
+    ctrl.backend_mut()
+        .windows
+        .get_mut(&fp1.hwnd)
+        .unwrap()
+        .bounds = Rect::new(1500, 18, 807, 1790);
+    ctrl.handle_external_event(
+        ExternalWindowEvent::LateAppResize {
+            window: WindowId(1),
+        },
+        100,
+    );
+
+    // After NORMAL_SETTLE_DELAY_MS, controller applies ONE bounded correction -> 2729x1736!
+    let actions = ctrl.poll_settle_checks(100 + NORMAL_SETTLE_DELAY_MS);
+    assert!(matches!(
+        actions.as_slice(),
+        [SettleAction::Corrected {
+            window: WindowId(1),
+            ..
+        }]
+    ));
+    assert_eq!(
+        ctrl.backend().windows[&fp1.hwnd].bounds,
+        Rect::new(119, 32, 2729, 1736)
+    );
+
+    // Even if a misbehaving app stubbornly stays undersized, controller MUST NOT loop!
+    ctrl.backend_mut()
+        .windows
+        .get_mut(&fp1.hwnd)
+        .unwrap()
+        .refuse_resize_override = Some(Rect::new(1500, 18, 807, 1790));
+    ctrl.backend_mut()
+        .windows
+        .get_mut(&fp1.hwnd)
+        .unwrap()
+        .bounds = Rect::new(1500, 18, 807, 1790);
+    let actions2 = ctrl.poll_settle_checks(100 + NORMAL_SETTLE_DELAY_MS * 2);
+    assert!(matches!(
+        actions2.as_slice(),
+        [SettleAction::SkippedAlreadyCorrected {
+            window: WindowId(1)
+        }]
+    ));
+
+    // Cross-monitor DPI transfer error (4 px width, 2 px height): recovers after 105 ms!
+    ctrl.backend_mut()
+        .windows
+        .get_mut(&fp1.hwnd)
+        .unwrap()
+        .refuse_resize_override = None;
+    ctrl.execute_command(
+        ManagerCommand::MoveAndFollow {
+            window: Some(WindowId(1)),
+            monitor: Some(0),
+            workspace: 4,
+        },
+        1_000_000_000, // 1000 ms
+    )
+    .unwrap();
+    // Simulate DPI mismatch of 4 px width on portrait monitor.
+    ctrl.backend_mut()
+        .windows
+        .get_mut(&fp1.hwnd)
+        .unwrap()
+        .bounds = Rect::new(-1012, 20, 988, 1878);
+    let transfer_actions = ctrl.poll_settle_checks(1_000 + TRANSFER_SETTLE_DELAY_MS);
+    assert!(matches!(
+        transfer_actions.as_slice(),
+        [SettleAction::Corrected {
+            window: WindowId(1),
+            ..
+        }]
+    ));
+    assert_eq!(
+        ctrl.backend().windows[&fp1.hwnd].bounds,
+        Rect::new(-1012, 20, 992, 1880)
+    );
+}
+
+#[test]
+fn handle_reuse_stale_events_lost_source_and_double_crash_recovery() {
+    let journal_path = std::env::temp_dir()
+        .join("MotionWM-test-recovery")
+        .join(format!("journal-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&journal_path);
+
+    let mut backend = MockBackend::default();
+    let fp1 = HandleFingerprint {
+        hwnd: 0x3001,
+        pid: 700,
+    };
+    let fp2 = HandleFingerprint {
+        hwnd: 0x3002,
+        pid: 701,
+    };
+    backend.register(fp1, Rect::new(119, 32, 2729, 1736));
+    backend.register(fp2, Rect::new(119, 32, 2729, 1736));
+
+    let model = WorkspaceModel::new(specs(), 1).unwrap();
+    let mut ctrl = Controller::new(
+        model,
+        backend,
+        RecoveryJournal::with_file(journal_path.clone()),
+    );
+
+    ctrl.execute_command(
+        ManagerCommand::OpenWindow {
+            window: WindowId(1),
+            handle: Some(fp1),
+            monitor: Some(1),
+            workspace: Some(4),
+            floating: None,
+        },
+        0,
+    )
+    .unwrap();
+    ctrl.execute_command(
+        ManagerCommand::OpenWindow {
+            window: WindowId(2),
+            handle: Some(fp2),
+            monitor: Some(1),
+            workspace: Some(4),
+            floating: None,
+        },
+        1_000_000,
+    )
+    .unwrap();
+
+    // Switch primary to empty ws2 -> both W1 and W2 get cloaked and recorded in persisted journal.
+    ctrl.execute_command(
+        ManagerCommand::SwitchWorkspace {
+            monitor: Some(1),
+            workspace: 2,
+        },
+        2_000_000,
+    )
+    .unwrap();
+    assert!(ctrl.backend().windows[&fp1.hwnd].cloaked);
+    assert!(ctrl.backend().windows[&fp2.hwnd].cloaked);
+    assert_eq!(ctrl.recovery().hidden_count(), 2);
+
+    // Simulate OS reusing fp2's HWND for an unrelated process PID 9999!
+    ctrl.backend_mut().windows.get_mut(&fp2.hwnd).unwrap().pid = 9999;
+
+    // Stale event is ignored safely.
+    ctrl.handle_external_event(
+        ExternalWindowEvent::StaleNotification {
+            event_generation: 1,
+            window: WindowId(1),
+        },
+        50,
+    );
+
+    // Simulate a separate recovery process reading the persisted journal after a crash!
+    let external_journal = RecoveryJournal::with_file(journal_path.clone());
+    assert_eq!(external_journal.hidden_count(), 2);
+    let rep1 = external_journal.restore_all(ctrl.backend_mut());
+    // W1 restored cleanly; reused fp2 skipped without writing to PID 9999!
+    assert_eq!(rep1.restored, 1);
+    assert_eq!(rep1.skipped_stale, 1);
+    assert!(!ctrl.backend().windows[&fp1.hwnd].cloaked);
+
+    // Double recovery is idempotent and leaves zero errors.
+    let rep2 = external_journal.restore_all(ctrl.backend_mut());
+    assert_eq!(rep2.attempted, 0);
+    assert_eq!(rep2.failed, 0);
+
+    // Destroyed source mid-transition removes track cleanly.
+    ctrl.handle_external_event(
+        ExternalWindowEvent::Destroyed {
+            window: WindowId(1),
+        },
+        100,
+    );
+    assert!(ctrl.model().window(WindowId(1)).is_none());
+
+    let _ = std::fs::remove_file(&journal_path);
+}
+
+#[test]
+fn reversing_between_ticks_starts_at_the_last_displayed_position() {
+    let mut ctrl = controller();
+    open(&mut ctrl, 1, 1, 0);
+    ctrl.execute_command(switch(2), 1_000_000_000).unwrap();
+    let mut frame = Vec::new();
+    ctrl.timeline_mut()
+        .evaluate_frame(1_080_000_000, &mut frame);
+    let last = frame[0].pose;
+    ctrl.execute_command(switch(4), 1_094_000_000).unwrap();
+    ctrl.timeline_mut()
+        .evaluate_frame(1_094_000_000, &mut frame);
+    assert_eq!(frame[0].pose, last);
+}
+
+#[test]
+fn returning_to_an_unchanged_tile_does_not_resize_it_again() {
+    let mut ctrl = controller();
+    open(&mut ctrl, 1, 1, 0);
+    ctrl.execute_command(switch(2), 1_000_000_000).unwrap();
+    ctrl.execute_command(switch(4), 2_000_000_000).unwrap();
+    assert_eq!(ctrl.backend().windows[&1].set_bounds_calls, 1);
+    ctrl.execute_command(switch(2), 3_000_000_000).unwrap();
+    ctrl.backend_mut().windows.get_mut(&1).unwrap().bounds.width = 807;
+    ctrl.execute_command(switch(4), 4_000_000_000).unwrap();
+    assert_eq!(ctrl.backend().windows[&1].bounds.width, 2729);
+}
+
+#[test]
+fn workspace_batch_records_every_hide_before_mutating_and_retires_after_reveals() {
+    let path =
+        std::env::temp_dir().join(format!("motionwm-workspaces-{}.json", std::process::id()));
+    let journal = RecoveryJournal::with_file(path.clone());
+    let mut ctrl = Controller::new(
+        WorkspaceModel::new(specs(), 1).unwrap(),
+        MockBackend::default(),
+        journal.clone(),
+    );
+    for id in 1..=3 {
+        open(&mut ctrl, id, 1, 0);
+    }
+    ctrl.execute_command(switch(3), 500_000_000).unwrap();
+    for id in 4..=6 {
+        open(&mut ctrl, id, 1, 1_000_000_000);
+    }
+    ctrl.backend_mut().journal_path = Some(path.clone());
+    ctrl.backend_mut().denied_handles = vec![5, 2];
+    assert!(ctrl.execute_command(switch(4), 1_500_000_000).is_err());
+    let calls = &ctrl.backend().visibility_log;
+    assert_eq!(calls.len(), 6);
+    assert!(calls[..3].iter().all(|&(_, hide, _)| hide));
+    assert!(calls[3..].iter().all(|&(_, hide, _)| !hide));
+    assert!(calls.iter().all(|&(_, _, count)| count == 6), "{calls:?}");
+    let finger = |hwnd| HandleFingerprint {
+        hwnd,
+        pid: hwnd as u32,
+    };
+    let disk = RecoveryJournal::with_file(path.clone());
+    for record in [&journal, &disk] {
+        assert_eq!(record.hidden_count(), 3);
+        for hwnd in [2, 4, 6] {
+            assert!(record.contains(finger(hwnd)));
+        }
+    }
+    // A failed reveal left #2 cloaked. A later failed hide cannot retire that obligation.
+    assert!(ctrl.execute_command(switch(2), 2_000_000_000).is_err());
+    assert!(journal.contains(finger(2)));
+    ctrl.backend_mut().denied_handles.clear();
+    ctrl.backend_mut().windows.get_mut(&6).unwrap().pid = 999;
+    let watchdog = journal.restore_snapshot(ctrl.backend_mut());
+    assert_eq!((watchdog.restored, watchdog.skipped_stale), (4, 1));
+    assert_eq!(journal.hidden_count(), 5);
+    let disk = RecoveryJournal::with_file(path.clone());
+    assert_eq!(disk.hidden_count(), 5);
+    assert!(disk.contains(finger(2)));
+    assert!(ctrl.backend().windows[&6].cloaked);
+    let report = disk.restore_all(ctrl.backend_mut());
+    assert_eq!((report.restored, report.skipped_stale), (4, 1));
+    assert_eq!(RecoveryJournal::with_file(path.clone()).hidden_count(), 0);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+#[cfg(windows)]
+fn denied_journal_replace_preserves_existing_obligations_and_aborts_every_hide() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let path = std::env::temp_dir().join(format!("motionwm-denied-{}.json", std::process::id()));
+    let journal = RecoveryJournal::with_file(path.clone());
+    let mut ctrl = Controller::new(
+        WorkspaceModel::new(specs(), 1).unwrap(),
+        MockBackend::default(),
+        journal.clone(),
+    );
+    for id in 1..=3 {
+        open(&mut ctrl, id, 1, 0);
+    }
+    let previous = HandleFingerprint { hwnd: 2, pid: 2 };
+    journal.record_hidden(previous).unwrap();
+    // Keep the old file readable but deny replacement, as a temporarily locked journal would.
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&path)
+        .unwrap();
+    journal.record_hidden(previous).unwrap();
+    ctrl.backend_mut().journal_path = Some(path.clone());
+    assert!(ctrl.execute_command(switch(2), 500_000_000).is_err());
+    assert!(ctrl.backend().visibility_log.is_empty());
+    for record in [journal, RecoveryJournal::with_file(path.clone())] {
+        assert_eq!(record.hidden_count(), 1);
+        assert!(record.contains(previous));
+    }
+    drop(lock);
+    std::fs::remove_file(path.with_extension("json.tmp")).unwrap();
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn cannot_hide_if_recovery_record_cannot_be_written() {
+    let invalid_path = std::env::current_exe().unwrap().join("journal.json");
+    let mut ctrl = Controller::new(
+        WorkspaceModel::new(specs(), 1).unwrap(),
+        MockBackend::default(),
+        RecoveryJournal::with_file(invalid_path),
+    );
+    open(&mut ctrl, 1, 1, 0);
+    open(&mut ctrl, 2, 1, 0);
+    open(&mut ctrl, 3, 1, 0);
+    let result = ctrl.execute_command(switch(2), 1_000_000_000);
+    assert!(
+        ctrl.backend().windows.values().all(|w| !w.cloaked),
+        "unrecorded window was hidden"
+    );
+    assert!(result.is_err());
+    assert_eq!(ctrl.recovery().hidden_count(), 0);
+}
+
+#[test]
+fn a_minimized_window_leaving_management_must_remain_reachable() {
+    let mut ctrl = controller();
+    open(&mut ctrl, 1, 1, 0);
+    ctrl.execute_command(switch(2), 500_000_000).unwrap();
+    ctrl.backend_mut().windows.get_mut(&1).unwrap().minimized = true;
+    ctrl.execute_command(
+        ManagerCommand::CloseWindow {
+            window: Some(WindowId(1)),
+        },
+        600_000_000,
+    )
+    .unwrap();
+    assert!(
+        !ctrl.backend().windows[&1].cloaked,
+        "minimized window remained cloaked"
+    );
+    assert_eq!(ctrl.recovery().hidden_count(), 0);
+}
+
+#[test]
+fn a_third_workspace_does_not_drop_the_still_visible_first_tile() {
+    let mut ctrl = controller();
+    open(&mut ctrl, 1, 1, 0);
+    ctrl.execute_command(switch(3), 1_000_000_000).unwrap();
+    open(&mut ctrl, 2, 1, 2_000_000_000);
+    ctrl.execute_command(switch(2), 3_000_000_000).unwrap();
+    open(&mut ctrl, 3, 1, 4_000_000_000);
+    ctrl.execute_command(switch(4), 5_000_000_000).unwrap();
+    ctrl.execute_command(switch(3), 6_000_000_000).unwrap();
+    let mut frame = Vec::new();
+    ctrl.timeline_mut()
+        .evaluate_frame(6_100_000_000, &mut frame);
+    let visible: Vec<_> = frame.iter().map(|t| (t.window, t.pose)).collect();
+    ctrl.execute_command(switch(2), 6_105_000_000).unwrap();
+    ctrl.timeline_mut()
+        .evaluate_frame(6_105_000_000, &mut frame);
+    for (id, pose) in visible {
+        assert_eq!(
+            frame.iter().find(|t| t.window == id).map(|t| t.pose),
+            Some(pose)
+        );
+    }
+    ctrl.timeline_mut()
+        .evaluate_frame(6_155_000_000, &mut frame);
+    let x = |id| {
+        frame
+            .iter()
+            .find(|t| t.window == WindowId(id))
+            .unwrap()
+            .pose
+            .rect
+            .x
+    };
+    assert_eq!(x(1) - x(2), 2757);
+    assert_eq!(x(2) - x(3), 2757);
+    let first = frame.iter().find(|t| t.window == WindowId(1)).unwrap().pose;
+    assert!(first.rect.left() < 2862);
+    ctrl.execute_command(switch(3), 6_160_000_000).unwrap();
+    ctrl.timeline_mut()
+        .evaluate_frame(6_160_000_000, &mut frame);
+    assert_eq!(
+        frame
+            .iter()
+            .find(|t| t.window == WindowId(1))
+            .map(|t| t.pose),
+        Some(first)
+    );
+}
+
+#[test]
+fn watchdog_reveal_does_not_consume_a_hide_in_progress() {
+    let mut backend = MockBackend::default();
+    let journal = RecoveryJournal::in_memory();
+    let fp = HandleFingerprint {
+        hwnd: 1001,
+        pid: 700,
+    };
+    backend.register(fp, Rect::new(0, 0, 640, 480));
+    journal.record_hidden(fp).unwrap();
+    journal.restore_snapshot(&mut backend);
+    assert_eq!(journal.hidden_count(), 1);
+    backend.set_cloaked(fp, true).unwrap();
+    assert_eq!(journal.restore_all(&mut backend).restored, 1);
+    assert!(!backend.windows[&fp.hwnd].cloaked);
+    assert_eq!(journal.hidden_count(), 0);
+}
+
+#[test]
+fn selecting_a_hidden_app_activates_its_workspace_and_exact_tile() {
+    let mut ctrl = controller();
+    open(&mut ctrl, 1, 0, 0);
+    open(&mut ctrl, 2, 1, 500_000_000);
+    open(&mut ctrl, 3, 1, 1_000_000_000);
+    ctrl.execute_command(switch(2), 1_500_000_000).unwrap();
+    open(&mut ctrl, 4, 1, 2_100_000_000);
+    // Windows has already revealed the selected app, but its sibling is still cloaked.
+    ctrl.backend_mut().windows.get_mut(&2).unwrap().cloaked = false;
+    ctrl.backend_mut().foreground = Some(2);
+    let mut preview = false;
+    ctrl.execute_with_preview(
+        ManagerCommand::FocusWindow {
+            window: WindowId(2),
+        },
+        3_000_000_000,
+        |_, tracks| {
+            preview = true;
+            assert_eq!(
+                tracks.len(),
+                3,
+                "slide needs both incoming tiles and the departing tile"
+            );
+            assert!(tracks.iter().all(|t| t.start.rect.x - t.end.rect.x == 2757));
+        },
+    )
+    .unwrap();
+    assert!(preview);
+    assert_eq!(ctrl.model().focused_window(), Some(WindowId(2)));
+    assert_eq!(ctrl.model().active_workspace(1), Some(4));
+    assert_eq!(ctrl.model().active_workspace(0), Some(4));
+    assert!(ctrl.backend().windows[&4].cloaked);
+    for hwnd in [1, 2, 3] {
+        assert!(!ctrl.backend().windows[&hwnd].cloaked);
+    }
+    assert_eq!(ctrl.recovery().hidden_count(), 1);
+}
+
+#[test]
+fn minimized_tile_returns_to_its_original_workspace_without_being_cloaked() {
+    let mut ctrl = controller();
+    open(&mut ctrl, 1, 1, 0);
+    open(&mut ctrl, 2, 1, 500_000_000);
+    ctrl.execute_command(
+        ManagerCommand::MinimizeWindow {
+            window: WindowId(1),
+        },
+        1_000_000_000,
+    )
+    .unwrap();
+    assert!(!ctrl.backend().windows[&1].cloaked);
+    assert_eq!(ctrl.recovery().hidden_count(), 0);
+    ctrl.execute_command(switch(2), 1_500_000_000).unwrap();
+    assert_eq!(ctrl.recovery().hidden_count(), 1);
+    let t = ctrl
+        .execute_command(
+            ManagerCommand::FocusWindow {
+                window: WindowId(1),
+            },
+            2_000_000_000,
+        )
+        .unwrap();
+    assert_eq!(t.after.len(), 2);
+    assert_eq!(ctrl.model().active_workspace(1), Some(4));
+    assert_eq!(ctrl.model().focused_window(), Some(WindowId(1)));
+    assert_eq!(ctrl.recovery().hidden_count(), 0);
+}
+
+#[test]
+fn configured_event_durations_share_their_deadlines_with_the_watchdog() {
+    use motionwm::config::MotionConfig;
+    use motionwm::lab::{LabLifecycleState, WATCHDOG_OVERDUE_GRACE_MS};
+    use motionwm::layout::{Direction, ResizeAxis};
+    use motionwm::timeline::FrameStatus;
+
+    fn check(ctrl: &mut Controller<MockBackend>, start_ms: u64, duration_ms: u64) {
+        let end_ms = start_ms + duration_ms;
+        let LabLifecycleState::Active {
+            scheduled_end_ms,
+            watchdog_deadline_ms,
+            ..
+        } = ctrl.lifecycle().state()
+        else {
+            panic!("expected active preview at {start_ms} ms");
+        };
+        assert_eq!(scheduled_end_ms, end_ms);
+        assert_eq!(watchdog_deadline_ms, end_ms + WATCHDOG_OVERDUE_GRACE_MS);
+        let mut frame = Vec::new();
+        let tl = ctrl.timeline_mut();
+        assert!(matches!(
+            tl.evaluate_frame(end_ms * 1_000_000 - 1, &mut frame),
+            FrameStatus::Active { .. }
+        ));
+        assert!(matches!(
+            tl.evaluate_frame(end_ms * 1_000_000, &mut frame),
+            FrameStatus::Completed { .. }
+        ));
+        assert!(!frame.is_empty());
+    }
+
+    let config = MotionConfig::from_toml_str(
+        r#"
+        [motion]
+        workspace_switch_ms = 641
+        move_and_follow_ms = 242
+        monitor_transfer_ms = 343
+        open_ms = 444
+        small_adjustment_ms = 145
+        reflow_or_swap_ms = 546
+    "#,
+    )
+    .unwrap();
+    let mut ctrl = controller();
+    ctrl.set_motion(config.motion);
+    open(&mut ctrl, 1, 1, 0);
+    check(&mut ctrl, 0, 444);
+    open(&mut ctrl, 2, 1, 1_000_000_000);
+    ctrl.execute_command(
+        ManagerCommand::Resize {
+            axis: ResizeAxis::Width,
+            delta_percent: 5,
+        },
+        2_000_000_000,
+    )
+    .unwrap();
+    check(&mut ctrl, 2000, 145);
+    ctrl.execute_command(
+        ManagerCommand::SwapDirection {
+            direction: Direction::Left,
+        },
+        3_000_000_000,
+    )
+    .unwrap();
+    check(&mut ctrl, 3000, 546);
+    ctrl.execute_command(
+        ManagerCommand::MoveAndFollow {
+            window: None,
+            monitor: None,
+            workspace: 3,
+        },
+        4_000_000_000,
+    )
+    .unwrap();
+    check(&mut ctrl, 4000, 242);
+    ctrl.execute_command(switch(4), 5_000_000_000).unwrap();
+    check(&mut ctrl, 5000, 641);
+    ctrl.execute_command(
+        ManagerCommand::MoveAndFollow {
+            window: None,
+            monitor: Some(0),
+            workspace: 4,
+        },
+        6_000_000_000,
+    )
+    .unwrap();
+    check(&mut ctrl, 6000, 343);
+    ctrl.execute_command(
+        ManagerCommand::SwapDirection {
+            direction: Direction::Right,
+        },
+        7_000_000_000,
+    )
+    .unwrap();
+    check(&mut ctrl, 7000, 343);
+}
+
+#[test]
+fn instant_commands_and_disabled_reloads_release_active_previews_and_keep_placement() {
+    use motionwm::config::MotionSection;
+    use motionwm::lab::WATCHDOG_OVERDUE_GRACE_MS;
+    let mut ctrl = controller();
+    let motion = MotionSection {
+        workspace_switch_ms: 0,
+        open_ms: 1000,
+        ..MotionSection::default()
+    };
+    ctrl.set_motion(motion);
+    open(&mut ctrl, 1, 1, 0);
+    assert!(ctrl.timeline().is_active());
+    ctrl.execute_with_preview(switch(2), 50_000_000, |_, _| {
+        panic!("instant switch prepared previews")
+    })
+    .unwrap();
+    assert!(!ctrl.timeline().is_active() && !ctrl.lifecycle().is_visible());
+    assert!(ctrl.backend().windows[&1].cloaked);
+    open(&mut ctrl, 2, 1, 100_000_000);
+    ctrl.set_motion(motion);
+    assert!(
+        ctrl.timeline().is_active(),
+        "unrelated reload restarted motion"
+    );
+    ctrl.set_motion(MotionSection {
+        enabled: false,
+        ..motion
+    });
+    assert!(!ctrl.timeline().is_active() && !ctrl.lifecycle().is_visible());
+    open(&mut ctrl, 3, 1, 150_000_000);
+    assert!(!ctrl.timeline().is_active() && !ctrl.lifecycle().is_visible());
+    assert_eq!(ctrl.backend().windows[&2].bounds.width, 1354);
+    ctrl.poll_watchdogs(2000, |_| panic!("inactive watchdog fired"));
+    ctrl.set_motion(MotionSection {
+        workspace_switch_ms: 1200,
+        ..motion
+    });
+    ctrl.execute_command(switch(4), 3_000_000_000).unwrap();
+    let deadline = 4200 + WATCHDOG_OVERDUE_GRACE_MS;
+    ctrl.poll_watchdogs(deadline - 1, |_| panic!("early watchdog"));
+    let mut expired = Vec::new();
+    ctrl.poll_watchdogs(deadline, |area| expired.push(area));
+    assert_eq!(expired, [Some(specs()[1].work_rect)]);
+    assert!(!ctrl.timeline().is_active() && !ctrl.lifecycle().is_visible());
+}
+
+#[test]
+fn swaps_move_each_app_once_with_focus_above_and_reverse_in_place() {
+    use motionwm::layout::Direction;
+    use motionwm::model::LayoutMode;
+    for (mode, direction, reverse) in [
+        (LayoutMode::EqualColumns, Direction::Left, Direction::Right),
+        (LayoutMode::Rows, Direction::Up, Direction::Down),
+    ] {
+        let mut ctrl = controller();
+        ctrl.model_mut()
+            .set_workspace_layout_mode(1, 4, mode)
+            .unwrap();
+        open(&mut ctrl, 1, 1, 0);
+        open(&mut ctrl, 2, 1, 500_000_000);
+        let first = ctrl.backend().windows[&1].bounds;
+        let second = ctrl.backend().windows[&2].bounds;
+        let at = 1_000_000_000;
+        ctrl.execute_command(ManagerCommand::MoveDirection { direction }, at)
+            .unwrap();
+        let mut frames = Vec::new();
+        let mut poses = |ctrl: &mut Controller<MockBackend>, t| {
+            ctrl.timeline_mut().evaluate_frame(t, &mut frames);
+            assert_eq!(frames.len(), 2);
+            assert_eq!(frames[0].window, WindowId(1));
+            assert_eq!(frames[1].window, WindowId(2));
+            [frames[0].pose.rect, frames[1].pose.rect]
+        };
+        assert_eq!(poses(&mut ctrl, at), [first, second]);
+        let interrupted = at + 60_000_000;
+        let current = poses(&mut ctrl, interrupted);
+        assert!(current[0].overlaps(current[1]));
+        let coordinate = |r: Rect| if mode == LayoutMode::Rows { r.y } else { r.x };
+        for r in current {
+            assert!(coordinate(first) < coordinate(r) && coordinate(r) < coordinate(second));
+        }
+        ctrl.execute_command(
+            ManagerCommand::MoveDirection { direction: reverse },
+            interrupted,
+        )
+        .unwrap();
+        assert_eq!(poses(&mut ctrl, interrupted), current);
+        let returning = poses(&mut ctrl, interrupted + 40_000_000);
+        assert!(coordinate(returning[0]) < coordinate(current[0]));
+        assert!(coordinate(returning[1]) > coordinate(current[1]));
+        assert_eq!(poses(&mut ctrl, interrupted + 500_000_000), [first, second]);
+    }
+}

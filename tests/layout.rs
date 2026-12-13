@@ -1,0 +1,518 @@
+use std::fs;
+use std::path::PathBuf;
+
+use motionwm::displays::{DisplayInfo, GapConfig};
+use motionwm::layout::{
+    Command, Direction, LOCAL_WORKSPACES, LayoutEngine, LayoutError, MonitorSpec, Rect,
+    ReplayFixture, ResizeAxis, Visibility, WindowId, run_replay, scale_logical_px,
+    verify_layout_invariants,
+};
+
+fn desktop_specs() -> Vec<MonitorSpec> {
+    vec![
+        MonitorSpec {
+            id: "portrait".to_owned(),
+            monitor_rect: Rect::new(-1080, 0, 1080, 1920),
+            work_rect: Rect::from_ltrb(-1022, 10, -10, 1910),
+            dpi: 120,
+            inner_gap_logical_px: 12,
+            outer_gap_logical_px: 8,
+            initial_workspace: 2,
+        },
+        MonitorSpec {
+            id: "primary".to_owned(),
+            monitor_rect: Rect::new(0, 0, 2880, 1800),
+            work_rect: Rect::from_ltrb(105, 18, 2862, 1782),
+            dpi: 168,
+            inner_gap_logical_px: 12,
+            outer_gap_logical_px: 8,
+            initial_workspace: 4,
+        },
+    ]
+}
+
+fn fixture_path(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join(name)
+}
+
+#[test]
+fn dpi_gap_scaling_matches_desktop_reference() {
+    // 125% (120 DPI): 12 -> 15 px, 8 -> 10 px
+    assert_eq!(scale_logical_px(12, 120), 15);
+    assert_eq!(scale_logical_px(8, 120), 10);
+
+    // 175% (168 DPI): 12 -> 21 px, 8 -> 14 px
+    assert_eq!(scale_logical_px(12, 168), 21);
+    assert_eq!(scale_logical_px(8, 168), 14);
+
+    let specs = desktop_specs();
+    assert_eq!(specs[0].usable_rect(), Rect::new(-1012, 20, 992, 1880));
+    assert_eq!(specs[1].usable_rect(), Rect::new(119, 32, 2729, 1736));
+}
+
+#[test]
+fn replay_four_terminals_matches_reference_within_one_pixel() {
+    let raw = fs::read_to_string(fixture_path("four-terminals.json")).expect("read fixture");
+    let fixture = ReplayFixture::from_json_str(&raw).expect("parse fixture");
+    let compiled = fixture.compile().expect("compile fixture");
+    let report = run_replay(&compiled).expect("run replay");
+
+    assert_eq!(report.error_count, 0, "mismatches: {:?}", report.steps);
+    assert_eq!(report.steps.len(), 7);
+
+    // Final survivor must fill exact primary usable rect (0 px delta).
+    let last = report.steps.last().unwrap();
+    assert_eq!(last.label, "remain1");
+    assert_eq!(last.max_boundary_delta_px, Some(0));
+    assert_eq!(last.transition.after.len(), 1);
+    assert_eq!(
+        last.transition.after[0].rect,
+        Rect::new(119, 32, 2729, 1736)
+    );
+}
+
+#[test]
+fn close_in_reverse_order_leaves_last_survivor_filling_usable_area() {
+    let mut engine = LayoutEngine::new(desktop_specs(), 1).unwrap();
+    for id in 1..=4 {
+        engine
+            .apply(
+                Command::Open {
+                    window: WindowId(id),
+                    monitor: None,
+                    workspace: None,
+                },
+                id as u64,
+            )
+            .unwrap();
+    }
+
+    // Close A, B, C in forward order so D is the sole survivor.
+    for id in 1..=3 {
+        let t = engine
+            .apply(
+                Command::Close {
+                    window: Some(WindowId(id)),
+                },
+                10 + id as u64,
+            )
+            .unwrap();
+        assert!(verify_layout_invariants(&engine, &t).is_empty());
+    }
+
+    let visible = engine.visible_placements();
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].window, WindowId(4));
+    assert_eq!(visible[0].rect, Rect::new(119, 32, 2729, 1736));
+}
+
+#[test]
+fn replay_move_and_follow_is_atomic_with_no_intermediate_blank_layout() {
+    let raw = fs::read_to_string(fixture_path("move-and-follow.json")).expect("read fixture");
+    let fixture = ReplayFixture::from_json_str(&raw).expect("parse fixture");
+    let compiled = fixture.compile().expect("compile fixture");
+    let report = run_replay(&compiled).expect("run replay");
+
+    assert_eq!(report.error_count, 0, "mismatches: {:?}", report.steps);
+
+    // Check atomic move-and-follow step primary 4 -> 2:
+    // Window C was visible before and remains visible after (never hidden/blanked!).
+    let step = &report.steps[3];
+    assert_eq!(step.label, "move_follow_primary_4_to_2");
+    let win_c = compiled
+        .window_names
+        .iter()
+        .position(|n| n == "C")
+        .map(|i| WindowId(i as u32 + 1))
+        .unwrap();
+    assert!(step.transition.before.iter().any(|p| p.window == win_c));
+    assert!(step.transition.after.iter().any(|p| p.window == win_c));
+    assert!(
+        !step
+            .transition
+            .visibility_changes
+            .iter()
+            .any(|vc| vc.window == win_c),
+        "carried tile should never disappear during atomic move-and-follow"
+    );
+    // Window B on primary ws4 became hidden when switching primary to ws2.
+    let win_b = compiled
+        .window_names
+        .iter()
+        .position(|n| n == "B")
+        .map(|i| WindowId(i as u32 + 1))
+        .unwrap();
+    assert!(
+        step.transition
+            .visibility_changes
+            .iter()
+            .any(|vc| vc.window == win_b && vc.after == Visibility::Hidden)
+    );
+    // Portrait monitor stayed completely untouched on ws2 with window A.
+    let win_a = compiled
+        .window_names
+        .iter()
+        .position(|n| n == "A")
+        .map(|i| WindowId(i as u32 + 1))
+        .unwrap();
+    assert!(
+        step.transition
+            .after
+            .iter()
+            .any(|p| p.window == win_a && p.monitor == 0 && p.workspace == 2)
+    );
+}
+
+#[test]
+fn negative_x_and_integer_remainders_exact_fill_no_overlap() {
+    // Test 1..=12 tiles on both the negative-X portrait monitor and primary monitor.
+    for monitor_idx in [0usize, 1usize] {
+        let mut engine = LayoutEngine::new(desktop_specs(), monitor_idx).unwrap();
+        let usable = engine.monitor_usable_rect(monitor_idx).unwrap();
+        let gap = engine.monitor_inner_gap_px(monitor_idx).unwrap();
+
+        for count in 1..=12u32 {
+            let t = engine
+                .apply(
+                    Command::Open {
+                        window: WindowId(count),
+                        monitor: Some(monitor_idx),
+                        workspace: Some(1),
+                    },
+                    count as u64,
+                )
+                .unwrap();
+
+            let errors = verify_layout_invariants(&engine, &t);
+            assert!(
+                errors.is_empty(),
+                "monitor {monitor_idx} n={count}: {errors:?}"
+            );
+
+            let mon_tiles: Vec<_> = t
+                .after
+                .iter()
+                .filter(|p| p.monitor == monitor_idx)
+                .collect();
+            assert_eq!(mon_tiles.len(), count as usize);
+            assert_eq!(mon_tiles.first().unwrap().rect.left(), usable.left());
+            assert_eq!(mon_tiles.last().unwrap().rect.right(), usable.right());
+
+            for pair in mon_tiles.windows(2) {
+                assert_eq!(
+                    pair[1].rect.left() - pair[0].rect.right(),
+                    gap,
+                    "inner gap mismatch for monitor {monitor_idx} n={count}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn independent_monitor_workspaces_and_focus() {
+    let mut engine = LayoutEngine::new(desktop_specs(), 1).unwrap();
+
+    // Open A on portrait ws2, B on primary ws4.
+    engine
+        .apply(
+            Command::Open {
+                window: WindowId(1),
+                monitor: Some(0),
+                workspace: Some(2),
+            },
+            1,
+        )
+        .unwrap();
+    engine
+        .apply(
+            Command::Open {
+                window: WindowId(2),
+                monitor: Some(1),
+                workspace: Some(4),
+            },
+            2,
+        )
+        .unwrap();
+
+    // Switch primary to empty ws1: portrait must stay on ws2 and keep A visible!
+    let t = engine
+        .apply(
+            Command::SwitchWorkspace {
+                monitor: Some(1),
+                workspace: 1,
+            },
+            3,
+        )
+        .unwrap();
+    assert_eq!(engine.active_workspace(0), Some(2));
+    assert_eq!(engine.active_workspace(1), Some(1));
+    assert_eq!(engine.focused_monitor(), 1);
+    assert_eq!(engine.focused_window(), None);
+    assert_eq!(t.after.len(), 1);
+    assert_eq!(t.after[0].window, WindowId(1));
+
+    // Focus left crosses from empty primary ws1 to portrait ws2 and focuses A.
+    engine
+        .apply(
+            Command::FocusDirection {
+                direction: Direction::Left,
+            },
+            4,
+        )
+        .unwrap();
+    assert_eq!(engine.focused_monitor(), 0);
+    assert_eq!(engine.focused_window(), Some(WindowId(1)));
+    assert_eq!(engine.active_workspace(1), Some(1));
+
+    // All 4 workspaces exist persistently on both monitors.
+    for m in 0..2 {
+        for ws in 1..=(LOCAL_WORKSPACES as u8) {
+            assert!(engine.workspace_window_count(m, ws).is_some());
+        }
+    }
+}
+
+#[test]
+fn swap_within_workspace_and_across_monitors() {
+    let mut engine = LayoutEngine::new(desktop_specs(), 1).unwrap();
+    engine
+        .apply(
+            Command::Open {
+                window: WindowId(1),
+                monitor: Some(1),
+                workspace: Some(1),
+            },
+            1,
+        )
+        .unwrap();
+    engine
+        .apply(
+            Command::Open {
+                window: WindowId(2),
+                monitor: Some(1),
+                workspace: Some(1),
+            },
+            2,
+        )
+        .unwrap();
+
+    // Focused is W2 on the right; swap left puts W2 on the left.
+    let t = engine
+        .apply(
+            Command::SwapDirection {
+                direction: Direction::Left,
+            },
+            3,
+        )
+        .unwrap();
+    assert_eq!(t.after[0].window, WindowId(2));
+    assert_eq!(t.after[1].window, WindowId(1));
+    assert_eq!(t.focused_window_after, Some(WindowId(2)));
+
+    // Swapping left again at the left edge transfers W2 to portrait monitor (negative X).
+    let t2 = engine
+        .apply(
+            Command::SwapDirection {
+                direction: Direction::Left,
+            },
+            4,
+        )
+        .unwrap();
+    assert!(verify_layout_invariants(&engine, &t2).is_empty());
+    assert_eq!(engine.focused_monitor(), 0);
+    assert_eq!(engine.focused_window(), Some(WindowId(2)));
+    let p_w2 = t2.after.iter().find(|p| p.window == WindowId(2)).unwrap();
+    assert_eq!(p_w2.monitor, 0);
+    assert_eq!(p_w2.rect, Rect::new(-1012, 20, 992, 1880));
+    // W1 now fills all of primary usable area.
+    let p_w1 = t2.after.iter().find(|p| p.window == WindowId(1)).unwrap();
+    assert_eq!(p_w1.monitor, 1);
+    assert_eq!(p_w1.rect, Rect::new(119, 32, 2729, 1736));
+}
+
+#[test]
+fn resize_adjusts_proportions_and_preserves_invariants() {
+    let mut engine = LayoutEngine::new(desktop_specs(), 1).unwrap();
+    engine
+        .apply(
+            Command::Open {
+                window: WindowId(1),
+                monitor: Some(1),
+                workspace: Some(1),
+            },
+            1,
+        )
+        .unwrap();
+    engine
+        .apply(
+            Command::Open {
+                window: WindowId(2),
+                monitor: Some(1),
+                workspace: Some(1),
+            },
+            2,
+        )
+        .unwrap();
+
+    // Grow focused W2 by +10% width.
+    let t = engine
+        .apply(
+            Command::Resize {
+                axis: ResizeAxis::Width,
+                delta_percent: 10,
+            },
+            3,
+        )
+        .unwrap();
+    assert!(verify_layout_invariants(&engine, &t).is_empty());
+    assert!(t.after[1].rect.width > t.after[0].rect.width);
+    assert_eq!(t.after[0].rect.left(), 119);
+    assert_eq!(t.after[1].rect.right(), 119 + 2729);
+    assert_eq!(t.after[1].rect.left() - t.after[0].rect.right(), 21);
+
+    // Extreme repeated shrink must clamp cleanly without collapsing or overlapping.
+    for step in 0..40 {
+        let t_shrink = engine
+            .apply(
+                Command::Resize {
+                    axis: ResizeAxis::Width,
+                    delta_percent: -10,
+                },
+                10 + step,
+            )
+            .unwrap();
+        assert!(verify_layout_invariants(&engine, &t_shrink).is_empty());
+        assert!(t_shrink.after[1].rect.width > 0);
+    }
+
+    // Toggle to vertical split and resize height.
+    let t_vert = engine.apply(Command::ToggleSplitAxis, 100).unwrap();
+    assert!(verify_layout_invariants(&engine, &t_vert).is_empty());
+    assert_eq!(t_vert.after[0].rect.width, 2729);
+    assert_eq!(t_vert.after[1].rect.width, 2729);
+    assert_eq!(
+        t_vert.after[1].rect.top() - t_vert.after[0].rect.bottom(),
+        21
+    );
+
+    let t_h = engine
+        .apply(
+            Command::Resize {
+                axis: ResizeAxis::Height,
+                delta_percent: 10,
+            },
+            101,
+        )
+        .unwrap();
+    assert!(verify_layout_invariants(&engine, &t_h).is_empty());
+    assert!(t_h.after[1].rect.height > t_vert.after[1].rect.height);
+    assert!(t_h.after[0].rect.height < t_vert.after[0].rect.height);
+}
+
+#[test]
+fn eight_window_bench_fixture_replays_cleanly() {
+    let raw = fs::read_to_string(fixture_path("eight-window-bench.json")).expect("read fixture");
+    let fixture = ReplayFixture::from_json_str(&raw).expect("parse fixture");
+    let compiled = fixture.compile().expect("compile fixture");
+    let report = run_replay(&compiled).expect("run replay");
+
+    assert_eq!(report.error_count, 0);
+    assert_eq!(report.steps.len(), 27);
+    assert!(report.steps.last().unwrap().transition.after.is_empty());
+}
+
+#[test]
+fn error_conditions_are_reported_cleanly() {
+    assert_eq!(
+        LayoutEngine::new(Vec::new(), 0).unwrap_err(),
+        LayoutError::NoMonitors
+    );
+    assert_eq!(
+        LayoutEngine::new(desktop_specs(), 5).unwrap_err(),
+        LayoutError::InvalidMonitor(5)
+    );
+
+    let mut engine = LayoutEngine::new(desktop_specs(), 1).unwrap();
+    assert_eq!(
+        engine
+            .apply(
+                Command::SwitchWorkspace {
+                    monitor: None,
+                    workspace: 0,
+                },
+                1,
+            )
+            .unwrap_err(),
+        LayoutError::InvalidWorkspace(0)
+    );
+    assert_eq!(
+        engine
+            .apply(
+                Command::SwitchWorkspace {
+                    monitor: None,
+                    workspace: 5,
+                },
+                2,
+            )
+            .unwrap_err(),
+        LayoutError::InvalidWorkspace(5)
+    );
+    assert_eq!(
+        engine
+            .apply(Command::Close { window: None }, 3)
+            .unwrap_err(),
+        LayoutError::NoFocusedWindow
+    );
+
+    engine
+        .apply(
+            Command::Open {
+                window: WindowId(1),
+                monitor: None,
+                workspace: None,
+            },
+            4,
+        )
+        .unwrap();
+    assert_eq!(
+        engine
+            .apply(
+                Command::Open {
+                    window: WindowId(1),
+                    monitor: None,
+                    workspace: None,
+                },
+                5,
+            )
+            .unwrap_err(),
+        LayoutError::DuplicateWindow(WindowId(1))
+    );
+}
+
+#[test]
+fn display_info_converts_to_monitor_spec() {
+    let info = DisplayInfo {
+        device_name: r"\\.\DISPLAY1".to_owned(),
+        stable_id: "display-1".to_owned(),
+        friendly_name: "Test Panel".to_owned(),
+        is_primary: true,
+        monitor_rect: Rect::new(0, 0, 2880, 1800),
+        work_rect: Rect::from_ltrb(105, 18, 2862, 1782),
+        dpi_x: 168,
+        dpi_y: 168,
+        scale_percent: 175,
+        refresh_hz: Some(120),
+        inner_gap_px: 21,
+        outer_gap_px: 14,
+        usable_rect_from_work_area: Rect::new(119, 32, 2729, 1736),
+        local_workspaces: [1, 2, 3, 4],
+    };
+    let spec = info.to_monitor_spec(4, GapConfig::default());
+    assert_eq!(spec.usable_rect(), Rect::new(119, 32, 2729, 1736));
+    assert_eq!(spec.inner_gap_px(), 21);
+    assert_eq!(spec.outer_gap_px(), 14);
+}

@@ -1,0 +1,72 @@
+# MotionWM Example Configuration (TOML)
+# Parsed on startup and explicit reload (`motionwm reload` / Alt+Shift+O),
+# strictly outside the animation frame loop.
+
+[layout]
+# Left Win + [ or ] cycles profiles for the current workspace.
+# Choose equal_columns, rows, grid, vertical_stack, horizontal_stack,
+# right_main_vertical_stack, bottom_main_horizontal_stack or dwindle.
+default_mode = "equal_columns"
+# Optional starting profiles for local workspaces 1 through 4 on each monitor.
+# workspace_modes = ["equal_columns", "grid", "vertical_stack", "dwindle"]
+local_workspaces_per_monitor = 4
+persistent_empty_workspaces = true
+focus_follows_cursor = false
+
+[gaps]
+# DPI-scaled logical pixel gaps at 96 DPI:
+# 125% (120 DPI) -> 15 px inner / 10 px outer
+# 175% (168 DPI) -> 21 px inner / 14 px outer
+inner_logical_px = 12
+outer_logical_px = 8
+
+[appearance]
+focused_border_hex = "#ceb8f8"
+unfocused_border_hex = "#47434f"
+rounded_corners = true
+
+[motion]
+# Set enabled to false for instant placement everywhere, or set any duration
+# to 0 to disable that event. Durations are in milliseconds, up to 2000.
+enabled = true
+# Experimental live DirectComposition slides on Windows 11 x64 build 26300.
+# Other builds and unsupported transitions use standard DWM thumbnails.
+compositor_slides = true
+# Choose "balanced" for a gentler start, "ease_out" for the original curve,
+# "smooth" for cubic Bézier easing, or "linear" for constant speed.
+# Workspace slides and all other window transitions can use different curves.
+workspace_easing = "balanced"
+window_easing = "balanced"
+workspace_switch_ms = 500
+move_and_follow_ms = 220
+# Give apps time to redraw when the two displays use different DPI settings.
+monitor_transfer_ms = 520
+open_ms = 330
+small_adjustment_ms = 105
+reflow_or_swap_ms = 310
+
+[input]
+# Bare Left Win tap sends this registered Windows message to toggle Wincast.
+bare_win_message = "Wincast_Toggle"
+route_launcher_to_cursor_monitor = true
+resize_step_percent = 2
+
+[bar_compat]
+# GlazeWM v3 compatible WebSocket IPC server for YASB, Caelestia, Zebar, and custom bars.
+# Runs off the animation frame path on a dedicated background thread.
+enabled = true
+bind_addr = "127.0.0.1:6123"
+
+# Example application rules (Caelestia, Wincast, and MotionWM lab surfaces
+# are already excluded by built-in safety rules).
+[[rules]]
+name = "float-task-manager"
+process_equals = "Taskmgr"
+action = "float"
+centered = true
+topmost = true
+
+[[rules]]
+name = "ignore-snipping-overlay"
+process_equals = "ScreenClippingHost"
+action = "ignore"

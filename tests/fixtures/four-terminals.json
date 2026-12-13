@@ -1,0 +1,102 @@
+{
+  "name": "four-terminals",
+  "description": "Sanitized four-terminal open/close replay derived from reference/probe/finalFour.csv on the primary display usable area (119, 32, 2729, 1736) with 21 px physical inner gaps.",
+  "source_note": "fixture-only geometry matching docs/DESKTOP.md snapshot; no live handles or window titles",
+  "initial_focused_monitor": "primary",
+  "monitors": [
+    {
+      "id": "portrait",
+      "monitor_rect": { "x": -1080, "y": 0, "width": 1080, "height": 1920 },
+      "work_rect": { "x": -1022, "y": 10, "width": 1012, "height": 1900 },
+      "dpi": 120,
+      "inner_gap_logical_px": 12,
+      "outer_gap_logical_px": 8,
+      "initial_workspace": 2,
+      "reference_glazewm_names": ["4", "5", "6", "8"]
+    },
+    {
+      "id": "primary",
+      "monitor_rect": { "x": 0, "y": 0, "width": 2880, "height": 1800 },
+      "work_rect": { "x": 105, "y": 18, "width": 2757, "height": 1764 },
+      "dpi": 168,
+      "inner_gap_logical_px": 12,
+      "outer_gap_logical_px": 8,
+      "initial_workspace": 4,
+      "reference_glazewm_names": ["1", "2", "3", "7"]
+    }
+  ],
+  "steps": [
+    {
+      "label": "open1",
+      "command": { "type": "open", "window": "A" },
+      "tolerance_px": 1,
+      "expected_focus": "A",
+      "expected_rects": [
+        { "window": "A", "rect": { "x": 119, "y": 32, "width": 2729, "height": 1736 } }
+      ]
+    },
+    {
+      "label": "open2",
+      "command": { "type": "open", "window": "B" },
+      "tolerance_px": 1,
+      "expected_focus": "B",
+      "expected_rects": [
+        { "window": "A", "rect": { "x": 119, "y": 32, "width": 1354, "height": 1736 } },
+        { "window": "B", "rect": { "x": 1494, "y": 32, "width": 1354, "height": 1736 } }
+      ]
+    },
+    {
+      "label": "open3",
+      "command": { "type": "open", "window": "C" },
+      "tolerance_px": 1,
+      "expected_focus": "C",
+      "expected_rects": [
+        { "window": "A", "rect": { "x": 119, "y": 32, "width": 896, "height": 1736 } },
+        { "window": "B", "rect": { "x": 1036, "y": 32, "width": 896, "height": 1736 } },
+        { "window": "C", "rect": { "x": 1953, "y": 32, "width": 896, "height": 1736 } }
+      ]
+    },
+    {
+      "label": "open4",
+      "command": { "type": "open", "window": "D" },
+      "tolerance_px": 1,
+      "expected_focus": "D",
+      "expected_rects": [
+        { "window": "A", "rect": { "x": 119, "y": 32, "width": 666, "height": 1736 } },
+        { "window": "B", "rect": { "x": 806, "y": 32, "width": 666, "height": 1736 } },
+        { "window": "C", "rect": { "x": 1493, "y": 32, "width": 667, "height": 1736 } },
+        { "window": "D", "rect": { "x": 2181, "y": 32, "width": 667, "height": 1736 } }
+      ]
+    },
+    {
+      "label": "remain3",
+      "command": { "type": "close", "window": "D" },
+      "tolerance_px": 1,
+      "expected_focus": "C",
+      "expected_rects": [
+        { "window": "A", "rect": { "x": 119, "y": 32, "width": 896, "height": 1736 } },
+        { "window": "B", "rect": { "x": 1036, "y": 32, "width": 896, "height": 1736 } },
+        { "window": "C", "rect": { "x": 1953, "y": 32, "width": 896, "height": 1736 } }
+      ]
+    },
+    {
+      "label": "remain2",
+      "command": { "type": "close", "window": "C" },
+      "tolerance_px": 1,
+      "expected_focus": "B",
+      "expected_rects": [
+        { "window": "A", "rect": { "x": 119, "y": 32, "width": 1354, "height": 1736 } },
+        { "window": "B", "rect": { "x": 1494, "y": 32, "width": 1354, "height": 1736 } }
+      ]
+    },
+    {
+      "label": "remain1",
+      "command": { "type": "close", "window": "B" },
+      "tolerance_px": 0,
+      "expected_focus": "A",
+      "expected_rects": [
+        { "window": "A", "rect": { "x": 119, "y": 32, "width": 2729, "height": 1736 } }
+      ]
+    }
+  ]
+}

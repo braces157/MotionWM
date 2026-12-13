@@ -1,0 +1,89 @@
+{
+  "name": "move-and-follow",
+  "description": "Atomic move-and-follow across local workspaces and across both monitors (including negative X portrait coordinates) with zero intermediate blank layout.",
+  "source_note": "fixture-only geometry matching docs/DESKTOP.md snapshot; no live handles or window titles",
+  "initial_focused_monitor": "primary",
+  "monitors": [
+    {
+      "id": "portrait",
+      "monitor_rect": { "x": -1080, "y": 0, "width": 1080, "height": 1920 },
+      "work_rect": { "x": -1022, "y": 10, "width": 1012, "height": 1900 },
+      "dpi": 120,
+      "inner_gap_logical_px": 12,
+      "outer_gap_logical_px": 8,
+      "initial_workspace": 2,
+      "reference_glazewm_names": ["4", "5", "6", "8"]
+    },
+    {
+      "id": "primary",
+      "monitor_rect": { "x": 0, "y": 0, "width": 2880, "height": 1800 },
+      "work_rect": { "x": 105, "y": 18, "width": 2757, "height": 1764 },
+      "dpi": 168,
+      "inner_gap_logical_px": 12,
+      "outer_gap_logical_px": 8,
+      "initial_workspace": 4,
+      "reference_glazewm_names": ["1", "2", "3", "7"]
+    }
+  ],
+  "steps": [
+    {
+      "label": "open_portrait_A",
+      "command": { "type": "open", "window": "A", "monitor": "portrait", "workspace": 2 },
+      "tolerance_px": 0,
+      "expected_focus": "A",
+      "expected_rects": [
+        { "window": "A", "rect": { "x": -1012, "y": 20, "width": 992, "height": 1880 } }
+      ]
+    },
+    {
+      "label": "open_primary_B",
+      "command": { "type": "open", "window": "B", "monitor": "primary", "workspace": 4 },
+      "tolerance_px": 0,
+      "expected_focus": "B",
+      "expected_rects": [
+        { "window": "A", "rect": { "x": -1012, "y": 20, "width": 992, "height": 1880 } },
+        { "window": "B", "rect": { "x": 119, "y": 32, "width": 2729, "height": 1736 } }
+      ]
+    },
+    {
+      "label": "open_primary_C",
+      "command": { "type": "open", "window": "C", "monitor": "primary", "workspace": 4 },
+      "tolerance_px": 0,
+      "expected_focus": "C",
+      "expected_rects": [
+        { "window": "A", "rect": { "x": -1012, "y": 20, "width": 992, "height": 1880 } },
+        { "window": "B", "rect": { "x": 119, "y": 32, "width": 1354, "height": 1736 } },
+        { "window": "C", "rect": { "x": 1494, "y": 32, "width": 1354, "height": 1736 } }
+      ]
+    },
+    {
+      "label": "move_follow_primary_4_to_2",
+      "command": { "type": "move_and_follow", "window": "C", "workspace": 2 },
+      "tolerance_px": 0,
+      "expected_focus": "C",
+      "expected_rects": [
+        { "window": "A", "rect": { "x": -1012, "y": 20, "width": 992, "height": 1880 } },
+        { "window": "C", "rect": { "x": 119, "y": 32, "width": 2729, "height": 1736 } }
+      ]
+    },
+    {
+      "label": "move_follow_cross_monitor_to_portrait_2",
+      "command": { "type": "move_and_follow", "window": "C", "monitor": "portrait", "workspace": 2 },
+      "tolerance_px": 1,
+      "expected_focus": "C",
+      "expected_rects": [
+        { "window": "A", "rect": { "x": -1012, "y": 20, "width": 488, "height": 1880 } },
+        { "window": "C", "rect": { "x": -509, "y": 20, "width": 489, "height": 1880 } }
+      ]
+    },
+    {
+      "label": "move_follow_portrait_2_to_4",
+      "command": { "type": "move_and_follow", "window": "C", "workspace": 4 },
+      "tolerance_px": 0,
+      "expected_focus": "C",
+      "expected_rects": [
+        { "window": "C", "rect": { "x": -1012, "y": 20, "width": 992, "height": 1880 } }
+      ]
+    }
+  ]
+}

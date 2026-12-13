@@ -1,0 +1,566 @@
+pub mod events;
+pub mod hooks;
+#[cfg(windows)]
+mod shell;
+
+use std::fmt;
+
+use crate::layout::Rect;
+use crate::model::HandleFingerprint;
+use crate::rules::WindowIdentity;
+
+/// Converts `#RRGGBB` hex color into a Win32 `COLORREF` (`0x00BBGGRR`).
+pub fn parse_hex_color_colorref(hex: &str) -> Option<u32> {
+    let s = hex.strip_prefix('#')?;
+    if s.len() != 6 {
+        return None;
+    }
+    let r = u32::from_str_radix(&s[0..2], 16).ok()?;
+    let g = u32::from_str_radix(&s[2..4], 16).ok()?;
+    let b = u32::from_str_radix(&s[4..6], 16).ok()?;
+    Some((b << 16) | (g << 8) | r)
+}
+
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub struct DiscoveredWindow {
+    pub fingerprint: HandleFingerprint,
+    pub identity: WindowIdentity,
+    pub rect: Rect,
+    pub is_minimized: bool,
+    pub is_maximized: bool,
+}
+
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub enum PlatformError {
+    HandleInvalidOrReused(HandleFingerprint),
+    AccessDenied(isize),
+    ApiFailed { api: &'static str, code: i32 },
+    UnsupportedPlatform,
+}
+
+impl fmt::Display for PlatformError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::HandleInvalidOrReused(fp) => write!(
+                f,
+                "refused write to invalid or reused handle hwnd={:#x}/pid={}",
+                fp.hwnd, fp.pid
+            ),
+            Self::AccessDenied(hwnd) => {
+                write!(
+                    f,
+                    "access denied for elevated/inaccessible window {hwnd:#x}"
+                )
+            }
+            Self::ApiFailed { api, code } => write!(f, "Win32 {api} failed (code={code:#x})"),
+            Self::UnsupportedPlatform => write!(f, "Win32 backend requires Windows"),
+        }
+    }
+}
+
+impl std::error::Error for PlatformError {}
+
+/// Platform abstraction over native Win32 window placement, cloaking, bounds queries,
+/// decorations, and handle identity verification.
+pub trait PlatformBackend {
+    /// Returns true only if `fp.hwnd` still exists AND still belongs to `fp.pid`.
+    fn is_window_valid(&self, fp: HandleFingerprint) -> bool;
+    fn is_window_minimized(&self, hwnd: isize) -> bool;
+    /// Native WS_VISIBLE is absent. This is independent of DWM workspace cloaking.
+    fn is_window_hidden(&self, _hwnd: isize) -> bool {
+        false
+    }
+    fn is_uncloaked(&self, _hwnd: isize) -> bool {
+        true
+    }
+    fn is_window_maximized(&self, hwnd: isize) -> bool;
+    fn extended_frame_bounds(&self, hwnd: isize) -> Option<Rect>;
+    fn set_bounds(
+        &mut self,
+        fp: HandleFingerprint,
+        target_extended: Rect,
+    ) -> Result<(), PlatformError>;
+    fn set_cloaked(&mut self, fp: HandleFingerprint, cloaked: bool) -> Result<(), PlatformError>;
+    fn focus_window(&mut self, fp: HandleFingerprint) -> Result<(), PlatformError>;
+    fn foreground_hwnd(&self) -> Option<isize>;
+
+    /// Applies Windows 11 DWM border color (`#RRGGBB`) and rounded corner preference.
+    /// Default implementation is a no-op for mock backends.
+    fn apply_decorations(
+        &mut self,
+        _fp: HandleFingerprint,
+        _border_hex: Option<&str>,
+        _rounded_corners: bool,
+    ) -> Result<(), PlatformError> {
+        Ok(())
+    }
+}
+
+/// Native Win32 implementation using `SetWindowPos`, `DWMWA_EXTENDED_FRAME_BOUNDS`,
+/// `DWMWA_CLOAK`, `DWMWA_BORDER_COLOR`, and `DWMWA_WINDOW_CORNER_PREFERENCE`, with
+/// explicit handle-ownership verification before every mutation.
+#[cfg(windows)]
+#[derive(Default)]
+pub struct Win32Backend {
+    shell: Option<shell::Shell>,
+    preserve_cloak_marker: bool,
+}
+
+#[cfg(windows)]
+impl Win32Backend {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A watchdog reveal may overlap an unfinished hide on the UI thread.
+    pub(crate) fn for_watchdog() -> Self {
+        Self {
+            preserve_cloak_marker: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn is_revealed(&self, fp: HandleFingerprint) -> bool {
+        self.is_window_valid(fp)
+            && !self.is_window_hidden(fp.hwnd)
+            && !self.is_window_minimized(fp.hwnd)
+            && self.is_uncloaked(fp.hwnd)
+    }
+
+    pub fn current_pid(hwnd: isize) -> Option<u32> {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindow};
+
+        let h = HWND(hwnd as *mut _);
+        unsafe {
+            if !IsWindow(Some(h)).as_bool() {
+                return None;
+            }
+            let mut pid: u32 = 0;
+            let tid = GetWindowThreadProcessId(h, Some(&mut pid));
+            if tid == 0 || pid == 0 {
+                None
+            } else {
+                Some(pid)
+            }
+        }
+    }
+
+    pub fn raw_window_rect(hwnd: isize) -> Option<Rect> {
+        use windows::Win32::Foundation::{HWND, RECT};
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(HWND(hwnd as *mut _), &mut r) }.ok()?;
+        Some(Rect::from_ltrb(r.left, r.top, r.right, r.bottom))
+    }
+
+    /// Inspects a single native `HWND` to gather its fingerprint, process/class/title metadata,
+    /// style flags, and visible frame bounds.
+    pub fn inspect_window(&self, hwnd: isize) -> Option<DiscoveredWindow> {
+        use windows::Win32::Foundation::{CloseHandle, HWND};
+        use windows::Win32::System::Threading::{
+            OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+            QueryFullProcessImageNameW,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetWindow, GetWindowLongW,
+            GetWindowTextW, IsWindowVisible, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            WS_POPUP, WS_THICKFRAME,
+        };
+        use windows::core::PWSTR;
+
+        let h = HWND(hwnd as *mut _);
+        let pid = Self::current_pid(hwnd)?;
+
+        if !unsafe { IsWindowVisible(h) }.as_bool() {
+            return None;
+        }
+        // WinEvent also reports child render surfaces that EnumWindows omits.
+        let style = unsafe { GetWindowLongW(h, GWL_STYLE) } as u32;
+        if style & WS_CHILD.0 != 0 {
+            return None;
+        }
+        // Skip owned secondary windows (menus, tooltips, IME popups).
+        if unsafe { GetWindow(h, GW_OWNER) }.is_ok_and(|owner| !owner.0.is_null()) {
+            return None;
+        }
+
+        // Skip DWM-cloaked UWP background / other virtual desktop windows during discovery.
+        if shell::cloak_state(h).is_ok_and(|state| state != 0) {
+            return None;
+        }
+
+        let ex_style = unsafe { GetWindowLongW(h, GWL_EXSTYLE) } as u32;
+        let is_tool_window = (ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0)) != 0;
+        let is_popup = (style & WS_POPUP.0) != 0;
+        let is_resizable = (style & WS_THICKFRAME.0) != 0;
+
+        let mut class_buf = [0u16; 256];
+        let class_len = unsafe { GetClassNameW(h, &mut class_buf) } as usize;
+        let class_name = String::from_utf16_lossy(&class_buf[..class_len]);
+
+        let mut title_buf = [0u16; 512];
+        let title_len = unsafe { GetWindowTextW(h, &mut title_buf) } as usize;
+        let title = String::from_utf16_lossy(&title_buf[..title_len]);
+
+        let process_name = unsafe {
+            match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                Ok(proc_h) => {
+                    let mut path_buf = [0u16; 512];
+                    let mut len = path_buf.len() as u32;
+                    let name = if QueryFullProcessImageNameW(
+                        proc_h,
+                        PROCESS_NAME_WIN32,
+                        PWSTR(path_buf.as_mut_ptr()),
+                        &mut len,
+                    )
+                    .is_ok()
+                    {
+                        let full = String::from_utf16_lossy(&path_buf[..len as usize]);
+                        std::path::Path::new(&full)
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    let _ = CloseHandle(proc_h);
+                    name
+                }
+                Err(_) => String::new(),
+            }
+        };
+
+        let rect = self
+            .extended_frame_bounds(hwnd)
+            .or_else(|| Self::raw_window_rect(hwnd))?;
+        if rect.is_empty() {
+            return None;
+        }
+
+        Some(DiscoveredWindow {
+            fingerprint: HandleFingerprint { hwnd, pid },
+            identity: WindowIdentity {
+                process_name,
+                class_name,
+                title,
+                is_tool_window,
+                is_popup,
+                is_resizable,
+            },
+            rect,
+            is_minimized: self.is_window_minimized(hwnd),
+            is_maximized: self.is_window_maximized(hwnd),
+        })
+    }
+
+    /// Read-only enumeration of all visible top-level candidate desktop windows.
+    pub fn enumerate_manageable_windows(&self) -> Vec<DiscoveredWindow> {
+        use windows::Win32::Foundation::{HWND, LPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::EnumWindows;
+        use windows::core::BOOL;
+
+        unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let list = unsafe { &mut *(lparam.0 as *mut Vec<isize>) };
+            list.push(hwnd.0 as isize);
+            BOOL(1)
+        }
+
+        let mut handles: Vec<isize> = Vec::with_capacity(64);
+        let _ = unsafe {
+            EnumWindows(
+                Some(enum_cb),
+                LPARAM((&mut handles as *mut Vec<isize>) as isize),
+            )
+        };
+
+        let mut out = Vec::with_capacity(handles.len());
+        for hwnd in handles {
+            if let Some(info) = self.inspect_window(hwnd) {
+                out.push(info);
+            }
+        }
+        out
+    }
+}
+
+#[cfg(windows)]
+impl PlatformBackend for Win32Backend {
+    fn is_uncloaked(&self, hwnd: isize) -> bool {
+        use windows::Win32::Foundation::HWND;
+        shell::cloak_state(HWND(hwnd as *mut _)) == Ok(0)
+    }
+
+    fn is_window_hidden(&self, hwnd: isize) -> bool {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+        !unsafe { IsWindowVisible(HWND(hwnd as *mut _)) }.as_bool()
+    }
+
+    fn is_window_valid(&self, fp: HandleFingerprint) -> bool {
+        fp.hwnd != 0 && Self::current_pid(fp.hwnd) == Some(fp.pid)
+    }
+
+    fn is_window_minimized(&self, hwnd: isize) -> bool {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::IsIconic;
+        unsafe { IsIconic(HWND(hwnd as *mut _)).as_bool() }
+    }
+
+    fn is_window_maximized(&self, hwnd: isize) -> bool {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::IsZoomed;
+        unsafe { IsZoomed(HWND(hwnd as *mut _)).as_bool() }
+    }
+
+    fn extended_frame_bounds(&self, hwnd: isize) -> Option<Rect> {
+        use windows::Win32::Foundation::{HWND, RECT};
+        use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+
+        let mut r = RECT::default();
+        unsafe {
+            DwmGetWindowAttribute(
+                HWND(hwnd as *mut _),
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&mut r as *mut RECT).cast(),
+                std::mem::size_of::<RECT>() as u32,
+            )
+        }
+        .ok()?;
+        Some(Rect::from_ltrb(r.left, r.top, r.right, r.bottom))
+    }
+
+    fn set_bounds(
+        &mut self,
+        fp: HandleFingerprint,
+        target_extended: Rect,
+    ) -> Result<(), PlatformError> {
+        use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, HWND};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SWP_NOACTIVATE, SWP_NOSENDCHANGING, SWP_NOZORDER, SetWindowPos,
+        };
+
+        if !self.is_window_valid(fp) {
+            return Err(PlatformError::HandleInvalidOrReused(fp));
+        }
+
+        // Compensate for invisible DWM drop-shadow borders so visible extended frame lands on target.
+        let adjusted = if let (Some(win_r), Some(ext_r)) = (
+            Self::raw_window_rect(fp.hwnd),
+            self.extended_frame_bounds(fp.hwnd),
+        ) {
+            let pad_l = ext_r.left() - win_r.left();
+            let pad_t = ext_r.top() - win_r.top();
+            let pad_r = win_r.right() - ext_r.right();
+            let pad_b = win_r.bottom() - ext_r.bottom();
+            Rect::from_ltrb(
+                target_extended.left() - pad_l,
+                target_extended.top() - pad_t,
+                target_extended.right() + pad_r,
+                target_extended.bottom() + pad_b,
+            )
+        } else {
+            target_extended
+        };
+
+        unsafe {
+            SetWindowPos(
+                HWND(fp.hwnd as *mut _),
+                None,
+                adjusted.x,
+                adjusted.y,
+                adjusted.width,
+                adjusted.height,
+                // Apply the tile directly. Windows Terminal otherwise expands narrow columns.
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSENDCHANGING,
+            )
+        }
+        .map_err(|e| {
+            let code = e.code().0;
+            if code == ERROR_ACCESS_DENIED.to_hresult().0 {
+                PlatformError::AccessDenied(fp.hwnd)
+            } else {
+                PlatformError::ApiFailed {
+                    api: "SetWindowPos",
+                    code,
+                }
+            }
+        })
+    }
+
+    fn set_cloaked(&mut self, fp: HandleFingerprint, cloaked: bool) -> Result<(), PlatformError> {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Graphics::Dwm::{DWM_CLOAKED_APP, DWMWA_CLOAK, DwmSetWindowAttribute};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            IsWindowVisible, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+            SWP_SHOWWINDOW, SetWindowPos,
+        };
+
+        if !self.is_window_valid(fp) {
+            return Err(PlatformError::HandleInvalidOrReused(fp));
+        }
+        let hwnd = HWND(fp.hwnd as *mut _);
+        let state = shell::cloak_state(hwnd)?;
+        let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
+        let local = fp.pid == std::process::id();
+        let reveal_shell = !cloaked && shell::owns_cloak(fp);
+        if cloaked {
+            if !visible || state != 0 {
+                return Ok(());
+            }
+            // SWP_HIDEWINDOW can replace a live Chromium thumbnail with an app icon.
+            if !local && self.set_shell_cloak(fp, true).is_ok() {
+                return Ok(());
+            }
+        } else if reveal_shell {
+            self.set_shell_cloak(fp, false)?;
+        } else if state != 0 && !(local && state == DWM_CLOAKED_APP) {
+            // For example, the user moved the app to a different virtual desktop.
+            return Err(PlatformError::AccessDenied(fp.hwnd));
+        } else if state == 0 && visible {
+            return Ok(());
+        }
+
+        if !self.is_window_valid(fp) {
+            return Err(PlatformError::HandleInvalidOrReused(fp));
+        }
+        if local {
+            let val = u32::from(cloaked);
+            unsafe {
+                DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_CLOAK,
+                    (&val as *const u32).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                )
+            }
+            .map_err(|e| PlatformError::ApiFailed {
+                api: "DwmSetWindowAttribute(DWMWA_CLOAK)",
+                code: e.code().0,
+            })?;
+        } else if visible == cloaked {
+            // Shell-less apps and windows hidden by older MotionWM builds.
+            let visibility = if cloaked {
+                SWP_HIDEWINDOW
+            } else {
+                SWP_SHOWWINDOW
+            };
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | visibility,
+                )
+            }
+            .map_err(|e| PlatformError::ApiFailed {
+                api: "SetWindowPos(visibility)",
+                code: e.code().0,
+            })?;
+        }
+        let hidden = !unsafe { IsWindowVisible(hwnd) }.as_bool() || shell::cloak_state(hwnd)? != 0;
+        if hidden != cloaked {
+            return Err(PlatformError::AccessDenied(fp.hwnd));
+        }
+        if reveal_shell && !self.preserve_cloak_marker {
+            shell::clear_marker(hwnd);
+        }
+        Ok(())
+    }
+
+    fn focus_window(&mut self, fp: HandleFingerprint) -> Result<(), PlatformError> {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_MOUSE, SendInput};
+        use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
+
+        if !self.is_window_valid(fp) {
+            return Err(PlatformError::HandleInvalidOrReused(fp));
+        }
+        let hwnd = HWND(fp.hwnd as *mut _);
+        if self.foreground_hwnd() == Some(fp.hwnd) {
+            return Ok(());
+        }
+        if !self.is_revealed(fp) {
+            return Err(PlatformError::AccessDenied(fp.hwnd));
+        }
+        if unsafe { SetForegroundWindow(hwnd) }.as_bool() || self.foreground_hwnd() == Some(fp.hwnd)
+        {
+            return Ok(());
+        }
+
+        // Windows can deny activation after a workspace switch. Retry once with
+        // a mouse input record carrying no movement, buttons or wheel flags.
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            ..Default::default()
+        };
+        if unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) } == 1
+            && self.is_revealed(fp)
+            && (self.foreground_hwnd() == Some(fp.hwnd)
+                || unsafe { SetForegroundWindow(hwnd) }.as_bool())
+        {
+            return Ok(());
+        }
+        Err(PlatformError::AccessDenied(fp.hwnd))
+    }
+
+    fn foreground_hwnd(&self) -> Option<isize> {
+        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd.0.is_null() {
+            None
+        } else {
+            Some(hwnd.0 as isize)
+        }
+    }
+
+    fn apply_decorations(
+        &mut self,
+        fp: HandleFingerprint,
+        border_hex: Option<&str>,
+        rounded_corners: bool,
+    ) -> Result<(), PlatformError> {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Graphics::Dwm::{
+            DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE,
+            DWMWCP_DONOTROUND, DWMWCP_ROUND, DwmSetWindowAttribute,
+        };
+
+        if !self.is_window_valid(fp) {
+            return Err(PlatformError::HandleInvalidOrReused(fp));
+        }
+        let h = HWND(fp.hwnd as *mut _);
+
+        if let Some(hex) = border_hex
+            && let Some(colorref) = parse_hex_color_colorref(hex)
+        {
+            let _ = unsafe {
+                DwmSetWindowAttribute(
+                    h,
+                    DWMWA_BORDER_COLOR,
+                    (&colorref as *const u32).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                )
+            };
+        }
+
+        let corner_pref: DWM_WINDOW_CORNER_PREFERENCE = if rounded_corners {
+            DWMWCP_ROUND
+        } else {
+            DWMWCP_DONOTROUND
+        };
+        let _ = unsafe {
+            DwmSetWindowAttribute(
+                h,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&corner_pref as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
+                std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+            )
+        };
+        Ok(())
+    }
+}

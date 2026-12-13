@@ -1,0 +1,1279 @@
+#[cfg(windows)]
+pub mod live {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use serde_json::json;
+
+    use crate::commands::ManagerCommand;
+    use crate::compat_ws::{BarStateSnapshot, BarWindowMeta, CompatCommand, CompatWsServer};
+    use crate::config::MotionConfig;
+    use crate::controller::{Controller, ExternalWindowEvent};
+    use crate::displays::inspect_displays;
+    use crate::input::{InputAction, broadcast_wincast_toggle, cursor_position};
+    use crate::ipc::{
+        DEFAULT_INSTANCE_MUTEX, DEFAULT_IPC_PIPE, IpcRequest, IpcResponse, SingleInstanceGuard,
+        serve_one_request,
+    };
+    use crate::layout::{LOCAL_WORKSPACES, Rect, WindowId};
+    use crate::model::{HandleFingerprint, WindowMode, WorkspaceModel};
+    use crate::recovery::{EMERGENCY_STOP_EVENT_NAME, RecoveryJournal};
+    use crate::render::clock::CompositorPacer;
+    use crate::render::overlay::OverlayPresenter;
+    use crate::rules::{RuleEngine, WindowRuleAction};
+    use crate::win32::events::{SystemEvent, SystemEventWindow, WinEventWatcher};
+    use crate::win32::hooks::KeyboardHookGuard;
+    use crate::win32::{PlatformBackend, Win32Backend};
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PostMessageW, PostThreadMessageW,
+        QS_ALLINPUT, WM_CLOSE, WM_NULL,
+    };
+
+    enum IpcCommand {
+        Request {
+            req: IpcRequest,
+            reply: Sender<IpcResponse>,
+        },
+    }
+
+    struct ManagedMeta {
+        window_id: WindowId,
+        fingerprint: HandleFingerprint,
+        drag_pointer: Option<(i32, i32)>,
+        bar_meta: BarWindowMeta,
+    }
+
+    fn mouse_pressed() -> bool {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON,
+        };
+        // GetAsyncKeyState reports physical buttons even when Windows swaps them.
+        unsafe {
+            GetAsyncKeyState(VK_LBUTTON.0.into()) < 0 || GetAsyncKeyState(VK_RBUTTON.0.into()) < 0
+        }
+    }
+
+    // Some apps briefly remove WS_VISIBLE while changing their frame. Recheck
+    // after their show/minimize events have had a chance to arrive.
+    const HIDE_GRACE_MS: u64 = 50;
+
+    #[derive(Default)]
+    struct PendingHides(HashMap<isize, (WindowId, u64)>);
+
+    impl PendingHides {
+        fn next_event(
+            &mut self,
+            events: &Receiver<SystemEvent>,
+            managed: &HashMap<isize, ManagedMeta>,
+            now_ms: u64,
+        ) -> Option<SystemEvent> {
+            for event in events.try_iter() {
+                let hwnd = match event {
+                    SystemEvent::WindowHidden { hwnd } => hwnd,
+                    // A destroy callback can run while the HWND is still valid.
+                    // Never detach a live replacement based on an old event.
+                    SystemEvent::WindowDestroyed { hwnd }
+                        if managed.get(&hwnd).is_some_and(|meta| {
+                            Win32Backend::current_pid(hwnd) == Some(meta.fingerprint.pid)
+                        }) =>
+                    {
+                        hwnd
+                    }
+                    _ => return Some(event),
+                };
+                if let Some(meta) = managed.get(&hwnd) {
+                    self.0
+                        .insert(hwnd, (meta.window_id, now_ms + HIDE_GRACE_MS));
+                }
+            }
+            self.0
+                .extract_if(|_, (_, deadline)| now_ms >= *deadline)
+                .find_map(|(hwnd, (id, _))| {
+                    managed
+                        .get(&hwnd)
+                        .filter(|meta| meta.window_id == id)
+                        .map(|_| SystemEvent::WindowHidden { hwnd })
+                })
+        }
+
+        fn wait_ms(&self, now_ms: u64, idle_wait: u32) -> u32 {
+            self.0
+                .values()
+                .map(|(_, deadline)| deadline.saturating_sub(now_ms))
+                .min()
+                .unwrap_or(u64::MAX)
+                .min(u64::from(idle_wait)) as u32
+        }
+    }
+
+    /// Runs the full opt-in live Windows desktop session wiring items 1–6:
+    /// - EnumWindows + SetWinEventHook live window tracking & RuleEngine filtering
+    /// - WH_KEYBOARD_LL global hotkey & bare-Win Wincast routing
+    /// - Per-monitor animated preview overlays + compositor clock pacing + 350 ms watchdog
+    /// - Focus/unfocused DWM borders & rounded corners
+    /// - Display hotplug / DPI / power-suspend listener
+    /// - GlazeWM v3 compatible WebSocket server for YASB, Caelestia, Zebar, and custom bars
+    /// - Independent emergency-stop recovery thread & named-pipe IPC
+    pub fn run_live_session(config_path: Option<PathBuf>) -> Result<(), String> {
+        let _instance_guard = SingleInstanceGuard::acquire(DEFAULT_INSTANCE_MUTEX)
+            .map_err(|e| format!("single-instance guard: {e}"))?;
+
+        let mut config = load_or_default_config(config_path.as_deref())?;
+        let mut rules = config
+            .build_rule_engine()
+            .map_err(|e| format!("rule engine: {e}"))?;
+
+        let display_report = inspect_displays(config.gap_config())
+            .map_err(|e| format!("display inspection: {e}"))?;
+        let specs: Vec<_> = display_report
+            .displays
+            .iter()
+            .map(|d| d.to_monitor_spec(1, config.gap_config()))
+            .collect();
+        let primary_idx = display_report
+            .displays
+            .iter()
+            .position(|d| d.is_primary)
+            .unwrap_or(0);
+
+        let mut model = WorkspaceModel::new(specs, primary_idx)
+            .map_err(|e| format!("workspace model init: {e}"))?;
+        apply_layout_defaults(&mut model, None, &config);
+        let journal = RecoveryJournal::with_file(RecoveryJournal::default_journal_path());
+        let backend = Win32Backend::new();
+        let mut controller = Controller::new(model, backend, journal.clone());
+        controller.set_motion(config.motion);
+
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let _emergency_thread =
+            spawn_emergency_stop_watchdog(journal.clone(), Arc::clone(&shutdown_flag));
+
+        let (sys_tx, sys_rx) = mpsc::channel::<SystemEvent>();
+        let (input_tx, input_rx) = mpsc::channel::<InputAction>();
+        let (compat_tx, compat_rx) = mpsc::channel::<CompatCommand>();
+        let (ipc_tx, ipc_rx) = mpsc::channel::<IpcCommand>();
+        let (tick_tx, tick_rx) = mpsc::channel::<()>();
+
+        // Install Win32 system window, WinEvent hooks, and low-level keyboard hook.
+        let _sys_window = SystemEventWindow::create()?;
+        let _win_events = WinEventWatcher::install(sys_tx)?;
+        let kb_hook = KeyboardHookGuard::install(config.input.resize_step_percent, input_tx)?;
+
+        // Prepare per-monitor click-through preview overlays and compositor clock pacer.
+        let origin = Instant::now();
+        let mut overlays = OverlayPresenter::new(
+            &display_report.displays,
+            origin,
+            config.motion.compositor_slides,
+        );
+        let ui_thread = unsafe { GetCurrentThreadId() };
+        let wake = move || {
+            let _ = unsafe { PostThreadMessageW(ui_thread, WM_NULL, WPARAM(0), LPARAM(0)) };
+        };
+        let pacer = CompositorPacer::spawn(move |_| {
+            let _ = tick_tx.send(());
+            wake();
+        });
+
+        let mut next_win_id: u32 = 1;
+        let mut by_hwnd: HashMap<isize, ManagedMeta> = HashMap::new();
+        let mut hwnd_by_win: HashMap<WindowId, isize> = HashMap::new();
+
+        // Initial desktop window discovery (skips Caelestia, YASB, Zebar, Wincast, lab, tool windows).
+        let mut discovered = controller.backend().enumerate_manageable_windows();
+        // EnumWindows is front-to-back. Preserve the user's foreground window.
+        discovered.reverse();
+        for win in discovered {
+            if win.is_minimized {
+                continue;
+            }
+            let action = rules.evaluate(&win.identity);
+            if matches!(action, WindowRuleAction::Ignore) {
+                continue;
+            }
+            let mon_idx = monitor_for_rect(controller.model(), win.rect).unwrap_or(primary_idx);
+            let win_id = WindowId(next_win_id);
+            next_win_id += 1;
+            let floating_rect = match action {
+                WindowRuleAction::Float { .. } => Some(win.rect),
+                _ => None,
+            };
+            let now_ns = origin.elapsed().as_nanos() as u64;
+            if controller
+                .execute_command(
+                    ManagerCommand::OpenWindow {
+                        window: win_id,
+                        handle: Some(win.fingerprint),
+                        monitor: Some(mon_idx),
+                        workspace: Some(1),
+                        floating: floating_rect,
+                    },
+                    now_ns,
+                )
+                .is_ok()
+            {
+                hwnd_by_win.insert(win_id, win.fingerprint.hwnd);
+                by_hwnd.insert(
+                    win.fingerprint.hwnd,
+                    ManagedMeta {
+                        window_id: win_id,
+                        fingerprint: win.fingerprint,
+                        drag_pointer: None,
+                        bar_meta: BarWindowMeta {
+                            process_name: win.identity.process_name,
+                            class_name: win.identity.class_name,
+                            title: win.identity.title,
+                        },
+                    },
+                );
+            }
+        }
+        // Discovery has no presenter. Do not retarget the first live command from a fictitious opening pose.
+        controller.cancel_previews();
+        apply_all_decorations(&mut controller, &by_hwnd, &config);
+
+        // Start GlazeWM-compatible WebSocket server for YASB / Caelestia / Zebar / custom bars.
+        let initial_snap = build_bar_snapshot(controller.model(), false, &by_hwnd);
+        let bar_ws = if config.bar_compat.enabled {
+            match CompatWsServer::start_with_wake(
+                &config.bar_compat.bind_addr,
+                initial_snap,
+                Some(compat_tx),
+                wake,
+            ) {
+                Ok(server) => {
+                    println!(
+                        "Bar compatibility WebSocket listening on ws://{} (YASB/Caelestia/Zebar)",
+                        server.local_addr()
+                    );
+                    Some(server)
+                }
+                Err(err) => {
+                    eprintln!("warning: bar compatibility WebSocket unavailable: {err}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        // Start local named-pipe IPC worker thread.
+        let ipc_shutdown = Arc::clone(&shutdown_flag);
+        let _ipc_thread = thread::Builder::new()
+            .name("motionwm-ipc-server".to_owned())
+            .spawn(move || {
+                while !ipc_shutdown.load(Ordering::Acquire) {
+                    let tx_clone = ipc_tx.clone();
+                    let _ = serve_one_request(DEFAULT_IPC_PIPE, |req| {
+                        let (r_tx, r_rx) = mpsc::channel();
+                        if tx_clone
+                            .send(IpcCommand::Request {
+                                req: req.clone(),
+                                reply: r_tx,
+                            })
+                            .is_err()
+                        {
+                            return IpcResponse::err("session shutting down");
+                        }
+                        wake();
+                        r_rx.recv_timeout(Duration::from_secs(2))
+                            .unwrap_or_else(|_| IpcResponse::err("session timed out"))
+                    });
+                }
+            });
+
+        println!(
+            "MotionWM live session active on {} displays ({} managed windows). Press Alt+Shift+Q or run `motionwm stop` to exit.",
+            controller.model().monitor_count(),
+            by_hwnd.len()
+        );
+
+        let mut last_resize_mode = false;
+        let mut last_foreground = None;
+        let mut last_settle_poll = Instant::now();
+        let mut pending_hides = PendingHides::default();
+
+        while !shutdown_flag.load(Ordering::Acquire) {
+            pump_win32_messages();
+            let now_ns = origin.elapsed().as_nanos() as u64;
+            let now_ms = now_ns / 1_000_000;
+
+            // Alt+Tab can reveal a shell-cloaked HWND before the workspace changes.
+            // Ignore a stale foreground handle still cloaked by our own switch.
+            let foreground = controller.backend().foreground_hwnd();
+            if let Some(hwnd) = foreground
+                && let Some(meta) = by_hwnd.get(&hwnd)
+                && !controller.model().is_paused()
+                && controller.model().focused_window() != Some(meta.window_id)
+                && (foreground != last_foreground
+                    || controller.recovery().contains(meta.fingerprint))
+                && controller.backend().is_revealed(meta.fingerprint)
+            {
+                execute_and_animate(
+                    &mut controller,
+                    &mut overlays,
+                    &pacer,
+                    &hwnd_by_win,
+                    &by_hwnd,
+                    &config,
+                    bar_ws.as_ref(),
+                    kb_hook.in_resize_mode(),
+                    ManagerCommand::FocusWindow {
+                        window: meta.window_id,
+                    },
+                    now_ns,
+                );
+            }
+            last_foreground = foreground;
+
+            let mut reload_requested = false;
+            // 1. Drain keyboard actions (highest priority: immediate response).
+            while let Ok(action) = input_rx.try_recv() {
+                match action {
+                    InputAction::ToggleWincast => {
+                        if config.input.route_launcher_to_cursor_monitor
+                            && let Some((cx, cy)) = cursor_position()
+                            && let Some(mon_idx) = monitor_for_point(controller.model(), cx, cy)
+                        {
+                            let ws = controller.model().active_workspace(mon_idx).unwrap_or(1);
+                            let _ = controller.execute_command(
+                                ManagerCommand::SwitchWorkspace {
+                                    monitor: Some(mon_idx),
+                                    workspace: ws,
+                                },
+                                now_ns,
+                            );
+                        }
+                        let _ = broadcast_wincast_toggle(&config.input.bare_win_message);
+                    }
+                    InputAction::Command(cmd) => {
+                        execute_and_animate(
+                            &mut controller,
+                            &mut overlays,
+                            &pacer,
+                            &hwnd_by_win,
+                            &by_hwnd,
+                            &config,
+                            bar_ws.as_ref(),
+                            kb_hook.in_resize_mode(),
+                            cmd,
+                            now_ns,
+                        );
+                    }
+                    InputAction::Redraw => {
+                        reapply_visible_bounds(&mut controller, &by_hwnd, &config);
+                    }
+                    InputAction::ReloadConfig => reload_requested = true,
+                    InputAction::ExitManager => {
+                        shutdown_flag.store(true, Ordering::Release);
+                    }
+                    InputAction::PassThrough | InputAction::Consume => {}
+                }
+            }
+
+            // Detect resize-mode changes for YASB/Zebar binding mode widgets.
+            let in_resize = kb_hook.in_resize_mode();
+            if in_resize != last_resize_mode {
+                last_resize_mode = in_resize;
+                if let Some(ws) = &bar_ws {
+                    let snap = build_bar_snapshot(controller.model(), in_resize, &by_hwnd);
+                    let modes = snap.binding_modes_json();
+                    ws.update_snapshot(snap);
+                    ws.publish_event("binding_modes_changed", modes);
+                }
+            }
+
+            // Bar commands and keyboard shortcuts use the same transition path.
+            while let Ok(action) = compat_rx.try_recv() {
+                let model = controller.model();
+                let monitor = model.focused_monitor();
+                let workspace = model.active_workspace(monitor).expect("focused monitor");
+                let command = match action {
+                    CompatCommand::FocusWorkspace { ref name }
+                    | CompatCommand::MoveToWorkspace { ref name } => {
+                        let snap = build_bar_snapshot(model, in_resize, &by_hwnd);
+                        let Some((mon, workspace)) = snap.resolve_workspace_name(name) else {
+                            continue;
+                        };
+                        if matches!(action, CompatCommand::FocusWorkspace { .. }) {
+                            ManagerCommand::SwitchWorkspace {
+                                monitor: Some(mon),
+                                workspace,
+                            }
+                        } else {
+                            ManagerCommand::MoveAndFollow {
+                                window: None,
+                                monitor: Some(mon),
+                                workspace,
+                            }
+                        }
+                    }
+                    CompatCommand::FocusNextWorkspace | CompatCommand::FocusPrevWorkspace => {
+                        let count = LOCAL_WORKSPACES as u8;
+                        let steps = if matches!(action, CompatCommand::FocusPrevWorkspace) {
+                            count - 1
+                        } else {
+                            1
+                        };
+                        ManagerCommand::SwitchWorkspace {
+                            monitor: Some(monitor),
+                            workspace: (workspace - 1 + steps) % count + 1,
+                        }
+                    }
+                    CompatCommand::SetLayout(mode) => ManagerCommand::SetLayoutMode {
+                        monitor,
+                        workspace,
+                        mode,
+                    },
+                    CompatCommand::CycleLayout { reverse } => {
+                        ManagerCommand::CycleLayout { reverse }
+                    }
+                    CompatCommand::MoveDirection(direction) => {
+                        ManagerCommand::MoveDirection { direction }
+                    }
+                    CompatCommand::ToggleTilingDirection => ManagerCommand::ToggleSplitAxis,
+                    CompatCommand::ToggleFloating => ManagerCommand::ToggleFloating,
+                    CompatCommand::ToggleFullscreen => ManagerCommand::ToggleFullscreen,
+                    CompatCommand::ToggleMinimized => ManagerCommand::ToggleMinimized,
+                    CompatCommand::TogglePause => ManagerCommand::TogglePause,
+                    CompatCommand::ReloadConfig => {
+                        reload_requested = true;
+                        continue;
+                    }
+                    CompatCommand::Redraw => {
+                        reapply_visible_bounds(&mut controller, &by_hwnd, &config);
+                        continue;
+                    }
+                    CompatCommand::Exit => {
+                        shutdown_flag.store(true, Ordering::Release);
+                        break;
+                    }
+                };
+                execute_and_animate(
+                    &mut controller,
+                    &mut overlays,
+                    &pacer,
+                    &hwnd_by_win,
+                    &by_hwnd,
+                    &config,
+                    bar_ws.as_ref(),
+                    in_resize,
+                    command,
+                    now_ns,
+                );
+            }
+
+            // 3. Drain WinEvents & system display/power broadcasts.
+            while let Some(ev) = pending_hides.next_event(&sys_rx, &by_hwnd, now_ms) {
+                handle_system_event(
+                    ev,
+                    &mut controller,
+                    &mut overlays,
+                    &pacer,
+                    &rules,
+                    &config,
+                    bar_ws.as_ref(),
+                    in_resize,
+                    &mut next_win_id,
+                    &mut by_hwnd,
+                    &mut hwnd_by_win,
+                    now_ns,
+                );
+            }
+
+            // 4. Drain named-pipe CLI IPC requests.
+            let previous_modes = config.layout.modes();
+            let previous_compositor_slides = config.motion.compositor_slides;
+            drain_ipc_requests(
+                &ipc_rx,
+                reload_requested,
+                &mut controller,
+                &mut config,
+                &mut rules,
+                &kb_hook,
+                &by_hwnd,
+                config_path.as_deref(),
+                &shutdown_flag,
+            );
+
+            let layout_changed = previous_modes != config.layout.modes();
+            if layout_changed || (overlays.is_visible() && !controller.has_active_previews()) {
+                overlays.cancel_and_hide();
+                controller.cancel_previews();
+                pacer.set_active(false);
+            }
+            if previous_compositor_slides != config.motion.compositor_slides {
+                overlays.set_compositor_slides(config.motion.compositor_slides);
+            }
+            if layout_changed {
+                apply_layout_defaults(controller.model_mut(), Some(previous_modes), &config);
+                reapply_visible_bounds(&mut controller, &by_hwnd, &config);
+                if let Some(ws) = &bar_ws {
+                    ws.update_snapshot(build_bar_snapshot(controller.model(), in_resize, &by_hwnd));
+                    ws.publish_event("workspace_updated", json!({}));
+                }
+            }
+
+            // 5. Render compositor-clock-paced animation frame (only when active).
+            if tick_rx.try_recv().is_ok() {
+                let frame_ns = origin.elapsed().as_nanos() as u64;
+                controller.for_each_preview(|area, timeline| {
+                    overlays.present_frame(timeline, frame_ns, area);
+                });
+                pacer.complete_pending_frame();
+                if !overlays.is_visible() {
+                    pacer.set_active(false);
+                }
+            }
+
+            // 6. Watchdog & bounded settle checks (low frequency, off hot frame path).
+            if last_settle_poll.elapsed() >= Duration::from_millis(25) {
+                last_settle_poll = Instant::now();
+                let _ = controller.poll_settle_checks(now_ms);
+                if overlays.is_visible() {
+                    controller.poll_watchdogs(now_ms, |area| overlays.hide_preview(area));
+                    if !overlays.is_visible() {
+                        pacer.set_active(false);
+                    }
+                }
+            }
+
+            // Keyboard, window events and compositor ticks wake us immediately.
+            if shutdown_flag.load(Ordering::Acquire) {
+                break;
+            }
+            let wait_ms = if overlays.is_visible() || controller.has_pending_settle() {
+                25
+            } else {
+                250
+            };
+            let wait_ms = pending_hides.wait_ms(origin.elapsed().as_millis() as u64, wait_ms);
+            unsafe {
+                MsgWaitForMultipleObjectsEx(None, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            }
+        }
+
+        // Guaranteed clean teardown: stop pacer, hide overlays, uncloak all hidden windows.
+        pacer.set_active(false);
+        overlays.cancel_and_hide();
+        drop(bar_ws);
+        let report = controller.emergency_stop_and_restore();
+        println!(
+            "MotionWM session exited cleanly (restored={}, skipped_stale={}, failed={}).",
+            report.restored, report.skipped_stale, report.failed
+        );
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_and_animate(
+        controller: &mut Controller<Win32Backend>,
+        overlays: &mut OverlayPresenter,
+        pacer: &CompositorPacer,
+        hwnd_by_win: &HashMap<WindowId, isize>,
+        by_hwnd: &HashMap<isize, ManagedMeta>,
+        config: &MotionConfig,
+        bar_ws: Option<&CompatWsServer>,
+        in_resize_mode: bool,
+        command: ManagerCommand,
+        now_ns: u64,
+    ) {
+        if matches!(command, ManagerCommand::ToggleMinimized) {
+            // Keep minimized apps in the taskbar. Workspace hiding would make them unreachable.
+            use windows::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, ShowWindowAsync};
+            if !controller.model().is_paused()
+                && let Some(id) = controller.model().focused_window()
+                && let Some(window) = controller.model().window(id)
+                && let Some(fp) = window.handle
+                && controller.backend().is_window_valid(fp)
+            {
+                let _ = unsafe { ShowWindowAsync(HWND(fp.hwnd as *mut _), SW_MINIMIZE) };
+            }
+            return;
+        }
+        if matches!(command, ManagerCommand::CloseWindow { window: None }) {
+            // A close request can be declined, e.g. by an unsaved document.
+            if !controller.model().is_paused()
+                && let Some(hwnd) = controller.backend().foreground_hwnd()
+                && let Some(meta) = by_hwnd.get(&hwnd)
+                && controller.backend().is_window_valid(meta.fingerprint)
+            {
+                let _ = unsafe {
+                    PostMessageW(Some(HWND(hwnd as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0))
+                };
+            }
+            return;
+        }
+        let workspace_area = command
+            .workspace_switch(controller.model())
+            .and_then(|(monitor, _)| controller.model().monitor_spec(monitor))
+            .map(|spec| spec.work_rect);
+        if config.motion.compositor_slides {
+            controller.for_each_preview(|preview_area, timeline| {
+                if preview_area == workspace_area {
+                    overlays.sync_composed(workspace_area, timeline, now_ns);
+                }
+            });
+        }
+        let previous_layout = active_layout(controller.model());
+        let dragged = controller.model().dragging_window();
+        let result = controller.execute_with_preview(command, now_ns, |timeline, targets| {
+            // Wait for the compositor concurrently with thumbnail registration.
+            pacer.set_active(true);
+            if !overlays.prepare_transition(timeline, now_ns, workspace_area, targets, hwnd_by_win)
+            {
+                timeline.cancel();
+            }
+        });
+        let transition = match result {
+            Ok(transition) => transition,
+            Err(err) => {
+                eprintln!("MotionWM command failed: {err}");
+                overlays.cancel_and_hide();
+                controller.cancel_previews();
+                pacer.set_active(false);
+                return;
+            }
+        };
+
+        if workspace_area.is_none() && controller.timeline().generation() == transition.generation {
+            overlays.after_placement(controller.timeline_mut());
+        }
+
+        // Shell-less windows use SWP_HIDEWINDOW. Their DWM sources can turn
+        // into icon placeholders, so expose the native result immediately.
+        if overlays.is_visible()
+            && transition.visibility_changes.iter().any(|change| {
+                change.after == crate::layout::Visibility::Hidden
+                    && hwnd_by_win.get(&change.window).is_some_and(|&hwnd| {
+                        !unsafe {
+                            windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(HWND(
+                                hwnd as *mut _,
+                            ))
+                        }
+                        .as_bool()
+                    })
+            })
+        {
+            overlays.hide_preview(workspace_area);
+            controller.cancel_preview(workspace_area);
+        }
+        if overlays.is_visible() && !controller.has_active_previews() {
+            overlays.cancel_and_hide();
+        }
+        if !overlays.is_visible() {
+            pacer.set_active(false);
+        }
+        if transition.focused_window_before != transition.focused_window_after {
+            for id in [
+                transition.focused_window_before,
+                transition.focused_window_after,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let Some(meta) = hwnd_by_win.get(&id).and_then(|hwnd| by_hwnd.get(hwnd)) {
+                    decorate(controller, meta, config);
+                }
+            }
+        }
+
+        if let Some(ws) = bar_ws {
+            let snap = build_bar_snapshot(controller.model(), in_resize_mode, by_hwnd);
+            let event_name = match command {
+                ManagerCommand::DropTile { .. }
+                    if transition.before.iter().any(|p| {
+                        transition.after.iter().any(|q| {
+                            p.window == q.window
+                                && (p.monitor != q.monitor
+                                    || (Some(p.window) != dragged && p.rect != q.rect))
+                        })
+                    }) =>
+                {
+                    "focused_container_moved"
+                }
+                ManagerCommand::SwitchWorkspace { .. } => "workspace_activated",
+                ManagerCommand::MoveAndFollow { .. }
+                | ManagerCommand::SwapDirection { .. }
+                | ManagerCommand::MoveDirection { .. } => "focused_container_moved",
+                ManagerCommand::TogglePause => "pause_changed",
+                ManagerCommand::ToggleSplitAxis
+                | ManagerCommand::CycleLayout { .. }
+                | ManagerCommand::SetLayoutMode { .. } => "tiling_direction_changed",
+                ManagerCommand::FocusDirection { .. } | ManagerCommand::FocusWindow { .. } => {
+                    "focus_changed"
+                }
+                _ => "workspace_updated",
+            };
+            let payload = match command {
+                ManagerCommand::TogglePause => {
+                    json!({ "isPaused": controller.model().is_paused() })
+                }
+                _ => json!({}),
+            };
+            ws.update_snapshot(snap);
+            if workspace_area.is_some() && matches!(command, ManagerCommand::FocusWindow { .. }) {
+                ws.publish_event("workspace_activated", json!({}));
+            }
+            if previous_layout != active_layout(controller.model())
+                && matches!(
+                    command,
+                    ManagerCommand::MoveDirection { .. } | ManagerCommand::DropTile { .. }
+                )
+            {
+                ws.publish_event("tiling_direction_changed", json!({}));
+            }
+            if event_name == "focused_container_moved"
+                && (transition.focused_monitor_before != transition.focused_monitor_after
+                    || transition.focused_window_before != transition.focused_window_after)
+            {
+                ws.publish_event("focus_changed", json!({}));
+            }
+            ws.publish_event(event_name, payload);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_system_event(
+        ev: SystemEvent,
+        controller: &mut Controller<Win32Backend>,
+        overlays: &mut OverlayPresenter,
+        pacer: &CompositorPacer,
+        rules: &RuleEngine,
+        config: &MotionConfig,
+        bar_ws: Option<&CompatWsServer>,
+        in_resize_mode: bool,
+        next_win_id: &mut u32,
+        by_hwnd: &mut HashMap<isize, ManagedMeta>,
+        hwnd_by_win: &mut HashMap<WindowId, isize>,
+        now_ns: u64,
+    ) {
+        let now_ms = now_ns / 1_000_000;
+        // WinEvents are hints. A destroyed HWND may already belong to a new
+        // process, and an old hide can arrive after a workspace was restored.
+        if let SystemEvent::WindowHidden { hwnd }
+        | SystemEvent::WindowDestroyed { hwnd }
+        | SystemEvent::WindowShown { hwnd }
+        | SystemEvent::Unminimized { hwnd } = ev
+            && let Some(meta) = by_hwnd.get(&hwnd)
+        {
+            let fp = meta.fingerprint;
+            if !controller.backend().is_window_valid(fp)
+                || (matches!(ev, SystemEvent::WindowHidden { .. })
+                    && controller.should_unmanage_hidden(fp))
+            {
+                let id = meta.window_id;
+                by_hwnd.remove(&hwnd);
+                hwnd_by_win.remove(&id);
+                overlays.remove_source(id, |area| controller.cancel_preview(Some(area)));
+                execute_and_animate(
+                    controller,
+                    overlays,
+                    pacer,
+                    hwnd_by_win,
+                    by_hwnd,
+                    config,
+                    bar_ws,
+                    in_resize_mode,
+                    ManagerCommand::CloseWindow { window: Some(id) },
+                    now_ns,
+                );
+                if let Some(ws) = bar_ws {
+                    ws.publish_event("window_unmanaged", json!({ "handle": hwnd }));
+                }
+            }
+        }
+        match ev {
+            SystemEvent::WindowShown { hwnd } | SystemEvent::Unminimized { hwnd } => {
+                if let Some(meta) = by_hwnd.get(&hwnd) {
+                    if controller
+                        .model()
+                        .window(meta.window_id)
+                        .is_some_and(|w| matches!(w.mode, WindowMode::Minimized { .. }))
+                        && controller.backend().is_revealed(meta.fingerprint)
+                    {
+                        execute_and_animate(
+                            controller,
+                            overlays,
+                            pacer,
+                            hwnd_by_win,
+                            by_hwnd,
+                            config,
+                            bar_ws,
+                            in_resize_mode,
+                            ManagerCommand::FocusWindow {
+                                window: meta.window_id,
+                            },
+                            now_ns,
+                        );
+                    }
+                    return;
+                }
+                if let Some(win) = controller.backend().inspect_window(hwnd) {
+                    let action = rules.evaluate(&win.identity);
+                    if matches!(action, WindowRuleAction::Ignore) {
+                        return;
+                    }
+                    let win_id = WindowId(*next_win_id);
+                    *next_win_id += 1;
+                    let mon_idx = monitor_for_rect(controller.model(), win.rect);
+                    let floating = match action {
+                        WindowRuleAction::Float { .. } => Some(win.rect),
+                        _ => None,
+                    };
+                    if win.is_minimized || controller.model().is_paused() {
+                        return;
+                    }
+                    let command = ManagerCommand::OpenWindow {
+                        window: win_id,
+                        handle: Some(win.fingerprint),
+                        monitor: mon_idx,
+                        workspace: None,
+                        floating,
+                    };
+                    hwnd_by_win.insert(win_id, hwnd);
+                    by_hwnd.insert(
+                        hwnd,
+                        ManagedMeta {
+                            window_id: win_id,
+                            fingerprint: win.fingerprint,
+                            drag_pointer: None,
+                            bar_meta: BarWindowMeta {
+                                process_name: win.identity.process_name,
+                                class_name: win.identity.class_name,
+                                title: win.identity.title,
+                            },
+                        },
+                    );
+                    execute_and_animate(
+                        controller,
+                        overlays,
+                        pacer,
+                        hwnd_by_win,
+                        by_hwnd,
+                        config,
+                        bar_ws,
+                        in_resize_mode,
+                        command,
+                        now_ns,
+                    );
+                    if controller.model().window(win_id).is_none() {
+                        hwnd_by_win.remove(&win_id);
+                        by_hwnd.remove(&hwnd);
+                    } else if let Some(ws) = bar_ws {
+                        ws.publish_event("window_managed", json!({ "handle": hwnd }));
+                    }
+                }
+            }
+            SystemEvent::Minimized { hwnd } => {
+                if let Some(meta) = by_hwnd.get(&hwnd)
+                    && controller.backend().is_window_valid(meta.fingerprint)
+                {
+                    overlays.remove_source(meta.window_id, |area| {
+                        controller.cancel_preview(Some(area))
+                    });
+                    execute_and_animate(
+                        controller,
+                        overlays,
+                        pacer,
+                        hwnd_by_win,
+                        by_hwnd,
+                        config,
+                        bar_ws,
+                        in_resize_mode,
+                        ManagerCommand::MinimizeWindow {
+                            window: meta.window_id,
+                        },
+                        now_ns,
+                    );
+                }
+            }
+            // The hook wakes the message loop. Focus is sampled before dispatch.
+            SystemEvent::ForegroundChanged { .. } => {}
+            SystemEvent::MoveSizeStart { hwnd } => {
+                if let Some(meta) = by_hwnd.get_mut(&hwnd)
+                    && !controller.model().is_paused()
+                    && controller.backend().is_revealed(meta.fingerprint)
+                    && controller
+                        .execute_command(
+                            ManagerCommand::BeginUserDrag {
+                                window: meta.window_id,
+                            },
+                            now_ns,
+                        )
+                        .is_ok()
+                {
+                    meta.drag_pointer = if mouse_pressed() {
+                        cursor_position()
+                    } else {
+                        None
+                    };
+                    overlays.remove_source(meta.window_id, |area| {
+                        controller.cancel_preview(Some(area))
+                    });
+                    if !overlays.is_visible() {
+                        pacer.set_active(false);
+                    }
+                }
+            }
+            SystemEvent::MoveSizeEnd { hwnd } => {
+                if let Some(meta) = by_hwnd.get_mut(&hwnd)
+                    && controller.model().dragging_window() == Some(meta.window_id)
+                {
+                    let pointer = meta.drag_pointer.take();
+                    if !controller.backend().is_revealed(meta.fingerprint) {
+                        controller.model_mut().end_user_drag();
+                        return;
+                    }
+                    // Keyboard moves and cancellations have no reliable drop location.
+                    let command = match (pointer, cursor_position()) {
+                        (Some(start), Some((x, y))) if start != (x, y) && !mouse_pressed() => {
+                            ManagerCommand::DropTile { x, y }
+                        }
+                        _ => ManagerCommand::EndUserDrag,
+                    };
+                    execute_and_animate(
+                        controller,
+                        overlays,
+                        pacer,
+                        hwnd_by_win,
+                        by_hwnd,
+                        config,
+                        bar_ws,
+                        in_resize_mode,
+                        command,
+                        now_ns,
+                    );
+                }
+            }
+            SystemEvent::LocationChanged { hwnd } => {
+                if let Some(meta) = by_hwnd.get(&hwnd)
+                    && controller.model().dragging_window() != Some(meta.window_id)
+                    && controller.backend().is_revealed(meta.fingerprint)
+                {
+                    controller.handle_external_event(
+                        ExternalWindowEvent::LateAppResize {
+                            window: meta.window_id,
+                        },
+                        now_ms,
+                    );
+                }
+            }
+            SystemEvent::DisplayChanged => {
+                overlays.cancel_and_hide();
+                controller.cancel_previews();
+                pacer.set_active(false);
+                if let Ok(rep) = inspect_displays(config.gap_config()) {
+                    overlays.rebuild(&rep.displays, config.motion.compositor_slides);
+                    if let Some(ws) = bar_ws {
+                        ws.update_snapshot(build_bar_snapshot(
+                            controller.model(),
+                            in_resize_mode,
+                            by_hwnd,
+                        ));
+                        ws.publish_event("monitor_updated", json!({}));
+                    }
+                }
+            }
+            SystemEvent::PowerSuspend | SystemEvent::PowerResume => {
+                overlays.cancel_and_hide();
+                controller.cancel_previews();
+                pacer.set_active(false);
+            }
+            SystemEvent::WindowHidden { .. } | SystemEvent::WindowDestroyed { .. } => {}
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn drain_ipc_requests(
+        ipc_rx: &Receiver<IpcCommand>,
+        reload_requested: bool,
+        controller: &mut Controller<Win32Backend>,
+        config: &mut Arc<MotionConfig>,
+        rules: &mut RuleEngine,
+        kb_hook: &KeyboardHookGuard,
+        by_hwnd: &HashMap<isize, ManagedMeta>,
+        config_path: Option<&Path>,
+        shutdown_flag: &Arc<AtomicBool>,
+    ) {
+        let requests = reload_requested
+            .then_some((IpcRequest::Reload, None))
+            .into_iter()
+            .chain(
+                ipc_rx
+                    .try_iter()
+                    .map(|IpcCommand::Request { req, reply }| (req, Some(reply))),
+            );
+        for (req, reply) in requests {
+            let resp = match req {
+                IpcRequest::Status => IpcResponse {
+                    ok: true,
+                    message: format!(
+                        "running (paused={}, gen={}, displays={}, managed={}, hidden={}, layout={})",
+                        controller.model().is_paused(),
+                        controller.model().generation(),
+                        controller.model().monitor_count(),
+                        by_hwnd.len(),
+                        controller.recovery().hidden_count(),
+                        active_layout(controller.model()).as_str()
+                    ),
+                    paused: Some(controller.model().is_paused()),
+                    generation: Some(controller.model().generation()),
+                    managed_windows: Some(by_hwnd.len()),
+                    hidden_windows: Some(controller.recovery().hidden_count()),
+                },
+                IpcRequest::TogglePause => {
+                    let next = !controller.model().is_paused();
+                    controller.model_mut().set_paused(next);
+                    IpcResponse::ok(format!("paused={next}"))
+                }
+                IpcRequest::Reload => match load_or_default_config(config_path) {
+                    Ok(new_cfg) => match new_cfg.build_rule_engine() {
+                        Ok(new_rules) => {
+                            kb_hook.set_resize_step_percent(new_cfg.input.resize_step_percent);
+                            controller.set_motion(new_cfg.motion);
+                            *config = new_cfg;
+                            *rules = new_rules;
+                            apply_all_decorations(controller, by_hwnd, config);
+                            IpcResponse::ok("reloaded configuration")
+                        }
+                        Err(err) => IpcResponse::err(format!("reload rule error: {err}")),
+                    },
+                    Err(err) => IpcResponse::err(format!("reload rejected: {err}")),
+                },
+                IpcRequest::Recover => {
+                    let rep = controller.recover_windows();
+                    IpcResponse::ok(format!(
+                        "recovered: restored={}, skipped_stale={}, failed={}",
+                        rep.restored, rep.skipped_stale, rep.failed
+                    ))
+                }
+                IpcRequest::Stop => {
+                    shutdown_flag.store(true, Ordering::Release);
+                    IpcResponse::ok("stopping live MotionWM session")
+                }
+            };
+            if let Some(reply) = reply {
+                let _ = reply.send(resp);
+            } else if !resp.ok {
+                eprintln!("MotionWM reload failed: {}", resp.message);
+            }
+        }
+    }
+
+    fn active_layout(model: &WorkspaceModel) -> crate::model::LayoutMode {
+        let monitor = model.focused_monitor();
+        model
+            .active_workspace(monitor)
+            .and_then(|ws| model.workspace_layout_mode(monitor, ws))
+            .expect("active workspace")
+    }
+
+    fn apply_layout_defaults(
+        model: &mut WorkspaceModel,
+        previous: Option<[crate::model::LayoutMode; LOCAL_WORKSPACES]>,
+        config: &MotionConfig,
+    ) {
+        for (index, mode) in config.layout.modes().into_iter().enumerate() {
+            if previous.is_some_and(|old| old[index] == mode) {
+                continue;
+            }
+            for monitor in 0..model.monitor_count() {
+                model
+                    .set_workspace_layout_mode(monitor, (index + 1) as u8, mode)
+                    .expect("valid workspace");
+            }
+        }
+    }
+
+    fn apply_all_decorations(
+        controller: &mut Controller<Win32Backend>,
+        by_hwnd: &HashMap<isize, ManagedMeta>,
+        config: &MotionConfig,
+    ) {
+        for meta in by_hwnd.values() {
+            decorate(controller, meta, config);
+        }
+    }
+
+    fn decorate(
+        controller: &mut Controller<Win32Backend>,
+        meta: &ManagedMeta,
+        config: &MotionConfig,
+    ) {
+        let color = if controller.model().focused_window() == Some(meta.window_id) {
+            &config.appearance.focused_border_hex
+        } else {
+            &config.appearance.unfocused_border_hex
+        };
+        let _ = controller.backend_mut().apply_decorations(
+            meta.fingerprint,
+            Some(color),
+            config.appearance.rounded_corners,
+        );
+    }
+
+    fn reapply_visible_bounds(
+        controller: &mut Controller<Win32Backend>,
+        by_hwnd: &HashMap<isize, ManagedMeta>,
+        config: &MotionConfig,
+    ) {
+        let mut visible = Vec::new();
+        controller.model().collect_visible_placements(&mut visible);
+        for p in visible {
+            if let Some(managed) = controller.model().window(p.window)
+                && let Some(fp) = managed.handle
+            {
+                let _ = controller.backend_mut().set_bounds(fp, p.rect);
+            }
+        }
+        apply_all_decorations(controller, by_hwnd, config);
+    }
+
+    fn build_bar_snapshot(
+        model: &WorkspaceModel,
+        in_resize_mode: bool,
+        by_hwnd: &HashMap<isize, ManagedMeta>,
+    ) -> BarStateSnapshot {
+        BarStateSnapshot::from_model(model, in_resize_mode, &|win_id| {
+            by_hwnd
+                .values()
+                .find(|m| m.window_id == win_id)
+                .map(|m| m.bar_meta.clone())
+        })
+    }
+
+    fn monitor_for_rect(model: &WorkspaceModel, rect: Rect) -> Option<usize> {
+        let cx = rect.x + rect.width / 2;
+        let cy = rect.y + rect.height / 2;
+        monitor_for_point(model, cx, cy)
+    }
+
+    fn monitor_for_point(model: &WorkspaceModel, x: i32, y: i32) -> Option<usize> {
+        for i in 0..model.monitor_count() {
+            if let Some(spec) = model.monitor_spec(i) {
+                let r = spec.monitor_rect;
+                if x >= r.left() && x < r.right() && y >= r.top() && y < r.bottom() {
+                    return Some(i);
+                }
+            }
+        }
+        None
+    }
+
+    fn load_or_default_config(path: Option<&Path>) -> Result<Arc<MotionConfig>, String> {
+        match path {
+            Some(p) => MotionConfig::load_file(p).map_err(|e| e.to_string()),
+            None => Ok(Arc::new(MotionConfig::default())),
+        }
+    }
+
+    fn pump_win32_messages() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+        };
+        let mut msg = MSG::default();
+        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            let _ = unsafe { TranslateMessage(&msg) };
+            let _ = unsafe { DispatchMessageW(&msg) };
+        }
+    }
+
+    /// Independent OS thread that uncloaks every hidden window if `Local\MotionWM_EmergencyStop_V1`
+    /// is signaled, even if the main Win32 loop is hung.
+    fn spawn_emergency_stop_watchdog(
+        journal: RecoveryJournal,
+        shutdown_flag: Arc<AtomicBool>,
+    ) -> Option<thread::JoinHandle<()>> {
+        use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+        use windows::core::PCWSTR;
+
+        let wide: Vec<u16> = EMERGENCY_STOP_EVENT_NAME
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let event = unsafe { CreateEventW(None, true, false, PCWSTR(wide.as_ptr())) }.ok()?;
+        let raw_event = event.0 as usize;
+
+        thread::Builder::new()
+            .name("motionwm-emergency-recovery".to_owned())
+            .spawn(move || {
+                let handle = windows::Win32::Foundation::HANDLE(raw_event as *mut _);
+                while !shutdown_flag.load(Ordering::Acquire) {
+                    let wait = unsafe { WaitForSingleObject(handle, 250) };
+                    if wait == WAIT_OBJECT_0 {
+                        shutdown_flag.store(true, Ordering::Release);
+                        // Allow normal teardown to finish first. A blocked UI
+                        // leaves the recovery records and shell tags for a retry.
+                        thread::sleep(Duration::from_millis(350));
+                        let mut backend = Win32Backend::for_watchdog();
+                        let _ = journal.restore_snapshot(&mut backend);
+                        break;
+                    }
+                }
+                let _ = unsafe { CloseHandle(handle) };
+            })
+            .ok()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn registered(window: u32) -> ManagedMeta {
+            ManagedMeta {
+                window_id: WindowId(window),
+                fingerprint: HandleFingerprint { hwnd: 42, pid: 7 },
+                drag_pointer: None,
+                bar_meta: BarWindowMeta {
+                    process_name: String::new(),
+                    class_name: String::new(),
+                    title: String::new(),
+                },
+            }
+        }
+
+        #[test]
+        fn hides_are_coalesced_and_rechecked_after_immediate_events() {
+            let (tx, rx) = mpsc::channel();
+            let managed = HashMap::from([(42, registered(1))]);
+            let mut pending = PendingHides::default();
+            let hide = SystemEvent::WindowHidden { hwnd: 42 };
+            let show = SystemEvent::WindowShown { hwnd: 42 };
+            for event in [SystemEvent::WindowHidden { hwnd: 17 }, hide, hide, show] {
+                tx.send(event).unwrap();
+            }
+            assert_eq!(pending.next_event(&rx, &managed, 0), Some(show));
+            assert_eq!(pending.next_event(&rx, &managed, HIDE_GRACE_MS - 1), None);
+            assert_eq!(pending.wait_ms(HIDE_GRACE_MS - 1, 250), 1);
+            assert_eq!(pending.next_event(&rx, &managed, HIDE_GRACE_MS), Some(hide));
+            assert_eq!(pending.next_event(&rx, &managed, HIDE_GRACE_MS), None);
+            assert_eq!(pending.wait_ms(HIDE_GRACE_MS, 250), 250);
+        }
+
+        #[test]
+        fn delayed_hide_never_detaches_a_reopened_or_destroyed_source() {
+            for replacement in [None, Some(registered(2))] {
+                let (tx, rx) = mpsc::channel();
+                let mut managed = HashMap::from([(42, registered(1))]);
+                let mut pending = PendingHides::default();
+                tx.send(SystemEvent::WindowHidden { hwnd: 42 }).unwrap();
+                assert_eq!(pending.next_event(&rx, &managed, 0), None);
+                managed.remove(&42);
+                if let Some(meta) = replacement {
+                    managed.insert(42, meta);
+                }
+                assert_eq!(pending.next_event(&rx, &managed, HIDE_GRACE_MS), None);
+                assert_eq!(pending.wait_ms(HIDE_GRACE_MS, 250), 250);
+            }
+        }
+    }
+}

@@ -1,0 +1,223 @@
+use std::sync::Mutex;
+use std::sync::mpsc::Sender;
+
+/// Live desktop events emitted by `SetWinEventHook` and `SystemEventWindow`.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum SystemEvent {
+    WindowShown { hwnd: isize },
+    WindowHidden { hwnd: isize },
+    WindowDestroyed { hwnd: isize },
+    ForegroundChanged { hwnd: isize },
+    MoveSizeStart { hwnd: isize },
+    MoveSizeEnd { hwnd: isize },
+    LocationChanged { hwnd: isize },
+    Minimized { hwnd: isize },
+    Unminimized { hwnd: isize },
+    DisplayChanged,
+    PowerSuspend,
+    PowerResume,
+}
+
+static EVENT_TX: Mutex<Option<Sender<SystemEvent>>> = Mutex::new(None);
+
+/// RAII guard for Win32 `SetWinEventHook` subscriptions (`WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS`).
+#[cfg(windows)]
+pub struct WinEventWatcher {
+    hooks: Vec<windows::Win32::UI::Accessibility::HWINEVENTHOOK>,
+}
+
+#[cfg(windows)]
+impl WinEventWatcher {
+    pub fn install(tx: Sender<SystemEvent>) -> Result<Self, String> {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
+            EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND,
+            EVENT_SYSTEM_MOVESIZESTART, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT,
+            WINEVENT_SKIPOWNPROCESS,
+        };
+
+        *EVENT_TX.lock().expect("event tx lock") = Some(tx);
+
+        unsafe extern "system" fn win_event_cb(
+            _hook: HWINEVENTHOOK,
+            event: u32,
+            hwnd: HWND,
+            id_object: i32,
+            id_child: i32,
+            _event_thread: u32,
+            _event_time: u32,
+        ) {
+            if id_object != OBJID_WINDOW.0 || id_child != 0 || hwnd.0.is_null() {
+                return;
+            }
+            let raw = hwnd.0 as isize;
+            let mapped = match event {
+                EVENT_OBJECT_SHOW => SystemEvent::WindowShown { hwnd: raw },
+                EVENT_OBJECT_HIDE => SystemEvent::WindowHidden { hwnd: raw },
+                EVENT_OBJECT_DESTROY => SystemEvent::WindowDestroyed { hwnd: raw },
+                EVENT_SYSTEM_FOREGROUND | EVENT_OBJECT_UNCLOAKED => {
+                    SystemEvent::ForegroundChanged { hwnd: raw }
+                }
+                EVENT_SYSTEM_MOVESIZESTART => SystemEvent::MoveSizeStart { hwnd: raw },
+                EVENT_SYSTEM_MOVESIZEEND => SystemEvent::MoveSizeEnd { hwnd: raw },
+                EVENT_OBJECT_LOCATIONCHANGE => SystemEvent::LocationChanged { hwnd: raw },
+                EVENT_SYSTEM_MINIMIZESTART => SystemEvent::Minimized { hwnd: raw },
+                EVENT_SYSTEM_MINIMIZEEND => SystemEvent::Unminimized { hwnd: raw },
+                _ => return,
+            };
+            if let Ok(guard) = EVENT_TX.try_lock()
+                && let Some(sender) = guard.as_ref()
+            {
+                let _ = sender.send(mapped);
+            }
+        }
+
+        let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+        let ranges = [
+            (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+            (EVENT_OBJECT_UNCLOAKED, EVENT_OBJECT_UNCLOAKED),
+            (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
+            (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+            (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
+            (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
+        ];
+
+        let mut hooks = Vec::with_capacity(ranges.len());
+        for (min_ev, max_ev) in ranges {
+            let h =
+                unsafe { SetWinEventHook(min_ev, max_ev, None, Some(win_event_cb), 0, 0, flags) };
+            if !h.is_invalid() {
+                hooks.push(h);
+            }
+        }
+        if hooks.is_empty() {
+            return Err("SetWinEventHook failed to register any WinEvent range".to_owned());
+        }
+        Ok(Self { hooks })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WinEventWatcher {
+    fn drop(&mut self) {
+        use windows::Win32::UI::Accessibility::UnhookWinEvent;
+        for h in self.hooks.drain(..) {
+            let _ = unsafe { UnhookWinEvent(h) };
+        }
+        if let Ok(mut guard) = EVENT_TX.lock() {
+            *guard = None;
+        }
+    }
+}
+
+/// Hidden top-level message window listening for `WM_DISPLAYCHANGE`, `WM_DPICHANGED`,
+/// `WM_SETTINGCHANGE`, and `WM_POWERBROADCAST` (sleep/resume).
+#[cfg(windows)]
+pub struct SystemEventWindow {
+    hwnd_raw: isize,
+}
+
+#[cfg(windows)]
+impl SystemEventWindow {
+    pub fn create() -> Result<Self, String> {
+        use std::sync::Once;
+        use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
+            PBT_APMSUSPEND, RegisterClassExW, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_POWERBROADCAST,
+            WM_SETTINGCHANGE, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+        use windows::core::PCWSTR;
+
+        static REGISTER: Once = Once::new();
+        let class_wide: Vec<u16> = "MotionWM_SystemEvents_V1"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+
+        unsafe extern "system" fn sys_wnd_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            let ev = match msg {
+                WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => {
+                    Some(SystemEvent::DisplayChanged)
+                }
+                WM_POWERBROADCAST => match wparam.0 as u32 {
+                    PBT_APMSUSPEND => Some(SystemEvent::PowerSuspend),
+                    PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => Some(SystemEvent::PowerResume),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(system_ev) = ev
+                && let Ok(guard) = EVENT_TX.try_lock()
+                && let Some(sender) = guard.as_ref()
+            {
+                let _ = sender.send(system_ev);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        let hinstance: HINSTANCE = unsafe { GetModuleHandleW(None) }
+            .map(Into::into)
+            .map_err(|e| e.to_string())?;
+
+        REGISTER.call_once(|| {
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(sys_wnd_proc),
+                hInstance: hinstance,
+                lpszClassName: PCWSTR(class_wide.as_ptr()),
+                ..Default::default()
+            };
+            let _ = unsafe { RegisterClassExW(&wc) };
+        });
+
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                PCWSTR(class_wide.as_ptr()),
+                PCWSTR::null(),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(hinstance),
+                None,
+            )
+        }
+        .map_err(|e| format!("SystemEventWindow CreateWindowExW failed: {e}"))?;
+
+        Ok(Self {
+            hwnd_raw: hwnd.0 as isize,
+        })
+    }
+
+    pub fn raw_handle(&self) -> isize {
+        self.hwnd_raw
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SystemEventWindow {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, IsWindow};
+        let h = HWND(self.hwnd_raw as *mut _);
+        unsafe {
+            if IsWindow(Some(h)).as_bool() {
+                let _ = DestroyWindow(h);
+            }
+        }
+    }
+}

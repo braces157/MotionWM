@@ -1,0 +1,455 @@
+use std::path::PathBuf;
+
+use motionwm::commands::ManagerCommand;
+use motionwm::config::MotionConfig;
+use motionwm::input::{HotkeyRouter, InputAction, KeyEvent, StartMask, vk};
+use motionwm::ipc::{
+    IpcError, IpcRequest, IpcResponse, SingleInstanceGuard, send_request, serve_one_request,
+};
+use motionwm::layout::{Direction, ResizeAxis};
+use motionwm::model::LayoutMode;
+
+#[test]
+fn example_toml_config_parses_and_validates() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("config.example.toml");
+    let cfg = MotionConfig::load_file(&path).expect("load config.example.toml");
+    assert_eq!(cfg.layout.default_mode, LayoutMode::EqualColumns);
+    assert_eq!(cfg.gaps.inner_logical_px, 12);
+    assert_eq!(cfg.gaps.outer_logical_px, 8);
+    assert_eq!(cfg.input.bare_win_message, "Wincast_Toggle");
+    assert_eq!(cfg.appearance.focused_border_hex, "#ceb8f8");
+    assert_eq!(cfg.appearance.unfocused_border_hex, "#47434f");
+    let engine = cfg.build_rule_engine().expect("build rule engine");
+    assert!(engine.rules().len() >= 7);
+}
+
+#[test]
+fn invalid_toml_rules_and_values_are_rejected() {
+    // Unknown field rejected by deny_unknown_fields.
+    assert!(MotionConfig::from_toml_str("unknown_top_key = 123").is_err());
+
+    // Invalid hex color rejected.
+    assert!(
+        MotionConfig::from_toml_str("[appearance]\nfocused_border_hex = \"not-a-color\"").is_err()
+    );
+
+    // Invalid rule without matchers rejected.
+    let bad_rule = r#"
+[[rules]]
+name = "broken-rule"
+action = "ignore"
+"#;
+    assert!(MotionConfig::from_toml_str(bad_rule).is_err());
+
+    // Invalid resize step rejected.
+    assert!(MotionConfig::from_toml_str("[input]\nresize_step_percent = 0").is_err());
+}
+
+#[test]
+fn hotkey_router_preserves_bare_win_wincast_all_chords_and_resize_mode() {
+    let mut r = HotkeyRouter::new(2);
+
+    // Bare Left Win tap -> ToggleWincast.
+    assert_eq!(
+        r.on_key(KeyEvent {
+            vk: vk::LWIN,
+            is_key_down: true
+        }),
+        InputAction::PassThrough
+    );
+    assert_eq!(
+        r.on_key(KeyEvent {
+            vk: vk::LWIN,
+            is_key_down: false
+        }),
+        InputAction::ToggleWincast
+    );
+
+    // Left Win + 3 -> SwitchWorkspace(3); releasing LWin MUST NOT trigger Wincast!
+    assert_eq!(
+        r.on_key(KeyEvent {
+            vk: vk::LWIN,
+            is_key_down: true
+        }),
+        InputAction::PassThrough
+    );
+    assert_eq!(
+        r.on_key(KeyEvent {
+            vk: vk::KEY_3,
+            is_key_down: true
+        }),
+        InputAction::Command(ManagerCommand::SwitchWorkspace {
+            monitor: None,
+            workspace: 3
+        })
+    );
+    assert_eq!(
+        r.on_key(KeyEvent {
+            vk: vk::LWIN,
+            is_key_down: false
+        }),
+        InputAction::PassThrough
+    );
+
+    // Left Win + Shift + 2 -> atomic MoveAndFollow(2).
+    r.on_key(KeyEvent {
+        vk: vk::LWIN,
+        is_key_down: true,
+    });
+    r.on_key(KeyEvent {
+        vk: vk::LSHIFT,
+        is_key_down: true,
+    });
+    assert_eq!(
+        r.on_key(KeyEvent {
+            vk: vk::KEY_2,
+            is_key_down: true
+        }),
+        InputAction::Command(ManagerCommand::MoveAndFollow {
+            window: None,
+            monitor: None,
+            workspace: 2
+        })
+    );
+    r.on_key(KeyEvent {
+        vk: vk::LSHIFT,
+        is_key_down: false,
+    });
+    r.on_key(KeyEvent {
+        vk: vk::LWIN,
+        is_key_down: false,
+    });
+
+    // Left Win + H -> FocusDirection(Left).
+    r.on_key(KeyEvent {
+        vk: vk::LWIN,
+        is_key_down: true,
+    });
+    assert_eq!(
+        r.on_key(KeyEvent {
+            vk: vk::KEY_H,
+            is_key_down: true
+        }),
+        InputAction::Command(ManagerCommand::FocusDirection {
+            direction: Direction::Left
+        })
+    );
+    r.on_key(KeyEvent {
+        vk: vk::LWIN,
+        is_key_down: false,
+    });
+
+    // Left Win + Shift + Right -> SwapDirection(Right).
+    r.on_key(KeyEvent {
+        vk: vk::LWIN,
+        is_key_down: true,
+    });
+    r.on_key(KeyEvent {
+        vk: vk::LSHIFT,
+        is_key_down: true,
+    });
+    assert_eq!(
+        r.on_key(KeyEvent {
+            vk: vk::RIGHT,
+            is_key_down: true
+        }),
+        InputAction::Command(ManagerCommand::SwapDirection {
+            direction: Direction::Right
+        })
+    );
+    r.on_key(KeyEvent {
+        vk: vk::LSHIFT,
+        is_key_down: false,
+    });
+    r.on_key(KeyEvent {
+        vk: vk::LWIN,
+        is_key_down: false,
+    });
+
+    // Alt + Shift + E enters resize mode; L grows width, Escape exits.
+    r.on_key(KeyEvent {
+        vk: vk::LALT,
+        is_key_down: true,
+    });
+    r.on_key(KeyEvent {
+        vk: vk::LSHIFT,
+        is_key_down: true,
+    });
+    assert_eq!(
+        r.on_key(KeyEvent {
+            vk: vk::KEY_E,
+            is_key_down: true
+        }),
+        InputAction::Consume
+    );
+    r.on_key(KeyEvent {
+        vk: vk::LSHIFT,
+        is_key_down: false,
+    });
+    r.on_key(KeyEvent {
+        vk: vk::LALT,
+        is_key_down: false,
+    });
+    assert!(r.in_resize_mode());
+    assert_eq!(
+        r.on_key(KeyEvent {
+            vk: vk::KEY_L,
+            is_key_down: true
+        }),
+        InputAction::Command(ManagerCommand::Resize {
+            axis: ResizeAxis::Width,
+            delta_percent: 2
+        })
+    );
+    assert_eq!(
+        r.on_key(KeyEvent {
+            vk: vk::ESCAPE,
+            is_key_down: true
+        }),
+        InputAction::Consume
+    );
+    assert!(!r.in_resize_mode());
+
+    // Alt + P toggles pause, Alt + Shift + O reloads, Alt + Shift + Q exits.
+    r.on_key(KeyEvent {
+        vk: vk::LALT,
+        is_key_down: true,
+    });
+    assert_eq!(
+        r.on_key(KeyEvent {
+            vk: vk::KEY_P,
+            is_key_down: true
+        }),
+        InputAction::Command(ManagerCommand::TogglePause)
+    );
+    r.on_key(KeyEvent {
+        vk: vk::LSHIFT,
+        is_key_down: true,
+    });
+    assert_eq!(
+        r.on_key(KeyEvent {
+            vk: vk::KEY_O,
+            is_key_down: true
+        }),
+        InputAction::ReloadConfig
+    );
+    assert_eq!(
+        r.on_key(KeyEvent {
+            vk: vk::KEY_Q,
+            is_key_down: true
+        }),
+        InputAction::ExitManager
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn duplicate_startup_guard_blocks_second_instance_until_released() {
+    let mutex_name = format!("Local\\MotionWM_TestMutex_{}", std::process::id());
+    let first = SingleInstanceGuard::acquire(&mutex_name).expect("first instance acquires mutex");
+    assert_eq!(
+        SingleInstanceGuard::acquire(&mutex_name).err(),
+        Some(IpcError::AlreadyRunning)
+    );
+    drop(first);
+    let _second =
+        SingleInstanceGuard::acquire(&mutex_name).expect("mutex re-acquirable after clean drop");
+}
+
+#[cfg(windows)]
+#[test]
+fn local_named_pipe_ipc_roundtrip_status_and_stop() {
+    let pipe_name = format!(r"\\.\pipe\motionwm-test-ipc-{}", std::process::id());
+    let server_pipe = pipe_name.clone();
+
+    let handle = std::thread::spawn(move || {
+        serve_one_request(&server_pipe, |req| match req {
+            IpcRequest::Status => IpcResponse {
+                ok: true,
+                message: "running".to_owned(),
+                paused: Some(false),
+                generation: Some(42),
+                managed_windows: Some(4),
+                hidden_windows: Some(1),
+            },
+            _ => IpcResponse::err("unexpected"),
+        })
+    });
+
+    // Brief yield so server calls CreateNamedPipeW before client connects.
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    let resp = send_request(&pipe_name, &IpcRequest::Status).expect("IPC client roundtrip");
+    assert!(resp.ok);
+    assert_eq!(resp.generation, Some(42));
+    assert_eq!(resp.managed_windows, Some(4));
+
+    let received = handle.join().expect("join server").expect("server served");
+    assert_eq!(received, IpcRequest::Status);
+}
+
+fn down(vk: u16) -> KeyEvent {
+    KeyEvent {
+        vk,
+        is_key_down: true,
+    }
+}
+
+fn up(vk: u16) -> KeyEvent {
+    KeyEvent {
+        vk,
+        is_key_down: false,
+    }
+}
+
+#[test]
+fn windows_shortcuts_pass_as_complete_chords_including_during_resize() {
+    for resizing in [false, true] {
+        for chord in [
+            vec![vk::LWIN, vk::KEY_V],
+            vec![vk::LWIN, vk::TAB],
+            vec![vk::LWIN, vk::KEY_E],
+            vec![vk::LWIN, vk::LCTRL, vk::RIGHT],
+            vec![vk::RCTRL, vk::LWIN, vk::LEFT],
+            vec![vk::LWIN, vk::RALT, vk::KEY_Q],
+            vec![vk::LSHIFT, vk::LWIN, vk::KEY_H],
+            vec![vk::LWIN, vk::RSHIFT, vk::KEY_V],
+            vec![vk::RWIN, vk::UP],
+            vec![vk::RWIN, vk::LWIN, vk::KEY_Q],
+            vec![vk::LWIN, vk::LSHIFT],
+            vec![vk::LCTRL, vk::LWIN],
+            vec![vk::LALT, vk::LWIN],
+            vec![vk::LCTRL, vk::KEY_H],
+        ] {
+            for release_win_first in [false, true] {
+                let mut router = HotkeyRouter::default();
+                if resizing {
+                    for event in [
+                        down(vk::LALT),
+                        down(vk::LSHIFT),
+                        down(vk::KEY_E),
+                        up(vk::KEY_E),
+                        up(vk::LSHIFT),
+                        up(vk::LALT),
+                    ] {
+                        router.route(event);
+                    }
+                    assert!(router.in_resize_mode());
+                }
+                let mut releases = chord.clone();
+                if !release_win_first {
+                    releases.reverse();
+                }
+                for event in chord
+                    .iter()
+                    .copied()
+                    .map(down)
+                    .chain([down(*chord.last().unwrap())])
+                    .chain(releases.into_iter().map(up))
+                {
+                    let decision = router.route(event);
+                    assert_eq!(
+                        decision.action,
+                        InputAction::PassThrough,
+                        "{chord:?} {event:?}"
+                    );
+                    assert_eq!(decision.mask, StartMask::None);
+                    assert!(!decision.consume(true));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn bare_win_balances_windows_release_even_if_sending_the_mask_fails() {
+    let mut router = HotkeyRouter::default();
+    for _ in 0..20 {
+        assert!(!router.route(down(vk::LWIN)).consume(false));
+        assert!(!router.route(down(vk::LWIN)).consume(false));
+        let release = router.route(up(vk::LWIN));
+        assert_eq!(release.action, InputAction::ToggleWincast);
+        assert_eq!(release.mask, StartMask::Release);
+        assert!(release.consume(true));
+        assert!(!release.consume(false));
+        assert_eq!(router.route(up(vk::LWIN)).action, InputAction::PassThrough);
+    }
+}
+
+#[test]
+fn reserved_chords_mask_once_consume_repeat_and_preserve_release_order() {
+    for delivered in [false, true] {
+        for win_first in [false, true] {
+            let mut router = HotkeyRouter::default();
+            assert!(!router.route(down(vk::LWIN)).consume(false));
+            let first = router.route(down(vk::KEY_Q));
+            assert_eq!(
+                first.action,
+                InputAction::Command(ManagerCommand::CloseWindow { window: None })
+            );
+            assert_eq!(first.mask, StartMask::Chord);
+            assert!(first.consume(delivered));
+            if delivered {
+                router.mask_delivered();
+            }
+            assert_eq!(router.route(down(vk::KEY_Q)).action, InputAction::Consume);
+            assert!(router.route(up(vk::KEY_Q)).consume(false));
+            let next = router.route(down(vk::KEY_M));
+            assert_eq!(
+                next.action,
+                InputAction::Command(ManagerCommand::ToggleMinimized)
+            );
+            assert_eq!(next.mask, StartMask::None);
+            if !win_first {
+                assert!(router.route(up(vk::KEY_M)).consume(false));
+            }
+            let release = router.route(up(vk::LWIN));
+            assert_eq!(release.action, InputAction::PassThrough);
+            assert_eq!(
+                release.mask,
+                if delivered {
+                    StartMask::None
+                } else {
+                    StartMask::Release
+                }
+            );
+            assert_eq!(release.consume(true), !delivered);
+            assert!(!release.consume(false));
+            if win_first {
+                assert_eq!(router.route(down(vk::KEY_M)).action, InputAction::Consume);
+                assert!(router.route(up(vk::KEY_M)).consume(false));
+            }
+            assert!(!router.route(down(vk::KEY_M)).consume(false));
+            assert!(!router.route(up(vk::KEY_M)).consume(false));
+        }
+    }
+}
+
+#[test]
+fn both_modifier_sides_and_previously_passed_repeats_keep_their_owner() {
+    let mut router = HotkeyRouter::default();
+    for event in [
+        down(vk::LCTRL),
+        down(vk::RCTRL),
+        up(vk::LCTRL),
+        down(vk::LWIN),
+        down(vk::UP),
+        up(vk::RCTRL),
+        down(vk::UP),
+        up(vk::UP),
+    ] {
+        assert!(!router.route(event).consume(false));
+    }
+    for event in [down(vk::LSHIFT), down(vk::RSHIFT), up(vk::LSHIFT)] {
+        assert!(!router.route(event).consume(false));
+    }
+    assert_eq!(
+        router.route(down(vk::UP)).action,
+        InputAction::Command(ManagerCommand::SwapDirection {
+            direction: Direction::Up
+        })
+    );
+    router.mask_delivered();
+    assert!(router.route(up(vk::UP)).consume(false));
+    assert!(!router.route(up(vk::RSHIFT)).consume(false));
+    assert!(!router.route(up(vk::LWIN)).consume(false));
+}

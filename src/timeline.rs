@@ -1,0 +1,950 @@
+use crate::config::{Easing, MotionSection};
+use crate::layout::{Rect, WindowId};
+
+/// Trial-validated motion durations from docs/EXPERIMENTS.md (in milliseconds).
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum TransitionKind {
+    WorkspaceSwitch,
+    MoveAndFollow,
+    MonitorTransfer,
+    Open,
+    SmallAdjustment,
+    ReflowOrSwap,
+}
+
+impl TransitionKind {
+    #[inline]
+    pub const fn duration_ms(self) -> u64 {
+        self.duration_for(&MotionSection::DEFAULT)
+    }
+
+    const fn duration_for(self, motion: &MotionSection) -> u64 {
+        if !motion.enabled {
+            return 0;
+        }
+        match self {
+            Self::WorkspaceSwitch => motion.workspace_switch_ms,
+            Self::MoveAndFollow => motion.move_and_follow_ms,
+            Self::MonitorTransfer => motion.monitor_transfer_ms,
+            Self::Open => motion.open_ms,
+            Self::SmallAdjustment => motion.small_adjustment_ms,
+            Self::ReflowOrSwap => motion.reflow_or_swap_ms,
+        }
+    }
+
+    #[inline]
+    pub const fn duration_ns(self) -> u64 {
+        self.duration_ms() * 1_000_000
+    }
+
+    /// True when native-scale cropping should be used to prevent text stretching.
+    #[inline]
+    pub const fn uses_native_scale_crop(self) -> bool {
+        matches!(self, Self::MoveAndFollow | Self::MonitorTransfer)
+    }
+}
+
+impl Easing {
+    pub(crate) fn derivative(self, t: f64) -> f64 {
+        match self {
+            Easing::EaseOut => (1.0 - t) * (0.5 + 3.0 * (1.0 - t).powi(2)),
+            Easing::Balanced => {
+                let u = 1.0 - t;
+                u * (0.5 + 3.0 * u.powi(2)) - 1.75 * u.powi(5) * (1.0 - 7.0 * t)
+            }
+            Easing::Smooth => 3.0 * (1.0 - t).powi(2),
+            Easing::Linear => 1.0,
+        }
+    }
+
+    pub fn sample(self, t: f64) -> f64 {
+        let t = t.clamp(0.0, 1.0);
+        match self {
+            Self::EaseOut => ease_out_motion(t),
+            Self::Balanced => ease_out_motion(t) - 1.75 * t * (1.0 - t).powi(6),
+            Self::Smooth => {
+                // Cubic Bézier with control points (1/3, 1) and (2/3, 1).
+                // X is linear in t, so the Y polynomial needs no root finding.
+                let inv = 1.0 - t;
+                1.0 - inv * inv * inv
+            }
+            Self::Linear => t,
+        }
+    }
+}
+
+/// Trial/Hyprland-inspired ease-out curve from docs/EXPERIMENTS.md:
+/// `s = (1 - t)^2`, `progress = 1 - s * (0.25 + 0.75 * s)`.
+/// Covers most distance early for immediate responsiveness and settles smoothly.
+#[inline]
+pub fn ease_out_motion(t: f64) -> f64 {
+    let clamped = t.clamp(0.0, 1.0);
+    if clamped <= 0.0 {
+        return 0.0;
+    }
+    if clamped >= 1.0 {
+        return 1.0;
+    }
+    let inv = 1.0 - clamped;
+    let s = inv * inv;
+    1.0 - s * (0.25 + 0.75 * s)
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+pub struct Pose {
+    pub rect: Rect,
+    pub alpha: u8,
+}
+
+impl Pose {
+    #[inline]
+    pub const fn new(rect: Rect, alpha: u8) -> Self {
+        Self { rect, alpha }
+    }
+
+    #[inline]
+    pub const fn opaque(rect: Rect) -> Self {
+        Self { rect, alpha: 255 }
+    }
+
+    /// 87% opening pop-in pose (6.5% inset per edge, alpha = 0).
+    #[inline]
+    pub fn enter_popin(target: Rect) -> Self {
+        let dx = ((target.width as f64) * 0.065).round() as i32;
+        let dy = ((target.height as f64) * 0.065).round() as i32;
+        let rect = Rect::new(
+            target.x.saturating_add(dx),
+            target.y.saturating_add(dy),
+            target.width.saturating_sub(dx.saturating_mul(2)).max(1),
+            target.height.saturating_sub(dy.saturating_mul(2)).max(1),
+        );
+        Self { rect, alpha: 0 }
+    }
+
+    #[inline]
+    pub fn shifted(self, dx: i32, dy: i32) -> Self {
+        Self {
+            rect: Rect::new(
+                self.rect.x.saturating_add(dx),
+                self.rect.y.saturating_add(dy),
+                self.rect.width,
+                self.rect.height,
+            ),
+            alpha: self.alpha,
+        }
+    }
+
+    #[inline]
+    pub fn interpolate(start: Self, end: Self, progress: f64) -> Self {
+        let p = progress.clamp(0.0, 1.0);
+        if p <= 0.0 {
+            return start;
+        }
+        if p >= 1.0 {
+            return end;
+        }
+        let lerp_i32 =
+            |a: i32, b: i32| -> i32 { (a as f64 + (b as f64 - a as f64) * p).round() as i32 };
+        let left = lerp_i32(start.rect.left(), end.rect.left());
+        let top = lerp_i32(start.rect.top(), end.rect.top());
+        let right = lerp_i32(start.rect.right(), end.rect.right());
+        let bottom = lerp_i32(start.rect.bottom(), end.rect.bottom());
+        let alpha = lerp_i32(start.alpha as i32, end.alpha as i32).clamp(0, 255) as u8;
+        Self {
+            rect: Rect::from_ltrb(left, top, right, bottom),
+            alpha,
+        }
+    }
+}
+
+/// Pair of source-local crop rect and overlay-local destination rect derived from
+/// the same visible intersection so edge clipping never leaves a blank seam or stretches text.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct VisibleCrop {
+    pub source_crop: Rect,
+    pub destination_local: Rect,
+}
+
+/// Derives source and destination rectangles from the exact visible intersection of
+/// `animated_rect` and `overlay_area`. When `native_scale` is true, centers the source
+/// at 1:1 native pixel scale inside `animated_rect` so text proportions never distort.
+pub fn compute_visible_crop(
+    animated_rect: Rect,
+    overlay_area: Rect,
+    source_width: i32,
+    source_height: i32,
+    native_scale: bool,
+) -> Option<VisibleCrop> {
+    if animated_rect.is_empty()
+        || overlay_area.is_empty()
+        || source_width <= 0
+        || source_height <= 0
+    {
+        return None;
+    }
+
+    let mut content_rect = animated_rect;
+    let mut clipped = intersect_rect(animated_rect, overlay_area)?;
+
+    if native_scale {
+        let cx = animated_rect.x + (animated_rect.width - source_width) / 2;
+        let cy = animated_rect.y + (animated_rect.height - source_height) / 2;
+        content_rect = Rect::new(cx, cy, source_width, source_height);
+        clipped = intersect_rect(clipped, content_rect)?;
+    }
+
+    let src_left = (((clipped.left() - content_rect.left()) as i64) * (source_width as i64)
+        / (content_rect.width as i64)) as i32;
+    let src_top = (((clipped.top() - content_rect.top()) as i64) * (source_height as i64)
+        / (content_rect.height as i64)) as i32;
+    let src_right = source_width
+        - (((content_rect.right() - clipped.right()) as i64) * (source_width as i64)
+            / (content_rect.width as i64)) as i32;
+    let src_bottom = source_height
+        - (((content_rect.bottom() - clipped.bottom()) as i64) * (source_height as i64)
+            / (content_rect.height as i64)) as i32;
+
+    let source_crop = Rect::from_ltrb(src_left, src_top, src_right, src_bottom);
+    if source_crop.is_empty() {
+        return None;
+    }
+
+    let destination_local = Rect::new(
+        clipped.x - overlay_area.x,
+        clipped.y - overlay_area.y,
+        clipped.width,
+        clipped.height,
+    );
+
+    Some(VisibleCrop {
+        source_crop,
+        destination_local,
+    })
+}
+
+/// Computes the 1:1 stationary desktop background crop from the Explorer shell window's
+/// full virtual desktop extended frame bounds (e.g., origin `-1080, 0`).
+pub fn compute_desktop_background_crop(
+    shell_bounds: Rect,
+    overlay_area: Rect,
+) -> Option<VisibleCrop> {
+    if shell_bounds.is_empty() || overlay_area.is_empty() {
+        return None;
+    }
+    if overlay_area.left() < shell_bounds.left()
+        || overlay_area.top() < shell_bounds.top()
+        || overlay_area.right() > shell_bounds.right()
+        || overlay_area.bottom() > shell_bounds.bottom()
+    {
+        return None;
+    }
+    Some(VisibleCrop {
+        source_crop: Rect::new(
+            overlay_area.x - shell_bounds.x,
+            overlay_area.y - shell_bounds.y,
+            overlay_area.width,
+            overlay_area.height,
+        ),
+        destination_local: Rect::new(0, 0, overlay_area.width, overlay_area.height),
+    })
+}
+
+#[inline]
+pub fn intersect_rect(a: Rect, b: Rect) -> Option<Rect> {
+    let left = a.left().max(b.left());
+    let top = a.top().max(b.top());
+    let right = a.right().min(b.right());
+    let bottom = a.bottom().min(b.bottom());
+    if right > left && bottom > top {
+        Some(Rect::from_ltrb(left, top, right, bottom))
+    } else {
+        None
+    }
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct TrackTarget {
+    pub window: WindowId,
+    pub start: Pose,
+    pub end: Pose,
+    pub native_scale: bool,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+struct MotionTrack {
+    window: WindowId,
+    start: Pose,
+    end: Pose,
+    current: Pose,
+    last_committed: Option<Pose>,
+    native_scale: bool,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct EvaluatedTrack {
+    pub window: WindowId,
+    pub pose: Pose,
+    pub native_scale: bool,
+    pub dirty: bool,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum FrameStatus {
+    Idle,
+    Active { dirty_count: usize },
+    Completed { dirty_count: usize },
+}
+
+#[derive(Copy, Clone)]
+enum SlideCurve {
+    Preset(Easing),
+    Expansion,
+    Continuation(f64),
+}
+
+impl SlideCurve {
+    fn window(motion: &MotionSection, kind: TransitionKind, targets: &[TrackTarget]) -> Self {
+        let expanding = kind == TransitionKind::MonitorTransfer
+            || (kind == TransitionKind::ReflowOrSwap
+                && targets.iter().any(|target| {
+                    let a = target.start.rect;
+                    let b = target.end.rect;
+                    a.width <= b.width
+                        && a.height <= b.height
+                        && (b.width.abs_diff(a.width) > 2 || b.height.abs_diff(a.height) > 2)
+                }));
+        if expanding && motion.compositor_slides && motion.window_easing == Easing::Balanced {
+            Self::Expansion
+        } else {
+            Self::Preset(motion.window_easing)
+        }
+    }
+
+    fn sample(self, t: f64) -> f64 {
+        match self {
+            Self::Preset(easing) => easing.sample(t),
+            // Reveal the first few pixels slowly while the new client surface
+            // paints, then settle at the original deadline.
+            Self::Expansion => Easing::Balanced.sample(t * t),
+            // The quintic keeps the previous velocity and brakes to a stop.
+            Self::Continuation(m) => t + (m - 1.0) * t * (1.0 - t).powi(2) + t.powi(4) * (1.0 - t),
+        }
+    }
+
+    fn derivative(self, t: f64) -> f64 {
+        match self {
+            Self::Preset(easing) => easing.derivative(t),
+            Self::Expansion => 2. * t * Easing::Balanced.derivative(t * t),
+            Self::Continuation(m) => (1.0 - t) * (m + t * (4.0 - 3.0 * m + t * (1.0 + 5.0 * t))),
+        }
+    }
+}
+
+#[cfg(windows)]
+#[derive(Copy, Clone)]
+pub(crate) struct SlideTiming {
+    pub start_ns: u64,
+    pub duration_ns: u64,
+    curve: SlideCurve,
+}
+
+#[cfg(windows)]
+impl SlideTiming {
+    pub fn sample(self, t: f64) -> f64 {
+        self.curve.sample(t)
+    }
+    pub fn derivative(self, t: f64) -> f64 {
+        self.curve.derivative(t)
+    }
+}
+
+/// Zero-steady-state-allocation interruptible animation timeline shared across all displays.
+pub struct MotionTimeline {
+    generation: u64,
+    active: bool,
+    sliding: bool,
+    slide_curve: SlideCurve,
+    slide_lead_ns: Option<u64>,
+    composed_ns: Option<u64>,
+    sampled_t: f64,
+    motion: MotionSection,
+    started_ns: u64,
+    duration_ns: u64,
+    tracks: Vec<MotionTrack>,
+}
+
+impl MotionTimeline {
+    pub fn with_capacity(max_tracks: usize) -> Self {
+        Self {
+            generation: 0,
+            active: false,
+            sliding: false,
+            slide_curve: SlideCurve::Preset(Easing::default()),
+            slide_lead_ns: None,
+            composed_ns: None,
+            sampled_t: 0.0,
+            motion: MotionSection::default(),
+            started_ns: 0,
+            duration_ns: 0,
+            tracks: Vec::with_capacity(max_tracks),
+        }
+    }
+
+    /// Changing timing invalidates the current interpolation and its pending samples.
+    pub fn set_motion(&mut self, motion: MotionSection) {
+        if self.motion != motion {
+            self.cancel();
+            self.motion = motion;
+        }
+    }
+
+    pub(crate) fn duration_ms(&self, kind: TransitionKind) -> u64 {
+        kind.duration_for(&self.motion)
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    pub fn track_count(&self) -> usize {
+        self.tracks.len()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn frame_fraction(&self) -> f64 {
+        self.sampled_t
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn window_progress(&self) -> f64 {
+        self.slide_curve.sample(self.sampled_t)
+    }
+
+    // SetWindowPos can finish before the compositor has the larger surface.
+    // Hold the initial pose for one refresh, bounded for short animations,
+    // and keep the original end time and watchdog deadline.
+    #[cfg(windows)]
+    pub(crate) fn wait_for_resize_frame(&mut self, placed_ns: u64, hz: u32) {
+        let delay = placed_ns
+            .saturating_sub(self.started_ns)
+            .saturating_add(1_000_000_000 / u64::from(hz))
+            .min(self.duration_ns / 4);
+        self.started_ns = self.started_ns.saturating_add(delay);
+        self.duration_ns -= delay;
+    }
+
+    pub(crate) fn interrupted_slide(
+        &self,
+        now_ns: u64,
+    ) -> impl Iterator<Item = (WindowId, Pose, Pose)> + '_ {
+        let sliding = self.sliding && self.can_redirect(now_ns);
+        self.tracks
+            .iter()
+            .filter(move |_| sliding)
+            .map(|t| (t.window, t.current, t.end))
+    }
+
+    fn can_redirect(&self, now_ns: u64) -> bool {
+        self.active && now_ns.saturating_sub(self.started_ns) < self.duration_ns
+    }
+
+    // A single progress curve keeps adjacent tiles on the same strip. Convert the
+    // last submitted velocity into a slope for the new distance and duration.
+    fn continuation_slope(&self, targets: &[TrackTarget], duration_ns: u64) -> Option<f64> {
+        let t = self.sampled_t;
+        let rate = self.slide_curve.derivative(t);
+        targets.iter().find_map(|target| {
+            let old = self
+                .tracks
+                .iter()
+                .find(|track| track.window == target.window)?;
+            let dx = f64::from(target.end.rect.x) - f64::from(old.current.rect.x);
+            if dx == 0.0 {
+                return None;
+            }
+            let previous_dx = f64::from(old.end.rect.x) - f64::from(old.start.rect.x);
+            let velocity = previous_dx * rate / self.duration_ns as f64;
+            // A reversal cannot preserve the old sign. Start with at least one
+            // pixel per 120 Hz tick to avoid a pause from rounding small moves.
+            let min_speed = 120.0 / 1e9;
+            let slope = (velocity * dx.signum()).max(min_speed) * duration_ns as f64 / dx.abs();
+            Some(slope.min(3.0))
+        })
+    }
+
+    /// Redirect a slide from the last submitted pose, even between compositor ticks.
+    pub fn start_or_retarget(
+        &mut self,
+        generation: u64,
+        now_ns: u64,
+        kind: TransitionKind,
+        targets: &[TrackTarget],
+    ) {
+        let redirecting = self.can_redirect(now_ns);
+        let duration_ns = self.duration_ms(kind).saturating_mul(1_000_000);
+        let sliding = kind == TransitionKind::WorkspaceSwitch;
+        self.slide_curve = if !sliding {
+            SlideCurve::window(&self.motion, kind, targets)
+        } else if redirecting && self.sliding {
+            self.continuation_slope(targets, duration_ns)
+                .map(SlideCurve::Continuation)
+                .unwrap_or(SlideCurve::Preset(self.motion.workspace_easing))
+        } else {
+            SlideCurve::Preset(self.motion.workspace_easing)
+        };
+        self.sampled_t = 0.0;
+        if !redirecting || !self.sliding || !sliding {
+            self.composed_ns = None;
+        }
+        self.sliding = sliding;
+        self.slide_lead_ns = (sliding && !redirecting).then_some(0);
+
+        self.generation = generation;
+        self.started_ns = now_ns;
+        self.duration_ns = duration_ns;
+
+        if targets.is_empty() || self.duration_ns == 0 {
+            self.cancel();
+            return;
+        }
+
+        // Preserve current visible poses on stack/in-place without heap allocation for <= 32 tracks.
+        let mut prev_poses = [(WindowId(0), Pose::default()); 32];
+        let prev_len = if redirecting {
+            self.tracks.len().min(prev_poses.len())
+        } else {
+            0
+        };
+        for (slot, track) in prev_poses.iter_mut().zip(self.tracks.iter()).take(prev_len) {
+            *slot = (track.window, track.current);
+        }
+
+        self.tracks.clear();
+        for target in targets {
+            let start = prev_poses[..prev_len]
+                .iter()
+                .find(|&&(id, _)| id == target.window)
+                .map_or(target.start, |&(_, pose)| pose);
+            self.tracks.push(MotionTrack {
+                window: target.window,
+                start,
+                end: target.end,
+                current: start,
+                last_committed: None,
+                native_scale: target.native_scale,
+            });
+        }
+        self.active = true;
+    }
+
+    /// Redirect from the frame DComp has already composed, even if its presentation
+    /// time is ahead of the command. Sampling must never retire the previous root.
+    #[cfg(windows)]
+    pub(crate) fn sync_composed_pose(&mut self, now_ns: u64, frame_ns: u64) {
+        if !self.can_redirect(now_ns) || frame_ns < self.started_ns {
+            return;
+        }
+        self.composed_ns = Some(frame_ns);
+        self.sampled_t = ((frame_ns - self.started_ns) as f64 / self.duration_ns as f64).min(1.0);
+        let progress = self.slide_curve.sample(self.sampled_t);
+        for track in &mut self.tracks {
+            track.current = Pose::interpolate(track.start, track.end, progress);
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn resize_timing(&self) -> Option<SlideTiming> {
+        (self.active && !self.sliding && self.motion.compositor_slides).then_some(SlideTiming {
+            start_ns: self.started_ns,
+            duration_ns: self.duration_ns,
+            curve: self.slide_curve,
+        })
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn swap_timing(
+        &self,
+        area: Rect,
+        hz: Option<u32>,
+        interrupted: bool,
+    ) -> Option<SlideTiming> {
+        let timing = self.resize_timing()?;
+        let mut moving = 0;
+        for track in &self.tracks {
+            let a = track.start.rect;
+            let b = track.end.rect;
+            if !area.overlaps(a)
+                || !area.overlaps(b)
+                || a.width.abs_diff(b.width) > 1
+                || a.height.abs_diff(b.height) > 1
+                || track.start.alpha != 255
+                || track.end.alpha != 255
+            {
+                return None;
+            }
+            moving += usize::from(a.x != b.x || a.y != b.y);
+        }
+        // Keep a fresh swap's first compositor frame close to the starting
+        // slots. Reversals already have a visible tree and can start now.
+        let delay = hz.filter(|&hz| !interrupted && hz > 1).map_or(0, |hz| {
+            (2_000_000_000 / u64::from(hz)).min(self.duration_ns / 18)
+        });
+        (moving >= 2).then_some(SlideTiming {
+            start_ns: self.started_ns.saturating_add(delay),
+            duration_ns: self.duration_ns - delay,
+            ..timing
+        })
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn is_workspace_slide(&self) -> bool {
+        self.sliding
+    }
+
+    /// DComp first presents a fresh slide about two refresh periods after dispatch.
+    /// A redirected slide already has a visible root and starts at its last pose.
+    #[cfg(windows)]
+    pub(crate) fn compositor_timing(&self, hz: Option<u32>) -> Option<SlideTiming> {
+        if !self.active || !self.sliding || !self.motion.compositor_slides {
+            return None;
+        }
+        let delay = match (self.slide_lead_ns, hz) {
+            (Some(lead), Some(hz)) if hz > 1 => (2_000_000_000 / u64::from(hz))
+                .min(16_666_667)
+                .min(self.duration_ns / 20)
+                .saturating_sub(lead),
+            (None, _) => self.composed_ns.map_or(0, |frame| {
+                frame
+                    .saturating_sub(self.started_ns)
+                    .min(self.duration_ns / 20)
+            }),
+            _ => 0,
+        };
+        let duration_ns = self.duration_ns - delay;
+        // The outgoing frame already accounts for this lead. Preserve both the
+        // wall-clock deadline and the incoming velocity in pixels per second.
+        let curve = match self.slide_curve {
+            SlideCurve::Continuation(m) if delay != 0 => {
+                SlideCurve::Continuation(m * duration_ns as f64 / self.duration_ns as f64)
+            }
+            curve => curve,
+        };
+        Some(SlideTiming {
+            start_ns: self.started_ns.saturating_add(delay),
+            duration_ns,
+            curve,
+        })
+    }
+
+    /// Apply the native clock only after a successful commit. Legacy fallback keeps its lead.
+    #[cfg(windows)]
+    pub(crate) fn commit_slide_timing(&mut self, timing: SlideTiming) {
+        self.started_ns = timing.start_ns;
+        self.duration_ns = timing.duration_ns;
+        self.slide_curve = timing.curve;
+        self.slide_lead_ns = None;
+        self.composed_ns = None;
+    }
+
+    /// Retargeted start poses can differ from the model's resting rectangles.
+    #[cfg(windows)]
+    pub(crate) fn slide_targets(&self) -> impl Iterator<Item = TrackTarget> + '_ {
+        self.tracks.iter().map(|track| TrackTarget {
+            window: track.window,
+            start: track.start,
+            end: track.end,
+            native_scale: track.native_scale,
+        })
+    }
+
+    /// Only a fresh slide can predict the midpoint of the next refresh interval.
+    pub(crate) fn set_slide_refresh(&mut self, hz: Option<u32>) {
+        if let Some(lead) = &mut self.slide_lead_ns {
+            *lead = hz.filter(|&hz| hz > 1).map_or(0, |hz| {
+                (500_000_000 / u64::from(hz)).min(self.duration_ns / 60)
+            });
+        }
+    }
+
+    /// Removes a source window that closed or disappeared mid-transition.
+    pub fn remove_source(&mut self, window: WindowId) {
+        self.tracks.retain(|t| t.window != window);
+        if self.tracks.is_empty() {
+            self.active = false;
+        }
+    }
+
+    /// Cancels all motion immediately (e.g., display sleep, device removal, user click).
+    pub fn cancel(&mut self) {
+        self.tracks.clear();
+        self.active = false;
+    }
+
+    /// Evaluates one frame at shared monotonic timestamp `now_ns` into reusable buffer `out`.
+    /// Performs ZERO heap allocations once `out` has capacity >= `tracks.len()`.
+    pub fn evaluate_frame(&mut self, now_ns: u64, out: &mut Vec<EvaluatedTrack>) -> FrameStatus {
+        out.clear();
+        if !self.active {
+            return FrameStatus::Idle;
+        }
+
+        let elapsed = now_ns.saturating_sub(self.started_ns);
+        let done = elapsed >= self.duration_ns;
+        // Prediction changes the pose only. The actual clock controls completion.
+        let sample = elapsed.saturating_add(self.slide_lead_ns.unwrap_or(0));
+        let t = (sample as f64 / self.duration_ns as f64).min(1.0);
+        self.sampled_t = t;
+        let progress = self.slide_curve.sample(t);
+
+        let mut dirty_count = 0usize;
+        for track in &mut self.tracks {
+            let next_pose = Pose::interpolate(track.start, track.end, progress);
+            let dirty = track.last_committed != Some(next_pose);
+            track.current = next_pose;
+            if dirty {
+                track.last_committed = Some(next_pose);
+                dirty_count += 1;
+            }
+            out.push(EvaluatedTrack {
+                window: track.window,
+                pose: next_pose,
+                native_scale: track.native_scale,
+                dirty,
+            });
+        }
+
+        if done {
+            self.active = false;
+            FrameStatus::Completed { dirty_count }
+        } else {
+            FrameStatus::Active { dirty_count }
+        }
+    }
+}
+
+/// Separates submission timing from actual OS/camera presentation timing per PLAN.md P03.
+#[derive(Clone, Debug)]
+pub struct CadenceReport {
+    pub target_hz: f64,
+    pub interval_ms: f64,
+    pub submission_gaps_ms: Vec<f64>,
+    pub presentation_gaps_ms: Option<Vec<f64>>,
+    pub submission_over_1_5x_pct: f64,
+    pub presentation_over_1_5x_pct: Option<f64>,
+    pub submission_p99_ms: f64,
+    pub submission_worst_ms: f64,
+    pub presentation_p99_ms: Option<f64>,
+    pub presentation_worst_ms: Option<f64>,
+}
+
+impl CadenceReport {
+    pub fn analyze(
+        target_hz: f64,
+        submission_timestamps_ns: &[u64],
+        presentation_timestamps_ns: Option<&[u64]>,
+    ) -> Self {
+        let interval_ms = 1_000.0 / target_hz.max(1.0);
+        let threshold_ms = interval_ms * 1.5;
+
+        let (sub_gaps, sub_over, sub_p99, sub_worst) =
+            summarize_gaps(submission_timestamps_ns, threshold_ms);
+
+        let (pres_gaps, pres_over, pres_p99, pres_worst) = match presentation_timestamps_ns {
+            Some(ts) if ts.len() >= 2 => {
+                let (g, o, p, w) = summarize_gaps(ts, threshold_ms);
+                (Some(g), Some(o), Some(p), Some(w))
+            }
+            _ => (None, None, None, None),
+        };
+
+        Self {
+            target_hz,
+            interval_ms,
+            submission_gaps_ms: sub_gaps,
+            presentation_gaps_ms: pres_gaps,
+            submission_over_1_5x_pct: sub_over,
+            presentation_over_1_5x_pct: pres_over,
+            submission_p99_ms: sub_p99,
+            submission_worst_ms: sub_worst,
+            presentation_p99_ms: pres_p99,
+            presentation_worst_ms: pres_worst,
+        }
+    }
+
+    pub fn meets_1_percent_budget(&self) -> Option<bool> {
+        self.presentation_over_1_5x_pct.map(|pct| pct <= 1.0)
+    }
+}
+
+fn summarize_gaps(timestamps_ns: &[u64], threshold_ms: f64) -> (Vec<f64>, f64, f64, f64) {
+    if timestamps_ns.len() < 2 {
+        return (Vec::new(), 0.0, 0.0, 0.0);
+    }
+    let mut gaps: Vec<f64> = timestamps_ns
+        .windows(2)
+        .map(|w| w[1].saturating_sub(w[0]) as f64 / 1_000_000.0)
+        .collect();
+    let over = gaps.iter().filter(|&&g| g > threshold_ms).count();
+    let over_pct = (over as f64 * 100.0) / gaps.len() as f64;
+
+    let mut sorted = gaps.clone();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let p99_idx = (sorted.len() * 99).div_ceil(100).saturating_sub(1);
+    let p99 = sorted[p99_idx.min(sorted.len() - 1)];
+    let worst = *sorted.last().unwrap_or(&0.0);
+    gaps.shrink_to_fit();
+    (gaps, over_pct, p99, worst)
+}
+
+#[test]
+fn fresh_slide_predicts_refresh_midpoints_without_advancing_completion_or_redirects() {
+    let mut timeline = MotionTimeline::with_capacity(1);
+    timeline.set_motion(MotionSection {
+        workspace_easing: Easing::Linear,
+        workspace_switch_ms: 500,
+        ..Default::default()
+    });
+    let track = TrackTarget {
+        window: WindowId(1),
+        start: Pose::opaque(Rect::new(0, 0, 100, 100)),
+        end: Pose::opaque(Rect::new(1200, 0, 100, 100)),
+        native_scale: false,
+    };
+    let mut frame = Vec::new();
+    for (hz, first_x) in [(None, 0), (Some(120), 10), (Some(60), 20), (Some(30), 20)] {
+        timeline.start_or_retarget(1, 0, TransitionKind::WorkspaceSwitch, &[track]);
+        timeline.set_slide_refresh(hz);
+        timeline.evaluate_frame(0, &mut frame);
+        assert_eq!(frame[0].pose.rect.x, first_x);
+        timeline.evaluate_frame(2_500_000, &mut frame);
+        assert_eq!(frame[0].pose.rect.x, first_x + 6);
+        assert!(matches!(
+            timeline.evaluate_frame(499_999_999, &mut frame),
+            FrameStatus::Active { .. }
+        ));
+        assert!(matches!(
+            timeline.evaluate_frame(500_000_000, &mut frame),
+            FrameStatus::Completed { .. }
+        ));
+        assert_eq!(frame[0].pose, track.end);
+    }
+    timeline.start_or_retarget(2, 0, TransitionKind::WorkspaceSwitch, &[track]);
+    timeline.set_slide_refresh(Some(120));
+    timeline.evaluate_frame(100_000_000, &mut frame);
+    let previous = frame[0].pose;
+    let reverse = TrackTarget {
+        start: track.end,
+        end: track.start,
+        ..track
+    };
+    timeline.start_or_retarget(3, 101_000_000, TransitionKind::WorkspaceSwitch, &[reverse]);
+    timeline.set_slide_refresh(Some(120));
+    timeline.evaluate_frame(101_000_000, &mut frame);
+    assert_eq!(frame[0].pose, previous);
+    timeline.cancel();
+    timeline.start_or_retarget(4, 0, TransitionKind::Open, &[track]);
+    timeline.set_slide_refresh(Some(120));
+    timeline.evaluate_frame(0, &mut frame);
+    assert_eq!(frame[0].pose, track.start);
+}
+
+#[test]
+fn balanced_growth_reveals_pixels_gradually_without_delaying_equal_size_swaps() {
+    let motion = MotionSection {
+        compositor_slides: true,
+        window_easing: Easing::Balanced,
+        ..Default::default()
+    };
+    let grow = TrackTarget {
+        window: WindowId(1),
+        start: Pose::opaque(Rect::new(0, 0, 800, 700)),
+        end: Pose::opaque(Rect::new(0, 0, 1600, 700)),
+        native_scale: true,
+    };
+    let kind = TransitionKind::ReflowOrSwap;
+    let curve = SlideCurve::window(&motion, kind, &[grow]);
+    assert!(curve.sample(0.2) < 0.1);
+    assert!(curve.sample(0.5) > 0.5);
+    assert_eq!(curve.sample(1.), 1.);
+    for i in 1..100 {
+        let t = f64::from(i) / 100.;
+        let slope = (curve.sample(t + 1e-6) - curve.sample(t - 1e-6)) / 2e-6;
+        assert!(slope > 0. && (curve.derivative(t) - slope).abs() < 1e-6);
+    }
+    let swap = TrackTarget {
+        end: grow.start.shifted(820, 0),
+        ..grow
+    };
+    assert_eq!(
+        SlideCurve::window(&motion, kind, &[swap]).sample(0.2),
+        Easing::Balanced.sample(0.2)
+    );
+    let linear = MotionSection {
+        window_easing: Easing::Linear,
+        ..motion
+    };
+    assert_eq!(SlideCurve::window(&linear, kind, &[grow]).sample(0.2), 0.2);
+}
+
+#[test]
+fn balanced_slide_limits_initial_steps_and_keeps_velocity_across_rapid_redirects() {
+    let curve = Easing::Balanced;
+    assert_eq!(curve.sample(-1.0), 0.0);
+    assert_eq!(curve.sample(0.0), 0.0);
+    assert_eq!(curve.sample(1.0), 1.0);
+    assert_eq!(curve.sample(2.0), 1.0);
+    // A 500 ms slide has 60 intervals at 120 Hz.
+    let mut previous = 0.0;
+    for tick in 1..=60 {
+        let progress = curve.sample(f64::from(tick) / 60.0);
+        assert!((0.0..=2.35 / 60.0).contains(&(progress - previous)));
+        previous = progress;
+    }
+    assert!((0.030..0.031).contains(&curve.sample(1.0 / 60.0)));
+    assert!((0.54..0.55).contains(&curve.sample(0.25)));
+
+    let mut timeline = MotionTimeline::with_capacity(1);
+    timeline.set_motion(MotionSection {
+        workspace_easing: curve,
+        workspace_switch_ms: 500,
+        ..Default::default()
+    });
+    let mut target = TrackTarget {
+        window: WindowId(1),
+        start: Pose::opaque(Rect::new(0, 0, 100, 100)),
+        end: Pose::opaque(Rect::new(2757, 0, 100, 100)),
+        native_scale: false,
+    };
+    let mut frame = Vec::new();
+    let mut x_at = |tl: &mut MotionTimeline, tick: u64| {
+        tl.evaluate_frame(tick * 1_000_000_000 / 120, &mut frame);
+        frame[0].pose.rect.x
+    };
+    timeline.start_or_retarget(1, 0, TransitionKind::WorkspaceSwitch, &[target]);
+    timeline.set_slide_refresh(Some(120));
+    assert_eq!(x_at(&mut timeline, 0), 41);
+    for tick in [3, 6] {
+        let before = x_at(&mut timeline, tick - 1);
+        let x = x_at(&mut timeline, tick);
+        target.end = target.end.shifted(2757, 0);
+        timeline.start_or_retarget(
+            tick,
+            tick * 1_000_000_000 / 120,
+            TransitionKind::WorkspaceSwitch,
+            &[target],
+        );
+        timeline.set_slide_refresh(Some(120));
+        assert_eq!(x_at(&mut timeline, tick), x);
+        let after = x_at(&mut timeline, tick + 1);
+        assert!(x > before && after > x);
+        assert!(
+            ((after - x) - (x - before)).abs() <= 5,
+            "{before}, {x}, {after}"
+        );
+    }
+    assert_eq!(x_at(&mut timeline, 66), target.end.rect.x);
+}

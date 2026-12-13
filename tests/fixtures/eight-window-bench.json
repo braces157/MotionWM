@@ -1,0 +1,57 @@
+{
+  "name": "eight-window-bench",
+  "description": "Repeatable eight-window dual-monitor layout transition workload (A-H) for P01 release benchmarking.",
+  "source_note": "fixture-only geometry matching docs/DESKTOP.md snapshot; no live handles or window titles",
+  "initial_focused_monitor": "primary",
+  "monitors": [
+    {
+      "id": "portrait",
+      "monitor_rect": { "x": -1080, "y": 0, "width": 1080, "height": 1920 },
+      "work_rect": { "x": -1022, "y": 10, "width": 1012, "height": 1900 },
+      "dpi": 120,
+      "inner_gap_logical_px": 12,
+      "outer_gap_logical_px": 8,
+      "initial_workspace": 1,
+      "reference_glazewm_names": ["4", "5", "6", "8"]
+    },
+    {
+      "id": "primary",
+      "monitor_rect": { "x": 0, "y": 0, "width": 2880, "height": 1800 },
+      "work_rect": { "x": 105, "y": 18, "width": 2757, "height": 1764 },
+      "dpi": 168,
+      "inner_gap_logical_px": 12,
+      "outer_gap_logical_px": 8,
+      "initial_workspace": 1,
+      "reference_glazewm_names": ["1", "2", "3", "7"]
+    }
+  ],
+  "steps": [
+    { "label": "open_A", "command": { "type": "open", "window": "A", "monitor": "primary", "workspace": 1 } },
+    { "label": "open_B", "command": { "type": "open", "window": "B", "monitor": "primary", "workspace": 1 } },
+    { "label": "open_C", "command": { "type": "open", "window": "C", "monitor": "primary", "workspace": 1 } },
+    { "label": "open_D", "command": { "type": "open", "window": "D", "monitor": "primary", "workspace": 1 } },
+    { "label": "open_E", "command": { "type": "open", "window": "E", "monitor": "primary", "workspace": 1 } },
+    { "label": "open_F", "command": { "type": "open", "window": "F", "monitor": "primary", "workspace": 1 } },
+    { "label": "open_G", "command": { "type": "open", "window": "G", "monitor": "primary", "workspace": 1 } },
+    { "label": "open_H", "command": { "type": "open", "window": "H", "monitor": "primary", "workspace": 1 } },
+    { "label": "focus_left", "command": { "type": "focus_direction", "direction": "left" } },
+    { "label": "swap_left", "command": { "type": "swap_direction", "direction": "left" } },
+    { "label": "resize_grow", "command": { "type": "resize", "axis": "width", "delta_percent": 4 } },
+    { "label": "resize_shrink", "command": { "type": "resize", "axis": "width", "delta_percent": -4 } },
+    { "label": "move_follow_ws2", "command": { "type": "move_and_follow", "window": "H", "workspace": 2 } },
+    { "label": "switch_ws1", "command": { "type": "switch_workspace", "workspace": 1 } },
+    { "label": "move_follow_portrait", "command": { "type": "move_and_follow", "window": "G", "monitor": "portrait", "workspace": 1 } },
+    { "label": "focus_right_primary", "command": { "type": "focus_direction", "direction": "right" } },
+    { "label": "move_follow_back_G", "command": { "type": "move_and_follow", "window": "G", "monitor": "primary", "workspace": 1 } },
+    { "label": "move_follow_back_H", "command": { "type": "move_and_follow", "window": "H", "monitor": "primary", "workspace": 1 } },
+    { "label": "swap_right", "command": { "type": "swap_direction", "direction": "right" } },
+    { "label": "close_H", "command": { "type": "close", "window": "H" } },
+    { "label": "close_G", "command": { "type": "close", "window": "G" } },
+    { "label": "close_F", "command": { "type": "close", "window": "F" } },
+    { "label": "close_E", "command": { "type": "close", "window": "E" } },
+    { "label": "close_D", "command": { "type": "close", "window": "D" } },
+    { "label": "close_C", "command": { "type": "close", "window": "C" } },
+    { "label": "close_B", "command": { "type": "close", "window": "B" } },
+    { "label": "close_A", "command": { "type": "close", "window": "A" } }
+  ]
+}

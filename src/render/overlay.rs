@@ -1,0 +1,693 @@
+#[cfg(windows)]
+use super::shared_slide::{ResizeScene, SharedSlide, SlideDevice, TileMotion};
+use std::collections::HashMap;
+use std::time::Instant;
+
+use crate::displays::DisplayInfo;
+use crate::lab::DisposableSurface;
+use crate::layout::{Rect, WindowId};
+use crate::render::composition::DwmThumbnail;
+use crate::timeline::{
+    EvaluatedTrack, FrameStatus, MotionTimeline, Pose, TrackTarget, intersect_rect,
+};
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LocalPath {
+    start: Rect,
+    end: Rect,
+}
+
+#[cfg(any(windows, test))]
+impl LocalPath {
+    // A transfer has two views of the same window, each at its own display's
+    // pixel size. Slide them through the facing edges on the same clock.
+    fn transfer(area: Rect, from: Rect, to: Rect) -> Option<Self> {
+        let (local, remote, leaving) = match (area.overlaps(from), area.overlaps(to)) {
+            (true, false) => (from, to, true),
+            (false, true) => (to, from, false),
+            _ => return None,
+        };
+        let mut outside = local;
+        if remote.right() <= area.left() {
+            outside.x = area.left() - local.width;
+        } else if remote.left() >= area.right() {
+            outside.x = area.right();
+        } else if remote.bottom() <= area.top() {
+            outside.y = area.top() - local.height;
+        } else {
+            outside.y = area.bottom();
+        }
+        let (start, end) = if leaving {
+            (local, outside)
+        } else {
+            (outside, local)
+        };
+        Some(Self { start, end })
+    }
+
+    fn at(self, progress: f64) -> Rect {
+        Pose::interpolate(Pose::opaque(self.start), Pose::opaque(self.end), progress).rect
+    }
+}
+
+#[cfg(windows)]
+struct WindowPreview {
+    live: Option<DwmThumbnail>,
+    path: Option<LocalPath>,
+    current: Rect,
+}
+
+#[cfg(windows)]
+impl WindowPreview {
+    fn prepare(&mut self, area: Rect, target: TrackTarget) {
+        let from = target.start.rect;
+        let to = target.end.rect;
+        let interrupted = self.path.is_some();
+        self.path = if target.native_scale {
+            LocalPath::transfer(area, from, to)
+        } else {
+            None
+        };
+        if interrupted && let Some(path) = &mut self.path {
+            path.start = self.current;
+        }
+    }
+}
+
+#[cfg(windows)]
+struct MonitorOverlay {
+    area: Rect,
+    refresh_hz: Option<u32>,
+    surface: DisposableSurface,
+    desktop_bg: Option<DwmThumbnail>,
+    thumbnails: HashMap<WindowId, WindowPreview>,
+    workspace_slide: bool,
+    shared: Option<SharedSlide>,
+    resize: Option<ResizeScene>,
+    retiring: Option<ResizeScene>,
+}
+
+#[cfg(windows)]
+impl MonitorOverlay {
+    fn hide(&mut self) {
+        self.surface.hide();
+        self.shared = None;
+        self.resize = None;
+        self.retiring = None;
+        self.thumbnails.clear();
+        self.desktop_bg = None;
+        self.workspace_slide = false;
+    }
+
+    fn show(&self) {
+        use windows::Win32::Foundation::{HWND, RECT};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            FindWindowExW, GWL_EXSTYLE, GetWindowLongW, GetWindowRect, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos, WS_EX_TOPMOST,
+        };
+        use windows::core::w;
+
+        // Retargeting an existing animation must not raise it over the shell.
+        if self.surface.is_native_visible() {
+            return;
+        }
+        let mut previous = None;
+        while let Ok(visual) = unsafe {
+            FindWindowExW(
+                None,
+                previous,
+                w!("CaelestiaShellWnd"),
+                w!("CaelestiaVisual"),
+            )
+        } {
+            previous = Some(visual);
+            let mut bounds = RECT::default();
+            if !crate::lab::is_native_hwnd_visible(visual.0 as isize)
+                || unsafe { GetWindowLongW(visual, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0 == 0
+                || unsafe { GetWindowRect(visual, &mut bounds) }.is_err()
+                || bounds.left > self.area.left()
+                || bounds.top > self.area.top()
+                || bounds.right < self.area.right()
+                || bounds.bottom < self.area.bottom()
+            {
+                continue;
+            }
+            // Keep the preview in the topmost band, just below this monitor's rounded frame.
+            if unsafe {
+                SetWindowPos(
+                    HWND(self.surface.raw_handle() as *mut _),
+                    Some(visual),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                )
+            }
+            .is_ok()
+            {
+                return;
+            }
+            break;
+        }
+        self.surface.show_no_activate();
+    }
+}
+
+/// Live per-monitor animated preview presenter using click-through nonactivating overlays,
+/// stationary Explorer desktop thumbnails, and native-scale cropped live window thumbnails.
+#[cfg(windows)]
+pub struct OverlayPresenter {
+    overlays: Vec<MonitorOverlay>,
+    frame_buf: Vec<EvaluatedTrack>,
+    slide_device: Option<SlideDevice>,
+    origin: Instant,
+    primary_hz: Option<u32>,
+}
+
+#[cfg(windows)]
+impl OverlayPresenter {
+    pub fn new(displays: &[DisplayInfo], origin: Instant, compositor_slides: bool) -> Self {
+        let mut overlays = Vec::with_capacity(displays.len());
+        for display in displays {
+            let area = display.work_rect;
+            if let Ok(surface) = DisposableSurface::create(area, true) {
+                overlays.push(MonitorOverlay {
+                    area,
+                    refresh_hz: display.refresh_hz,
+                    surface,
+                    desktop_bg: None,
+                    thumbnails: HashMap::new(),
+                    workspace_slide: false,
+                    shared: None,
+                    resize: None,
+                    retiring: None,
+                });
+            }
+        }
+        let mut presenter = Self {
+            overlays,
+            frame_buf: Vec::with_capacity(32),
+            slide_device: None,
+            origin,
+            primary_hz: displays
+                .iter()
+                .find(|display| display.is_primary)
+                .and_then(|display| display.refresh_hz),
+        };
+        presenter.set_compositor_slides(compositor_slides);
+        presenter
+    }
+
+    pub fn set_compositor_slides(&mut self, enabled: bool) {
+        self.slide_device = if enabled {
+            SlideDevice::new(self.origin)
+                .map_err(SlideDevice::fallback)
+                .ok()
+        } else {
+            None
+        };
+    }
+
+    /// A native slide may have advanced since the last UI thread callback.
+    pub fn sync_composed(
+        &mut self,
+        area: Option<Rect>,
+        timeline: &mut MotionTimeline,
+        now_ns: u64,
+    ) {
+        if self.overlays.iter().any(|overlay| {
+            (overlay.shared.is_some()
+                || overlay.resize.as_ref().is_some_and(|scene| scene.animated))
+                && match area {
+                    Some(rect) => overlay.workspace_slide && overlay.area == rect,
+                    None => !overlay.workspace_slide,
+                }
+        }) && let Some(last_ns) = self
+            .slide_device
+            .as_ref()
+            .and_then(SlideDevice::last_frame_ns)
+        {
+            timeline.sync_composed_pose(now_ns, last_ns);
+            // Transfer paths are display-local and differ from the model's
+            // virtual-desktop track. Reverse from each display's painted pose.
+            if area.is_none() {
+                for overlay in &mut self.overlays {
+                    if overlay.resize.as_ref().is_some_and(|scene| scene.animated) {
+                        for preview in overlay.thumbnails.values_mut() {
+                            if let Some(path) = preview.path {
+                                preview.current = path.at(timeline.window_progress());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.overlays.iter().any(|overlay| {
+            overlay.desktop_bg.is_some() || overlay.shared.is_some() || overlay.resize.is_some()
+        })
+    }
+
+    pub fn after_placement(&mut self, timeline: &mut MotionTimeline) {
+        if !self.overlays.iter().any(|o| o.resize.is_some()) {
+            return;
+        }
+        let slowest = self
+            .overlays
+            .iter()
+            .filter(|overlay| {
+                overlay
+                    .resize
+                    .as_ref()
+                    .is_some_and(|scene| scene.waiting_for_pixels)
+            })
+            .filter_map(|overlay| overlay.refresh_hz)
+            .filter(|&hz| hz > 1)
+            .min();
+        if let Some(hz) = slowest {
+            let placed = self.origin.elapsed().as_nanos() as u64;
+            timeline.wait_for_resize_frame(placed, hz);
+        }
+        let (Some(device), Some(timing)) = (&self.slide_device, timeline.resize_timing()) else {
+            return;
+        };
+        // Commit all monitor paths together after the initial stills and real
+        // placements are ready. Do not re-submit their COM properties per tick.
+        let schedule = || -> windows::core::Result<()> {
+            let begin = device.begin_time(timing)?;
+            for overlay in &self.overlays {
+                let Some(scene) = &overlay.resize else {
+                    continue;
+                };
+                for track in timeline.slide_targets() {
+                    if let Some(preview) = overlay.thumbnails.get(&track.window) {
+                        let end = preview.path.map_or(track.end.rect, |path| path.end);
+                        device.animate_tile(
+                            scene,
+                            track.window,
+                            preview.current,
+                            end,
+                            timing,
+                            begin,
+                        )?;
+                    }
+                }
+            }
+            device.commit()
+        };
+        if let Err(err) = schedule() {
+            SlideDevice::fallback(err);
+            // Replace any partially assigned animations with static values.
+            self.submit_dirty_tracks(None, timeline);
+        } else {
+            for overlay in &mut self.overlays {
+                if let Some(scene) = &mut overlay.resize {
+                    scene.animated = true;
+                }
+            }
+        }
+    }
+
+    pub fn overlay_handles(&self) -> Vec<isize> {
+        self.overlays
+            .iter()
+            .map(|o| o.surface.raw_handle())
+            .collect()
+    }
+
+    /// Rebuilds overlay surfaces after a monitor hotplug or DPI change.
+    pub fn rebuild(&mut self, displays: &[DisplayInfo], compositor_slides: bool) {
+        *self = Self::new(displays, self.origin, compositor_slides);
+    }
+
+    /// Prepares stationary desktop thumbnails and window thumbnails BEFORE real window bounds move.
+    pub fn prepare_transition(
+        &mut self,
+        timeline: &mut MotionTimeline,
+        now_ns: u64,
+        workspace_area: Option<Rect>,
+        targets: &[TrackTarget],
+        hwnd_by_window: &HashMap<WindowId, isize>,
+    ) -> bool {
+        // Keep failed or incompatible shared roots alive until the legacy frame is ready.
+        let mut retiring = Vec::new();
+        for overlay in &mut self.overlays {
+            // Off-screen slide endpoints can fall inside the neighboring monitor.
+            let affected = workspace_area.map_or_else(
+                || {
+                    targets.iter().any(|t| {
+                        intersect_rect(t.start.rect, overlay.area).is_some()
+                            || intersect_rect(t.end.rect, overlay.area).is_some()
+                    })
+                },
+                |area| area == overlay.area,
+            );
+            if !affected {
+                if workspace_area.is_none() || !overlay.workspace_slide {
+                    overlay.hide();
+                }
+                continue;
+            }
+            let interrupted_swap = overlay.shared.is_some() && !overlay.workspace_slide;
+            overlay.workspace_slide = workspace_area.is_some();
+            if overlay.workspace_slide {
+                overlay.resize = None;
+                timeline.set_slide_refresh(overlay.refresh_hz);
+            }
+            let timing = if overlay.workspace_slide {
+                timeline.compositor_timing(self.primary_hz)
+            } else {
+                timeline.swap_timing(overlay.area, overlay.refresh_hz, interrupted_swap)
+            };
+            if let Some(device) = &self.slide_device
+                && let Some(timing) = timing
+                && overlay.desktop_bg.is_none()
+                && overlay.resize.is_none()
+            {
+                match device.start(
+                    overlay.surface.raw_handle(),
+                    overlay.area,
+                    timeline,
+                    hwnd_by_window,
+                    timing,
+                    &mut overlay.shared,
+                ) {
+                    Ok(true) => {
+                        timeline.commit_slide_timing(timing);
+                        continue;
+                    }
+                    Ok(false) => {}
+                    Err(err) => SlideDevice::fallback(err),
+                }
+            }
+            overlay
+                .thumbnails
+                .retain(|id, _| targets.iter().any(|t| t.window == *id));
+            let dest = overlay.surface.raw_handle();
+            let mut scene = if !overlay.workspace_slide
+                && targets
+                    .iter()
+                    .all(|t| t.start.alpha == 255 && t.end.alpha == 255)
+                && targets
+                    .iter()
+                    .any(|t| t.native_scale || t.start.rect != t.end.rect)
+                && let Some(device) = &self.slide_device
+            {
+                device
+                    .resize_scene(
+                        dest,
+                        overlay.area,
+                        overlay.resize.as_ref(),
+                        overlay.shared.as_ref(),
+                    )
+                    .map_err(SlideDevice::fallback)
+                    .ok()
+            } else {
+                None
+            };
+            if let Some(slide) = overlay.shared.take() {
+                retiring.push(slide);
+            }
+            for &target in targets {
+                let Some(&source) = hwnd_by_window.get(&target.window) else {
+                    continue;
+                };
+                if !overlay.workspace_slide
+                    && !overlay.area.overlaps(target.start.rect)
+                    && !overlay.area.overlaps(target.end.rect)
+                {
+                    overlay.thumbnails.remove(&target.window);
+                    continue;
+                }
+                let preview = overlay
+                    .thumbnails
+                    .entry(target.window)
+                    .or_insert(WindowPreview {
+                        live: None,
+                        path: None,
+                        current: target.start.rect,
+                    });
+                preview.prepare(overlay.area, target);
+                if interrupted_swap
+                    && let Some(path) = &mut preview.path
+                    && !overlay.area.overlaps(path.end)
+                    && let Some(rendered) =
+                        timeline.slide_targets().find(|t| t.window == target.window)
+                {
+                    path.start = rendered.start.rect;
+                }
+                if let Some(tree) = &mut scene
+                    && let Some(device) = &self.slide_device
+                {
+                    let motion = match preview.path {
+                        None => TileMotion::Resize,
+                        Some(path) if overlay.area.overlaps(path.end) => TileMotion::Enter,
+                        Some(_) => TileMotion::Leave,
+                    };
+                    if let Err(err) = device.attach_tile(
+                        tree,
+                        overlay.resize.as_mut(),
+                        source,
+                        target.window,
+                        target.end.rect,
+                        motion,
+                    ) {
+                        SlideDevice::fallback(err);
+                        scene = None;
+                    }
+                }
+            }
+            if scene.is_some() {
+                overlay.desktop_bg = None;
+                for preview in overlay.thumbnails.values_mut() {
+                    preview.live = None;
+                }
+                // Keep the old DWM handles alive until the new composition
+                // tree has been committed. Unregistering first flashes wallpaper.
+                overlay.retiring = overlay.resize.take();
+            } else {
+                overlay.retiring = None;
+                if overlay.desktop_bg.is_none() {
+                    overlay.desktop_bg =
+                        DwmThumbnail::register_stationary_desktop(dest, overlay.area)
+                            .ok()
+                            .flatten();
+                }
+                for target in targets {
+                    if let Some(preview) = overlay.thumbnails.get_mut(&target.window)
+                        && preview.live.is_none()
+                        && let Some(&hwnd) = hwnd_by_window.get(&target.window)
+                    {
+                        preview.live = DwmThumbnail::register(dest, hwnd).ok();
+                    }
+                }
+                if overlay
+                    .thumbnails
+                    .values()
+                    .any(|preview| preview.live.is_none())
+                {
+                    overlay.hide();
+                    continue;
+                }
+            }
+            overlay.resize = scene;
+        }
+
+        self.present_frame(timeline, now_ns, workspace_area);
+        if !timeline.is_active() {
+            return false;
+        }
+        let mut prepared = false;
+        for overlay in &mut self.overlays {
+            if workspace_area.is_some_and(|area| area != overlay.area) {
+                continue;
+            }
+            if overlay.shared.is_none()
+                && overlay.resize.is_none()
+                && (overlay.thumbnails.is_empty() || overlay.desktop_bg.is_none())
+            {
+                overlay.hide();
+            } else {
+                overlay.show();
+                prepared = true;
+            }
+        }
+        // Freeze the wide/tall source before placement replaces its client
+        // surface. Both displays share one device, so wait just once.
+        if workspace_area.is_none()
+            && self.overlays.iter().any(|overlay| {
+                overlay
+                    .resize
+                    .as_ref()
+                    .is_some_and(ResizeScene::needs_snapshot)
+            })
+            && let Some(device) = &self.slide_device
+            && let Err(err) = device.finish_snapshot()
+        {
+            eprintln!("MotionWM could not confirm the resize snapshot: {err}");
+        }
+        prepared
+    }
+
+    /// Evaluates one frame at shared monotonic timestamp `now_ns`, updating only dirty thumbnails.
+    pub fn present_frame(
+        &mut self,
+        timeline: &mut MotionTimeline,
+        now_ns: u64,
+        workspace_area: Option<Rect>,
+    ) {
+        let status = timeline.evaluate_frame(now_ns, &mut self.frame_buf);
+        if let FrameStatus::Active { dirty_count } = status
+            && self.overlays.iter().any(|overlay| {
+                workspace_area.is_none_or(|area| area == overlay.area)
+                    && (overlay.resize.as_ref().is_some_and(|scene| !scene.animated)
+                        || (dirty_count > 0 && overlay.desktop_bg.is_some()))
+            })
+        {
+            self.submit_dirty_tracks(workspace_area, timeline);
+        }
+        if !matches!(status, FrameStatus::Active { .. }) {
+            self.hide_preview(workspace_area);
+        }
+    }
+
+    fn submit_dirty_tracks(&mut self, workspace_area: Option<Rect>, timeline: &MotionTimeline) {
+        let progress = timeline.window_progress();
+        let fraction = timeline.frame_fraction();
+        let duration = timeline
+            .resize_timing()
+            .map_or(0, |timing| timing.duration_ns);
+        for overlay in &mut self.overlays {
+            if workspace_area.is_some_and(|area| area != overlay.area) {
+                continue;
+            }
+            if overlay.shared.is_some()
+                || overlay.resize.as_ref().is_some_and(|scene| scene.animated)
+            {
+                continue;
+            }
+            for track in &self.frame_buf {
+                // A late image handoff may still be fading after rounding
+                // has stopped the last few pixels of movement.
+                if !track.dirty && overlay.resize.is_none() {
+                    continue;
+                }
+                if let Some(thumb) = overlay.thumbnails.get_mut(&track.window) {
+                    thumb.current = thumb.path.map_or(track.pose.rect, |path| path.at(progress));
+                    if let Some(scene) = &overlay.resize {
+                        if let Err(err) =
+                            scene.position(track.window, thumb.current, duration, fraction)
+                        {
+                            SlideDevice::fallback(err);
+                            overlay.hide();
+                            break;
+                        }
+                    } else if let Some(live) = &thumb.live {
+                        let _ = live.present(
+                            thumb.current,
+                            overlay.area,
+                            track.pose.alpha,
+                            track.native_scale,
+                        );
+                    }
+                }
+            }
+            if let Some(scene) = &overlay.resize {
+                if let Err(err) = scene.commit() {
+                    SlideDevice::fallback(err);
+                    overlay.hide();
+                }
+                overlay.retiring = None;
+            }
+        }
+    }
+
+    /// Immediately removes a disappeared window's thumbnail without dropping active siblings.
+    pub fn remove_source(&mut self, window: WindowId, mut cancel: impl FnMut(Rect)) {
+        for overlay in &mut self.overlays {
+            if let Some(slide) = &mut overlay.shared {
+                if !matches!(slide.remove_source(window), Ok(true)) {
+                    cancel(overlay.area);
+                    overlay.hide();
+                }
+            } else if overlay.thumbnails.remove(&window).is_some()
+                && (overlay.thumbnails.is_empty() || overlay.resize.is_some())
+            {
+                overlay.hide();
+            }
+        }
+    }
+
+    pub fn hide_preview(&mut self, workspace_area: Option<Rect>) {
+        for overlay in &mut self.overlays {
+            if workspace_area.is_none_or(|area| area == overlay.area) {
+                overlay.hide();
+            }
+        }
+    }
+
+    /// Immediately hides all overlays and releases all DWM thumbnails (including desktop background).
+    pub fn cancel_and_hide(&mut self) {
+        self.hide_preview(None);
+    }
+}
+
+#[cfg(windows)]
+impl Drop for OverlayPresenter {
+    fn drop(&mut self) {
+        self.cancel_and_hide();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixed_dpi_transfer_keeps_both_views_full_height_and_against_the_seam() {
+        let portrait = Rect::new(-1022, 10, 1012, 1900);
+        let primary = Rect::new(105, 18, 2757, 1764);
+        let small = Rect::new(-509, 20, 489, 1880);
+        let large = Rect::new(119, 32, 2729, 1736);
+        let exit = LocalPath::transfer(primary, large, small).unwrap();
+        let enter = LocalPath::transfer(portrait, large, small).unwrap();
+        assert_eq!(exit.at(0.0), large);
+        assert_eq!(enter.at(1.0), small);
+        assert!(!primary.overlaps(exit.at(1.0)));
+        assert!(!portrait.overlaps(enter.at(0.0)));
+        for n in 1..100 {
+            let p = n as f64 / 100.;
+            assert_eq!(exit.at(p).height, large.height);
+            assert_eq!(enter.at(p).height, small.height);
+            let sibling = LocalPath {
+                start: Rect::new(-1012, 20, 992, 1880),
+                end: Rect::new(-1012, 20, 488, 1880),
+            }
+            .at(p);
+            assert!((10..=15).contains(&(enter.at(p).x - sibling.right())));
+        }
+        assert_eq!(
+            LocalPath::transfer(primary, small, large).unwrap().start,
+            exit.end
+        );
+        assert!(LocalPath::transfer(primary, large, large).is_none());
+    }
+
+    #[test]
+    fn vertical_entry_and_reversal_keep_the_current_screen_pose() {
+        let area = Rect::new(0, 0, 1600, 900);
+        let tile = Rect::new(10, 10, 1580, 880);
+        let above = Rect::new(10, -1090, 1800, 1080);
+        let from_above = LocalPath::transfer(area, above, tile).unwrap();
+        assert_eq!(from_above.start.bottom(), area.top());
+        let current = from_above.at(0.4);
+        let mut back = LocalPath::transfer(area, tile, above).unwrap();
+        back.start = current;
+        assert_eq!(back.at(0.), current);
+        assert!(!back.at(1.).overlaps(area));
+    }
+}

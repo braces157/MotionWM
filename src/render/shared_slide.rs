@@ -122,7 +122,11 @@ struct ResizeTile {
     group: IDCompositionVisual2,
     clip: IDCompositionRectangleClip,
     backdrop: Option<ReshapeBackdrop>,
+    still_parent: IDCompositionVisual2,
+    edge_fills: Vec<EdgeFillVisual>,
     live_clip: Option<IDCompositionRectangleClip>,
+    live_fade: Option<IDCompositionEffectGroup>,
+    live_handoff: Option<HandoffState>,
     _live: Option<Thumbnail>,
     still: Option<Still>,
     fresh_still: bool,
@@ -164,6 +168,105 @@ fn still_behind_live(kind: ResizeKind, still_covers_end: bool) -> bool {
 
 const DEFAULT_RESHAPE_BACKDROP_BGRA: [u8; 4] = [30, 30, 30, 255];
 const RESHAPE_BORDER_INSET_PX: i32 = 2;
+/// Inset inside the window's extended frame so edge-fill strips never sample
+/// the 1–2 px DWM active/inactive border (at 100%–175% DPI).
+const EDGE_FILL_INSET_PX: i32 = 3;
+const EDGE_FILL_STRIP_PX: i32 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EdgeStripSpec {
+    /// Crop inside the window's extended frame `(0, 0, frame.width, frame.height)`.
+    source: Rect,
+    stretch_x: bool,
+    stretch_y: bool,
+}
+
+struct EdgeFillVisual {
+    scale: IDCompositionScaleTransform,
+    spec: EdgeStripSpec,
+    _image: Thumbnail,
+}
+
+impl EdgeFillVisual {
+    fn update_scale(&self, target_w: i32, target_h: i32) -> Result<()> {
+        let sx = if self.spec.stretch_x {
+            (target_w - self.spec.source.x).max(self.spec.source.width) as f32
+                / self.spec.source.width.max(1) as f32
+        } else {
+            1.0
+        };
+        let sy = if self.spec.stretch_y {
+            (target_h - self.spec.source.y).max(self.spec.source.height) as f32
+                / self.spec.source.height.max(1) as f32
+        } else {
+            1.0
+        };
+        unsafe {
+            self.scale.SetScaleX2(sx)?;
+            self.scale.SetScaleY2(sy)?;
+        }
+        Ok(())
+    }
+}
+
+/// Computes `(right, bottom, corner)` edge-clamped frozen strips from `frame`
+/// that extend the window's exact per-row/per-column edge colors across any
+/// growing axis while `_live` waits for an app (e.g. Electron) to repaint.
+fn compute_edge_fill_strips(
+    frame: Rect,
+    target_w: i32,
+    target_h: i32,
+) -> (
+    Option<EdgeStripSpec>,
+    Option<EdgeStripSpec>,
+    Option<EdgeStripSpec>,
+) {
+    let min_span = EDGE_FILL_INSET_PX + EDGE_FILL_STRIP_PX;
+    let grow_x = target_w > frame.width && frame.width > min_span && frame.height > 0;
+    let grow_y = target_h > frame.height && frame.height > min_span && frame.width > 0;
+    let rx = frame.width - min_span;
+    let by = frame.height - min_span;
+
+    let right = grow_x.then_some(EdgeStripSpec {
+        source: Rect::new(rx, 0, EDGE_FILL_STRIP_PX, frame.height),
+        stretch_x: true,
+        stretch_y: false,
+    });
+    let bottom = grow_y.then_some(EdgeStripSpec {
+        source: Rect::new(0, by, frame.width, EDGE_FILL_STRIP_PX),
+        stretch_x: false,
+        stretch_y: true,
+    });
+    let corner = (grow_x && grow_y).then_some(EdgeStripSpec {
+        source: Rect::new(rx, by, EDGE_FILL_STRIP_PX, EDGE_FILL_STRIP_PX),
+        stretch_x: true,
+        stretch_y: true,
+    });
+    (right, bottom, corner)
+}
+
+/// Returns `(right, bottom)` clip bounds for the frozen `still` when stacked
+/// with edge-fill strips on growing axes, hiding `still`'s old DWM border on
+/// any growing edge so it joins the edge fill with no interior line.
+fn still_growing_edge_clip(frame: Rect, target_w: i32, target_h: i32) -> Option<(i32, i32)> {
+    let min_span = EDGE_FILL_INSET_PX + EDGE_FILL_STRIP_PX;
+    let grow_x = target_w > frame.width && frame.width > min_span;
+    let grow_y = target_h > frame.height && frame.height > min_span;
+    if !grow_x && !grow_y {
+        return None;
+    }
+    let right = if grow_x {
+        frame.width - EDGE_FILL_INSET_PX
+    } else {
+        frame.width
+    };
+    let bottom = if grow_y {
+        frame.height - EDGE_FILL_INSET_PX
+    } else {
+        frame.height
+    };
+    Some((right, bottom))
+}
 
 /// Returns the `(right, bottom)` clip bounds for `_live` during a `Reshape`
 /// transition. Any shrinking axis (`from > to`) is inset by 2 px so `_live`'s
@@ -375,8 +478,12 @@ impl ResizeScene {
                     return None;
                 }
                 let needs_handoff = tile.handoff.as_ref().is_some_and(HandoffState::is_waiting);
+                let needs_live_reveal = tile
+                    .live_handoff
+                    .as_ref()
+                    .is_some_and(HandoffState::is_waiting);
                 let needs_backdrop_color = tile.backdrop.as_ref().is_some_and(|b| !b.colored);
-                if !needs_handoff && !needs_backdrop_color {
+                if !needs_handoff && !needs_live_reveal && !needs_backdrop_color {
                     return None;
                 }
                 let &hwnd = hwnd_by_window.get(&window)?;
@@ -423,20 +530,38 @@ impl ResizeScene {
             if let Some(effect) = &tile.group_fade {
                 effect.SetOpacity2(f32::from(alpha) / 255.0)?;
             }
+            let max_w = rect.width.max(tile.end_rect.width).max(1);
+            let max_h = rect.height.max(tile.end_rect.height).max(1);
             if let Some(backdrop) = &tile.backdrop {
-                backdrop
-                    .scale
-                    .SetScaleX2(rect.width.max(tile.end_rect.width).max(1) as f32)?;
-                backdrop
-                    .scale
-                    .SetScaleY2(rect.height.max(tile.end_rect.height).max(1) as f32)?;
+                backdrop.scale.SetScaleX2(max_w as f32)?;
+                backdrop.scale.SetScaleY2(max_h as f32)?;
+            }
+            for fill in &tile.edge_fills {
+                fill.update_scale(max_w, max_h)?;
             }
             if let Some(live_clip) = &tile.live_clip {
                 let (right, bottom) = reshape_live_clip_inset(rect, tile.end_rect);
                 live_clip.SetRight2(right as f32)?;
                 live_clip.SetBottom2(bottom as f32)?;
             }
-            if let Some(effect) = &tile.fade {
+            if let Some(live_fade) = &tile.live_fade {
+                let policy = tile.handoff_policy();
+                let live_handoff = tile
+                    .live_handoff
+                    .get_or_insert_with(|| HandoffState::new(now_ns, duration_ns, policy));
+                let _ = live_handoff.poll_transition(now_ns);
+                let revealed = !live_handoff.is_waiting();
+                live_fade.SetOpacity2(if revealed { 1.0 } else { 0.0 })?;
+                if revealed
+                    && tile.kind == ResizeKind::Live
+                    && let Some(still_fade) = &tile.fade
+                {
+                    still_fade.SetOpacity2(0.0)?;
+                }
+            }
+            if tile.live_fade.is_none()
+                && let Some(effect) = &tile.fade
+            {
                 let policy = match tile.handoff_policy() {
                     HandoffPolicy::Reshape => HandoffPolicy::Shrink,
                     other => other,
@@ -553,7 +678,10 @@ impl SlideDevice {
         let kind = ResizeKind::between(frame, end.rect, motion);
         let mut fade = None;
         let mut backdrop = None;
+        let mut still_parent = group.clone();
+        let mut edge_fills = Vec::new();
         let mut live_clip = None;
+        let mut live_fade = None;
         let mut popin_scale = None;
         let mut group_fade = None;
         if popin {
@@ -577,7 +705,9 @@ impl SlideDevice {
             && let Some(saved) = old.still.take()
         {
             unsafe {
-                old.group.RemoveVisual(&saved.visual)?;
+                old.still_parent.RemoveVisual(&saved.visual)?;
+                saved.visual.SetClip(None)?;
+                saved.visual.SetEffect(None)?;
             }
             still = Some(saved);
         }
@@ -595,29 +725,71 @@ impl SlideDevice {
             .as_ref()
             .is_some_and(|saved| still_covers_end_rect(saved.frame, end.rect));
         let behind_live = !leaving && still_behind_live(kind, still_covers_end);
+        let gate_live = behind_live && still.is_some();
+        let pad_l = (frame.x - raw.x).max(0);
+        let pad_t = (frame.y - raw.y).max(0);
+        let max_w = frame.width.max(start.rect.width).max(end.rect.width);
+        let max_h = frame.height.max(start.rect.height).max(end.rect.height);
 
         // Layer 0 (Reshape only): transparent backdrop until real WGC color arrives.
-        if !popin && !leaving && kind == ResizeKind::Reshape {
-            let bd_w = frame.width.max(start.rect.width).max(end.rect.width);
-            let bd_h = frame.height.max(start.rect.height).max(end.rect.height);
-            if let Ok((bd_visual, bd)) =
-                self.create_solid_backdrop(DEFAULT_RESHAPE_BACKDROP_BGRA, bd_w, bd_h)
-            {
-                unsafe { group.AddVisual(&bd_visual, false, None)? };
-                backdrop = Some(bd);
-            }
+        if !popin
+            && !leaving
+            && kind == ResizeKind::Reshape
+            && let Ok((bd_visual, bd)) =
+                self.create_solid_backdrop(DEFAULT_RESHAPE_BACKDROP_BGRA, max_w, max_h)
+        {
+            unsafe { group.AddVisual(&bd_visual, false, None)? };
+            backdrop = Some(bd);
         }
-        // Layer 1 (fresh Grow & Reshape): 1:1 frozen still BEHIND `_live`.
+        // Layer 1 (fresh Grow & Reshape): edge-clamped strips + 1:1 frozen still BEHIND `_live`.
         if behind_live && let Some(saved) = &still {
+            let still_layer = unsafe { self.device.CreateVisual()? };
+            let effect = unsafe { self.device.CreateEffectGroup()? };
             unsafe {
-                group.AddVisual(&saved.visual, false, None)?;
-                let effect = self.device.CreateEffectGroup()?;
                 effect.SetOpacity2(1.0)?;
-                saved.visual.SetEffect(&effect)?;
-                fade = Some(effect);
+                still_layer.SetEffect(&effect)?;
+                group.AddVisual(&still_layer, false, None)?;
             }
+            if saved.frame.max_boundary_delta(frame) <= 2 {
+                let (right, bottom, corner) = compute_edge_fill_strips(frame, max_w, max_h);
+                for spec in [corner, bottom, right].into_iter().flatten() {
+                    if let Ok((fill_visual, fill)) = self.create_edge_fill_strip(
+                        scene.destination,
+                        HWND(source as *mut _),
+                        pad_l,
+                        pad_t,
+                        spec,
+                        max_w,
+                        max_h,
+                    ) {
+                        unsafe {
+                            still_layer.AddVisual(&fill_visual, false, None)?;
+                        }
+                        edge_fills.push(fill);
+                    }
+                }
+            }
+            if !edge_fills.is_empty()
+                && let Some((clip_r, clip_b)) = still_growing_edge_clip(saved.frame, max_w, max_h)
+            {
+                let still_clip = unsafe { self.device.CreateRectangleClip()? };
+                unsafe {
+                    still_clip.SetLeft2(0.0)?;
+                    still_clip.SetTop2(0.0)?;
+                    still_clip.SetRight2(clip_r as f32)?;
+                    still_clip.SetBottom2(clip_b as f32)?;
+                    saved.visual.SetClip(&still_clip)?;
+                }
+            }
+            unsafe {
+                still_layer.AddVisual(&saved.visual, false, None)?;
+            }
+            still_parent = still_layer;
+            fade = Some(effect);
         }
-        // Layer 2: live 1:1 thumbnail.
+        // Layer 2: live 1:1 thumbnail. When growing/reshaping over a frozen still +
+        // edge fills, keep `_live` hidden until WGC confirms painted non-black pixels
+        // so Electron apps never expose an unpainted black resize bar.
         let live = if leaving {
             None
         } else {
@@ -636,6 +808,14 @@ impl SlideDevice {
                     base.SetClip(&clip)?;
                 }
                 live_clip = Some(clip);
+            }
+            if gate_live {
+                let effect = unsafe { self.device.CreateEffectGroup()? };
+                unsafe {
+                    effect.SetOpacity2(0.0)?;
+                    base.SetEffect(&effect)?;
+                }
+                live_fade = Some(effect);
             }
             unsafe { group.AddVisual(&base, false, None)? };
             Some(handle)
@@ -662,7 +842,11 @@ impl SlideDevice {
                 group,
                 clip,
                 backdrop,
+                still_parent,
+                edge_fills,
                 live_clip,
+                live_fade,
+                live_handoff: None,
                 _live: live,
                 still,
                 fresh_still,
@@ -779,6 +963,49 @@ impl SlideDevice {
         height: i32,
     ) -> Result<(IDCompositionVisual2, ReshapeBackdrop)> {
         create_solid_backdrop_with(&self.gpu, &self.device, bgra, width, height)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_edge_fill_strip(
+        &self,
+        dest: HWND,
+        source: HWND,
+        pad_l: i32,
+        pad_t: i32,
+        spec: EdgeStripSpec,
+        target_w: i32,
+        target_h: i32,
+    ) -> Result<(IDCompositionVisual2, EdgeFillVisual)> {
+        let crop = Rect::new(
+            pad_l + spec.source.x,
+            pad_t + spec.source.y,
+            spec.source.width,
+            spec.source.height,
+        );
+        let (visual, image) = self.thumbnail(
+            dest,
+            source,
+            crop,
+            spec.source.width,
+            spec.source.height,
+            true,
+        )?;
+        let scale = unsafe { self.device.CreateScaleTransform()? };
+        let fill = EdgeFillVisual {
+            scale,
+            spec,
+            _image: image,
+        };
+        fill.update_scale(target_w, target_h)?;
+        unsafe {
+            visual.SetOffsetX2(spec.source.x as f32)?;
+            visual.SetOffsetY2(spec.source.y as f32)?;
+            visual.SetTransform(&fill.scale)?;
+            visual.SetBitmapInterpolationMode(
+                DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+            )?;
+        }
+        Ok((visual, fill))
     }
 
     fn thumbnail(
@@ -907,6 +1134,19 @@ impl SlideDevice {
             backdrop.colored = true;
             dirty = true;
         }
+        if let (Some(live_handoff), Some(live_fade)) = (&mut tile.live_handoff, &tile.live_fade)
+            && live_handoff.mark_ready(now_ns).is_some()
+        {
+            unsafe { live_fade.SetOpacity2(1.0)? };
+            // On fresh Grow, hide the underlying still+edge_fills in the same commit
+            // so translucent/glass Electron windows never double-composite.
+            if tile.kind == ResizeKind::Live
+                && let Some(still_fade) = &tile.fade
+            {
+                unsafe { still_fade.SetOpacity2(0.0)? };
+            }
+            dirty = true;
+        }
         if let (Some(handoff), Some(effect)) = (&mut tile.handoff, &tile.fade)
             && let Some((start_ns, fade_ns)) = handoff.mark_ready(now_ns)
         {
@@ -919,6 +1159,17 @@ impl SlideDevice {
     pub(super) fn poll_scene_handoffs(&self, scene: &mut ResizeScene, now_ns: u64) -> Result<bool> {
         let mut dirty = false;
         for tile in scene.tiles.values_mut() {
+            if let (Some(live_handoff), Some(live_fade)) = (&mut tile.live_handoff, &tile.live_fade)
+                && live_handoff.poll_transition(now_ns).is_some()
+            {
+                unsafe { live_fade.SetOpacity2(1.0)? };
+                if tile.kind == ResizeKind::Live
+                    && let Some(still_fade) = &tile.fade
+                {
+                    unsafe { still_fade.SetOpacity2(0.0)? };
+                }
+                dirty = true;
+            }
             let (Some(handoff), Some(effect)) = (&mut tile.handoff, &tile.fade) else {
                 continue;
             };
@@ -1040,13 +1291,14 @@ impl SlideDevice {
                     effect.SetOpacity2(a1)?;
                 }
             }
+            let max_w = from.width.max(to.width).max(tile.end_rect.width).max(1);
+            let max_h = from.height.max(to.height).max(tile.end_rect.height).max(1);
             if let Some(backdrop) = &tile.backdrop {
-                backdrop
-                    .scale
-                    .SetScaleX2(from.width.max(to.width).max(tile.end_rect.width).max(1) as f32)?;
-                backdrop.scale.SetScaleY2(
-                    from.height.max(to.height).max(tile.end_rect.height).max(1) as f32,
-                )?;
+                backdrop.scale.SetScaleX2(max_w as f32)?;
+                backdrop.scale.SetScaleY2(max_h as f32)?;
+            }
+            for fill in &tile.edge_fills {
+                fill.update_scale(max_w, max_h)?;
             }
             if let Some(live_clip) = &tile.live_clip {
                 let (right_inset, bottom_inset) = reshape_live_clip_inset(from, to);
@@ -1075,8 +1327,34 @@ impl SlideDevice {
                     live_clip.SetBottom2(to.height.max(1) as f32)?;
                 }
             }
-            if let Some(effect) = &tile.fade {
-                let policy = tile.handoff_policy();
+            let policy = tile.handoff_policy();
+            if let Some(live_fade) = &tile.live_fade {
+                live_fade.SetOpacity2(0.0)?;
+                tile.live_handoff = Some(HandoffState::new(
+                    timing.start_ns,
+                    timing.duration_ns,
+                    policy,
+                ));
+                if let Some(effect) = &tile.fade {
+                    if policy == HandoffPolicy::Reshape {
+                        if let Some((hold_s, dur_s, slope)) =
+                            shrink_opacity_ramp(timing.duration_ns)
+                        {
+                            let opacity = self.device.CreateAnimation()?;
+                            opacity.SetAbsoluteBeginTime(begin)?;
+                            opacity.AddCubic(0.0, 1.0, 0.0, 0.0, 0.0)?;
+                            opacity.AddCubic(hold_s, 1.0, slope, 0.0, 0.0)?;
+                            opacity.End(dur_s, 0.0)?;
+                            effect.SetOpacity(&opacity)?;
+                        } else {
+                            effect.SetOpacity2(0.0)?;
+                        }
+                    } else {
+                        effect.SetOpacity2(1.0)?;
+                    }
+                }
+                tile.handoff = None;
+            } else if let Some(effect) = &tile.fade {
                 if matches!(policy, HandoffPolicy::Shrink | HandoffPolicy::Reshape) {
                     if let Some((hold_s, dur_s, slope)) = shrink_opacity_ramp(timing.duration_ns) {
                         let opacity = self.device.CreateAnimation()?;
@@ -2150,5 +2428,45 @@ mod tests {
             row,
             reshape_covers_end
         ));
+    }
+
+    #[test]
+    fn edge_fill_strips_cover_growing_axes_inside_dwm_border_with_zero_seam() {
+        // Horizontal grow (e.g. Electron 1354x1736 -> 2729x1736) or Win+Up Reshape (1354x1736 -> 2729x858).
+        let col = Rect::new(119, 32, 1354, 1736);
+        let (r, b, c) = compute_edge_fill_strips(col, 2729, 1736);
+        let r = r.expect("horizontal grow must create right edge strip");
+        assert!(b.is_none());
+        assert!(c.is_none());
+        assert_eq!(r.source, Rect::new(1349, 0, 2, 1736));
+        assert!(r.stretch_x && !r.stretch_y);
+        // Strip ends at x=1351, strictly inside the 2 px DWM border at 1352..1354.
+        assert_eq!(still_growing_edge_clip(col, 2729, 1736), Some((1351, 1736)));
+
+        // Vertical grow (Rows -> Columns: 2729x858 -> 1354x1736).
+        let row = Rect::new(119, 32, 2729, 858);
+        let (r, b, c) = compute_edge_fill_strips(row, 2729, 1736);
+        assert!(r.is_none());
+        let b = b.expect("vertical grow must create bottom edge strip");
+        assert!(c.is_none());
+        assert_eq!(b.source, Rect::new(0, 853, 2729, 2));
+        assert!(!b.stretch_x && b.stretch_y);
+        assert_eq!(still_growing_edge_clip(row, 2729, 1736), Some((2729, 855)));
+
+        // 2D grow creates right, bottom, and corner strips.
+        let quad = Rect::new(0, 0, 800, 600);
+        let (r, b, c) = compute_edge_fill_strips(quad, 2729, 1736);
+        assert!(r.is_some() && b.is_some());
+        let c = c.expect("2D grow must create corner strip");
+        assert_eq!(c.source, Rect::new(795, 595, 2, 2));
+        assert!(c.stretch_x && c.stretch_y);
+        assert_eq!(still_growing_edge_clip(quad, 2729, 1736), Some((797, 597)));
+
+        // Pure shrink and tiny windows produce no edge fills and never underflow.
+        assert_eq!(compute_edge_fill_strips(col, 800, 900), (None, None, None));
+        assert_eq!(still_growing_edge_clip(col, 800, 900), None);
+        let tiny = Rect::new(0, 0, 4, 4);
+        assert_eq!(compute_edge_fill_strips(tiny, 100, 100), (None, None, None));
+        assert_eq!(still_growing_edge_clip(tiny, 100, 100), None);
     }
 }

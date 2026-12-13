@@ -329,6 +329,27 @@ pub fn samples_cover_exposed_region(alphas: &[u8]) -> bool {
     painted.saturating_mul(4) >= alphas.len().saturating_mul(3)
 }
 
+/// Returns `true` iff `samples` has at least 75% `alpha > 0` pixels and at
+/// least one painted sample has non-black RGB (`b | g | r != 0`), rejecting
+/// both transparent `alpha == 0` DComp gutters and opaque `#000000` black bars
+/// shown by Electron/Chromium HWNDs before their GPU swapchain resizes.
+pub fn samples_cover_exposed_region_bgra(samples: &[[u8; 4]]) -> bool {
+    if samples.is_empty() {
+        return false;
+    }
+    let mut painted = 0_usize;
+    let mut has_non_black = false;
+    for &[b, g, r, a] in samples {
+        if a > 0 {
+            painted += 1;
+            if (b | g | r) != 0 {
+                has_non_black = true;
+            }
+        }
+    }
+    has_non_black && painted.saturating_mul(4) >= samples.len().saturating_mul(3)
+}
+
 /// Picks a representative painted interior BGRA color (`[b, g, r, 255]`) from
 /// captured pixel samples, ignoring unpainted `alpha == 0` pixels.
 ///
@@ -565,7 +586,6 @@ where
     let mut active_batch_seq = 0_u64;
     let mut active: Vec<wgc::TrackedTarget> = Vec::new();
     let mut sample_buf: Vec<[u8; 4]> = Vec::with_capacity(16);
-    let mut alpha_buf: Vec<u8> = Vec::with_capacity(16);
 
     loop {
         let next_batch = {
@@ -648,7 +668,7 @@ where
             let outcome = match &mut entry.tracker {
                 wgc::TargetTracker::Wgc(session) => {
                     wgc_ctx.as_ref().map_or(wgc::PollOutcome::Pending, |ctx| {
-                        session.poll_ready(ctx, &backend, &target, &mut sample_buf, &mut alpha_buf)
+                        session.poll_ready(ctx, &backend, &target, &mut sample_buf)
                     })
                 }
                 wgc::TargetTracker::Fallback { ticks_remaining } => match ticks_remaining {
@@ -743,7 +763,7 @@ mod wgc {
 
     use super::{
         ProbeShared, ProbeTarget, SETTLE_TOLERANCE_PX, bounds_settled, newly_exposed_sample_points,
-        pick_backdrop_bgra, samples_cover_exposed_region,
+        pick_backdrop_bgra, samples_cover_exposed_region_bgra,
     };
     use crate::render::d3d11::D3d11Context;
     use crate::win32::{PlatformBackend, Win32Backend};
@@ -937,7 +957,6 @@ mod wgc {
             backend: &Win32Backend,
             target: &ProbeTarget,
             sample_buf: &mut Vec<[u8; 4]>,
-            alpha_buf: &mut Vec<u8>,
         ) -> PollOutcome {
             let mut latest: Option<FrameGuard> = None;
             while let Ok(frame) = self.pool.TryGetNextFrame() {
@@ -1019,7 +1038,6 @@ mod wgc {
             }
 
             sample_buf.clear();
-            alpha_buf.clear();
             let d3d_ctx = ctx.d3d11.immediate_context();
             let max_x = valid_w - 1;
             let max_y = valid_h - 1;
@@ -1055,11 +1073,10 @@ mod wgc {
                     let px = *(mapped.pData as *const [u8; 4]);
                     d3d_ctx.Unmap(&ctx.staging, 0);
                     sample_buf.push(px);
-                    alpha_buf.push(px[3]);
                 }
             }
 
-            if samples_cover_exposed_region(alpha_buf) {
+            if samples_cover_exposed_region_bgra(sample_buf) {
                 PollOutcome::Ready(pick_backdrop_bgra(sample_buf))
             } else {
                 PollOutcome::Pending
@@ -1408,6 +1425,46 @@ mod tests {
         assert!(samples_cover_exposed_region(&[255, 255, 255, 255, 255, 0])); // 83.3%
         assert!(samples_cover_exposed_region(&[255, 255, 255, 255])); // 100%
         assert!(samples_cover_exposed_region(&[1, 1, 1, 1])); // any alpha > 0
+    }
+
+    #[test]
+    fn samples_cover_exposed_region_bgra_rejects_alpha_zero_and_opaque_black_bar() {
+        assert!(!samples_cover_exposed_region_bgra(&[]));
+        // Unpainted transparent DComp strip.
+        assert!(!samples_cover_exposed_region_bgra(&[
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+        ]));
+        // Unpainted opaque black Electron resize gutter.
+        assert!(!samples_cover_exposed_region_bgra(&[
+            [0, 0, 0, 255],
+            [0, 0, 0, 255],
+            [0, 0, 0, 255],
+            [0, 0, 0, 255],
+        ]));
+        // Dark-mode app with a non-black titlebar sample (e.g. Chrome on OLED-black page) passes.
+        assert!(samples_cover_exposed_region_bgra(&[
+            [36, 33, 32, 255],
+            [0, 0, 0, 255],
+            [0, 0, 0, 255],
+            [0, 0, 0, 255],
+        ]));
+        // Fewer than 75% opaque pixels still fails even when non-black.
+        assert!(!samples_cover_exposed_region_bgra(&[
+            [30, 40, 50, 255],
+            [30, 40, 50, 255],
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+        ]));
+        // Painted dark Electron editor passes.
+        assert!(samples_cover_exposed_region_bgra(&[
+            [20, 12, 9, 255],
+            [20, 12, 9, 255],
+            [20, 12, 9, 255],
+            [0, 0, 0, 0],
+        ]));
     }
 
     #[test]

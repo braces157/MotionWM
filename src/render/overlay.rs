@@ -1,4 +1,6 @@
 #[cfg(windows)]
+use super::readiness::{ProbeTarget, RedrawReady};
+#[cfg(windows)]
 use super::shared_slide::{ResizeScene, SharedSlide, SlideDevice, TileMotion};
 use std::collections::HashMap;
 use std::time::Instant;
@@ -51,6 +53,23 @@ impl LocalPath {
     }
 }
 
+#[cfg(any(windows, test))]
+fn should_submit_monitor_frame(
+    last_submit_ns: u64,
+    now_ns: u64,
+    refresh_hz: Option<u32>,
+    force: bool,
+) -> bool {
+    if force || last_submit_ns == 0 {
+        return true;
+    }
+    let Some(hz) = refresh_hz.filter(|&hz| hz > 1) else {
+        return true;
+    };
+    let min_interval_ns = (1_000_000_000u64 / u64::from(hz)) * 85 / 100;
+    now_ns.saturating_sub(last_submit_ns) >= min_interval_ns
+}
+
 #[cfg(windows)]
 struct WindowPreview {
     live: Option<DwmThumbnail>,
@@ -79,6 +98,8 @@ impl WindowPreview {
 struct MonitorOverlay {
     area: Rect,
     refresh_hz: Option<u32>,
+    last_submit_ns: u64,
+    skipped_dirty: bool,
     surface: DisposableSurface,
     desktop_bg: Option<DwmThumbnail>,
     thumbnails: HashMap<WindowId, WindowPreview>,
@@ -98,6 +119,8 @@ impl MonitorOverlay {
         self.thumbnails.clear();
         self.desktop_bg = None;
         self.workspace_slide = false;
+        self.last_submit_ns = 0;
+        self.skipped_dirty = false;
     }
 
     fn show(&self) {
@@ -176,6 +199,8 @@ impl OverlayPresenter {
                 overlays.push(MonitorOverlay {
                     area,
                     refresh_hz: display.refresh_hz,
+                    last_submit_ns: 0,
+                    skipped_dirty: false,
                     surface,
                     desktop_bg: None,
                     thumbnails: HashMap::new(),
@@ -252,9 +277,13 @@ impl OverlayPresenter {
         })
     }
 
-    pub fn after_placement(&mut self, timeline: &mut MotionTimeline) {
+    pub fn after_placement(
+        &mut self,
+        timeline: &mut MotionTimeline,
+        hwnd_by_window: &HashMap<WindowId, isize>,
+    ) -> Vec<ProbeTarget> {
         if !self.overlays.iter().any(|o| o.resize.is_some()) {
-            return;
+            return Vec::new();
         }
         let slowest = self
             .overlays
@@ -273,14 +302,14 @@ impl OverlayPresenter {
             timeline.wait_for_resize_frame(placed, hz);
         }
         let (Some(device), Some(timing)) = (&self.slide_device, timeline.resize_timing()) else {
-            return;
+            return Vec::new();
         };
         // Commit all monitor paths together after the initial stills and real
         // placements are ready. Do not re-submit their COM properties per tick.
-        let schedule = || -> windows::core::Result<()> {
+        let schedule = (|| -> windows::core::Result<()> {
             let begin = device.begin_time(timing)?;
-            for overlay in &self.overlays {
-                let Some(scene) = &overlay.resize else {
+            for overlay in &mut self.overlays {
+                let Some(scene) = &mut overlay.resize else {
                     continue;
                 };
                 for track in timeline.slide_targets() {
@@ -298,17 +327,74 @@ impl OverlayPresenter {
                 }
             }
             device.commit()
-        };
-        if let Err(err) = schedule() {
+        })();
+        if let Err(err) = schedule {
             SlideDevice::fallback(err);
             // Replace any partially assigned animations with static values.
-            self.submit_dirty_tracks(None, timeline);
+            let now_ns = self.origin.elapsed().as_nanos() as u64;
+            self.submit_dirty_tracks(None, timeline, now_ns, true);
+            Vec::new()
         } else {
+            timeline.commit_slide_timing(timing);
+            let deadline_ns = timing.start_ns.saturating_add(timing.duration_ns);
+            let mut targets = Vec::new();
             for overlay in &mut self.overlays {
                 if let Some(scene) = &mut overlay.resize {
                     scene.animated = true;
+                    targets.extend(scene.probe_targets(hwnd_by_window, deadline_ns));
                 }
             }
+            targets
+        }
+    }
+
+    pub fn on_redraw_ready(&mut self, ready: RedrawReady, now_ns: u64) {
+        let Some(device) = &self.slide_device else {
+            return;
+        };
+        let mut dirty = false;
+        for overlay in &mut self.overlays {
+            let Some(scene) = overlay.resize.as_mut() else {
+                continue;
+            };
+            if !scene.animated || scene.generation != ready.generation {
+                continue;
+            }
+            match device.mark_tile_ready(scene, ready.window, now_ns) {
+                Ok(changed) => dirty |= changed,
+                Err(err) => {
+                    SlideDevice::fallback(err);
+                    overlay.hide();
+                }
+            }
+        }
+        if dirty && let Err(err) = device.commit() {
+            SlideDevice::fallback(err);
+        }
+    }
+
+    pub fn poll_handoffs(&mut self, now_ns: u64) {
+        let Some(device) = &self.slide_device else {
+            return;
+        };
+        let mut dirty = false;
+        for overlay in &mut self.overlays {
+            let Some(scene) = overlay.resize.as_mut() else {
+                continue;
+            };
+            if !scene.animated {
+                continue;
+            }
+            match device.poll_scene_handoffs(scene, now_ns) {
+                Ok(changed) => dirty |= changed,
+                Err(err) => {
+                    SlideDevice::fallback(err);
+                    overlay.hide();
+                }
+            }
+        }
+        if dirty && let Err(err) = device.commit() {
+            SlideDevice::fallback(err);
         }
     }
 
@@ -384,23 +470,21 @@ impl OverlayPresenter {
                     Err(err) => SlideDevice::fallback(err),
                 }
             }
+            overlay.last_submit_ns = 0;
+            overlay.skipped_dirty = false;
             overlay
                 .thumbnails
                 .retain(|id, _| targets.iter().any(|t| t.window == *id));
             let dest = overlay.surface.raw_handle();
             let mut scene = if !overlay.workspace_slide
-                && targets
-                    .iter()
-                    .all(|t| t.start.alpha == 255 && t.end.alpha == 255)
-                && targets
-                    .iter()
-                    .any(|t| t.native_scale || t.start.rect != t.end.rect)
+                && targets.iter().any(|t| t.native_scale || t.start != t.end)
                 && let Some(device) = &self.slide_device
             {
                 device
                     .resize_scene(
                         dest,
                         overlay.area,
+                        timeline.generation(),
                         overlay.resize.as_ref(),
                         overlay.shared.as_ref(),
                     )
@@ -448,12 +532,17 @@ impl OverlayPresenter {
                         Some(path) if overlay.area.overlaps(path.end) => TileMotion::Enter,
                         Some(_) => TileMotion::Leave,
                     };
+                    let start_pose = timeline
+                        .slide_targets()
+                        .find(|t| t.window == target.window)
+                        .map_or(target.start, |t| t.start);
                     if let Err(err) = device.attach_tile(
                         tree,
                         overlay.resize.as_mut(),
                         source,
                         target.window,
-                        target.end.rect,
+                        start_pose,
+                        target.end,
                         motion,
                     ) {
                         SlideDevice::fallback(err);
@@ -541,26 +630,34 @@ impl OverlayPresenter {
         workspace_area: Option<Rect>,
     ) {
         let status = timeline.evaluate_frame(now_ns, &mut self.frame_buf);
-        if let FrameStatus::Active { dirty_count } = status
-            && self.overlays.iter().any(|overlay| {
+        if let FrameStatus::Active { dirty_count } = status {
+            self.poll_handoffs(now_ns);
+            if self.overlays.iter().any(|overlay| {
                 workspace_area.is_none_or(|area| area == overlay.area)
                     && (overlay.resize.as_ref().is_some_and(|scene| !scene.animated)
-                        || (dirty_count > 0 && overlay.desktop_bg.is_some()))
-            })
-        {
-            self.submit_dirty_tracks(workspace_area, timeline);
+                        || ((dirty_count > 0 || overlay.skipped_dirty)
+                            && overlay.desktop_bg.is_some()))
+            }) {
+                self.submit_dirty_tracks(workspace_area, timeline, now_ns, false);
+            }
         }
         if !matches!(status, FrameStatus::Active { .. }) {
             self.hide_preview(workspace_area);
         }
     }
 
-    fn submit_dirty_tracks(&mut self, workspace_area: Option<Rect>, timeline: &MotionTimeline) {
+    fn submit_dirty_tracks(
+        &mut self,
+        workspace_area: Option<Rect>,
+        timeline: &MotionTimeline,
+        now_ns: u64,
+        force: bool,
+    ) {
         let progress = timeline.window_progress();
-        let fraction = timeline.frame_fraction();
         let duration = timeline
             .resize_timing()
             .map_or(0, |timing| timing.duration_ns);
+        let any_dirty = self.frame_buf.iter().any(|track| track.dirty);
         for overlay in &mut self.overlays {
             if workspace_area.is_some_and(|area| area != overlay.area) {
                 continue;
@@ -570,20 +667,38 @@ impl OverlayPresenter {
             {
                 continue;
             }
+            if !should_submit_monitor_frame(
+                overlay.last_submit_ns,
+                now_ns,
+                overlay.refresh_hz,
+                force,
+            ) {
+                if any_dirty {
+                    overlay.skipped_dirty = true;
+                }
+                continue;
+            }
+            let flush_skipped = overlay.skipped_dirty;
+            let mut failed = false;
             for track in &self.frame_buf {
                 // A late image handoff may still be fading after rounding
                 // has stopped the last few pixels of movement.
-                if !track.dirty && overlay.resize.is_none() {
+                if !track.dirty && !flush_skipped && overlay.resize.is_none() {
                     continue;
                 }
                 if let Some(thumb) = overlay.thumbnails.get_mut(&track.window) {
                     thumb.current = thumb.path.map_or(track.pose.rect, |path| path.at(progress));
-                    if let Some(scene) = &overlay.resize {
-                        if let Err(err) =
-                            scene.position(track.window, thumb.current, duration, fraction)
-                        {
+                    if let Some(scene) = &mut overlay.resize {
+                        if let Err(err) = scene.position(
+                            track.window,
+                            thumb.current,
+                            track.pose.alpha,
+                            now_ns,
+                            duration,
+                        ) {
                             SlideDevice::fallback(err);
                             overlay.hide();
+                            failed = true;
                             break;
                         }
                     } else if let Some(live) = &thumb.live {
@@ -596,13 +711,19 @@ impl OverlayPresenter {
                     }
                 }
             }
+            if failed {
+                continue;
+            }
             if let Some(scene) = &overlay.resize {
                 if let Err(err) = scene.commit() {
                     SlideDevice::fallback(err);
                     overlay.hide();
+                    continue;
                 }
                 overlay.retiring = None;
             }
+            overlay.last_submit_ns = now_ns.max(1);
+            overlay.skipped_dirty = false;
         }
     }
 
@@ -689,5 +810,58 @@ mod tests {
         back.start = current;
         assert_eq!(back.at(0.), current);
         assert!(!back.at(1.).overlaps(area));
+    }
+
+    #[test]
+    fn legacy_fallback_paces_each_monitor_to_its_own_refresh_cadence() {
+        // First frame (last_submit_ns == 0) and forced frames always submit.
+        assert!(should_submit_monitor_frame(
+            0,
+            1_000_000_000,
+            Some(60),
+            false
+        ));
+        assert!(should_submit_monitor_frame(
+            1_000_000_000,
+            1_001_000_000,
+            Some(60),
+            true
+        ));
+        // Unknown or degenerate refresh rates do not throttle.
+        assert!(should_submit_monitor_frame(
+            1_000_000_000,
+            1_001_000_000,
+            None,
+            false
+        ));
+        assert!(should_submit_monitor_frame(
+            1_000_000_000,
+            1_001_000_000,
+            Some(1),
+            false
+        ));
+
+        // Drive both a 120 Hz and a 60 Hz display on a shared 120 Hz clock.
+        let step_120hz = 1_000_000_000u64 / 120;
+        let base_ns = 1_000_000_000u64;
+        let mut last_120 = 0u64;
+        let mut last_60 = 0u64;
+        let mut submits_120 = 0u32;
+        let mut submits_60 = 0u32;
+
+        for tick in 0..12 {
+            let now_ns = base_ns + tick * step_120hz;
+            if should_submit_monitor_frame(last_120, now_ns, Some(120), false) {
+                last_120 = now_ns;
+                submits_120 += 1;
+            }
+            if should_submit_monitor_frame(last_60, now_ns, Some(60), false) {
+                last_60 = now_ns;
+                submits_60 += 1;
+            }
+        }
+
+        assert_eq!(submits_120, 12);
+        assert_eq!(submits_60, 6);
     }
 }

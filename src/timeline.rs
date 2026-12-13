@@ -415,11 +415,6 @@ impl MotionTimeline {
     }
 
     #[cfg(windows)]
-    pub(crate) fn frame_fraction(&self) -> f64 {
-        self.sampled_t
-    }
-
-    #[cfg(windows)]
     pub(crate) fn window_progress(&self) -> f64 {
         self.slide_curve.sample(self.sampled_t)
     }

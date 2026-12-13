@@ -25,6 +25,7 @@ pub mod live {
     use crate::recovery::{EMERGENCY_STOP_EVENT_NAME, RecoveryJournal};
     use crate::render::clock::CompositorPacer;
     use crate::render::overlay::OverlayPresenter;
+    use crate::render::readiness::{RedrawProbe, RedrawReady};
     use crate::rules::{RuleEngine, WindowRuleAction};
     use crate::win32::events::{SystemEvent, SystemEventWindow, WinEventWatcher};
     use crate::win32::hooks::KeyboardHookGuard;
@@ -181,6 +182,11 @@ pub mod live {
             let _ = tick_tx.send(());
             wake();
         });
+        let (ready_tx, ready_rx) = mpsc::channel::<RedrawReady>();
+        let redraw_probe = RedrawProbe::spawn(origin, move |ready| {
+            let _ = ready_tx.send(ready);
+            wake();
+        });
 
         let mut next_win_id: u32 = 1;
         let mut by_hwnd: HashMap<isize, ManagedMeta> = HashMap::new();
@@ -320,6 +326,7 @@ pub mod live {
                     &mut controller,
                     &mut overlays,
                     &pacer,
+                    &redraw_probe,
                     &hwnd_by_win,
                     &by_hwnd,
                     &config,
@@ -358,6 +365,7 @@ pub mod live {
                             &mut controller,
                             &mut overlays,
                             &pacer,
+                            &redraw_probe,
                             &hwnd_by_win,
                             &by_hwnd,
                             &config,
@@ -460,6 +468,7 @@ pub mod live {
                     &mut controller,
                     &mut overlays,
                     &pacer,
+                    &redraw_probe,
                     &hwnd_by_win,
                     &by_hwnd,
                     &config,
@@ -477,6 +486,7 @@ pub mod live {
                     &mut controller,
                     &mut overlays,
                     &pacer,
+                    &redraw_probe,
                     &rules,
                     &config,
                     bar_ws.as_ref(),
@@ -508,6 +518,7 @@ pub mod live {
                 overlays.cancel_and_hide();
                 controller.cancel_previews();
                 pacer.set_active(false);
+                redraw_probe.clear();
             }
             if previous_compositor_slides != config.motion.compositor_slides {
                 overlays.set_compositor_slides(config.motion.compositor_slides);
@@ -521,7 +532,10 @@ pub mod live {
                 }
             }
 
-            // 5. Render compositor-clock-paced animation frame (only when active).
+            // 5. Apply redraw-readiness notifications and render compositor-clock-paced frames.
+            while let Ok(ready) = ready_rx.try_recv() {
+                overlays.on_redraw_ready(ready, origin.elapsed().as_nanos() as u64);
+            }
             if tick_rx.try_recv().is_ok() {
                 let frame_ns = origin.elapsed().as_nanos() as u64;
                 controller.for_each_preview(|area, timeline| {
@@ -530,6 +544,7 @@ pub mod live {
                 pacer.complete_pending_frame();
                 if !overlays.is_visible() {
                     pacer.set_active(false);
+                    redraw_probe.clear();
                 }
             }
 
@@ -541,6 +556,7 @@ pub mod live {
                     controller.poll_watchdogs(now_ms, |area| overlays.hide_preview(area));
                     if !overlays.is_visible() {
                         pacer.set_active(false);
+                        redraw_probe.clear();
                     }
                 }
             }
@@ -562,6 +578,7 @@ pub mod live {
 
         // Guaranteed clean teardown: stop pacer, hide overlays, uncloak all hidden windows.
         pacer.set_active(false);
+        redraw_probe.clear();
         overlays.cancel_and_hide();
         drop(bar_ws);
         let report = controller.emergency_stop_and_restore();
@@ -577,6 +594,7 @@ pub mod live {
         controller: &mut Controller<Win32Backend>,
         overlays: &mut OverlayPresenter,
         pacer: &CompositorPacer,
+        redraw_probe: &RedrawProbe,
         hwnd_by_win: &HashMap<WindowId, isize>,
         by_hwnd: &HashMap<isize, ManagedMeta>,
         config: &MotionConfig,
@@ -639,12 +657,18 @@ pub mod live {
                 overlays.cancel_and_hide();
                 controller.cancel_previews();
                 pacer.set_active(false);
+                redraw_probe.clear();
                 return;
             }
         };
 
         if workspace_area.is_none() && controller.timeline().generation() == transition.generation {
-            overlays.after_placement(controller.timeline_mut());
+            let probe_targets = overlays.after_placement(controller.timeline_mut(), hwnd_by_win);
+            if !probe_targets.is_empty() {
+                redraw_probe.track(transition.generation, probe_targets);
+            } else {
+                redraw_probe.clear();
+            }
         }
 
         // Shell-less windows use SWP_HIDEWINDOW. Their DWM sources can turn
@@ -670,6 +694,7 @@ pub mod live {
         }
         if !overlays.is_visible() {
             pacer.set_active(false);
+            redraw_probe.clear();
         }
         if transition.focused_window_before != transition.focused_window_after {
             for id in [
@@ -746,6 +771,7 @@ pub mod live {
         controller: &mut Controller<Win32Backend>,
         overlays: &mut OverlayPresenter,
         pacer: &CompositorPacer,
+        redraw_probe: &RedrawProbe,
         rules: &RuleEngine,
         config: &MotionConfig,
         bar_ws: Option<&CompatWsServer>,
@@ -777,6 +803,7 @@ pub mod live {
                     controller,
                     overlays,
                     pacer,
+                    redraw_probe,
                     hwnd_by_win,
                     by_hwnd,
                     config,
@@ -803,6 +830,7 @@ pub mod live {
                             controller,
                             overlays,
                             pacer,
+                            redraw_probe,
                             hwnd_by_win,
                             by_hwnd,
                             config,
@@ -856,6 +884,7 @@ pub mod live {
                         controller,
                         overlays,
                         pacer,
+                        redraw_probe,
                         hwnd_by_win,
                         by_hwnd,
                         config,
@@ -883,6 +912,7 @@ pub mod live {
                         controller,
                         overlays,
                         pacer,
+                        redraw_probe,
                         hwnd_by_win,
                         by_hwnd,
                         config,
@@ -920,6 +950,7 @@ pub mod live {
                     });
                     if !overlays.is_visible() {
                         pacer.set_active(false);
+                        redraw_probe.clear();
                     }
                 }
             }
@@ -943,6 +974,7 @@ pub mod live {
                         controller,
                         overlays,
                         pacer,
+                        redraw_probe,
                         hwnd_by_win,
                         by_hwnd,
                         config,
@@ -970,6 +1002,7 @@ pub mod live {
                 overlays.cancel_and_hide();
                 controller.cancel_previews();
                 pacer.set_active(false);
+                redraw_probe.clear();
                 if let Ok(rep) = inspect_displays(config.gap_config()) {
                     overlays.rebuild(&rep.displays, config.motion.compositor_slides);
                     if let Some(ws) = bar_ws {
@@ -986,6 +1019,7 @@ pub mod live {
                 overlays.cancel_and_hide();
                 controller.cancel_previews();
                 pacer.set_active(false);
+                redraw_probe.clear();
             }
             SystemEvent::WindowHidden { .. } | SystemEvent::WindowDestroyed { .. } => {}
         }

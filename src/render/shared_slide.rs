@@ -23,8 +23,9 @@ use windows::Win32::UI::WindowsAndMessaging::GetShellWindow;
 use windows::core::{HRESULT, IUnknown, Interface, PCSTR, Result, w};
 
 use super::d3d11::D3d11Context;
+use super::readiness::{HandoffPolicy, HandoffState, ProbeTarget};
 use crate::layout::{Rect, WindowId};
-use crate::timeline::{MotionTimeline, SlideTiming, compute_desktop_background_crop};
+use crate::timeline::{MotionTimeline, Pose, SlideTiming, compute_desktop_background_crop};
 use crate::win32::{PlatformBackend, Win32Backend};
 
 // Private DWM ABI. See TFMain/{DwmThumbnailAPI.hpp,FlyoutAnimation.cpp,DXHelper.cpp} at
@@ -67,32 +68,13 @@ impl ResizeKind {
         }
         saved.max_boundary_delta(frame) <= 2 || (!leaving && saved.max_boundary_delta(end) <= 2)
     }
-}
 
-// Keep the previous surface through the initial redraw. A column turning
-// into a row magnifies much faster than a one-axis expansion.
-#[derive(Clone, Copy)]
-struct Handoff {
-    start: f64,
-    end: f64,
-}
-
-impl Handoff {
-    fn new(duration_ns: u64, kind: ResizeKind) -> Self {
-        let duration_ms = duration_ns.max(1) as f64 / 1e6;
-        let (end, width) = match kind {
-            ResizeKind::Shrink => (1., 0.14),
-            ResizeKind::Live => ((156. / duration_ms).min(1.), 44. / duration_ms),
-            ResizeKind::Reshape => ((92. / duration_ms).min(1.), 32. / duration_ms),
-        };
-        Self {
-            start: end - width.min(end * 0.35),
-            end,
+    fn handoff_policy(self) -> HandoffPolicy {
+        match self {
+            Self::Live => HandoffPolicy::Grow,
+            Self::Reshape => HandoffPolicy::Reshape,
+            Self::Shrink => HandoffPolicy::Shrink,
         }
-    }
-
-    fn opacity(self, fraction: f64) -> f32 {
-        ((self.end - fraction) / (self.end - self.start)).clamp(0., 1.) as f32
     }
 }
 
@@ -105,6 +87,7 @@ pub(super) struct SlideDevice {
 struct Thumbnail(isize);
 
 pub(super) struct ResizeScene {
+    pub(super) generation: u64,
     pub(super) waiting_for_pixels: bool,
     pub(super) animated: bool,
     target: Rc<CompositionTarget>,
@@ -120,9 +103,16 @@ struct ResizeTile {
     clip: IDCompositionRectangleClip,
     _live: Option<Thumbnail>,
     still: Option<Still>,
+    fresh_still: bool,
     fade: Option<IDCompositionEffectGroup>,
+    handoff: Option<HandoffState>,
     kind: ResizeKind,
     live_scale: Option<(Rect, IDCompositionScaleTransform)>,
+    start_alpha: u8,
+    end_alpha: u8,
+    end_rect: Rect,
+    group_fade: Option<IDCompositionEffectGroup>,
+    popin_scale: Option<IDCompositionScaleTransform>,
 }
 
 struct Still {
@@ -141,6 +131,33 @@ fn cover_scale(source: Rect, clip: Rect) -> f32 {
         .max(1.0)
 }
 
+fn popin_scale_factors(rect: Rect, end: Rect) -> (f32, f32) {
+    (
+        rect.width.max(1) as f32 / end.width.max(1) as f32,
+        rect.height.max(1) as f32 / end.height.max(1) as f32,
+    )
+}
+
+fn should_capture_still(
+    popin: bool,
+    motion: TileMotion,
+    frame: Rect,
+    end: Rect,
+    has_still: bool,
+) -> bool {
+    !popin
+        && motion != TileMotion::Enter
+        && !has_still
+        && (motion == TileMotion::Leave
+            || frame.width.abs_diff(end.width) > 2
+            || frame.height.abs_diff(end.height) > 2)
+}
+
+fn tile_waits_for_pixels(motion: TileMotion, frame: Rect, end: Rect, has_still: bool) -> bool {
+    !has_still
+        && (motion == TileMotion::Enter || frame.width < end.width || frame.height < end.height)
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum TileMotion {
     Enter,
@@ -150,24 +167,62 @@ pub(super) enum TileMotion {
 
 impl ResizeScene {
     pub(super) fn needs_snapshot(&self) -> bool {
-        self.tiles.values().any(|tile| {
-            tile.still.is_some() && (tile.fade.is_none() || tile.kind == ResizeKind::Reshape)
-        })
+        self.tiles.values().any(|tile| tile.fresh_still)
+    }
+
+    pub(super) fn probe_targets(
+        &self,
+        hwnd_by_window: &HashMap<WindowId, isize>,
+        deadline_ns: u64,
+    ) -> Vec<ProbeTarget> {
+        self.tiles
+            .iter()
+            .filter_map(|(&window, tile)| {
+                if !tile.handoff.as_ref().is_some_and(HandoffState::is_waiting) {
+                    return None;
+                }
+                let &hwnd = hwnd_by_window.get(&window)?;
+                Some(ProbeTarget {
+                    generation: self.generation,
+                    window,
+                    hwnd,
+                    target_width: tile.end_rect.width,
+                    target_height: tile.end_rect.height,
+                    deadline_ns,
+                })
+            })
+            .collect()
     }
 
     pub(super) fn position(
-        &self,
+        &mut self,
         id: WindowId,
         rect: Rect,
+        alpha: u8,
+        now_ns: u64,
         duration_ns: u64,
-        elapsed_fraction: f64,
     ) -> Result<()> {
-        let tile = self.tiles.get(&id).ok_or(E_FAIL)?;
+        let tile = self.tiles.get_mut(&id).ok_or(E_FAIL)?;
         unsafe {
             tile.group.SetOffsetX2((rect.x - self.area.x) as f32)?;
             tile.group.SetOffsetY2((rect.y - self.area.y) as f32)?;
-            tile.clip.SetRight2(rect.width as f32)?;
-            tile.clip.SetBottom2(rect.height as f32)?;
+            if tile.popin_scale.is_some() {
+                tile.clip
+                    .SetRight2(rect.width.max(tile.end_rect.width) as f32)?;
+                tile.clip
+                    .SetBottom2(rect.height.max(tile.end_rect.height) as f32)?;
+            } else {
+                tile.clip.SetRight2(rect.width as f32)?;
+                tile.clip.SetBottom2(rect.height as f32)?;
+            }
+            if let Some(transform) = &tile.popin_scale {
+                let (sx, sy) = popin_scale_factors(rect, tile.end_rect);
+                transform.SetScaleX2(sx)?;
+                transform.SetScaleY2(sy)?;
+            }
+            if let Some(effect) = &tile.group_fade {
+                effect.SetOpacity2(f32::from(alpha) / 255.0)?;
+            }
             if let Some(saved) = &tile.still {
                 let zoom = cover_scale(saved.frame, rect);
                 saved.scale.SetScaleX2(zoom)?;
@@ -179,10 +234,11 @@ impl ResizeScene {
                 transform.SetScaleY2(zoom)?;
             }
             if let Some(effect) = &tile.fade {
-                // Use elapsed time, since the easing curve approaches the
-                // final position long before the app has finished drawing.
-                effect
-                    .SetOpacity2(Handoff::new(duration_ns, tile.kind).opacity(elapsed_fraction))?;
+                let handoff = tile.handoff.get_or_insert_with(|| {
+                    HandoffState::new(now_ns, duration_ns, tile.kind.handoff_policy())
+                });
+                let _ = handoff.poll_transition(now_ns);
+                effect.SetOpacity2(handoff.opacity(now_ns))?;
             }
         }
         Ok(())
@@ -201,6 +257,7 @@ impl SlideDevice {
         &self,
         dest: isize,
         area: Rect,
+        generation: u64,
         previous: Option<&ResizeScene>,
         slide: Option<&SharedSlide>,
     ) -> Result<ResizeScene> {
@@ -228,6 +285,7 @@ impl SlideDevice {
             root.AddVisual(&wallpaper, false, None)?;
         }
         Ok(ResizeScene {
+            generation,
             waiting_for_pixels: false,
             animated: false,
             root,
@@ -239,20 +297,22 @@ impl SlideDevice {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn attach_tile(
         &self,
         scene: &mut ResizeScene,
         previous: Option<&mut ResizeScene>,
         source: isize,
         id: WindowId,
-        end: Rect,
+        start: Pose,
+        end: Pose,
         motion: TileMotion,
     ) -> Result<()> {
         let raw = Win32Backend::raw_window_rect(source).ok_or(E_FAIL)?;
         let frame = Win32Backend::new()
             .extended_frame_bounds(source)
             .ok_or(E_FAIL)?;
-        if frame.is_empty() || end.is_empty() {
+        if frame.is_empty() || end.rect.is_empty() {
             return Err(E_FAIL.into());
         }
         let group = unsafe { self.device.CreateVisual() }?;
@@ -281,21 +341,36 @@ impl SlideDevice {
             // The controller submits the focused tile last.
             scene.root.AddVisual(&group, false, None)?;
         }
+        let popin = start.alpha != end.alpha;
         let leaving = motion == TileMotion::Leave;
-        let kind = ResizeKind::between(frame, end, motion);
+        let kind = ResizeKind::between(frame, end.rect, motion);
         let mut fade = None;
         let mut live_scale = None;
+        let mut popin_scale = None;
+        let mut group_fade = None;
+        if popin {
+            let effect = unsafe { self.device.CreateEffectGroup()? };
+            unsafe {
+                effect.SetOpacity2(f32::from(start.alpha) / 255.0)?;
+                group.SetEffect(&effect)?;
+            }
+            group_fade = Some(effect);
+        }
         let live = if leaving {
             None
         } else {
-            let (base, handle) = image(end, false)?;
-            // When one axis shrinks while the other grows, neither image
-            // covers the intermediate clip at native size. Scale the live
-            // image back to 1:1 as its short edge reaches the final size.
-            if kind == ResizeKind::Reshape {
+            let (base, handle) = image(end.rect, false)?;
+            if popin {
                 let transform = unsafe { self.device.CreateScaleTransform()? };
                 unsafe { base.SetTransform(&transform)? };
-                live_scale = Some((end, transform));
+                popin_scale = Some(transform);
+            } else if kind == ResizeKind::Reshape {
+                // When one axis shrinks while the other grows, neither image
+                // covers the intermediate clip at native size. Scale the live
+                // image back to 1:1 as its short edge reaches the final size.
+                let transform = unsafe { self.device.CreateScaleTransform()? };
+                unsafe { base.SetTransform(&transform)? };
+                live_scale = Some((end.rect, transform));
             }
             unsafe { group.AddVisual(&base, false, None)? };
             Some(handle)
@@ -304,11 +379,13 @@ impl SlideDevice {
         // Reversing a shrink before WM_DPICHANGED finishes can leave the
         // live image too small. Reuse this display's original full-size image.
         let mut still = None;
-        if let Some(old) = previous.and_then(|tree| tree.tiles.get_mut(&id))
+        let mut fresh_still = false;
+        if !popin
+            && let Some(old) = previous.and_then(|tree| tree.tiles.get_mut(&id))
             && old
                 .still
                 .as_ref()
-                .is_some_and(|saved| kind.reuse(saved.frame, frame, end, leaving))
+                .is_some_and(|saved| kind.reuse(saved.frame, frame, end.rect, leaving))
             && let Some(saved) = old.still.take()
         {
             unsafe {
@@ -317,12 +394,7 @@ impl SlideDevice {
             still = Some(saved);
         }
         // DWM ignores crop updates on frozen sources. Clip the parent instead.
-        if (leaving || kind != ResizeKind::Live)
-            && still.is_none()
-            && (leaving
-                || frame.width.abs_diff(end.width) > 2
-                || frame.height.abs_diff(end.height) > 2)
-        {
+        if should_capture_still(popin, motion, frame, end.rect, still.is_some()) {
             let (visual, handle) = image(frame, true)?;
             let scale = unsafe { self.device.CreateScaleTransform()? };
             unsafe {
@@ -334,6 +406,7 @@ impl SlideDevice {
                 scale,
                 _image: handle,
             });
+            fresh_still = true;
         }
         if let Some(saved) = &still {
             unsafe {
@@ -347,8 +420,7 @@ impl SlideDevice {
                 }
             }
         }
-        scene.waiting_for_pixels |=
-            motion == TileMotion::Resize && (frame.width < end.width || frame.height < end.height);
+        scene.waiting_for_pixels |= tile_waits_for_pixels(motion, frame, end.rect, still.is_some());
         scene.tiles.insert(
             id,
             ResizeTile {
@@ -356,9 +428,16 @@ impl SlideDevice {
                 clip,
                 _live: live,
                 still,
+                fresh_still,
                 fade,
+                handoff: None,
                 kind,
                 live_scale,
+                start_alpha: start.alpha,
+                end_alpha: end.alpha,
+                end_rect: end.rect,
+                group_fade,
+                popin_scale,
             },
         );
         Ok(())
@@ -519,18 +598,78 @@ impl SlideDevice {
         )
     }
 
-    pub(super) fn begin_time(&self, timing: SlideTiming) -> Result<i64> {
+    pub(super) fn begin_time_at(&self, start_ns: u64) -> Result<i64> {
         let stats = unsafe { self.device.GetFrameStatistics() }?;
         let now = self.origin.elapsed().as_nanos() as u64;
-        if stats.timeFrequency <= 0
-            || stats.currentTime <= 0
-            || now.saturating_sub(timing.start_ns) >= timing.duration_ns
-        {
+        if stats.timeFrequency <= 0 || stats.currentTime <= 0 {
             return Err(E_FAIL.into());
         }
-        let delta_ns = i128::from(timing.start_ns) - i128::from(now);
+        let delta_ns = i128::from(start_ns) - i128::from(now);
         let ticks = (delta_ns as f64 * stats.timeFrequency as f64 / 1e9).round() as i64;
         stats.currentTime.checked_add(ticks).ok_or(E_FAIL.into())
+    }
+
+    pub(super) fn begin_time(&self, timing: SlideTiming) -> Result<i64> {
+        let now = self.origin.elapsed().as_nanos() as u64;
+        if now.saturating_sub(timing.start_ns) >= timing.duration_ns {
+            return Err(E_FAIL.into());
+        }
+        self.begin_time_at(timing.start_ns)
+    }
+
+    pub(super) fn apply_fade(
+        &self,
+        effect: &IDCompositionEffectGroup,
+        start_ns: u64,
+        fade_ns: u64,
+    ) -> Result<()> {
+        if fade_ns == 0 {
+            unsafe { effect.SetOpacity2(0.0)? };
+            return Ok(());
+        }
+        let fade_s = fade_ns as f64 / 1e9;
+        let begin = self.begin_time_at(start_ns)?;
+        let opacity = unsafe { self.device.CreateAnimation() }?;
+        unsafe {
+            opacity.SetAbsoluteBeginTime(begin)?;
+            opacity.AddCubic(0.0, 1.0, (-1.0 / fade_s) as f32, 0.0, 0.0)?;
+            opacity.End(fade_s, 0.0)?;
+            effect.SetOpacity(&opacity)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn mark_tile_ready(
+        &self,
+        scene: &mut ResizeScene,
+        id: WindowId,
+        now_ns: u64,
+    ) -> Result<bool> {
+        let Some(tile) = scene.tiles.get_mut(&id) else {
+            return Ok(false);
+        };
+        let (Some(handoff), Some(effect)) = (&mut tile.handoff, &tile.fade) else {
+            return Ok(false);
+        };
+        if let Some((start_ns, fade_ns)) = handoff.mark_ready(now_ns) {
+            self.apply_fade(effect, start_ns, fade_ns)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub(super) fn poll_scene_handoffs(&self, scene: &mut ResizeScene, now_ns: u64) -> Result<bool> {
+        let mut dirty = false;
+        for tile in scene.tiles.values_mut() {
+            let (Some(handoff), Some(effect)) = (&mut tile.handoff, &tile.fade) else {
+                continue;
+            };
+            if let Some((start_ns, fade_ns)) = handoff.poll_transition(now_ns) {
+                self.apply_fade(effect, start_ns, fade_ns)?;
+                dirty = true;
+            }
+        }
+        Ok(dirty)
     }
 
     pub(super) fn commit(&self) -> Result<()> {
@@ -577,14 +716,14 @@ impl SlideDevice {
     // that move, and let every tile and display share the same QPC epoch.
     pub(super) fn animate_tile(
         &self,
-        scene: &ResizeScene,
+        scene: &mut ResizeScene,
         id: WindowId,
         from: Rect,
         to: Rect,
         timing: SlideTiming,
         begin: i64,
     ) -> Result<()> {
-        let tile = scene.tiles.get(&id).ok_or(E_FAIL)?;
+        let tile = scene.tiles.get_mut(&id).ok_or(E_FAIL)?;
         let tween = |a: i32, b: i32| self.animation(timing, begin, a as f32, b as f32);
         let area = scene.area;
         unsafe {
@@ -596,11 +735,41 @@ impl SlideDevice {
                 tile.group
                     .SetOffsetY(&tween(from.y - area.y, to.y - area.y)?)?;
             }
-            if from.width != to.width {
-                tile.clip.SetRight(&tween(from.width, to.width)?)?;
+            if tile.popin_scale.is_some() {
+                tile.clip
+                    .SetRight2(from.width.max(to.width).max(tile.end_rect.width) as f32)?;
+                tile.clip
+                    .SetBottom2(from.height.max(to.height).max(tile.end_rect.height) as f32)?;
+            } else {
+                if from.width != to.width {
+                    tile.clip.SetRight(&tween(from.width, to.width)?)?;
+                }
+                if from.height != to.height {
+                    tile.clip.SetBottom(&tween(from.height, to.height)?)?;
+                }
             }
-            if from.height != to.height {
-                tile.clip.SetBottom(&tween(from.height, to.height)?)?;
+            if let Some(transform) = &tile.popin_scale {
+                let (sx0, sy0) = popin_scale_factors(from, tile.end_rect);
+                let (sx1, sy1) = popin_scale_factors(to, tile.end_rect);
+                if sx0 != sx1 {
+                    transform.SetScaleX(&self.animation(timing, begin, sx0, sx1)?)?;
+                } else {
+                    transform.SetScaleX2(sx1)?;
+                }
+                if sy0 != sy1 {
+                    transform.SetScaleY(&self.animation(timing, begin, sy0, sy1)?)?;
+                } else {
+                    transform.SetScaleY2(sy1)?;
+                }
+            }
+            if let Some(effect) = &tile.group_fade {
+                let a0 = f32::from(tile.start_alpha) / 255.0;
+                let a1 = f32::from(tile.end_alpha) / 255.0;
+                if a0 != a1 {
+                    effect.SetOpacity(&self.animation(timing, begin, a0, a1)?)?;
+                } else {
+                    effect.SetOpacity2(a1)?;
+                }
             }
             let still = tile.still.as_ref().map(|s| (s.frame, &s.scale));
             let live = tile.live_scale.as_ref().map(|(r, s)| (*r, s));
@@ -614,20 +783,12 @@ impl SlideDevice {
                 }
             }
             if let Some(effect) = &tile.fade {
-                let opacity = self.device.CreateAnimation()?;
-                let duration = timing.duration_ns as f64 / 1e9;
-                let handoff = Handoff::new(timing.duration_ns, tile.kind);
-                opacity.SetAbsoluteBeginTime(begin)?;
-                opacity.AddCubic(0., 1., 0., 0., 0.)?;
-                opacity.AddCubic(
-                    duration * handoff.start,
-                    1.,
-                    (-1. / (duration * (handoff.end - handoff.start))) as f32,
-                    0.,
-                    0.,
-                )?;
-                opacity.End(duration * handoff.end, 0.)?;
-                effect.SetOpacity(&opacity)?;
+                effect.SetOpacity2(1.0)?;
+                tile.handoff = Some(HandoffState::new(
+                    timing.start_ns,
+                    timing.duration_ns,
+                    tile.kind.handoff_policy(),
+                ));
             }
         }
         Ok(())
@@ -817,28 +978,92 @@ mod tests {
     use crate::timeline::{FrameStatus, Pose, TrackTarget, TransitionKind};
 
     #[test]
-    fn handoff_finishes_inside_the_move_and_matches_the_compositor_ramp() {
+    fn handoff_policy_mapping_and_dynamic_ramp_complete_inside_move() {
+        assert_eq!(ResizeKind::Live.handoff_policy(), HandoffPolicy::Grow);
+        assert_eq!(ResizeKind::Reshape.handoff_policy(), HandoffPolicy::Reshape);
+        assert_eq!(ResizeKind::Shrink.handoff_policy(), HandoffPolicy::Shrink);
+
         for ms in [1, 50, 105, 240, 310, 520, 2000] {
+            let duration_ns = ms * 1_000_000;
             for kind in [ResizeKind::Live, ResizeKind::Shrink, ResizeKind::Reshape] {
-                let fade = Handoff::new(ms * 1_000_000, kind);
-                assert!(0. < fade.start && fade.start < fade.end && fade.end <= 1.);
-                assert_eq!(fade.opacity(0.), 1.);
-                assert_eq!(fade.opacity(1.), 0.);
-                let duration = ms as f64 / 1000.;
-                let slope = (-1. / (duration * (fade.end - fade.start))) as f32;
-                for step in 0..=100 {
-                    let t = step as f64 / 100.;
-                    let ramp = 1. + slope * ((t - fade.start) * duration) as f32;
-                    assert!((fade.opacity(t) - ramp.clamp(0., 1.)).abs() < 1e-5);
+                let mut state = HandoffState::new(0, duration_ns, kind.handoff_policy());
+                assert!(state.is_waiting());
+                assert_eq!(state.opacity(0), 1.0);
+                // Force timeout fallback and verify linear ramp finishes by duration_ns.
+                let (fade_start, fade_ns) = state
+                    .poll_transition(duration_ns)
+                    .expect("handoff transitions on or before duration end");
+                assert!(fade_ns >= 1);
+                let fade_s = fade_ns as f64 / 1e9;
+                let slope = (-1.0 / fade_s) as f32;
+                for step in 0..=20 {
+                    let elapsed_ns = fade_ns * step / 20;
+                    let expected = (1.0 + slope * (elapsed_ns as f64 / 1e9) as f32).clamp(0.0, 1.0);
+                    assert!((state.opacity(fade_start + elapsed_ns) - expected).abs() < 1e-4);
                 }
-                let end_ms = (fade.end * ms as f64).round() as u64;
-                match kind {
-                    ResizeKind::Live => assert_eq!(end_ms, ms.min(156)),
-                    ResizeKind::Reshape => assert_eq!(end_ms, ms.min(92)),
-                    ResizeKind::Shrink => assert_eq!(end_ms, ms),
-                }
+                assert_eq!(state.opacity(fade_start + fade_ns), 0.0);
             }
         }
+    }
+
+    #[test]
+    fn growth_captures_frozen_still_and_avoids_pixel_wait() {
+        let small = Rect::new(1494, 32, 1354, 1736);
+        let large = Rect::new(119, 32, 2729, 1736);
+
+        // Single-monitor growing tile captures a fresh still and does not stall for pixels.
+        let capture = should_capture_still(false, TileMotion::Resize, small, large, false);
+        assert!(capture);
+        assert!(!tile_waits_for_pixels(
+            TileMotion::Resize,
+            small,
+            large,
+            capture
+        ));
+
+        // Cross-monitor entering tile skips frozen still and waits one refresh for pixels.
+        let enter_capture = should_capture_still(false, TileMotion::Enter, small, large, false);
+        assert!(!enter_capture);
+        assert!(tile_waits_for_pixels(
+            TileMotion::Enter,
+            small,
+            large,
+            enter_capture
+        ));
+
+        // Opening pop-in skips frozen still.
+        assert!(!should_capture_still(
+            true,
+            TileMotion::Resize,
+            small,
+            large,
+            false
+        ));
+
+        // Pure translation (<=2px size delta) skips frozen still and does not wait for pixels.
+        let translated = Rect::new(119, 32, 1354, 1736);
+        let move_capture =
+            should_capture_still(false, TileMotion::Resize, small, translated, false);
+        assert!(!move_capture);
+        assert!(!tile_waits_for_pixels(
+            TileMotion::Resize,
+            small,
+            translated,
+            move_capture
+        ));
+    }
+
+    #[test]
+    fn popin_scale_maps_inset_pose_to_native_size_without_clipping() {
+        let end = Rect::new(119, 32, 1354, 1736);
+        let start = Pose::enter_popin(end);
+        assert_eq!(start.alpha, 0);
+        let (sx0, sy0) = popin_scale_factors(start.rect, end);
+        assert!((sx0 - 0.87).abs() < 0.01);
+        assert!((sy0 - 0.87).abs() < 0.01);
+        assert!(((end.width as f32 * sx0) - start.rect.width as f32).abs() < 0.01);
+        assert!(((end.height as f32 * sy0) - start.rect.height as f32).abs() < 0.01);
+        assert_eq!(popin_scale_factors(end, end), (1.0, 1.0));
     }
 
     #[test]

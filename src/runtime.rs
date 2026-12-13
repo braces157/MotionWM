@@ -128,6 +128,69 @@ pub mod live {
         }
     }
 
+    // Electron/Chromium coding apps (VS Code, Antigravity, Cursor, etc.) can
+    // overwrite DWMWA_BORDER_COLOR asynchronously on WM_ACTIVATE or focus IPC
+    // after MotionWM's immediate decoration pass. Re-assert borders on a short
+    // bounded schedule, then return to zero idle wakeups.
+    const DECORATION_REASSERT_DELAYS_MS: [u64; 4] = [35, 110, 260, 450];
+
+    #[derive(Copy, Clone, Eq, PartialEq, Debug)]
+    struct DecorationSchedule {
+        origin_ms: u64,
+        next_step: usize,
+    }
+
+    #[derive(Default)]
+    struct PendingDecorations(HashMap<WindowId, DecorationSchedule>);
+
+    impl PendingDecorations {
+        fn schedule(&mut self, window: WindowId, now_ms: u64) {
+            self.0.insert(
+                window,
+                DecorationSchedule {
+                    origin_ms: now_ms,
+                    next_step: 0,
+                },
+            );
+        }
+
+        fn remove(&mut self, window: WindowId) {
+            self.0.remove(&window);
+        }
+
+        fn drain_due(&mut self, now_ms: u64, out: &mut Vec<WindowId>) {
+            out.clear();
+            self.0.retain(|&window, sched| {
+                let mut due = false;
+                while let Some(&delay) = DECORATION_REASSERT_DELAYS_MS.get(sched.next_step) {
+                    if now_ms >= sched.origin_ms.saturating_add(delay) {
+                        sched.next_step += 1;
+                        due = true;
+                    } else {
+                        break;
+                    }
+                }
+                if due {
+                    out.push(window);
+                }
+                sched.next_step < DECORATION_REASSERT_DELAYS_MS.len()
+            });
+        }
+
+        fn wait_ms(&self, now_ms: u64, idle_wait: u32) -> u32 {
+            self.0
+                .values()
+                .filter_map(|sched| {
+                    DECORATION_REASSERT_DELAYS_MS
+                        .get(sched.next_step)
+                        .map(|&delay| sched.origin_ms.saturating_add(delay).saturating_sub(now_ms))
+                })
+                .min()
+                .unwrap_or(u64::MAX)
+                .min(u64::from(idle_wait)) as u32
+        }
+    }
+
     #[derive(Default)]
     struct PendingHides(HashMap<isize, (WindowId, u64)>);
 
@@ -369,6 +432,12 @@ pub mod live {
         let mut pending_focus: Option<PendingFocus> = None;
         let mut last_settle_poll = Instant::now();
         let mut pending_hides = PendingHides::default();
+        let mut pending_decorations = PendingDecorations::default();
+        let mut due_decorations: Vec<WindowId> = Vec::new();
+        let startup_ms = origin.elapsed().as_millis() as u64;
+        for &id in hwnd_by_win.keys() {
+            pending_decorations.schedule(id, startup_ms);
+        }
 
         while !shutdown_flag.load(Ordering::Acquire) {
             pump_win32_messages();
@@ -382,6 +451,14 @@ pub mod live {
                 match pf.poll(foreground, now_ms, mouse_pressed()) {
                     FocusPollAction::Resolved => {
                         pending_focus = None;
+                        if let Some(id) = pf.expected_window {
+                            if let Some(meta) =
+                                hwnd_by_win.get(&id).and_then(|hwnd| by_hwnd.get(hwnd))
+                            {
+                                decorate(&mut controller, meta, &config);
+                            }
+                            pending_decorations.schedule(id, now_ms);
+                        }
                         last_foreground = foreground;
                         false
                     }
@@ -393,6 +470,12 @@ pub mod live {
                                     controller.model().window(id).and_then(|w| w.handle)
                             {
                                 let _ = controller.backend_mut().focus_window(fp);
+                                if let Some(meta) =
+                                    hwnd_by_win.get(&id).and_then(|hwnd| by_hwnd.get(hwnd))
+                                {
+                                    decorate(&mut controller, meta, &config);
+                                }
+                                pending_decorations.schedule(id, now_ms);
                             }
                         } else if controller.model().focused_window().is_none() {
                             controller.backend_mut().focus_desktop();
@@ -437,9 +520,25 @@ pub mod live {
                         },
                         now_ns,
                         &mut pending_focus,
+                        &mut pending_decorations,
                         &mut last_foreground,
                     );
                 } else {
+                    // Returning from an unmanaged window (Taskbar, Wincast, popup)
+                    // or blurring to one does not change model.focused_window(),
+                    // but Electron/coding apps still reset DWMWA_BORDER_COLOR on
+                    // WM_ACTIVATE. Re-apply and schedule bounded re-assertion.
+                    if foreground != last_foreground && !controller.model().is_paused() {
+                        for maybe_hwnd in [last_foreground, foreground] {
+                            if let Some(hwnd) = maybe_hwnd
+                                && let Some(meta) = by_hwnd.get(&hwnd)
+                                && controller.backend().is_revealed(meta.fingerprint)
+                            {
+                                decorate(&mut controller, meta, &config);
+                                pending_decorations.schedule(meta.window_id, now_ms);
+                            }
+                        }
+                    }
                     last_foreground = foreground;
                 }
             }
@@ -471,6 +570,7 @@ pub mod live {
                                 },
                                 now_ns,
                                 &mut pending_focus,
+                                &mut pending_decorations,
                                 &mut last_foreground,
                             );
                         }
@@ -490,6 +590,7 @@ pub mod live {
                             cmd,
                             now_ns,
                             &mut pending_focus,
+                            &mut pending_decorations,
                             &mut last_foreground,
                         );
                     }
@@ -595,6 +696,7 @@ pub mod live {
                     command,
                     now_ns,
                     &mut pending_focus,
+                    &mut pending_decorations,
                     &mut last_foreground,
                 );
             }
@@ -616,6 +718,7 @@ pub mod live {
                     &mut hwnd_by_win,
                     now_ns,
                     &mut pending_focus,
+                    &mut pending_decorations,
                     &mut last_foreground,
                 );
             }
@@ -670,7 +773,16 @@ pub mod live {
                 }
             }
 
-            // 6. Watchdog & bounded settle checks (low frequency, off hot frame path).
+            // 6. Watchdog, bounded settle checks, and delayed border re-assertion.
+            if !controller.model().is_paused() {
+                pending_decorations
+                    .drain_due(origin.elapsed().as_millis() as u64, &mut due_decorations);
+                for &id in &due_decorations {
+                    if let Some(meta) = hwnd_by_win.get(&id).and_then(|hwnd| by_hwnd.get(hwnd)) {
+                        decorate(&mut controller, meta, &config);
+                    }
+                }
+            }
             if last_settle_poll.elapsed() >= Duration::from_millis(25) {
                 last_settle_poll = Instant::now();
                 let _ = controller.poll_settle_checks(now_ms);
@@ -695,7 +807,9 @@ pub mod live {
             } else {
                 250
             };
-            let wait_ms = pending_hides.wait_ms(origin.elapsed().as_millis() as u64, wait_ms);
+            let now_wait_ms = origin.elapsed().as_millis() as u64;
+            let wait_ms = pending_hides.wait_ms(now_wait_ms, wait_ms);
+            let wait_ms = pending_decorations.wait_ms(now_wait_ms, wait_ms);
             unsafe {
                 MsgWaitForMultipleObjectsEx(None, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             }
@@ -728,6 +842,7 @@ pub mod live {
         command: ManagerCommand,
         now_ns: u64,
         pending_focus: &mut Option<PendingFocus>,
+        pending_decorations: &mut PendingDecorations,
         last_foreground: &mut Option<isize>,
     ) {
         if matches!(command, ManagerCommand::ToggleMinimized) {
@@ -823,6 +938,13 @@ pub mod live {
             pacer.set_active(false);
             redraw_probe.clear();
         }
+        let now_ms = now_ns / 1_000_000;
+        let mut schedule_decorate = |id: WindowId, controller: &mut Controller<Win32Backend>| {
+            if let Some(meta) = hwnd_by_win.get(&id).and_then(|hwnd| by_hwnd.get(hwnd)) {
+                decorate(controller, meta, config);
+                pending_decorations.schedule(id, now_ms);
+            }
+        };
         if transition.focused_window_before != transition.focused_window_after {
             for id in [
                 transition.focused_window_before,
@@ -831,10 +953,23 @@ pub mod live {
             .into_iter()
             .flatten()
             {
-                if let Some(meta) = hwnd_by_win.get(&id).and_then(|hwnd| by_hwnd.get(hwnd)) {
-                    decorate(controller, meta, config);
-                }
+                schedule_decorate(id, controller);
             }
+        } else if let Some(after) = transition.focused_window_after
+            && matches!(
+                command,
+                ManagerCommand::SwitchWorkspace { .. }
+                    | ManagerCommand::MoveAndFollow { .. }
+                    | ManagerCommand::FocusWindow { .. }
+                    | ManagerCommand::FocusDirection { .. }
+            )
+        {
+            schedule_decorate(after, controller);
+        }
+        if let ManagerCommand::OpenWindow { window, .. } = command
+            && Some(window) != transition.focused_window_after
+        {
+            schedule_decorate(window, controller);
         }
 
         if let Some(ws) = bar_ws {
@@ -938,6 +1073,7 @@ pub mod live {
         hwnd_by_win: &mut HashMap<WindowId, isize>,
         now_ns: u64,
         pending_focus: &mut Option<PendingFocus>,
+        pending_decorations: &mut PendingDecorations,
         last_foreground: &mut Option<isize>,
     ) {
         let now_ms = now_ns / 1_000_000;
@@ -957,6 +1093,7 @@ pub mod live {
                 let id = meta.window_id;
                 by_hwnd.remove(&hwnd);
                 hwnd_by_win.remove(&id);
+                pending_decorations.remove(id);
                 overlays.remove_source(id, |area| controller.cancel_preview(Some(area)));
                 execute_and_animate(
                     controller,
@@ -971,6 +1108,7 @@ pub mod live {
                     ManagerCommand::CloseWindow { window: Some(id) },
                     now_ns,
                     pending_focus,
+                    pending_decorations,
                     last_foreground,
                 );
                 if let Some(ws) = bar_ws {
@@ -1002,6 +1140,7 @@ pub mod live {
                             },
                             now_ns,
                             pending_focus,
+                            pending_decorations,
                             last_foreground,
                         );
                     }
@@ -1056,6 +1195,7 @@ pub mod live {
                         command,
                         now_ns,
                         pending_focus,
+                        pending_decorations,
                         last_foreground,
                     );
                     if controller.model().window(win_id).is_none() {
@@ -1088,6 +1228,7 @@ pub mod live {
                         },
                         now_ns,
                         pending_focus,
+                        pending_decorations,
                         last_foreground,
                     );
                 }
@@ -1150,6 +1291,7 @@ pub mod live {
                         command,
                         now_ns,
                         pending_focus,
+                        pending_decorations,
                         last_foreground,
                     );
                 }
@@ -1530,6 +1672,58 @@ pub mod live {
                 pf.poll(Some(100), 1_000 + FOCUS_GRACE_MS, false),
                 FocusPollAction::Expired
             );
+        }
+
+        #[test]
+        fn pending_decorations_reasserts_on_schedule_and_goes_idle() {
+            let mut pending = PendingDecorations::default();
+            let mut due = Vec::new();
+            assert_eq!(pending.wait_ms(1_000, 250), 250);
+
+            pending.schedule(WindowId(7), 1_000);
+            assert_eq!(
+                pending.wait_ms(1_000, 250),
+                DECORATION_REASSERT_DELAYS_MS[0] as u32
+            );
+
+            pending.drain_due(1_000 + DECORATION_REASSERT_DELAYS_MS[0] - 1, &mut due);
+            assert!(due.is_empty());
+
+            for &delay in &DECORATION_REASSERT_DELAYS_MS {
+                pending.drain_due(1_000 + delay, &mut due);
+                assert_eq!(due, vec![WindowId(7)]);
+            }
+
+            // Once every checkpoint completes, wait_ms returns the idle wait.
+            assert_eq!(pending.wait_ms(2_000, 250), 250);
+            pending.drain_due(5_000, &mut due);
+            assert!(due.is_empty());
+        }
+
+        #[test]
+        fn pending_decorations_coalesces_missed_steps_and_reschedules_cleanly() {
+            let mut pending = PendingDecorations::default();
+            let mut due = Vec::new();
+
+            pending.schedule(WindowId(3), 1_000);
+            // Jumping past the first two delays emits the window once and keeps remaining steps.
+            pending.drain_due(1_000 + DECORATION_REASSERT_DELAYS_MS[1] + 5, &mut due);
+            assert_eq!(due, vec![WindowId(3)]);
+            assert_eq!(
+                pending.wait_ms(1_000 + DECORATION_REASSERT_DELAYS_MS[1] + 5, 250),
+                (DECORATION_REASSERT_DELAYS_MS[2] - (DECORATION_REASSERT_DELAYS_MS[1] + 5)) as u32
+            );
+
+            // Re-focusing resets the schedule from the new timestamp.
+            pending.schedule(WindowId(3), 1_200);
+            assert_eq!(
+                pending.wait_ms(1_200, 250),
+                DECORATION_REASSERT_DELAYS_MS[0] as u32
+            );
+
+            // Removing an unmanaged window cancels pending work immediately.
+            pending.remove(WindowId(3));
+            assert_eq!(pending.wait_ms(1_200, 250), 250);
         }
     }
 }

@@ -475,3 +475,271 @@ fn rapid_three_width_slide_never_exceeds_the_normal_launch_speed() {
         assert_eq!(previous, 2757 * 3);
     }
 }
+
+#[test]
+fn continuing_resize_redirect_preserves_incoming_velocity_across_steps() {
+    use motionwm::config::{Easing, MotionSection};
+
+    let kind = TransitionKind::SmallAdjustment;
+    let duration = kind.duration_ns();
+
+    for easing in [Easing::EaseOut, Easing::Balanced, Easing::Smooth] {
+        for hz in [60u64, 120] {
+            let dt = 1_000_000_000 / hz;
+            let mut tl = MotionTimeline::with_capacity(2);
+            tl.set_motion(MotionSection {
+                window_easing: easing,
+                ..MotionSection::DEFAULT
+            });
+            let mut frame = Vec::with_capacity(2);
+
+            // Two adjacent panes separated by a 20 px gap; moving the divider right
+            // and expanding height together exercises multi-edge resize continuation.
+            let left_start = Rect::new(100, 32, 900, 1000);
+            let right_start = Rect::new(1020, 32, 1300, 1000);
+            let step1_left = Rect::new(100, 32, 1140, 1160);
+            let step1_right = Rect::new(1260, 32, 1060, 1160);
+            let step2_left = Rect::new(100, 32, 1380, 1320);
+            let step2_right = Rect::new(1500, 32, 820, 1320);
+
+            tl.start_or_retarget(
+                1,
+                0,
+                kind,
+                &[
+                    TrackTarget {
+                        window: WindowId(1),
+                        start: Pose::opaque(left_start),
+                        end: Pose::opaque(step1_left),
+                        native_scale: false,
+                    },
+                    TrackTarget {
+                        window: WindowId(2),
+                        start: Pose::opaque(right_start),
+                        end: Pose::opaque(step1_right),
+                        native_scale: false,
+                    },
+                ],
+            );
+
+            // Sample two consecutive frames before the mid-flight redirect.
+            let redirect_tick = if hz == 120 { 4 } else { 2 };
+            let now = redirect_tick * dt;
+            tl.evaluate_frame(now - dt, &mut frame);
+            let prev_w = frame[0].pose.rect.width;
+            let prev_h = frame[0].pose.rect.height;
+            tl.evaluate_frame(now, &mut frame);
+            let mid_left = frame[0].pose.rect;
+            let mid_right = frame[1].pose.rect;
+            let incoming_dw = mid_left.width - prev_w;
+            let incoming_dh = mid_left.height - prev_h;
+            assert!(incoming_dw > 0 && incoming_dh > 0);
+            assert_eq!(mid_right.left() - mid_left.right(), 20);
+
+            // Redirect in the same direction (e.g. repeated Alt+Shift+E resize step).
+            tl.start_or_retarget(
+                2,
+                now,
+                kind,
+                &[
+                    TrackTarget {
+                        window: WindowId(1),
+                        start: Pose::opaque(step1_left),
+                        end: Pose::opaque(step2_left),
+                        native_scale: false,
+                    },
+                    TrackTarget {
+                        window: WindowId(2),
+                        start: Pose::opaque(step1_right),
+                        end: Pose::opaque(step2_right),
+                        native_scale: false,
+                    },
+                ],
+            );
+
+            // Immediate sample at redirect timestamp starts at the exact current pose.
+            tl.evaluate_frame(now, &mut frame);
+            assert_eq!(frame[0].pose.rect, mid_left);
+            assert_eq!(frame[1].pose.rect, mid_right);
+
+            // First frame after redirect must carry incoming velocity without stalling
+            // or resetting to zero speed.
+            tl.evaluate_frame(now + dt, &mut frame);
+            let outgoing_dw = frame[0].pose.rect.width - mid_left.width;
+            let outgoing_dh = frame[0].pose.rect.height - mid_left.height;
+            assert!(
+                outgoing_dw > 0 && outgoing_dh > 0,
+                "stalled after continuing redirect: easing={easing:?} hz={hz} dw={outgoing_dw} dh={outgoing_dh}"
+            );
+            let max_accel_px = if hz == 120 { 12 } else { 32 };
+            assert!(
+                (outgoing_dw - incoming_dw).abs() <= max_accel_px,
+                "velocity discontinuity in width: easing={easing:?} hz={hz} in={incoming_dw} out={outgoing_dw}"
+            );
+            assert!(
+                (outgoing_dh - incoming_dh).abs() <= max_accel_px,
+                "velocity discontinuity in height: easing={easing:?} hz={hz} in={incoming_dh} out={outgoing_dh}"
+            );
+
+            // Remainder of animation progresses monotonically, keeps the 20 px seam locked,
+            // and lands on the exact target at deadline.
+            let mut last_w = frame[0].pose.rect.width;
+            let mut last_h = frame[0].pose.rect.height;
+            for tick in 2..=duration.div_ceil(dt) {
+                tl.evaluate_frame(now + (tick * dt).min(duration), &mut frame);
+                let l = frame[0].pose.rect;
+                let r = frame[1].pose.rect;
+                assert!(l.width >= last_w && l.width <= step2_left.width);
+                assert!(l.height >= last_h && l.height <= step2_left.height);
+                assert_eq!(r.left() - l.right(), 20);
+                last_w = l.width;
+                last_h = l.height;
+            }
+            assert_eq!(frame[0].pose.rect, step2_left);
+            assert_eq!(frame[1].pose.rect, step2_right);
+            assert!(!tl.is_active());
+        }
+    }
+}
+
+#[test]
+fn reversing_resize_mid_flight_reverses_smoothly_without_stalling_or_overshooting() {
+    for kind in [
+        TransitionKind::SmallAdjustment,
+        TransitionKind::ReflowOrSwap,
+    ] {
+        let duration = kind.duration_ns();
+        let origin = Rect::new(119, 32, 900, 1200);
+        let expanded = Rect::new(119, 32, 1700, 1600);
+
+        for hz in [60u64, 120] {
+            let dt = 1_000_000_000 / hz;
+            for step in [2u64, 4, 8] {
+                let now = step * dt;
+                if now >= duration {
+                    continue;
+                }
+                let mut tl = MotionTimeline::with_capacity(1);
+                let mut frame = Vec::with_capacity(1);
+                tl.start_or_retarget(
+                    1,
+                    0,
+                    kind,
+                    &[TrackTarget {
+                        window: WindowId(1),
+                        start: Pose::opaque(origin),
+                        end: Pose::opaque(expanded),
+                        native_scale: false,
+                    }],
+                );
+                tl.evaluate_frame(now, &mut frame);
+                let mid = frame[0].pose.rect;
+                assert!(mid.width > origin.width && mid.width < expanded.width);
+
+                // Reverse mid-flight back to the original size.
+                tl.start_or_retarget(
+                    2,
+                    now,
+                    kind,
+                    &[TrackTarget {
+                        window: WindowId(1),
+                        start: Pose::opaque(expanded),
+                        end: Pose::opaque(origin),
+                        native_scale: false,
+                    }],
+                );
+
+                // Starts from exact visible pose at redirect timestamp.
+                tl.evaluate_frame(now, &mut frame);
+                assert_eq!(frame[0].pose.rect, mid);
+
+                let mut prev = mid;
+                for tick in 1..=duration.div_ceil(dt) {
+                    tl.evaluate_frame(now + (tick * dt).min(duration), &mut frame);
+                    let cur = frame[0].pose.rect;
+                    assert!(
+                        cur.width <= prev.width && cur.width >= origin.width,
+                        "width overshot or bounced: kind={kind:?} hz={hz} step={step} tick={tick} prev={} cur={}",
+                        prev.width,
+                        cur.width
+                    );
+                    assert!(
+                        cur.height <= prev.height && cur.height >= origin.height,
+                        "height overshot or bounced: kind={kind:?} hz={hz} step={step} tick={tick} prev={} cur={}",
+                        prev.height,
+                        cur.height
+                    );
+                    if tick == 1 {
+                        // Must begin reversing immediately without a 1-frame rounding stall.
+                        assert!(
+                            cur.width < mid.width,
+                            "reversal stalled on first tick: kind={kind:?} hz={hz} step={step} mid={} cur={}",
+                            mid.width,
+                            cur.width
+                        );
+                    }
+                    prev = cur;
+                }
+                assert_eq!(prev, origin);
+                assert!(!tl.is_active());
+            }
+        }
+    }
+}
+
+#[test]
+fn zero_steady_state_heap_allocations_during_redirected_resizes() {
+    let mut tl = MotionTimeline::with_capacity(8);
+    let mut frame: Vec<EvaluatedTrack> = Vec::with_capacity(8);
+    let grow = [
+        TrackTarget {
+            window: WindowId(1),
+            start: Pose::opaque(Rect::new(119, 32, 800, 1200)),
+            end: Pose::opaque(Rect::new(119, 32, 1400, 1600)),
+            native_scale: false,
+        },
+        TrackTarget {
+            window: WindowId(2),
+            start: Pose::opaque(Rect::new(939, 32, 1400, 1200)),
+            end: Pose::opaque(Rect::new(1539, 32, 800, 1600)),
+            native_scale: false,
+        },
+    ];
+    let shrink = [
+        TrackTarget {
+            window: WindowId(1),
+            start: grow[0].end,
+            end: grow[0].start,
+            native_scale: false,
+        },
+        TrackTarget {
+            window: WindowId(2),
+            start: grow[1].end,
+            end: grow[1].start,
+            native_scale: false,
+        },
+    ];
+
+    // Warm once.
+    tl.start_or_retarget(1, 0, TransitionKind::SmallAdjustment, &grow);
+    let _ = tl.evaluate_frame(8_333_333, &mut frame);
+
+    // Retarget every 4 ticks (~33 ms < 105 ms) so every retarget takes the
+    // active window_continuation_slope path with zero heap allocations.
+    ALLOC_COUNT.store(0, Ordering::SeqCst);
+    COUNTING_THIS_THREAD.with(|c| c.set(true));
+    for step in 1..=600u64 {
+        let now = step * 8_333_333;
+        if step % 4 == 0 {
+            let targets = if (step / 4) % 2 == 0 { &grow } else { &shrink };
+            tl.start_or_retarget(step + 1, now, TransitionKind::SmallAdjustment, targets);
+        }
+        let _ = tl.evaluate_frame(now + 4_000_000, &mut frame);
+    }
+    COUNTING_THIS_THREAD.with(|c| c.set(false));
+    let allocs = ALLOC_COUNT.load(Ordering::SeqCst);
+    assert_eq!(
+        allocs, 0,
+        "expected ZERO steady-state Rust heap allocations during redirected resizes, observed {allocs}"
+    );
+}

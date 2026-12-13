@@ -476,6 +476,63 @@ impl MotionTimeline {
         })
     }
 
+    // Preserve incoming 4-edge velocity across interrupted window resizes,
+    // reflows, swaps, and small adjustments on the dominant moving track.
+    fn window_continuation_slope(&self, targets: &[TrackTarget], duration_ns: u64) -> Option<f64> {
+        if duration_ns == 0 || self.duration_ns == 0 {
+            return None;
+        }
+        let rate = self.slide_curve.derivative(self.sampled_t);
+        let inv_old_dur = 1.0 / self.duration_ns as f64;
+        let min_speed = 120.0 / 1e9;
+
+        let mut best_mag_sq = 0.0f64;
+        let mut best_slope = None;
+
+        for target in targets {
+            let Some(old) = self
+                .tracks
+                .iter()
+                .find(|track| track.window == target.window)
+            else {
+                continue;
+            };
+            let new_edges = [
+                f64::from(target.end.rect.left()) - f64::from(old.current.rect.left()),
+                f64::from(target.end.rect.top()) - f64::from(old.current.rect.top()),
+                f64::from(target.end.rect.right()) - f64::from(old.current.rect.right()),
+                f64::from(target.end.rect.bottom()) - f64::from(old.current.rect.bottom()),
+            ];
+            let new_mag_sq: f64 = new_edges.iter().map(|&d| d * d).sum();
+            if new_mag_sq <= best_mag_sq {
+                continue;
+            }
+            let old_edges = [
+                f64::from(old.end.rect.left()) - f64::from(old.start.rect.left()),
+                f64::from(old.end.rect.top()) - f64::from(old.start.rect.top()),
+                f64::from(old.end.rect.right()) - f64::from(old.start.rect.right()),
+                f64::from(old.end.rect.bottom()) - f64::from(old.start.rect.bottom()),
+            ];
+            let dot: f64 = old_edges
+                .iter()
+                .zip(new_edges.iter())
+                .map(|(&o, &n)| o * n)
+                .sum();
+            let max_edge = new_edges.iter().map(|d| d.abs()).fold(0.0f64, f64::max);
+            let min_slope = min_speed * duration_ns as f64 / max_edge;
+            let slope = if dot > 0.0 {
+                let projected = (dot * rate * inv_old_dur / new_mag_sq) * duration_ns as f64;
+                projected.max(min_slope).min(3.0)
+            } else {
+                min_slope.min(3.0)
+            };
+            best_mag_sq = new_mag_sq;
+            best_slope = Some(slope);
+        }
+
+        best_slope
+    }
+
     /// Redirect a slide from the last submitted pose, even between compositor ticks.
     pub fn start_or_retarget(
         &mut self,
@@ -488,7 +545,13 @@ impl MotionTimeline {
         let duration_ns = self.duration_ms(kind).saturating_mul(1_000_000);
         let sliding = kind == TransitionKind::WorkspaceSwitch;
         self.slide_curve = if !sliding {
-            SlideCurve::window(&self.motion, kind, targets)
+            if redirecting && !self.sliding {
+                self.window_continuation_slope(targets, duration_ns)
+                    .map(SlideCurve::Continuation)
+                    .unwrap_or_else(|| SlideCurve::window(&self.motion, kind, targets))
+            } else {
+                SlideCurve::window(&self.motion, kind, targets)
+            }
         } else if redirecting && self.sliding {
             self.continuation_slope(targets, duration_ns)
                 .map(SlideCurve::Continuation)
@@ -497,7 +560,7 @@ impl MotionTimeline {
             SlideCurve::Preset(self.motion.workspace_easing)
         };
         self.sampled_t = 0.0;
-        if !redirecting || !self.sliding || !sliding {
+        if !redirecting || self.sliding != sliding {
             self.composed_ns = None;
         }
         self.sliding = sliding;
@@ -558,10 +621,27 @@ impl MotionTimeline {
 
     #[cfg(windows)]
     pub(crate) fn resize_timing(&self) -> Option<SlideTiming> {
-        (self.active && !self.sliding && self.motion.compositor_slides).then_some(SlideTiming {
-            start_ns: self.started_ns,
-            duration_ns: self.duration_ns,
-            curve: self.slide_curve,
+        if !self.active || self.sliding || !self.motion.compositor_slides {
+            return None;
+        }
+        let delay = self.composed_ns.map_or(0, |frame| {
+            frame
+                .saturating_sub(self.started_ns)
+                .min(self.duration_ns / 20)
+        });
+        let duration_ns = self.duration_ns - delay;
+        // Preserve the wall-clock deadline and incoming pixels/second velocity
+        // when DComp already composed a frame ahead of the redirect command.
+        let curve = match self.slide_curve {
+            SlideCurve::Continuation(m) if delay != 0 => {
+                SlideCurve::Continuation(m * duration_ns as f64 / self.duration_ns as f64)
+            }
+            curve => curve,
+        };
+        Some(SlideTiming {
+            start_ns: self.started_ns.saturating_add(delay),
+            duration_ns,
+            curve,
         })
     }
 
@@ -590,13 +670,26 @@ impl MotionTimeline {
         }
         // Keep a fresh swap's first compositor frame close to the starting
         // slots. Reversals already have a visible tree and can start now.
-        let delay = hz.filter(|&hz| !interrupted && hz > 1).map_or(0, |hz| {
-            (2_000_000_000 / u64::from(hz)).min(self.duration_ns / 18)
-        });
-        (moving >= 2).then_some(SlideTiming {
-            start_ns: self.started_ns.saturating_add(delay),
-            duration_ns: self.duration_ns - delay,
-            ..timing
+        let delay = hz
+            .filter(|&hz| !interrupted && self.composed_ns.is_none() && hz > 1)
+            .map_or(0, |hz| {
+                (2_000_000_000 / u64::from(hz)).min(self.duration_ns / 18)
+            });
+        (moving >= 2).then_some(if delay == 0 {
+            timing
+        } else {
+            let duration_ns = self.duration_ns - delay;
+            let curve = match timing.curve {
+                SlideCurve::Continuation(m) => {
+                    SlideCurve::Continuation(m * duration_ns as f64 / self.duration_ns as f64)
+                }
+                curve => curve,
+            };
+            SlideTiming {
+                start_ns: self.started_ns.saturating_add(delay),
+                duration_ns,
+                curve,
+            }
         })
     }
 
@@ -947,4 +1040,119 @@ fn balanced_slide_limits_initial_steps_and_keeps_velocity_across_rapid_redirects
         );
     }
     assert_eq!(x_at(&mut timeline, 66), target.end.rect.x);
+}
+
+#[cfg(windows)]
+#[test]
+fn redirected_resize_aligns_timing_to_composed_frame_with_continuous_velocity() {
+    let mut timeline = MotionTimeline::with_capacity(2);
+    timeline.set_motion(MotionSection {
+        compositor_slides: true,
+        window_easing: Easing::Balanced,
+        reflow_or_swap_ms: 300,
+        small_adjustment_ms: 120,
+        ..MotionSection::DEFAULT
+    });
+
+    // 1. Continuing resize redirect within the duration/20 alignment window.
+    let initial = TrackTarget {
+        window: WindowId(1),
+        start: Pose::opaque(Rect::new(100, 32, 800, 1200)),
+        end: Pose::opaque(Rect::new(100, 32, 1200, 1400)),
+        native_scale: false,
+    };
+    timeline.start_or_retarget(1, 0, TransitionKind::ReflowOrSwap, &[initial]);
+    let original = timeline.resize_timing().unwrap();
+    assert_eq!(original.start_ns, 0);
+    assert_eq!(original.duration_ns, 300_000_000);
+
+    let command = 90_000_000;
+    let composed = 98_000_000; // 8 ms ahead <= 300 ms / 20 (15 ms)
+    timeline.sync_composed_pose(command, composed);
+
+    let t_old = (composed - original.start_ns) as f64 / original.duration_ns as f64;
+    let expected_start = Pose::interpolate(initial.start, initial.end, original.sample(t_old));
+    let extended = TrackTarget {
+        window: WindowId(1),
+        start: initial.end,
+        end: Pose::opaque(Rect::new(100, 32, 1600, 1600)),
+        native_scale: false,
+    };
+    timeline.start_or_retarget(2, command, TransitionKind::ReflowOrSwap, &[extended]);
+
+    let after = timeline.resize_timing().unwrap();
+    assert_eq!(after.start_ns, composed);
+    assert_eq!(after.start_ns + after.duration_ns, command + 300_000_000);
+    let track = timeline.slide_targets().next().unwrap();
+    assert_eq!(track.start, expected_start);
+
+    // Incoming 4-edge velocity projected onto the new displacement matches the
+    // outgoing initial speed in pixels/ns.
+    let old_edges = [
+        0.0,
+        0.0,
+        f64::from(initial.end.rect.right() - initial.start.rect.right()),
+        f64::from(initial.end.rect.bottom() - initial.start.rect.bottom()),
+    ];
+    let new_edges = [
+        0.0,
+        0.0,
+        f64::from(extended.end.rect.right() - expected_start.rect.right()),
+        f64::from(extended.end.rect.bottom() - expected_start.rect.bottom()),
+    ];
+    let dot: f64 = old_edges
+        .iter()
+        .zip(new_edges.iter())
+        .map(|(o, n)| o * n)
+        .sum();
+    let new_mag: f64 = new_edges.iter().map(|d| d * d).sum::<f64>().sqrt();
+    let old_speed = (dot / new_mag) * original.derivative(t_old) / original.duration_ns as f64;
+    let new_speed = after.derivative(0.0) * new_mag / after.duration_ns as f64;
+    assert!(
+        (old_speed - new_speed).abs() < 1e-12,
+        "old_speed={old_speed} new_speed={new_speed}"
+    );
+
+    timeline.commit_slide_timing(after);
+    let mut frame = Vec::with_capacity(2);
+    timeline.evaluate_frame(composed, &mut frame);
+    assert_eq!(frame[0].pose, expected_start);
+    timeline.evaluate_frame(command + 300_000_000, &mut frame);
+    assert_eq!(frame[0].pose, extended.end);
+    assert!(!timeline.is_active());
+
+    // 2. Composed frame further ahead than duration/20 is clamped while keeping
+    //    the wall-clock deadline and exact velocity continuity.
+    let step1 = TrackTarget {
+        window: WindowId(1),
+        start: Pose::opaque(Rect::new(100, 32, 800, 1000)),
+        end: Pose::opaque(Rect::new(100, 32, 1040, 1000)),
+        native_scale: false,
+    };
+    timeline.start_or_retarget(3, 0, TransitionKind::SmallAdjustment, &[step1]);
+    let first_small = timeline.resize_timing().unwrap();
+    let cmd2 = 30_000_000;
+    let composed_far = 42_000_000; // 12 ms ahead > 120 ms / 20 (6 ms)
+    timeline.sync_composed_pose(cmd2, composed_far);
+    let t_small = (composed_far - first_small.start_ns) as f64 / first_small.duration_ns as f64;
+    let start_w = Pose::interpolate(step1.start, step1.end, first_small.sample(t_small))
+        .rect
+        .width;
+    let step2 = TrackTarget {
+        window: WindowId(1),
+        start: step1.end,
+        end: Pose::opaque(Rect::new(100, 32, 1320, 1000)),
+        native_scale: false,
+    };
+    timeline.start_or_retarget(4, cmd2, TransitionKind::SmallAdjustment, &[step2]);
+    let bounded = timeline.resize_timing().unwrap();
+    assert_eq!(bounded.start_ns, cmd2 + 120_000_000 / 20);
+    assert_eq!(bounded.start_ns + bounded.duration_ns, cmd2 + 120_000_000);
+    let old_w_speed = first_small.derivative(t_small) * 240.0 / first_small.duration_ns as f64;
+    let new_w_speed =
+        bounded.derivative(0.0) * f64::from(1320 - start_w) / bounded.duration_ns as f64;
+    assert!(
+        (old_w_speed - new_w_speed).abs() < 1e-12,
+        "old_w_speed={old_w_speed} new_w_speed={new_w_speed}"
+    );
 }

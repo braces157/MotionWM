@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::Wdk::System::SystemServices::RtlGetVersion;
 use windows::Win32::Foundation::{E_FAIL, HWND, POINT, RECT};
@@ -129,6 +129,7 @@ struct ResizeTile {
     live_handoff: Option<HandoffState>,
     _live: Option<Thumbnail>,
     still: Option<Still>,
+    cacheable_still: bool,
     fresh_still: bool,
     still_covers_end: bool,
     fade: Option<IDCompositionEffectGroup>,
@@ -136,6 +137,7 @@ struct ResizeTile {
     kind: ResizeKind,
     start_alpha: u8,
     end_alpha: u8,
+    source_frame: Rect,
     end_rect: Rect,
     group_fade: Option<IDCompositionEffectGroup>,
     popin_scale: Option<IDCompositionScaleTransform>,
@@ -410,8 +412,12 @@ fn create_solid_backdrop_with(
     ))
 }
 
-struct Still {
+const STILL_CACHE_TTL_ENTER: Duration = Duration::from_secs(60);
+const STILL_CACHE_TTL_RESIZE: Duration = Duration::from_secs(10);
+
+pub(super) struct Still {
     frame: Rect,
+    captured_at: Instant,
     visual: IDCompositionVisual2,
     _image: Thumbnail,
 }
@@ -431,7 +437,6 @@ fn should_capture_still(
     has_still: bool,
 ) -> bool {
     !popin
-        && motion != TileMotion::Enter
         && !has_still
         && (motion == TileMotion::Leave
             || frame.width.abs_diff(end.width) > 2
@@ -444,10 +449,10 @@ fn tile_waits_for_pixels(
     end: Rect,
     still_covers_end: bool,
 ) -> bool {
-    motion == TileMotion::Enter
-        || (motion == TileMotion::Resize
-            && !still_covers_end
-            && (frame.width < end.width || frame.height < end.height))
+    !still_covers_end
+        && (motion == TileMotion::Enter
+            || (motion == TileMotion::Resize
+                && (frame.width < end.width || frame.height < end.height)))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -462,6 +467,24 @@ impl ResizeScene {
         self.tiles.values().any(|tile| tile.fresh_still)
     }
 
+    /// Saves reusable native-DPI frozen stills into the monitor's persistent
+    /// cache before the scene is torn down (e.g. when a window leaves a display
+    /// and may later return to the same slot size).
+    pub(super) fn drain_cacheable_stills(&mut self, cache: &mut HashMap<WindowId, Still>) {
+        for (&id, tile) in &mut self.tiles {
+            if tile.cacheable_still
+                && let Some(saved) = tile.still.take()
+            {
+                unsafe {
+                    let _ = tile.still_parent.RemoveVisual(&saved.visual);
+                    let _ = saved.visual.SetClip(None);
+                    let _ = saved.visual.SetEffect(None);
+                }
+                cache.insert(id, saved);
+            }
+        }
+    }
+
     pub(super) fn probe_targets(
         &self,
         hwnd_by_window: &HashMap<WindowId, isize>,
@@ -473,7 +496,7 @@ impl ResizeScene {
         self.tiles
             .iter()
             .filter_map(|(&window, tile)| {
-                let saved = tile.still.as_ref()?;
+                let _saved = tile.still.as_ref()?;
                 if tile.handoff_policy() == HandoffPolicy::Shrink {
                     return None;
                 }
@@ -491,8 +514,8 @@ impl ResizeScene {
                     generation: self.generation,
                     window,
                     hwnd,
-                    old_width: saved.frame.width,
-                    old_height: saved.frame.height,
+                    old_width: tile.source_frame.width,
+                    old_height: tile.source_frame.height,
                     target_width: tile.end_rect.width,
                     target_height: tile.end_rect.height,
                     deadline_ns,
@@ -634,6 +657,7 @@ impl SlideDevice {
         &self,
         scene: &mut ResizeScene,
         previous: Option<&mut ResizeScene>,
+        still_cache: &mut HashMap<WindowId, Still>,
         source: isize,
         id: WindowId,
         start: Pose,
@@ -692,8 +716,9 @@ impl SlideDevice {
             }
             group_fade = Some(effect);
         }
-        // Reversing a shrink before WM_DPICHANGED finishes can leave the
-        // live image too small. Reuse this display's original full-size image.
+        // Reversing a shrink or returning to a display before WM_DPICHANGED
+        // finishes can leave the live image blank or narrow. Reuse this
+        // display's original full-size image from the active scene or cache.
         let mut still = None;
         let mut fresh_still = false;
         if !popin
@@ -711,11 +736,34 @@ impl SlideDevice {
             }
             still = Some(saved);
         }
+        if still.is_none() && !popin && !leaving {
+            let ttl = if motion == TileMotion::Enter {
+                STILL_CACHE_TTL_ENTER
+            } else {
+                STILL_CACHE_TTL_RESIZE
+            };
+            let cache_state = still_cache.get(&id).map(|saved| {
+                (
+                    saved.captured_at.elapsed() <= ttl,
+                    still_covers_end_rect(saved.frame, end.rect),
+                )
+            });
+            match cache_state {
+                Some((false, _)) => {
+                    still_cache.remove(&id);
+                }
+                Some((true, true)) => {
+                    still = still_cache.remove(&id);
+                }
+                _ => {}
+            }
+        }
         // DWM ignores crop updates on frozen sources. Clip the parent instead.
         if should_capture_still(popin, motion, frame, end.rect, still.is_some()) {
             let (visual, handle) = image(frame, true)?;
             still = Some(Still {
                 frame,
+                captured_at: Instant::now(),
                 visual,
                 _image: handle,
             });
@@ -724,6 +772,7 @@ impl SlideDevice {
         let still_covers_end = still
             .as_ref()
             .is_some_and(|saved| still_covers_end_rect(saved.frame, end.rect));
+        let cacheable_still = motion != TileMotion::Enter || still_covers_end;
         let behind_live = !leaving && still_behind_live(kind, still_covers_end);
         let gate_live = behind_live && still.is_some();
         let pad_l = (frame.x - raw.x).max(0);
@@ -849,6 +898,7 @@ impl SlideDevice {
                 live_handoff: None,
                 _live: live,
                 still,
+                cacheable_still,
                 fresh_still,
                 still_covers_end,
                 fade,
@@ -856,6 +906,7 @@ impl SlideDevice {
                 kind,
                 start_alpha: start.alpha,
                 end_alpha: end.alpha,
+                source_frame: frame,
                 end_rect: end.rect,
                 group_fade,
                 popin_scale,
@@ -1656,19 +1707,34 @@ mod tests {
             false
         ));
 
-        // Cross-monitor entering tile skips frozen still and waits one refresh for pixels.
-        assert!(!should_capture_still(
+        // Cold cross-monitor entering tile captures a frozen still (for edge-clamped
+        // gating until WM_DPICHANGED finishes) and waits one refresh; cached Enter
+        // (`still_covers_end == true`) skips capture and has zero pixel wait.
+        assert!(should_capture_still(
             false,
             TileMotion::Enter,
             small,
             large,
             false
         ));
+        assert!(!should_capture_still(
+            false,
+            TileMotion::Enter,
+            small,
+            large,
+            true
+        ));
         assert!(tile_waits_for_pixels(
             TileMotion::Enter,
             small,
             large,
             false
+        ));
+        assert!(!tile_waits_for_pixels(
+            TileMotion::Enter,
+            small,
+            large,
+            true
         ));
 
         // Leaving tile captures frozen still and never waits for pixels.

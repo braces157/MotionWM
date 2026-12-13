@@ -1,7 +1,7 @@
 #[cfg(windows)]
 use super::readiness::{ProbeTarget, RedrawReady};
 #[cfg(windows)]
-use super::shared_slide::{ResizeScene, ScenePhase, SharedSlide, SlideDevice, TileMotion};
+use super::shared_slide::{ResizeScene, ScenePhase, SharedSlide, SlideDevice, Still, TileMotion};
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -107,12 +107,16 @@ struct MonitorOverlay {
     shared: Option<SharedSlide>,
     resize: Option<ResizeScene>,
     retiring: Option<ResizeScene>,
+    still_cache: HashMap<WindowId, Still>,
 }
 
 #[cfg(windows)]
 impl MonitorOverlay {
     fn hide(&mut self) {
         self.surface.hide();
+        if let Some(scene) = &mut self.resize {
+            scene.drain_cacheable_stills(&mut self.still_cache);
+        }
         self.shared = None;
         self.resize = None;
         self.retiring = None;
@@ -208,6 +212,7 @@ impl OverlayPresenter {
                     shared: None,
                     resize: None,
                     retiring: None,
+                    still_cache: HashMap::new(),
                 });
             }
         }
@@ -226,6 +231,11 @@ impl OverlayPresenter {
     }
 
     pub fn set_compositor_slides(&mut self, enabled: bool) {
+        if !enabled {
+            for overlay in &mut self.overlays {
+                overlay.still_cache.clear();
+            }
+        }
         self.slide_device = if enabled {
             SlideDevice::new(self.origin)
                 .map_err(SlideDevice::fallback)
@@ -567,6 +577,7 @@ impl OverlayPresenter {
                     if let Err(err) = device.attach_tile(
                         tree,
                         overlay.resize.as_mut(),
+                        &mut overlay.still_cache,
                         source,
                         target.window,
                         start_pose,
@@ -764,6 +775,7 @@ impl OverlayPresenter {
     /// Immediately removes a disappeared window's thumbnail without dropping active siblings.
     pub fn remove_source(&mut self, window: WindowId, mut cancel: impl FnMut(Rect)) {
         for overlay in &mut self.overlays {
+            overlay.still_cache.remove(&window);
             if let Some(slide) = &mut overlay.shared {
                 if !matches!(slide.remove_source(window), Ok(true)) {
                     cancel(overlay.area);

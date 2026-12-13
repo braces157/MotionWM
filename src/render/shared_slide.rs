@@ -186,6 +186,8 @@ impl ResizeScene {
                     generation: self.generation,
                     window,
                     hwnd,
+                    old_width: tile.still.as_ref().map_or(0, |s| s.frame.width),
+                    old_height: tile.still.as_ref().map_or(0, |s| s.frame.height),
                     target_width: tile.end_rect.width,
                     target_height: tile.end_rect.height,
                     deadline_ns,
@@ -989,19 +991,24 @@ mod tests {
                 let mut state = HandoffState::new(0, duration_ns, kind.handoff_policy());
                 assert!(state.is_waiting());
                 assert_eq!(state.opacity(0), 1.0);
-                // Force timeout fallback and verify linear ramp finishes by duration_ns.
+                // Force timeout fallback and verify linear ramp (or clean cut) finishes by duration_ns.
                 let (fade_start, fade_ns) = state
                     .poll_transition(duration_ns)
                     .expect("handoff transitions on or before duration end");
-                assert!(fade_ns >= 1);
-                let fade_s = fade_ns as f64 / 1e9;
-                let slope = (-1.0 / fade_s) as f32;
-                for step in 0..=20 {
-                    let elapsed_ns = fade_ns * step / 20;
-                    let expected = (1.0 + slope * (elapsed_ns as f64 / 1e9) as f32).clamp(0.0, 1.0);
-                    assert!((state.opacity(fade_start + elapsed_ns) - expected).abs() < 1e-4);
+                if fade_ns == 0 {
+                    assert_eq!(state, HandoffState::Live);
+                    assert_eq!(state.opacity(fade_start), 0.0);
+                } else {
+                    let fade_s = fade_ns as f64 / 1e9;
+                    let slope = (-1.0 / fade_s) as f32;
+                    for step in 0..=20 {
+                        let elapsed_ns = fade_ns * step / 20;
+                        let expected =
+                            (1.0 + slope * (elapsed_ns as f64 / 1e9) as f32).clamp(0.0, 1.0);
+                        assert!((state.opacity(fade_start + elapsed_ns) - expected).abs() < 1e-4);
+                    }
+                    assert_eq!(state.opacity(fade_start + fade_ns), 0.0);
                 }
-                assert_eq!(state.opacity(fade_start + fade_ns), 0.0);
             }
         }
     }

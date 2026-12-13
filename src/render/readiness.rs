@@ -7,29 +7,39 @@ use crate::layout::WindowId;
 use crate::render::clock::wait_for_compositor_clock;
 
 const NS_PER_MS: u64 = 1_000_000;
-const GROW_RESHAPE_FADE_NS: u64 = 36 * NS_PER_MS;
-const SHRINK_FADE_NS: u64 = 44 * NS_PER_MS;
-const GROW_RESHAPE_MIN_HOLD_NS: u64 = 16 * NS_PER_MS;
-const SHRINK_MIN_HOLD_NS: u64 = 24 * NS_PER_MS;
-const GROW_MAX_HOLD_CAP_NS: u64 = 220 * NS_PER_MS;
-const RESHAPE_MAX_HOLD_CAP_NS: u64 = 180 * NS_PER_MS;
+const SHRINK_HOLD_NUM: u128 = 86;
+const SHRINK_HOLD_DEN: u128 = 100;
+const GROW_CACHED_MIN_HOLD_NS: u64 = 16 * NS_PER_MS;
+const GROW_CACHED_FADE_NS: u64 = 24 * NS_PER_MS;
+const GROW_MAX_HOLD_CAP_NS: u64 = 180 * NS_PER_MS;
+const RESHAPE_MAX_HOLD_CAP_NS: u64 = 160 * NS_PER_MS;
+const WAIT_CAP_MAX_NS: u64 = 95 * NS_PER_MS;
+const SAMPLE_EDGE_INSET_PX: u32 = 20;
+const PROBE_TICK_TIMEOUT_MS: u32 = 12;
 
-/// Pixel tolerance when checking whether a window's DWM extended frame bounds
-/// have settled on the requested target dimensions.
+/// Pixel tolerance when checking whether a window's frame bounds have settled
+/// on the requested target dimensions.
 pub const SETTLE_TOLERANCE_PX: i32 = 2;
 
-/// Policy governing how long a frozen GPU snapshot is held before fading into
-/// live window content during a tiled resize transition.
+/// Policy governing how long a frozen GPU snapshot is held before handing off
+/// to live window content during a tiled resize transition.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum HandoffPolicy {
-    /// Target grows (or enters): hold frozen still until the app redraws, then
-    /// quick-fade with a bounded max hold so a hung app still finishes cleanly.
+    /// Fresh growth (`old_size -> new_size`): holds the 1:1 old still until GPU
+    /// redraw confirms the live window is painted, then performs an instant
+    /// clean cut (`fade_ns == 0`) so differently sized text is never crossfaded.
     Grow,
-    /// One axis grows while the other shrinks: hold frozen still until the app
-    /// redraws, then quick-fade with a tighter max hold cap.
+    /// Reused full-size `end` snapshot (1:1 native text covering the target
+    /// rectangle on reversal): holds until GPU redraw confirms live paint, then
+    /// quick-fades smoothly.
+    GrowCached,
+    /// One axis grows while the other shrinks: holds 1:1 still until GPU redraw
+    /// confirms live paint, then performs an instant clean cut (`fade_ns == 0`).
     Reshape,
-    /// Target shrinks on both axes: hold frozen still until ready or near the
-    /// end of the transition so fast apps hand off cleanly once resized.
+    /// Target shrinks on both axes: enforces the coverage invariant (live window
+    /// is smaller than the animated clip for all `t < 1.0`) by holding the 1:1
+    /// frozen still at `opacity == 1.0` until 86% of `transition_duration_ns`,
+    /// ignoring early readiness signals, then fading across the final 14%.
     Shrink,
 }
 
@@ -56,25 +66,30 @@ impl HandoffState {
     /// that guarantee `max_hold_ns + fade_ns <= transition_duration_ns` for any
     /// non-zero transition duration.
     pub fn new(started_ns: u64, transition_duration_ns: u64, policy: HandoffPolicy) -> Self {
-        let fade_cap = (((transition_duration_ns as u128) * 3) / 10) as u64;
-        let base_fade = match policy {
-            HandoffPolicy::Grow | HandoffPolicy::Reshape => GROW_RESHAPE_FADE_NS,
-            HandoffPolicy::Shrink => SHRINK_FADE_NS,
+        let (min_hold_ns, max_hold_ns, fade_ns) = match policy {
+            HandoffPolicy::Shrink => {
+                let hold =
+                    ((transition_duration_ns as u128) * SHRINK_HOLD_NUM / SHRINK_HOLD_DEN) as u64;
+                let fade = transition_duration_ns.saturating_sub(hold).max(1);
+                (hold, hold, fade)
+            }
+            HandoffPolicy::GrowCached => {
+                let fade_cap = (((transition_duration_ns as u128) * 3) / 10) as u64;
+                let fade = GROW_CACHED_FADE_NS.min(fade_cap).max(1);
+                let available = transition_duration_ns.saturating_sub(fade);
+                let max_hold = available.min(GROW_MAX_HOLD_CAP_NS);
+                let min_hold = GROW_CACHED_MIN_HOLD_NS.min(max_hold);
+                (min_hold, max_hold, fade)
+            }
+            HandoffPolicy::Grow => {
+                let max_hold = transition_duration_ns.min(GROW_MAX_HOLD_CAP_NS);
+                (0, max_hold, 0)
+            }
+            HandoffPolicy::Reshape => {
+                let max_hold = transition_duration_ns.min(RESHAPE_MAX_HOLD_CAP_NS);
+                (0, max_hold, 0)
+            }
         };
-        let fade_ns = base_fade.min(fade_cap).max(1);
-
-        let available_hold = transition_duration_ns.saturating_sub(fade_ns);
-        let max_hold_ns = match policy {
-            HandoffPolicy::Grow => available_hold.min(GROW_MAX_HOLD_CAP_NS),
-            HandoffPolicy::Reshape => available_hold.min(RESHAPE_MAX_HOLD_CAP_NS),
-            HandoffPolicy::Shrink => available_hold,
-        };
-
-        let base_min_hold = match policy {
-            HandoffPolicy::Grow | HandoffPolicy::Reshape => GROW_RESHAPE_MIN_HOLD_NS,
-            HandoffPolicy::Shrink => SHRINK_MIN_HOLD_NS,
-        };
-        let min_hold_ns = base_min_hold.min(max_hold_ns);
 
         Self::Waiting {
             started_ns,
@@ -85,9 +100,16 @@ impl HandoffState {
         }
     }
 
+    /// Maximum pre-expansion `PendingStart` wait budget so slow apps never
+    /// stall animation start indefinitely.
+    pub fn wait_cap_ns(transition_duration_ns: u64) -> u64 {
+        (transition_duration_ns / 3).min(WAIT_CAP_MAX_NS)
+    }
+
     /// Records that the target window finished redrawing at `now_ns`. If
     /// `min_hold_ns` has already elapsed, immediately transitions to `Fading`
-    /// and returns `Some((start_ns, duration_ns))`.
+    /// (or directly to `Live` when `fade_ns == 0`) and returns
+    /// `Some((start_ns, duration_ns))`.
     pub fn mark_ready(&mut self, now_ns: u64) -> Option<(u64, u64)> {
         let Self::Waiting {
             started_ns,
@@ -103,10 +125,14 @@ impl HandoffState {
         ready_at_ns.get_or_insert(now_ns);
         if now_ns >= started_ns.saturating_add(*min_hold_ns) {
             let fade = *fade_ns;
-            *self = Self::Fading {
-                start_ns: now_ns,
-                duration_ns: fade,
-            };
+            if fade == 0 {
+                *self = Self::Live;
+            } else {
+                *self = Self::Fading {
+                    start_ns: now_ns,
+                    duration_ns: fade,
+                };
+            }
             Some((now_ns, fade))
         } else {
             None
@@ -114,8 +140,9 @@ impl HandoffState {
     }
 
     /// Advances the state machine at `now_ns`:
-    /// - `Waiting -> Fading` once ready and past `min_hold_ns`, or once
-    ///   `max_hold_ns` elapses (returns `Some((start_ns, duration_ns))`).
+    /// - `Waiting -> Fading` (or `Live` when `fade_ns == 0`) once ready and
+    ///   past `min_hold_ns`, or once `max_hold_ns` elapses (returns
+    ///   `Some((start_ns, duration_ns))`).
     /// - `Fading -> Live` once `start_ns + duration_ns` elapses (returns `None`).
     pub fn poll_transition(&mut self, now_ns: u64) -> Option<(u64, u64)> {
         match *self {
@@ -130,10 +157,14 @@ impl HandoffState {
                     ready_at_ns.is_some() && now_ns >= started_ns.saturating_add(min_hold_ns);
                 let timed_out = now_ns >= started_ns.saturating_add(max_hold_ns);
                 if ready_and_held || timed_out {
-                    *self = Self::Fading {
-                        start_ns: now_ns,
-                        duration_ns: fade_ns,
-                    };
+                    if fade_ns == 0 {
+                        *self = Self::Live;
+                    } else {
+                        *self = Self::Fading {
+                            start_ns: now_ns,
+                            duration_ns: fade_ns,
+                        };
+                    }
                     Some((now_ns, fade_ns))
                 } else {
                     None
@@ -161,10 +192,10 @@ impl HandoffState {
                 start_ns,
                 duration_ns,
             } => {
-                if now_ns <= start_ns {
-                    1.0
-                } else if duration_ns == 0 {
+                if duration_ns == 0 {
                     0.0
+                } else if now_ns <= start_ns {
+                    1.0
                 } else {
                     let elapsed = now_ns.saturating_sub(start_ns);
                     if elapsed >= duration_ns {
@@ -189,17 +220,111 @@ pub struct ProbeTarget {
     pub generation: u64,
     pub window: WindowId,
     pub hwnd: isize,
+    pub old_width: i32,
+    pub old_height: i32,
     pub target_width: i32,
     pub target_height: i32,
     pub deadline_ns: u64,
 }
 
-/// Readiness notification emitted once a tracked window has settled its frame
-/// bounds, drained synchronous resize/paint messages, and latched a DWM tick.
+/// Readiness notification emitted once a tracked window has painted its newly
+/// exposed pixels on the GPU (via WGC) or settled on the fallback path.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct RedrawReady {
     pub generation: u64,
     pub window: WindowId,
+}
+
+/// Computes interior sample coordinates inside the newly grown width band
+/// (`[old_w..new_w)`) and/or height band (`[old_h..new_h)`), inset from outer
+/// rounded corners by up to 20 px while remaining safely clamped inside
+/// `[0..new_w) x [0..new_h)`.
+///
+/// If neither axis grew (`old_w >= new_w && old_h >= new_h`), samples 4
+/// interior points (`25%`/`75%` x `25%`/`75%`) of `(new_w, new_h)`.
+pub fn newly_exposed_sample_points(
+    old_w: i32,
+    old_h: i32,
+    new_w: i32,
+    new_h: i32,
+) -> Vec<(u32, u32)> {
+    if new_w <= 0 || new_h <= 0 {
+        return Vec::new();
+    }
+
+    let w = new_w as u32;
+    let h = new_h as u32;
+    let ow = old_w.max(0) as u32;
+    let oh = old_h.max(0) as u32;
+
+    let mut points = Vec::with_capacity(12);
+    let mut push_unique = |pt: (u32, u32)| {
+        if !points.contains(&pt) {
+            points.push(pt);
+        }
+    };
+
+    let axis_three = |len: u32| -> [u32; 3] {
+        let inset = SAMPLE_EDGE_INSET_PX.min(len.saturating_sub(1) / 2);
+        let lo = inset;
+        let hi = (len - 1).saturating_sub(inset);
+        let mid = lo + (hi - lo) / 2;
+        [lo, mid, hi]
+    };
+
+    let band_two = |start: u32, end: u32| -> [u32; 2] {
+        let band = end - start;
+        let outer_inset = SAMPLE_EDGE_INSET_PX.min(band.saturating_sub(1) / 2);
+        let near = (start + band / 3).min(end - 1);
+        let far = (end - 1 - outer_inset).max(start);
+        [near, far]
+    };
+
+    let grew_w = w > ow;
+    let grew_h = h > oh;
+
+    if grew_w {
+        let xs = band_two(ow, w);
+        let ys = axis_three(h);
+        for x in xs {
+            for y in ys {
+                push_unique((x, y));
+            }
+        }
+    }
+
+    if grew_h {
+        let ys = band_two(oh, h);
+        let xs = axis_three(w);
+        for y in ys {
+            for x in xs {
+                push_unique((x, y));
+            }
+        }
+    }
+
+    if !grew_w && !grew_h {
+        let x1 = (w / 4).min(w - 1);
+        let x2 = ((w * 3) / 4).min(w - 1);
+        let y1 = (h / 4).min(h - 1);
+        let y2 = ((h * 3) / 4).min(h - 1);
+        for pt in [(x1, y1), (x2, y1), (x1, y2), (x2, y2)] {
+            push_unique(pt);
+        }
+    }
+
+    points
+}
+
+/// Returns `true` iff `alphas` is non-empty and at least 75% of sampled pixels
+/// have `alpha > 0`, rejecting unpainted `alpha == 0` DComp/DXGI strips while
+/// tolerating an isolated transparent corner or widget.
+pub fn samples_cover_exposed_region(alphas: &[u8]) -> bool {
+    if alphas.is_empty() {
+        return false;
+    }
+    let painted = alphas.iter().filter(|&&a| a > 0).count();
+    painted.saturating_mul(4) >= alphas.len().saturating_mul(3)
 }
 
 struct ProbeState {
@@ -213,9 +338,10 @@ struct ProbeShared {
     shutdown: AtomicBool,
 }
 
-/// Off-UI-thread redraw readiness prober. Sleeps indefinitely on a `Condvar`
-/// when no targets are pending (zero wakeups, zero CPU at rest) and probes
-/// window bounds + `WM_NULL` responsiveness without ever stalling the UI thread.
+/// Off-UI-thread GPU redraw readiness prober. Sleeps indefinitely on a
+/// `Condvar` when idle (zero wakeups, zero CPU, zero open WGC capture sessions
+/// at rest) and uses pre-warmed Windows Graphics Capture (WGC) to detect when
+/// newly exposed GPU pixels have actually been painted.
 pub struct RedrawProbe {
     shared: Arc<ProbeShared>,
     worker: Option<JoinHandle<()>>,
@@ -239,95 +365,7 @@ impl RedrawProbe {
         let worker = std::thread::Builder::new()
             .name("motionwm-redraw-probe".to_owned())
             .spawn(move || {
-                #[cfg(windows)]
-                let backend = crate::win32::Win32Backend::new();
-
-                loop {
-                    let (batch_seq, targets) = {
-                        let mut guard = worker_shared
-                            .state
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        while guard.targets.is_empty()
-                            && !worker_shared.shutdown.load(Ordering::Acquire)
-                        {
-                            guard = worker_shared
-                                .wake
-                                .wait(guard)
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        }
-                        if worker_shared.shutdown.load(Ordering::Acquire) {
-                            break;
-                        }
-                        (guard.batch_seq, guard.targets.clone())
-                    };
-
-                    let mut acked = Vec::new();
-                    let mut remaining = Vec::with_capacity(targets.len());
-                    let mut superseded = false;
-
-                    for target in targets {
-                        if worker_shared.shutdown.load(Ordering::Acquire)
-                            || !is_current_batch(&worker_shared, batch_seq)
-                        {
-                            superseded = true;
-                            break;
-                        }
-
-                        let now_ns = origin.elapsed().as_nanos() as u64;
-                        if now_ns >= target.deadline_ns {
-                            continue;
-                        }
-
-                        #[cfg(windows)]
-                        let ready = probe_target_ready(&backend, &target);
-                        #[cfg(not(windows))]
-                        let ready = false;
-
-                        if ready {
-                            acked.push(target);
-                        } else {
-                            remaining.push(target);
-                        }
-                    }
-
-                    if superseded || worker_shared.shutdown.load(Ordering::Acquire) {
-                        continue;
-                    }
-
-                    if !acked.is_empty() {
-                        // Wait one compositor tick so DWM latches the newly presented swapchain/buffer.
-                        let _ = wait_for_compositor_clock(20);
-                        if worker_shared.shutdown.load(Ordering::Acquire)
-                            || !is_current_batch(&worker_shared, batch_seq)
-                        {
-                            continue;
-                        }
-                        for target in acked {
-                            on_ready(RedrawReady {
-                                generation: target.generation,
-                                window: target.window,
-                            });
-                        }
-                    }
-
-                    let still_pending = {
-                        let mut guard = worker_shared
-                            .state
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        if guard.batch_seq == batch_seq {
-                            guard.targets = remaining;
-                            !guard.targets.is_empty()
-                        } else {
-                            false
-                        }
-                    };
-
-                    if still_pending && !worker_shared.shutdown.load(Ordering::Acquire) {
-                        let _ = wait_for_compositor_clock(16);
-                    }
-                }
+                run_probe_worker(worker_shared, origin, &mut on_ready);
             })
             .expect("spawn redraw probe thread");
 
@@ -353,7 +391,8 @@ impl RedrawProbe {
         self.shared.wake.notify_one();
     }
 
-    /// Clears all pending targets so the worker immediately returns to sleep.
+    /// Clears all pending targets so the worker immediately closes any active
+    /// capture sessions and returns to sleep.
     pub fn clear(&self) {
         let mut guard = self
             .shared
@@ -404,42 +443,550 @@ fn bounds_settled(
         && actual_height.abs_diff(target_height) <= SETTLE_TOLERANCE_PX as u32
 }
 
+#[cfg(not(windows))]
+fn run_probe_worker<F>(shared: Arc<ProbeShared>, origin: Instant, _on_ready: &mut F)
+where
+    F: FnMut(RedrawReady),
+{
+    let mut active_batch_seq = 0_u64;
+    let mut active: Vec<ProbeTarget> = Vec::new();
+
+    loop {
+        let next_batch = {
+            let mut guard = shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            while active.is_empty()
+                && guard.batch_seq == active_batch_seq
+                && !shared.shutdown.load(Ordering::Acquire)
+            {
+                guard = shared
+                    .wake
+                    .wait(guard)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+            if shared.shutdown.load(Ordering::Acquire) {
+                active.clear();
+                break;
+            }
+            if guard.batch_seq != active_batch_seq {
+                active_batch_seq = guard.batch_seq;
+                Some(std::mem::take(&mut guard.targets))
+            } else {
+                None
+            }
+        };
+
+        if let Some(targets) = next_batch {
+            active = targets;
+            if active.is_empty() {
+                continue;
+            }
+        }
+
+        let now_ns = origin.elapsed().as_nanos() as u64;
+        active.retain(|t| now_ns < t.deadline_ns);
+        if active.is_empty() {
+            continue;
+        }
+
+        if is_current_batch(&shared, active_batch_seq) && !shared.shutdown.load(Ordering::Acquire) {
+            let _ = wait_for_compositor_clock(PROBE_TICK_TIMEOUT_MS);
+        }
+    }
+}
+
 #[cfg(windows)]
-fn probe_target_ready(backend: &crate::win32::Win32Backend, target: &ProbeTarget) -> bool {
-    use crate::win32::PlatformBackend;
-    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+fn run_probe_worker<F>(shared: Arc<ProbeShared>, origin: Instant, on_ready: &mut F)
+where
+    F: FnMut(RedrawReady),
+{
+    let _ro_guard = wgc::RoInitGuard::init();
+    let backend = crate::win32::Win32Backend::new();
+    let wgc_ctx = wgc::WgcContext::new();
+
+    let mut active_batch_seq = 0_u64;
+    let mut active: Vec<wgc::TrackedTarget> = Vec::new();
+    let mut alpha_buf: Vec<u8> = Vec::with_capacity(16);
+
+    loop {
+        let next_batch = {
+            let mut guard = shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            while active.is_empty()
+                && guard.batch_seq == active_batch_seq
+                && !shared.shutdown.load(Ordering::Acquire)
+            {
+                guard = shared
+                    .wake
+                    .wait(guard)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+            if shared.shutdown.load(Ordering::Acquire) {
+                // Close all WGC sessions before exiting.
+                active.clear();
+                break;
+            }
+            if guard.batch_seq != active_batch_seq {
+                active_batch_seq = guard.batch_seq;
+                Some(std::mem::take(&mut guard.targets))
+            } else {
+                None
+            }
+        };
+
+        if let Some(new_targets) = next_batch {
+            // Immediately close every active WGC session from the prior batch.
+            active.clear();
+            let now_ns = origin.elapsed().as_nanos() as u64;
+            for target in new_targets {
+                if shared.shutdown.load(Ordering::Acquire)
+                    || !is_current_batch(&shared, active_batch_seq)
+                {
+                    active.clear();
+                    break;
+                }
+                if now_ns >= target.deadline_ns {
+                    continue;
+                }
+                let tracker = wgc_ctx
+                    .as_ref()
+                    .and_then(|ctx| wgc::WgcTargetSession::open(ctx, &target))
+                    .map_or(
+                        wgc::TargetTracker::Fallback {
+                            ticks_remaining: None,
+                        },
+                        wgc::TargetTracker::Wgc,
+                    );
+                active.push(wgc::TrackedTarget { target, tracker });
+            }
+            if active.is_empty() {
+                continue;
+            }
+        }
+
+        let mut superseded = false;
+        let mut i = 0;
+        while i < active.len() {
+            if shared.shutdown.load(Ordering::Acquire)
+                || !is_current_batch(&shared, active_batch_seq)
+            {
+                superseded = true;
+                break;
+            }
+
+            let now_ns = origin.elapsed().as_nanos() as u64;
+            if now_ns >= active[i].target.deadline_ns {
+                active.swap_remove(i);
+                continue;
+            }
+
+            let entry = &mut active[i];
+            let target = entry.target;
+            let ready = match &mut entry.tracker {
+                wgc::TargetTracker::Wgc(session) => wgc_ctx
+                    .as_ref()
+                    .is_some_and(|ctx| session.poll_ready(ctx, &backend, &target, &mut alpha_buf)),
+                wgc::TargetTracker::Fallback { ticks_remaining } => match ticks_remaining {
+                    Some(rem) => {
+                        *rem = rem.saturating_sub(1);
+                        *rem == 0
+                    }
+                    None => {
+                        if wgc::probe_target_fallback_ready(&backend, &target) {
+                            *ticks_remaining = Some(2);
+                        }
+                        false
+                    }
+                },
+            };
+
+            if ready {
+                let done = active.swap_remove(i);
+                // Explicitly drop WGC session & frame pool before emitting on_ready.
+                let target = done.target;
+                drop(done);
+                if !shared.shutdown.load(Ordering::Acquire)
+                    && is_current_batch(&shared, active_batch_seq)
+                {
+                    on_ready(RedrawReady {
+                        generation: target.generation,
+                        window: target.window,
+                    });
+                }
+            } else {
+                i += 1;
+            }
+        }
+
+        if superseded || shared.shutdown.load(Ordering::Acquire) {
+            active.clear();
+            continue;
+        }
+
+        if !active.is_empty()
+            && !shared.shutdown.load(Ordering::Acquire)
+            && is_current_batch(&shared, active_batch_seq)
+        {
+            let _ = wait_for_compositor_clock(PROBE_TICK_TIMEOUT_MS);
+        }
+    }
+
+    active.clear();
+}
+
+#[cfg(windows)]
+mod wgc {
+    use windows::Graphics::Capture::{
+        Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem,
+        GraphicsCaptureSession,
+    };
+    use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+    use windows::Graphics::DirectX::DirectXPixelFormat;
+    use windows::Graphics::SizeInt32;
+    use windows::Win32::Foundation::{HWND, LPARAM, RPC_E_CHANGED_MODE, WPARAM};
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+        D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, ID3D11Texture2D,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+    use windows::Win32::System::WinRT::Direct3D11::{
+        CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
+    };
+    use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+    use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
     use windows::Win32::UI::WindowsAndMessaging::{
         SMTO_ABORTIFHUNG, SMTO_NORMAL, SendMessageTimeoutW, WM_NULL,
     };
+    use windows::core::Interface;
 
-    if target.hwnd == 0 {
-        return false;
+    use super::{
+        ProbeTarget, SETTLE_TOLERANCE_PX, bounds_settled, newly_exposed_sample_points,
+        samples_cover_exposed_region,
+    };
+    use crate::render::d3d11::D3d11Context;
+    use crate::win32::{PlatformBackend, Win32Backend};
+
+    pub(super) struct RoInitGuard(bool);
+
+    impl RoInitGuard {
+        pub(super) fn init() -> Self {
+            match unsafe { RoInitialize(RO_INIT_MULTITHREADED) } {
+                Ok(()) => Self(true),
+                Err(err) if err.code() == RPC_E_CHANGED_MODE => Self(false),
+                Err(_) => Self(false),
+            }
+        }
     }
 
-    let Some(bounds) = backend.extended_frame_bounds(target.hwnd) else {
-        return false;
-    };
-    if !bounds_settled(
-        bounds.width,
-        bounds.height,
-        target.target_width,
-        target.target_height,
-    ) {
-        return false;
+    impl Drop for RoInitGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { RoUninitialize() };
+            }
+        }
     }
 
-    let res = unsafe {
-        SendMessageTimeoutW(
-            HWND(target.hwnd as *mut _),
-            WM_NULL,
-            WPARAM(0),
-            LPARAM(0),
-            SMTO_ABORTIFHUNG | SMTO_NORMAL,
-            16,
-            None,
-        )
-    };
-    res.0 != 0
+    pub(super) struct WgcContext {
+        d3d11: D3d11Context,
+        winrt_device: IDirect3DDevice,
+        interop: IGraphicsCaptureItemInterop,
+        staging: ID3D11Texture2D,
+    }
+
+    impl WgcContext {
+        pub(super) fn new() -> Option<Self> {
+            let d3d11 = D3d11Context::new().ok()?;
+            let inspectable =
+                unsafe { CreateDirect3D11DeviceFromDXGIDevice(d3d11.dxgi_device()) }.ok()?;
+            let winrt_device: IDirect3DDevice = inspectable.cast().ok()?;
+            let interop: IGraphicsCaptureItemInterop =
+                windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+                    .ok()?;
+
+            let staging_desc = D3D11_TEXTURE2D_DESC {
+                Width: 1,
+                Height: 1,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut staging = None;
+            unsafe {
+                d3d11
+                    .device()
+                    .CreateTexture2D(&staging_desc, None, Some(&mut staging))
+            }
+            .ok()?;
+            let staging = staging?;
+
+            Some(Self {
+                d3d11,
+                winrt_device,
+                interop,
+                staging,
+            })
+        }
+    }
+
+    struct FrameGuard(Direct3D11CaptureFrame);
+
+    impl Drop for FrameGuard {
+        fn drop(&mut self) {
+            let _ = self.0.Close();
+        }
+    }
+
+    pub(super) struct WgcTargetSession {
+        _item: GraphicsCaptureItem,
+        pool: Direct3D11CaptureFramePool,
+        session: GraphicsCaptureSession,
+        pool_size: SizeInt32,
+        sample_points: Vec<(u32, u32)>,
+    }
+
+    impl WgcTargetSession {
+        pub(super) fn open(ctx: &WgcContext, target: &ProbeTarget) -> Option<Self> {
+            if target.hwnd == 0 || target.target_width <= 0 || target.target_height <= 0 {
+                return None;
+            }
+
+            let item: GraphicsCaptureItem =
+                unsafe { ctx.interop.CreateForWindow(HWND(target.hwnd as *mut _)) }.ok()?;
+            let item_size = item.Size().ok()?;
+            if item_size.Width <= 0 || item_size.Height <= 0 {
+                return None;
+            }
+
+            let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+                &ctx.winrt_device,
+                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                2,
+                item_size,
+            )
+            .ok()?;
+
+            let session = match pool.CreateCaptureSession(&item) {
+                Ok(session) => session,
+                Err(_) => {
+                    let _ = pool.Close();
+                    return None;
+                }
+            };
+
+            // Never start WGC capture if the yellow capture border cannot be suppressed.
+            if session.SetIsBorderRequired(false).is_err() {
+                let _ = session.Close();
+                let _ = pool.Close();
+                return None;
+            }
+            let _ = session.SetIsCursorCaptureEnabled(false);
+
+            if session.StartCapture().is_err() {
+                let _ = session.Close();
+                let _ = pool.Close();
+                return None;
+            }
+
+            let sample_points = newly_exposed_sample_points(
+                target.old_width,
+                target.old_height,
+                target.target_width,
+                target.target_height,
+            );
+
+            Some(Self {
+                _item: item,
+                pool,
+                session,
+                pool_size: item_size,
+                sample_points,
+            })
+        }
+
+        pub(super) fn poll_ready(
+            &mut self,
+            ctx: &WgcContext,
+            backend: &Win32Backend,
+            target: &ProbeTarget,
+            alpha_buf: &mut Vec<u8>,
+        ) -> bool {
+            let mut latest: Option<FrameGuard> = None;
+            while let Ok(frame) = self.pool.TryGetNextFrame() {
+                latest = Some(FrameGuard(frame));
+            }
+            let Some(frame) = latest else {
+                return false;
+            };
+
+            let Ok(content_size) = frame.0.ContentSize() else {
+                return false;
+            };
+            if content_size.Width <= 0 || content_size.Height <= 0 {
+                return false;
+            }
+
+            if content_size != self.pool_size
+                && self
+                    .pool
+                    .Recreate(
+                        &ctx.winrt_device,
+                        DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                        2,
+                        content_size,
+                    )
+                    .is_ok()
+            {
+                self.pool_size = content_size;
+            }
+
+            let grew =
+                target.target_width > target.old_width || target.target_height > target.old_height;
+            let size_covers = content_size.Width >= target.target_width - SETTLE_TOLERANCE_PX
+                && content_size.Height >= target.target_height - SETTLE_TOLERANCE_PX;
+            let size_settled = if grew {
+                size_covers
+            } else {
+                bounds_settled(
+                    content_size.Width,
+                    content_size.Height,
+                    target.target_width,
+                    target.target_height,
+                ) || (size_covers
+                    && backend.extended_frame_bounds(target.hwnd).is_some_and(|b| {
+                        bounds_settled(b.width, b.height, target.target_width, target.target_height)
+                    }))
+            };
+            if !size_settled {
+                return false;
+            }
+
+            let Ok(surface) = frame.0.Surface() else {
+                return false;
+            };
+            let Ok(access) = surface.cast::<IDirect3DDxgiInterfaceAccess>() else {
+                return false;
+            };
+            let Ok(texture) = (unsafe { access.GetInterface::<ID3D11Texture2D>() }) else {
+                return false;
+            };
+
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { texture.GetDesc(&mut desc) };
+            let valid_w = desc.Width.min(content_size.Width as u32);
+            let valid_h = desc.Height.min(content_size.Height as u32);
+            if valid_w == 0
+                || valid_h == 0
+                || (valid_w as i32) < target.target_width - SETTLE_TOLERANCE_PX
+                || (valid_h as i32) < target.target_height - SETTLE_TOLERANCE_PX
+            {
+                return false;
+            }
+
+            alpha_buf.clear();
+            let d3d_ctx = ctx.d3d11.immediate_context();
+            let max_x = valid_w - 1;
+            let max_y = valid_h - 1;
+            for &(raw_x, raw_y) in &self.sample_points {
+                let x = raw_x.min(max_x);
+                let y = raw_y.min(max_y);
+                let src_box = D3D11_BOX {
+                    left: x,
+                    top: y,
+                    front: 0,
+                    right: x + 1,
+                    bottom: y + 1,
+                    back: 1,
+                };
+                unsafe {
+                    d3d_ctx.CopySubresourceRegion(
+                        &ctx.staging,
+                        0,
+                        0,
+                        0,
+                        0,
+                        &texture,
+                        0,
+                        Some(&src_box),
+                    );
+                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                    if d3d_ctx
+                        .Map(&ctx.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                        .is_err()
+                    {
+                        return false;
+                    }
+                    let alpha = *(mapped.pData as *const u8).add(3);
+                    d3d_ctx.Unmap(&ctx.staging, 0);
+                    alpha_buf.push(alpha);
+                }
+            }
+
+            samples_cover_exposed_region(alpha_buf)
+        }
+    }
+
+    impl Drop for WgcTargetSession {
+        fn drop(&mut self) {
+            let _ = self.session.Close();
+            let _ = self.pool.Close();
+        }
+    }
+
+    pub(super) enum TargetTracker {
+        Wgc(WgcTargetSession),
+        Fallback { ticks_remaining: Option<u8> },
+    }
+
+    pub(super) struct TrackedTarget {
+        pub(super) target: ProbeTarget,
+        pub(super) tracker: TargetTracker,
+    }
+
+    pub(super) fn probe_target_fallback_ready(
+        backend: &Win32Backend,
+        target: &ProbeTarget,
+    ) -> bool {
+        if target.hwnd == 0 {
+            return false;
+        }
+
+        let Some(bounds) = backend.extended_frame_bounds(target.hwnd) else {
+            return false;
+        };
+        if !bounds_settled(
+            bounds.width,
+            bounds.height,
+            target.target_width,
+            target.target_height,
+        ) {
+            return false;
+        }
+
+        let res = unsafe {
+            SendMessageTimeoutW(
+                HWND(target.hwnd as *mut _),
+                WM_NULL,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG | SMTO_NORMAL,
+                16,
+                None,
+            )
+        };
+        res.0 != 0
+    }
 }
 
 #[cfg(test)]
@@ -449,18 +996,67 @@ mod tests {
 
     use super::*;
 
-    const POLICIES: [HandoffPolicy; 3] = [
+    const ALL_POLICIES: [HandoffPolicy; 4] = [
         HandoffPolicy::Grow,
+        HandoffPolicy::GrowCached,
         HandoffPolicy::Reshape,
         HandoffPolicy::Shrink,
     ];
 
     #[test]
-    fn early_readiness_respects_min_hold_and_transitions_once_elapsed() {
+    fn shrink_never_fades_early_even_when_marked_ready() {
         let start = 100 * NS_PER_MS;
         let duration = 310 * NS_PER_MS;
+        let mut state = HandoffState::new(start, duration, HandoffPolicy::Shrink);
 
-        for policy in POLICIES {
+        let hold_86 = ((duration as u128) * 86 / 100) as u64;
+        let expected_fade = duration - hold_86;
+
+        // Marking ready at 10 ms MUST NOT trigger an early fade.
+        assert_eq!(state.mark_ready(start + 10 * NS_PER_MS), None);
+        assert!(state.is_waiting());
+        assert_eq!(state.opacity(start + 10 * NS_PER_MS), 1.0);
+
+        // Still opaque at 50 ms and 85% of transition duration.
+        let t_50ms = start + 50 * NS_PER_MS;
+        let t_85pct = start + ((duration as u128) * 85 / 100) as u64;
+        assert_eq!(state.poll_transition(t_50ms), None);
+        assert_eq!(state.opacity(t_50ms), 1.0);
+        assert_eq!(state.poll_transition(t_85pct), None);
+        assert_eq!(state.opacity(t_85pct), 1.0);
+        assert_eq!(state.poll_transition(start + hold_86 - 1), None);
+        assert_eq!(state.opacity(start + hold_86 - 1), 1.0);
+
+        // At 86%, transitions smoothly into Fading across the final 14%.
+        let fade_start = start + hold_86;
+        assert_eq!(
+            state.poll_transition(fade_start),
+            Some((fade_start, expected_fade))
+        );
+        assert_eq!(state.opacity(fade_start), 1.0);
+
+        let mut prev = 1.0_f32;
+        for step in 1..10 {
+            let t = fade_start + (expected_fade * step) / 10;
+            let op = state.opacity(t);
+            assert!(
+                op < prev && op > 0.0,
+                "expected smooth shrink fade at step {step}: prev={prev}, op={op}"
+            );
+            prev = op;
+        }
+
+        assert_eq!(state.opacity(start + duration), 0.0);
+        assert_eq!(state.poll_transition(start + duration), None);
+        assert_eq!(state, HandoffState::Live);
+    }
+
+    #[test]
+    fn grow_live_and_reshape_cut_cleanly_at_zero_fade_on_readiness() {
+        let start = 50 * NS_PER_MS;
+        let duration = 310 * NS_PER_MS;
+
+        for policy in [HandoffPolicy::Grow, HandoffPolicy::Reshape] {
             let mut state = HandoffState::new(start, duration, policy);
             let HandoffState::Waiting {
                 min_hold_ns,
@@ -468,47 +1064,65 @@ mod tests {
                 ..
             } = state
             else {
-                panic!("expected initial Waiting state for {policy:?}");
+                panic!("expected Waiting for {policy:?}");
             };
-            assert!(min_hold_ns > 0);
-            assert!(state.is_waiting());
+            assert_eq!(min_hold_ns, 0);
+            assert_eq!(fade_ns, 0);
+            assert_eq!(state.opacity(start + 12 * NS_PER_MS), 1.0);
 
-            // Ready signal arriving before min_hold_ns must keep holding the frozen still.
-            let early_now = start + min_hold_ns / 2;
-            assert_eq!(state.mark_ready(early_now), None);
-            assert!(state.is_waiting());
-            assert_eq!(state.opacity(early_now), 1.0);
-
-            // Polling before min_hold_ns still waits.
-            assert_eq!(state.poll_transition(start + min_hold_ns - 1), None);
-            assert!(state.is_waiting());
-
-            // Once min_hold_ns elapses, poll_transition immediately enters Fading.
-            let hold_end = start + min_hold_ns;
-            assert_eq!(state.poll_transition(hold_end), Some((hold_end, fade_ns)));
+            // Readiness cuts immediately to Live with fade_ns == 0 (zero crossfade).
+            let ready_at = start + 18 * NS_PER_MS;
+            assert_eq!(state.mark_ready(ready_at), Some((ready_at, 0)));
+            assert_eq!(state, HandoffState::Live);
             assert!(!state.is_waiting());
-            assert_eq!(
-                state,
-                HandoffState::Fading {
-                    start_ns: hold_end,
-                    duration_ns: fade_ns,
-                }
-            );
-
-            // Direct readiness at or after min_hold_ns transitions immediately.
-            let mut immediate = HandoffState::new(start, duration, policy);
-            let ready_at = start + min_hold_ns + 5 * NS_PER_MS;
-            assert_eq!(immediate.mark_ready(ready_at), Some((ready_at, fade_ns)));
-            assert_eq!(
-                immediate,
-                HandoffState::Fading {
-                    start_ns: ready_at,
-                    duration_ns: fade_ns,
-                }
-            );
-            // Subsequent mark_ready calls are no-ops.
-            assert_eq!(immediate.mark_ready(ready_at + NS_PER_MS), None);
+            assert_eq!(state.opacity(ready_at), 0.0);
+            assert_eq!(state.mark_ready(ready_at + NS_PER_MS), None);
+            assert_eq!(state.poll_transition(ready_at + NS_PER_MS), None);
         }
+
+        // Verify Fading with duration_ns == 0 also yields opacity 0.0 immediately.
+        let zero_fade = HandoffState::Fading {
+            start_ns: start,
+            duration_ns: 0,
+        };
+        assert_eq!(zero_fade.opacity(start), 0.0);
+    }
+
+    #[test]
+    fn grow_cached_respects_min_hold_and_ramps_smoothly() {
+        let start = 100 * NS_PER_MS;
+        let duration = 310 * NS_PER_MS;
+        let mut state = HandoffState::new(start, duration, HandoffPolicy::GrowCached);
+        let HandoffState::Waiting {
+            min_hold_ns,
+            fade_ns,
+            ..
+        } = state
+        else {
+            panic!("expected Waiting for GrowCached");
+        };
+        assert_eq!(min_hold_ns, 16 * NS_PER_MS);
+        assert_eq!(fade_ns, 24 * NS_PER_MS);
+
+        let early = start + 8 * NS_PER_MS;
+        assert_eq!(state.mark_ready(early), None);
+        assert!(state.is_waiting());
+        assert_eq!(state.opacity(early), 1.0);
+
+        let hold_end = start + min_hold_ns;
+        assert_eq!(state.poll_transition(hold_end), Some((hold_end, fade_ns)));
+        assert_eq!(state.opacity(hold_end), 1.0);
+
+        let mut prev = 1.0_f32;
+        for step in 1..10 {
+            let t = hold_end + (fade_ns * step) / 10;
+            let op = state.opacity(t);
+            assert!(op < prev && op > 0.0);
+            prev = op;
+        }
+        assert_eq!(state.opacity(hold_end + fade_ns), 0.0);
+        assert_eq!(state.poll_transition(hold_end + fade_ns), None);
+        assert_eq!(state, HandoffState::Live);
     }
 
     #[test]
@@ -516,7 +1130,7 @@ mod tests {
         let start = 50 * NS_PER_MS;
         for duration_ms in [105, 310, 520] {
             let duration = duration_ms * NS_PER_MS;
-            for policy in POLICIES {
+            for policy in ALL_POLICIES {
                 let mut state = HandoffState::new(start, duration, policy);
                 let HandoffState::Waiting {
                     max_hold_ns,
@@ -527,14 +1141,12 @@ mod tests {
                     panic!("expected Waiting");
                 };
 
-                // Still waiting 1 ns before max_hold_ns.
                 if max_hold_ns > 0 {
                     assert_eq!(state.poll_transition(start + max_hold_ns - 1), None);
                     assert!(state.is_waiting());
                     assert_eq!(state.opacity(start + max_hold_ns - 1), 1.0);
                 }
 
-                // Hung app times out cleanly at max_hold_ns.
                 let timeout_at = start + max_hold_ns;
                 assert_eq!(
                     state.poll_transition(timeout_at),
@@ -545,49 +1157,11 @@ mod tests {
                     "fade must complete by transition end for {policy:?} at {duration_ms}ms"
                 );
 
-                // At transition end, state transitions to Live with opacity 0.0.
                 assert_eq!(state.poll_transition(start + duration), None);
                 assert_eq!(state, HandoffState::Live);
                 assert_eq!(state.opacity(start + duration), 0.0);
             }
         }
-    }
-
-    #[test]
-    fn opacity_ramps_monotonically_from_one_to_zero() {
-        let start = 10 * NS_PER_MS;
-        let mut state = HandoffState::new(start, 310 * NS_PER_MS, HandoffPolicy::Grow);
-
-        assert_eq!(state.opacity(0), 1.0);
-        assert_eq!(state.opacity(start), 1.0);
-        assert_eq!(state.opacity(start + 10 * NS_PER_MS), 1.0);
-
-        let fade_start = start + 20 * NS_PER_MS;
-        let (actual_start, fade_ns) = state
-            .mark_ready(fade_start)
-            .expect("ready after min_hold enters fading");
-        assert_eq!(actual_start, fade_start);
-        assert_eq!(state.opacity(fade_start), 1.0);
-
-        let mut prev = 1.0_f32;
-        for step in 1..10 {
-            let t = fade_start + (fade_ns * step) / 10;
-            let op = state.opacity(t);
-            assert!(
-                op < prev && op > 0.0,
-                "expected strict monotonic decrease at step {step}: prev={prev}, op={op}"
-            );
-            prev = op;
-        }
-
-        let fade_end = fade_start + fade_ns;
-        assert_eq!(state.opacity(fade_end), 0.0);
-        assert_eq!(state.opacity(fade_end + 10 * NS_PER_MS), 0.0);
-
-        assert_eq!(state.poll_transition(fade_end), None);
-        assert_eq!(state, HandoffState::Live);
-        assert_eq!(state.opacity(fade_end), 0.0);
-        assert_eq!(state.opacity(0), 0.0);
     }
 
     #[test]
@@ -603,7 +1177,10 @@ mod tests {
         ];
 
         for duration in durations {
-            for policy in POLICIES {
+            assert!(HandoffState::wait_cap_ns(duration) <= WAIT_CAP_MAX_NS);
+            assert!(HandoffState::wait_cap_ns(duration) <= duration / 3);
+
+            for policy in ALL_POLICIES {
                 let state = HandoffState::new(1_000, duration, policy);
                 let HandoffState::Waiting {
                     min_hold_ns,
@@ -615,7 +1192,6 @@ mod tests {
                     panic!("expected Waiting");
                 };
 
-                assert!(fade_ns >= 1, "fade_ns must be >= 1");
                 assert!(
                     min_hold_ns <= max_hold_ns,
                     "min_hold_ns ({min_hold_ns}) > max_hold_ns ({max_hold_ns}) for {policy:?} dur={duration}"
@@ -628,6 +1204,74 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn newly_exposed_sample_points_cover_grown_bands_within_bounds() {
+        // Width-only growth: every point must sit in [old_w..new_w) and inset from outer corners.
+        let pts = newly_exposed_sample_points(800, 1000, 1600, 1000);
+        assert!(!pts.is_empty());
+        for &(x, y) in &pts {
+            assert!((800..1600).contains(&x), "x={x} outside width band");
+            assert!(
+                x <= 1600 - 1 - 20,
+                "x={x} not inset from outer right corner"
+            );
+            assert!((20..=1000 - 1 - 20).contains(&y), "y={y} not inset");
+        }
+
+        // Height-only growth: every point must sit in [old_h..new_h).
+        let pts = newly_exposed_sample_points(1200, 600, 1200, 1400);
+        assert!(!pts.is_empty());
+        for &(x, y) in &pts {
+            assert!((600..1400).contains(&y), "y={y} outside height band");
+            assert!(
+                y <= 1400 - 1 - 20,
+                "y={y} not inset from outer bottom corner"
+            );
+            assert!((20..=1200 - 1 - 20).contains(&x), "x={x} not inset");
+        }
+
+        // 2-axis growth: covers both right band and bottom band.
+        let pts = newly_exposed_sample_points(600, 400, 1200, 900);
+        assert!(pts.iter().any(|&(x, _)| x >= 600));
+        assert!(pts.iter().any(|&(_, y)| y >= 400));
+        for &(x, y) in &pts {
+            assert!(x < 1200 && y < 900);
+            assert!(
+                x >= 600 || y >= 400,
+                "point ({x}, {y}) not in newly exposed region"
+            );
+        }
+
+        // Narrow 1px and 4px growth bands stay strictly inside [0..new_w) x [0..new_h).
+        for (ow, oh, nw, nh) in [(500, 500, 501, 500), (500, 500, 504, 504), (0, 0, 1, 1)] {
+            let pts = newly_exposed_sample_points(ow, oh, nw, nh);
+            assert!(!pts.is_empty());
+            for &(x, y) in &pts {
+                assert!(x < nw as u32 && y < nh as u32);
+            }
+        }
+
+        // Neither axis grew (same-size / shrink): 4 interior 25%/75% points.
+        let pts = newly_exposed_sample_points(1000, 800, 800, 600);
+        assert_eq!(pts, vec![(200, 150), (600, 150), (200, 450), (600, 450)]);
+
+        // Empty dimensions produce empty vector.
+        assert!(newly_exposed_sample_points(100, 100, 0, 100).is_empty());
+        assert!(newly_exposed_sample_points(100, 100, 100, 0).is_empty());
+    }
+
+    #[test]
+    fn samples_cover_exposed_region_rejects_unpainted_alpha_zero_and_accepts_painted() {
+        assert!(!samples_cover_exposed_region(&[]));
+        assert!(!samples_cover_exposed_region(&[0, 0, 0, 0]));
+        assert!(!samples_cover_exposed_region(&[255, 255, 0, 0])); // 50%
+        assert!(!samples_cover_exposed_region(&[255, 255, 255, 255, 0, 0])); // 66.7%
+        assert!(samples_cover_exposed_region(&[255, 255, 255, 0])); // 75%
+        assert!(samples_cover_exposed_region(&[255, 255, 255, 255, 255, 0])); // 83.3%
+        assert!(samples_cover_exposed_region(&[255, 255, 255, 255])); // 100%
+        assert!(samples_cover_exposed_region(&[1, 1, 1, 1])); // any alpha > 0
     }
 
     #[test]
@@ -654,6 +1298,8 @@ mod tests {
                 generation: 1,
                 window: WindowId(7),
                 hwnd: 0,
+                old_width: 400,
+                old_height: 300,
                 target_width: 800,
                 target_height: 600,
                 deadline_ns: origin.elapsed().as_nanos() as u64 + 20 * NS_PER_MS,
@@ -668,5 +1314,261 @@ mod tests {
             "RedrawProbe::drop took too long"
         );
         assert!(rx.try_recv().is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wgc_probe_rejects_unpainted_dcomp_edge_and_fires_after_gpu_present() {
+        use std::ffi::c_void;
+        use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+        use windows::Win32::Graphics::Direct3D11::{ID3D11RenderTargetView, ID3D11Texture2D};
+        use windows::Win32::Graphics::DirectComposition::{
+            DCompositionCreateDevice2, IDCompositionDesktopDevice,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+        };
+        use windows::Win32::Graphics::Dxgi::{
+            DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+            DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIFactory2,
+            IDXGISwapChain1,
+        };
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, PM_REMOVE,
+            PeekMessageW, RegisterClassW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOZORDER, SetWindowPos, ShowWindow, TranslateMessage, UnregisterClassW, WNDCLASSW,
+            WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+        use windows::core::{PCWSTR, w};
+
+        unsafe extern "system" fn test_wndproc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        fn pump_messages() {
+            unsafe {
+                let mut msg = Default::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        }
+
+        fn clear_and_present(
+            d3d11: &crate::render::d3d11::D3d11Context,
+            swap_chain: &IDXGISwapChain1,
+            color: [f32; 4],
+        ) {
+            unsafe {
+                let back_buf: ID3D11Texture2D =
+                    swap_chain.GetBuffer(0).expect("swapchain backbuffer");
+                let mut rtv: Option<ID3D11RenderTargetView> = None;
+                d3d11
+                    .device()
+                    .CreateRenderTargetView(&back_buf, None, Some(&mut rtv))
+                    .expect("create RTV");
+                let rtv = rtv.expect("RTV present");
+                d3d11
+                    .immediate_context()
+                    .ClearRenderTargetView(&rtv, &color);
+                swap_chain
+                    .Present(0, Default::default())
+                    .ok()
+                    .expect("present");
+            }
+        }
+
+        let old_w = 240_i32;
+        let old_h = 200_i32;
+        let new_w = 520_i32;
+        let new_h = 200_i32;
+
+        let hinstance = unsafe { GetModuleHandleW(None) }.expect("module handle");
+        let class_name = w!("MotionWmWgcProbeTestWindow");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(test_wndproc),
+            hInstance: hinstance.into(),
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        unsafe { RegisterClassW(&wc) };
+
+        struct WindowGuard {
+            hwnd: HWND,
+            class_name: PCWSTR,
+            hinstance: windows::Win32::Foundation::HMODULE,
+        }
+        impl Drop for WindowGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    if !self.hwnd.0.is_null() {
+                        let _ = DestroyWindow(self.hwnd);
+                    }
+                    let _ = UnregisterClassW(self.class_name, Some(self.hinstance.into()));
+                }
+            }
+        }
+
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
+                class_name,
+                w!("MotionWM WGC Probe Test"),
+                WS_POPUP,
+                40,
+                40,
+                old_w,
+                old_h,
+                None,
+                None,
+                Some(hinstance.into()),
+                None::<*const c_void>,
+            )
+        }
+        .expect("create disposable DComp test window");
+        let _guard = WindowGuard {
+            hwnd,
+            class_name,
+            hinstance,
+        };
+
+        let d3d11 = crate::render::d3d11::D3d11Context::new().expect("D3D11 context");
+        let adapter = unsafe { d3d11.dxgi_device().GetAdapter() }.expect("DXGI adapter");
+        let factory: IDXGIFactory2 = unsafe { adapter.GetParent() }.expect("IDXGIFactory2");
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: old_w as u32,
+            Height: old_h as u32,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            Stereo: false.into(),
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            Scaling: DXGI_SCALING_STRETCH,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+            Flags: 0,
+        };
+        let swap_chain =
+            unsafe { factory.CreateSwapChainForComposition(d3d11.device(), &desc, None) }
+                .expect("CreateSwapChainForComposition");
+
+        let dcomp: IDCompositionDesktopDevice =
+            unsafe { DCompositionCreateDevice2(d3d11.dxgi_device()) }.expect("DComp device");
+        let target = unsafe { dcomp.CreateTargetForHwnd(hwnd, true) }.expect("DComp target");
+        let visual = unsafe { dcomp.CreateVisual() }.expect("DComp visual");
+        unsafe {
+            visual.SetContent(&swap_chain).expect("SetContent");
+            target.SetRoot(&visual).expect("SetRoot");
+        }
+        clear_and_present(&d3d11, &swap_chain, [0.1, 0.4, 0.8, 1.0]);
+        unsafe {
+            dcomp.Commit().expect("initial DComp commit");
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        pump_messages();
+        let _ = wait_for_compositor_clock(32);
+
+        // Resize the HWND WITHOUT resizing the DComp swapchain -> newly exposed
+        // right band [240..520) has alpha == 0 on the GPU.
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                new_w,
+                new_h,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+            .expect("resize HWND");
+        }
+        pump_messages();
+
+        let origin = Instant::now();
+        let (tx, rx) = mpsc::channel();
+        let probe = RedrawProbe::spawn(origin, move |ready| {
+            let _ = tx.send(ready);
+        });
+
+        probe.track(
+            42,
+            vec![ProbeTarget {
+                generation: 42,
+                window: WindowId(99),
+                hwnd: hwnd.0 as isize,
+                old_width: old_w,
+                old_height: old_h,
+                target_width: new_w,
+                target_height: new_h,
+                deadline_ns: origin.elapsed().as_nanos() as u64 + 1_500 * NS_PER_MS,
+            }],
+        );
+
+        // Pump messages for 60 ms while newly exposed right edge is unpainted (alpha == 0).
+        let unpainted_start = Instant::now();
+        while unpainted_start.elapsed() < Duration::from_millis(60) {
+            pump_messages();
+            assert!(
+                rx.try_recv().is_err(),
+                "RedrawProbe fired prematurely while DComp newly exposed edge was alpha == 0"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Now resize & present the DComp swapchain so the exposed edge becomes opaque.
+        unsafe {
+            swap_chain
+                .ResizeBuffers(
+                    2,
+                    new_w as u32,
+                    new_h as u32,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                    DXGI_SWAP_CHAIN_FLAG(0),
+                )
+                .expect("ResizeBuffers");
+        }
+        clear_and_present(&d3d11, &swap_chain, [0.2, 0.7, 0.3, 1.0]);
+        unsafe {
+            dcomp.Commit().expect("post-resize DComp commit");
+        }
+
+        let present_start = Instant::now();
+        let mut received = None;
+        while present_start.elapsed() < Duration::from_millis(150) {
+            pump_messages();
+            if let Ok(ready) = rx.try_recv() {
+                received = Some(ready);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
+
+        let ready = received.expect("RedrawProbe did not fire within 150 ms after GPU present");
+        assert_eq!(
+            ready,
+            RedrawReady {
+                generation: 42,
+                window: WindowId(99),
+            }
+        );
+
+        probe.clear();
+        drop(probe);
+        // Drop DComp/DXGI objects cleanly before destroying the window.
+        drop(visual);
+        drop(target);
+        drop(dcomp);
+        drop(swap_chain);
+        drop(d3d11);
     }
 }

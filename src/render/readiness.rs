@@ -8,13 +8,13 @@ use crate::layout::WindowId;
 const NS_PER_MS: u64 = 1_000_000;
 const SHRINK_HOLD_NUM: u128 = 86;
 const SHRINK_HOLD_DEN: u128 = 100;
+const GROW_HOLD_NUM: u128 = 92;
 const GROW_CACHED_MIN_HOLD_NS: u64 = 16 * NS_PER_MS;
 const GROW_CACHED_FADE_NS: u64 = 24 * NS_PER_MS;
 const WAIT_CAP_MAX_NS: u64 = 60 * NS_PER_MS;
 const SAMPLE_EDGE_INSET_PX: u32 = 20;
 const PROBE_ACTIVE_WAIT_MS: u64 = 8;
 const FLAT_SPREAD_TOLERANCE: u8 = 4;
-const FLAT_CHANGE_TOLERANCE: u8 = 6;
 
 /// Pixel tolerance when checking whether a window's frame bounds have settled
 /// on the requested target dimensions.
@@ -75,16 +75,13 @@ impl HandoffState {
             HandoffPolicy::GrowCached => {
                 let fade_cap = (((transition_duration_ns as u128) * 3) / 10) as u64;
                 let fade = GROW_CACHED_FADE_NS.min(fade_cap).max(1);
-                let available = transition_duration_ns.saturating_sub(fade);
-                let max_hold = available.min(
-                    ((transition_duration_ns as u128) * SHRINK_HOLD_NUM / SHRINK_HOLD_DEN) as u64,
-                );
+                let max_hold = transition_duration_ns.saturating_sub(fade);
                 let min_hold = GROW_CACHED_MIN_HOLD_NS.min(max_hold);
                 (min_hold, max_hold, fade)
             }
             HandoffPolicy::Grow | HandoffPolicy::Reshape => {
                 let max_hold =
-                    ((transition_duration_ns as u128) * SHRINK_HOLD_NUM / SHRINK_HOLD_DEN) as u64;
+                    ((transition_duration_ns as u128) * GROW_HOLD_NUM / SHRINK_HOLD_DEN) as u64;
                 (0, max_hold, 0)
             }
         };
@@ -328,99 +325,46 @@ pub fn samples_cover_exposed_region(alphas: &[u8]) -> bool {
     painted.saturating_mul(4) >= alphas.len().saturating_mul(3)
 }
 
-/// Returns `true` iff `samples` has at least 75% `alpha > 0` pixels and at
-/// least one painted sample has non-black RGB (`b | g | r != 0`), rejecting
-/// both transparent `alpha == 0` DComp gutters and opaque `#000000` black bars
-/// shown by Electron/Chromium HWNDs before their GPU swapchain resizes.
+/// Returns `true` iff `samples` has at least 75% `alpha > 0` pixels and is not
+/// a flat dark unpainted fill (`max_rgb <= 48`, `chroma <= 16`, `spread <= 4`)
+/// such as `#000000` or Electron's `BrowserWindow` `backgroundColor`
+/// (`RGB(23, 24, 32)`) shown during `WM_DPICHANGED` or resize before the
+/// renderer paints real UI.
 pub fn samples_cover_exposed_region_bgra(samples: &[[u8; 4]]) -> bool {
     if samples.is_empty() {
         return false;
     }
     let mut painted = 0_usize;
+    let mut min_bgr = [255_u8; 3];
+    let mut max_bgr = [0_u8; 3];
     let mut has_non_black = false;
     for &[b, g, r, a] in samples {
         if a > 0 {
             painted += 1;
+            min_bgr[0] = min_bgr[0].min(b);
+            min_bgr[1] = min_bgr[1].min(g);
+            min_bgr[2] = min_bgr[2].min(r);
+            max_bgr[0] = max_bgr[0].max(b);
+            max_bgr[1] = max_bgr[1].max(g);
+            max_bgr[2] = max_bgr[2].max(r);
             if (b | g | r) != 0 {
                 has_non_black = true;
             }
         }
     }
-    has_non_black && painted.saturating_mul(4) >= samples.len().saturating_mul(3)
-}
-
-/// Stateful per-target readiness tracker over WGC BGRA sample strips.
-///
-/// Electron apps frequently fill newly exposed resize and cross-DPI areas with
-/// a flat opaque `BrowserWindow` `backgroundColor` (e.g. `RGB(23, 24, 32)`) for
-/// 100–450 ms before their renderer paints real UI. This tracker rejects both
-/// `alpha == 0` gutters and repeated flat uniform frames until either:
-/// - samples across top/mid/bottom show real UI variation (`spread > 4`),
-/// - the surface transitioned from transparent `alpha == 0` to non-black opaque
-///   (genuine GPU swapchain present), or
-/// - a flat surface changes color by `> 6` from its initial blank fill.
-#[derive(Default, Copy, Clone, Eq, PartialEq, Debug)]
-pub struct ExposedPaintTracker {
-    saw_transparent: bool,
-    initial_flat_bgr: Option<[u8; 3]>,
+    if !has_non_black || painted.saturating_mul(4) < samples.len().saturating_mul(3) {
+        return false;
+    }
+    let spread = (max_bgr[0] - min_bgr[0])
+        .max(max_bgr[1] - min_bgr[1])
+        .max(max_bgr[2] - min_bgr[2]);
+    spread > FLAT_SPREAD_TOLERANCE || !is_dark_blank_fill(min_bgr)
 }
 
 fn is_dark_blank_fill(bgr: [u8; 3]) -> bool {
     let max = bgr[0].max(bgr[1]).max(bgr[2]);
     let min = bgr[0].min(bgr[1]).min(bgr[2]);
     max <= 48 && (max - min) <= 16
-}
-
-impl ExposedPaintTracker {
-    pub fn observe(&mut self, samples: &[[u8; 4]]) -> bool {
-        if samples.is_empty() {
-            return false;
-        }
-        let mut painted = 0_usize;
-        let mut min_bgr = [255_u8; 3];
-        let mut max_bgr = [0_u8; 3];
-        let mut has_non_black = false;
-        for &[b, g, r, a] in samples {
-            if a > 0 {
-                painted += 1;
-                min_bgr[0] = min_bgr[0].min(b);
-                min_bgr[1] = min_bgr[1].min(g);
-                min_bgr[2] = min_bgr[2].min(r);
-                max_bgr[0] = max_bgr[0].max(b);
-                max_bgr[1] = max_bgr[1].max(g);
-                max_bgr[2] = max_bgr[2].max(r);
-                if (b | g | r) != 0 {
-                    has_non_black = true;
-                }
-            }
-        }
-        if painted.saturating_mul(4) < samples.len().saturating_mul(3) {
-            self.saw_transparent = true;
-            return false;
-        }
-        if !has_non_black {
-            return false;
-        }
-        let spread = (max_bgr[0] - min_bgr[0])
-            .max(max_bgr[1] - min_bgr[1])
-            .max(max_bgr[2] - min_bgr[2]);
-        if spread > FLAT_SPREAD_TOLERANCE || self.saw_transparent || !is_dark_blank_fill(min_bgr) {
-            return true;
-        }
-        match self.initial_flat_bgr {
-            None => {
-                self.initial_flat_bgr = Some(min_bgr);
-                false
-            }
-            Some(prev) => {
-                let delta = min_bgr[0]
-                    .abs_diff(prev[0])
-                    .max(min_bgr[1].abs_diff(prev[1]))
-                    .max(min_bgr[2].abs_diff(prev[2]));
-                delta > FLAT_CHANGE_TOLERANCE
-            }
-        }
-    }
 }
 
 /// Picks a representative painted interior BGRA color (`[b, g, r, 255]`) from
@@ -835,8 +779,8 @@ mod wgc {
     use windows::core::Interface;
 
     use super::{
-        ExposedPaintTracker, ProbeShared, ProbeTarget, SETTLE_TOLERANCE_PX, bounds_settled,
-        newly_exposed_sample_points, pick_backdrop_bgra,
+        ProbeShared, ProbeTarget, SETTLE_TOLERANCE_PX, bounds_settled, newly_exposed_sample_points,
+        pick_backdrop_bgra, samples_cover_exposed_region_bgra,
     };
     use crate::render::d3d11::D3d11Context;
     use crate::win32::{PlatformBackend, Win32Backend};
@@ -931,7 +875,6 @@ mod wgc {
         frame_arrived_token: Option<i64>,
         pool_size: SizeInt32,
         sample_points: Vec<(u32, u32)>,
-        paint_tracker: ExposedPaintTracker,
     }
 
     impl WgcTargetSession {
@@ -1022,7 +965,6 @@ mod wgc {
                 frame_arrived_token,
                 pool_size,
                 sample_points,
-                paint_tracker: ExposedPaintTracker::default(),
             })
         }
 
@@ -1151,7 +1093,7 @@ mod wgc {
                 }
             }
 
-            if self.paint_tracker.observe(sample_buf) {
+            if samples_cover_exposed_region_bgra(sample_buf) {
                 PollOutcome::Ready(pick_backdrop_bgra(sample_buf))
             } else {
                 PollOutcome::Pending
@@ -1503,22 +1445,15 @@ mod tests {
     }
 
     #[test]
-    fn samples_cover_exposed_region_bgra_rejects_alpha_zero_and_opaque_black_bar() {
+    fn samples_cover_exposed_region_bgra_rejects_alpha_zero_black_and_flat_electron_background() {
         assert!(!samples_cover_exposed_region_bgra(&[]));
         // Unpainted transparent DComp strip.
-        assert!(!samples_cover_exposed_region_bgra(&[
-            [0, 0, 0, 0],
-            [0, 0, 0, 0],
-            [0, 0, 0, 0],
-            [0, 0, 0, 0],
-        ]));
+        assert!(!samples_cover_exposed_region_bgra(&[[0, 0, 0, 0]; 6]));
         // Unpainted opaque black Electron resize gutter.
-        assert!(!samples_cover_exposed_region_bgra(&[
-            [0, 0, 0, 255],
-            [0, 0, 0, 255],
-            [0, 0, 0, 255],
-            [0, 0, 0, 255],
-        ]));
+        assert!(!samples_cover_exposed_region_bgra(&[[0, 0, 0, 255]; 6]));
+        // Unpainted flat dark Electron BrowserWindow backgroundColor RGB(23, 24, 32)
+        // must stay rejected even after a transparent alpha==0 swapchain reset.
+        assert!(!samples_cover_exposed_region_bgra(&[[32, 24, 23, 255]; 6]));
         // Dark-mode app with a non-black titlebar sample (e.g. Chrome on OLED-black page) passes.
         assert!(samples_cover_exposed_region_bgra(&[
             [36, 33, 32, 255],
@@ -1526,52 +1461,27 @@ mod tests {
             [0, 0, 0, 255],
             [0, 0, 0, 255],
         ]));
-        // Fewer than 75% opaque pixels still fails even when non-black.
+        // Fewer than 75% opaque pixels still fails even when varied.
         assert!(!samples_cover_exposed_region_bgra(&[
-            [30, 40, 50, 255],
-            [30, 40, 50, 255],
+            [61, 44, 51, 255],
+            [68, 49, 61, 255],
             [0, 0, 0, 0],
             [0, 0, 0, 0],
         ]));
-        // Painted dark Electron editor passes.
+        // Painted Antigravity UI (titlebar, editor, status bar color variation) passes.
         assert!(samples_cover_exposed_region_bgra(&[
-            [20, 12, 9, 255],
-            [20, 12, 9, 255],
-            [20, 12, 9, 255],
-            [0, 0, 0, 0],
+            [61, 44, 51, 255],
+            [68, 49, 61, 255],
+            [52, 34, 41, 255],
+            [61, 44, 51, 255],
+            [68, 49, 61, 255],
+            [52, 34, 41, 255],
         ]));
-    }
-
-    #[test]
-    fn exposed_paint_tracker_rejects_flat_electron_background_until_real_ui_paints() {
-        // Replays Antigravity's measured cross-DPI transfer sequence:
-        // flat RGB(23, 24, 32) -> BGRA [32, 24, 23, 255] for 400 ms, then real UI.
-        let mut tracker = ExposedPaintTracker::default();
-        let flat_blank = [[32, 24, 23, 255]; 6];
-        assert!(!tracker.observe(&flat_blank));
-        assert!(!tracker.observe(&flat_blank));
-        assert!(!tracker.observe(&flat_blank));
-
-        // Real UI arrives with titlebar, editor, and status bar color variation.
-        let painted_ui = [
-            [61, 44, 51, 255],
-            [68, 49, 61, 255],
-            [52, 34, 41, 255],
-            [61, 44, 51, 255],
-            [68, 49, 61, 255],
-            [52, 34, 41, 255],
-        ];
-        assert!(tracker.observe(&painted_ui));
-
-        // A surface that transitions from alpha==0 to a solid non-black GPU present fires immediately.
-        let mut dcomp = ExposedPaintTracker::default();
-        assert!(!dcomp.observe(&[[0, 0, 0, 0]; 6]));
-        assert!(dcomp.observe(&[[77, 179, 51, 255]; 6]));
-
-        // A flat surface that repaints to a genuinely different solid color also fires.
-        let mut solid_change = ExposedPaintTracker::default();
-        assert!(!solid_change.observe(&[[32, 24, 23, 255]; 6]));
-        assert!(solid_change.observe(&[[80, 60, 50, 255]; 6]));
+        // Non-dark solid painted surfaces (bright color or light theme) pass immediately.
+        assert!(samples_cover_exposed_region_bgra(&[[77, 179, 51, 255]; 6]));
+        assert!(samples_cover_exposed_region_bgra(
+            &[[255, 255, 255, 255]; 6]
+        ));
     }
 
     #[test]

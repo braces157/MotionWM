@@ -7,15 +7,20 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use windows::Wdk::System::SystemServices::RtlGetVersion;
-use windows::Win32::Foundation::{E_FAIL, HWND, RECT};
+use windows::Win32::Foundation::{E_FAIL, HWND, POINT, RECT};
+use windows::Win32::Graphics::Direct3D11::{D3D11_BOX, ID3D11Texture2D};
 use windows::Win32::Graphics::DirectComposition::{
-    DCompositionCreateDevice3, IDCompositionAnimation, IDCompositionDesktopDevice,
-    IDCompositionEffectGroup, IDCompositionRectangleClip, IDCompositionScaleTransform,
+    DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, DCompositionCreateDevice3,
+    IDCompositionAnimation, IDCompositionDesktopDevice, IDCompositionEffectGroup,
+    IDCompositionRectangleClip, IDCompositionScaleTransform, IDCompositionSurface,
     IDCompositionTarget, IDCompositionVisual2,
 };
 use windows::Win32::Graphics::Dwm::{
     DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_RECTSOURCE,
     DWM_TNP_VISIBLE, DwmUnregisterThumbnail,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
@@ -23,7 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::GetShellWindow;
 use windows::core::{HRESULT, IUnknown, Interface, PCSTR, Result, w};
 
 use super::d3d11::D3d11Context;
-use super::readiness::{HandoffPolicy, HandoffState, ProbeTarget};
+use super::readiness::{HandoffPolicy, HandoffState, ProbeTarget, RedrawReady};
 use crate::layout::{Rect, WindowId};
 use crate::timeline::{MotionTimeline, Pose, SlideTiming, compute_desktop_background_crop};
 use crate::win32::{PlatformBackend, Win32Backend};
@@ -80,6 +85,7 @@ impl ResizeKind {
 
 pub(super) struct SlideDevice {
     device: IDCompositionDesktopDevice,
+    gpu: D3d11Context,
     create: CreateShared,
     origin: Instant,
 }
@@ -133,6 +139,8 @@ pub(super) struct ResizeScene {
 struct ResizeTile {
     group: IDCompositionVisual2,
     clip: IDCompositionRectangleClip,
+    backdrop: Option<ReshapeBackdrop>,
+    live_clip: Option<IDCompositionRectangleClip>,
     _live: Option<Thumbnail>,
     still: Option<Still>,
     fresh_still: bool,
@@ -141,7 +149,6 @@ struct ResizeTile {
     fade: Option<IDCompositionEffectGroup>,
     handoff: Option<HandoffState>,
     kind: ResizeKind,
-    live_scale: Option<(Rect, IDCompositionScaleTransform)>,
     start_alpha: u8,
     end_alpha: u8,
     end_rect: Rect,
@@ -190,11 +197,57 @@ fn tile_needs_gpu_wait(
         )
 }
 
-/// Frozen stills are never enlarged during growth or shrink so native 1:1 text
-/// size is preserved. Only `Reshape` scales a fallback still when one axis
-/// grows while the other shrinks.
-fn should_scale_still(kind: ResizeKind) -> bool {
-    matches!(kind, ResizeKind::Reshape)
+const DEFAULT_RESHAPE_BACKDROP_BGRA: [u8; 4] = [30, 30, 30, 255];
+const RESHAPE_BORDER_INSET_PX: i32 = 2;
+
+/// Returns whether a tile's frozen `still` may remain visible on top of `_live`
+/// once motion launches. Only `Shrink` and `GrowCached` guarantee that `still`
+/// covers `tile.clip(t)` for all `t`; `Grow` and `Reshape` hold a smaller
+/// snapshot whose right/bottom DWM border would appear inside the expanding
+/// tile if kept visible during motion.
+fn still_visible_during_motion(policy: HandoffPolicy) -> bool {
+    matches!(policy, HandoffPolicy::Shrink | HandoffPolicy::GrowCached)
+}
+
+/// Returns the `(right, bottom)` clip bounds for `_live` during a `Reshape`
+/// transition. Any shrinking axis (`from > to`) is inset by 2 px so `_live`'s
+/// DWM border does not draw an interior line across the solid backdrop while
+/// `tile.clip` exceeds `to`.
+fn reshape_live_clip_inset(from: Rect, to: Rect) -> (i32, i32) {
+    let right = if from.width > to.width {
+        (to.width - RESHAPE_BORDER_INSET_PX).max(1)
+    } else {
+        to.width.max(1)
+    };
+    let bottom = if from.height > to.height {
+        (to.height - RESHAPE_BORDER_INSET_PX).max(1)
+    } else {
+        to.height.max(1)
+    };
+    (right, bottom)
+}
+
+/// Returns `(hold_s, dur_s, slope)` for restoring a `Reshape` shrinking edge
+/// from `inset` back to `final_edge` over `0.90*dur..1.0*dur`.
+fn reshape_edge_restore_ramp(
+    duration_ns: u64,
+    inset: i32,
+    final_edge: i32,
+) -> Option<(f64, f64, f32)> {
+    if duration_ns == 0 || inset == final_edge {
+        return None;
+    }
+    let dur_s = duration_ns as f64 / 1e9;
+    let hold_s = dur_s * 0.90;
+    let restore_s = dur_s - hold_s;
+    if hold_s <= 0.0 || restore_s <= 0.0 {
+        return None;
+    }
+    Some((
+        hold_s,
+        dur_s,
+        ((final_edge - inset) as f64 / restore_s) as f32,
+    ))
 }
 
 /// Returns `(hold_s, dur_s, slope)` for a DirectComposition `Shrink` still
@@ -213,20 +266,82 @@ fn shrink_opacity_ramp(duration_ns: u64) -> Option<(f64, f64, f32)> {
     Some((hold_s, dur_s, (-1.0 / fade_s) as f32))
 }
 
+struct ReshapeBackdrop {
+    surface: IDCompositionSurface,
+    scale: IDCompositionScaleTransform,
+}
+
+fn fill_solid_surface_with(
+    gpu: &D3d11Context,
+    surface: &IDCompositionSurface,
+    bgra: [u8; 4],
+) -> Result<()> {
+    let mut offset = POINT::default();
+    let texture: ID3D11Texture2D = unsafe { surface.BeginDraw(None, &mut offset)? };
+    let Ok(x) = u32::try_from(offset.x) else {
+        let _ = unsafe { surface.EndDraw() };
+        return Err(E_FAIL.into());
+    };
+    let Ok(y) = u32::try_from(offset.y) else {
+        let _ = unsafe { surface.EndDraw() };
+        return Err(E_FAIL.into());
+    };
+    let dst_box = D3D11_BOX {
+        left: x,
+        top: y,
+        front: 0,
+        right: x + 1,
+        bottom: y + 1,
+        back: 1,
+    };
+    let pixel = [bgra[0], bgra[1], bgra[2], 255u8];
+    unsafe {
+        gpu.immediate_context().UpdateSubresource(
+            &texture,
+            0,
+            Some(&dst_box),
+            pixel.as_ptr().cast(),
+            4,
+            4,
+        );
+        surface.EndDraw()?;
+    }
+    Ok(())
+}
+
+fn create_solid_backdrop_with(
+    gpu: &D3d11Context,
+    device: &IDCompositionDesktopDevice,
+    bgra: [u8; 4],
+    width: i32,
+    height: i32,
+) -> Result<(IDCompositionVisual2, ReshapeBackdrop)> {
+    let surface = unsafe {
+        device.CreateSurface(
+            1,
+            1,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_ALPHA_MODE_PREMULTIPLIED,
+        )?
+    };
+    fill_solid_surface_with(gpu, &surface, bgra)?;
+    let visual = unsafe { device.CreateVisual()? };
+    let scale = unsafe { device.CreateScaleTransform()? };
+    unsafe {
+        scale.SetScaleX2(width.max(1) as f32)?;
+        scale.SetScaleY2(height.max(1) as f32)?;
+        visual.SetContent(&surface)?;
+        visual.SetTransform(&scale)?;
+        visual
+            .SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR)?;
+    }
+    Ok((visual, ReshapeBackdrop { surface, scale }))
+}
+
 struct Still {
     frame: Rect,
     visual: IDCompositionVisual2,
-    scale: IDCompositionScaleTransform,
     _image: Thumbnail,
-}
-
-// A GPU-backed app can return its new bounds several frames before the
-// larger client surface is painted. Keep one complete image in the moving
-// clip. Scale both axes together and crop excess pixels at the clip edge.
-fn cover_scale(source: Rect, clip: Rect) -> f32 {
-    (clip.width as f32 / source.width.max(1) as f32)
-        .max(clip.height as f32 / source.height.max(1) as f32)
-        .max(1.0)
 }
 
 fn popin_scale_factors(rect: Rect, end: Rect) -> (f32, f32) {
@@ -355,23 +470,26 @@ impl ResizeScene {
             if let Some(effect) = &tile.group_fade {
                 effect.SetOpacity2(f32::from(alpha) / 255.0)?;
             }
-            if let Some(saved) = &tile.still {
-                let zoom = if should_scale_still(tile.kind) {
-                    cover_scale(saved.frame, rect)
-                } else {
-                    1.0
-                };
-                saved.scale.SetScaleX2(zoom)?;
-                saved.scale.SetScaleY2(zoom)?;
+            if let Some(backdrop) = &tile.backdrop {
+                backdrop
+                    .scale
+                    .SetScaleX2(rect.width.max(tile.end_rect.width).max(1) as f32)?;
+                backdrop
+                    .scale
+                    .SetScaleY2(rect.height.max(tile.end_rect.height).max(1) as f32)?;
             }
-            if let Some((end, transform)) = &tile.live_scale {
-                let zoom = cover_scale(*end, rect);
-                transform.SetScaleX2(zoom)?;
-                transform.SetScaleY2(zoom)?;
+            if let Some(live_clip) = &tile.live_clip {
+                let (right, bottom) = reshape_live_clip_inset(rect, tile.end_rect);
+                live_clip.SetRight2(right as f32)?;
+                live_clip.SetBottom2(bottom as f32)?;
             }
             if let Some(effect) = &tile.fade {
                 let policy = tile.handoff_policy();
-                if tile.gpu_ready && policy != HandoffPolicy::Shrink {
+                let expanding_past_still = !still_visible_during_motion(policy)
+                    && tile.still.as_ref().is_some_and(|saved| {
+                        rect.width > saved.frame.width || rect.height > saved.frame.height
+                    });
+                if expanding_past_still || (tile.gpu_ready && policy != HandoffPolicy::Shrink) {
                     tile.handoff = Some(HandoffState::Live);
                     effect.SetOpacity2(0.0)?;
                 } else {
@@ -487,7 +605,8 @@ impl SlideDevice {
         let leaving = motion == TileMotion::Leave;
         let kind = ResizeKind::between(frame, end.rect, motion);
         let mut fade = None;
-        let mut live_scale = None;
+        let mut backdrop = None;
+        let mut live_clip = None;
         let mut popin_scale = None;
         let mut group_fade = None;
         if popin {
@@ -498,6 +617,16 @@ impl SlideDevice {
             }
             group_fade = Some(effect);
         }
+        if !popin && !leaving && kind == ResizeKind::Reshape {
+            let bd_w = frame.width.max(start.rect.width).max(end.rect.width);
+            let bd_h = frame.height.max(start.rect.height).max(end.rect.height);
+            if let Ok((bd_visual, bd)) =
+                self.create_solid_backdrop(DEFAULT_RESHAPE_BACKDROP_BGRA, bd_w, bd_h)
+            {
+                unsafe { group.AddVisual(&bd_visual, false, None)? };
+                backdrop = Some(bd);
+            }
+        }
         let live = if leaving {
             None
         } else {
@@ -507,12 +636,15 @@ impl SlideDevice {
                 unsafe { base.SetTransform(&transform)? };
                 popin_scale = Some(transform);
             } else if kind == ResizeKind::Reshape {
-                // When one axis shrinks while the other grows, neither image
-                // covers the intermediate clip at native size. Scale the live
-                // image back to 1:1 as its short edge reaches the final size.
-                let transform = unsafe { self.device.CreateScaleTransform()? };
-                unsafe { base.SetTransform(&transform)? };
-                live_scale = Some((end.rect, transform));
+                let clip = unsafe { self.device.CreateRectangleClip()? };
+                unsafe {
+                    clip.SetLeft2(0.0)?;
+                    clip.SetTop2(0.0)?;
+                    clip.SetRight2(end.rect.width as f32)?;
+                    clip.SetBottom2(end.rect.height as f32)?;
+                    base.SetClip(&clip)?;
+                }
+                live_clip = Some(clip);
             }
             unsafe { group.AddVisual(&base, false, None)? };
             Some(handle)
@@ -538,14 +670,9 @@ impl SlideDevice {
         // DWM ignores crop updates on frozen sources. Clip the parent instead.
         if should_capture_still(popin, motion, frame, end.rect, still.is_some()) {
             let (visual, handle) = image(frame, true)?;
-            let scale = unsafe { self.device.CreateScaleTransform()? };
-            unsafe {
-                visual.SetTransform(&scale)?;
-            }
             still = Some(Still {
                 frame,
                 visual,
-                scale,
                 _image: handle,
             });
             fresh_still = true;
@@ -571,6 +698,8 @@ impl SlideDevice {
             ResizeTile {
                 group,
                 clip,
+                backdrop,
+                live_clip,
                 _live: live,
                 still,
                 fresh_still,
@@ -579,7 +708,6 @@ impl SlideDevice {
                 fade,
                 handoff: None,
                 kind,
-                live_scale,
                 start_alpha: start.alpha,
                 end_alpha: end.alpha,
                 end_rect: end.rect,
@@ -672,9 +800,23 @@ impl SlideDevice {
         let device = unsafe { DCompositionCreateDevice3(gpu.dxgi_device()) }?;
         Ok(Self {
             device,
+            gpu,
             create,
             origin,
         })
+    }
+
+    fn fill_solid_surface(&self, surface: &IDCompositionSurface, bgra: [u8; 4]) -> Result<()> {
+        fill_solid_surface_with(&self.gpu, surface, bgra)
+    }
+
+    fn create_solid_backdrop(
+        &self,
+        bgra: [u8; 4],
+        width: i32,
+        height: i32,
+    ) -> Result<(IDCompositionVisual2, ReshapeBackdrop)> {
+        create_solid_backdrop_with(&self.gpu, &self.device, bgra, width, height)
     }
 
     fn thumbnail(
@@ -786,23 +928,41 @@ impl SlideDevice {
         Ok(())
     }
 
+    pub(super) fn on_pending_tile_ready(
+        &self,
+        scene: &mut ResizeScene,
+        ready: RedrawReady,
+    ) -> bool {
+        if let Some(tile) = scene.tiles.get(&ready.window)
+            && let (Some(backdrop), Some(bgra)) = (&tile.backdrop, ready.fill_bgra)
+        {
+            let _ = self.fill_solid_surface(&backdrop.surface, bgra);
+        }
+        scene.mark_pending_gpu_ready(ready.window)
+    }
+
     pub(super) fn mark_tile_ready(
         &self,
         scene: &mut ResizeScene,
-        id: WindowId,
+        ready: RedrawReady,
         now_ns: u64,
     ) -> Result<bool> {
-        let Some(tile) = scene.tiles.get_mut(&id) else {
+        let Some(tile) = scene.tiles.get_mut(&ready.window) else {
             return Ok(false);
         };
-        let (Some(handoff), Some(effect)) = (&mut tile.handoff, &tile.fade) else {
-            return Ok(false);
-        };
-        if let Some((start_ns, fade_ns)) = handoff.mark_ready(now_ns) {
-            self.apply_fade(effect, start_ns, fade_ns)?;
-            return Ok(true);
+        let mut dirty = false;
+        if let (Some(backdrop), Some(bgra)) = (&tile.backdrop, ready.fill_bgra)
+            && self.fill_solid_surface(&backdrop.surface, bgra).is_ok()
+        {
+            dirty = true;
         }
-        Ok(false)
+        if let (Some(handoff), Some(effect)) = (&mut tile.handoff, &tile.fade)
+            && let Some((start_ns, fade_ns)) = handoff.mark_ready(now_ns)
+        {
+            self.apply_fade(effect, start_ns, fade_ns)?;
+            dirty = true;
+        }
+        Ok(dirty)
     }
 
     pub(super) fn poll_scene_handoffs(&self, scene: &mut ResizeScene, now_ns: u64) -> Result<bool> {
@@ -918,33 +1078,39 @@ impl SlideDevice {
                     effect.SetOpacity2(a1)?;
                 }
             }
-            if let Some(saved) = &tile.still {
-                if should_scale_still(tile.kind) {
-                    let a = cover_scale(saved.frame, from);
-                    let b = cover_scale(saved.frame, to);
-                    if a != b {
-                        let scale = self.animation(timing, begin, a, b)?;
-                        saved.scale.SetScaleX(&scale)?;
-                        saved.scale.SetScaleY(&scale)?;
-                    } else {
-                        saved.scale.SetScaleX2(a)?;
-                        saved.scale.SetScaleY2(a)?;
-                    }
-                } else {
-                    saved.scale.SetScaleX2(1.0)?;
-                    saved.scale.SetScaleY2(1.0)?;
-                }
+            if let Some(backdrop) = &tile.backdrop {
+                backdrop
+                    .scale
+                    .SetScaleX2(from.width.max(to.width).max(tile.end_rect.width).max(1) as f32)?;
+                backdrop.scale.SetScaleY2(
+                    from.height.max(to.height).max(tile.end_rect.height).max(1) as f32,
+                )?;
             }
-            if let Some((end, transform)) = &tile.live_scale {
-                let a = cover_scale(*end, from);
-                let b = cover_scale(*end, to);
-                if a != b {
-                    let scale = self.animation(timing, begin, a, b)?;
-                    transform.SetScaleX(&scale)?;
-                    transform.SetScaleY(&scale)?;
+            if let Some(live_clip) = &tile.live_clip {
+                let (right_inset, bottom_inset) = reshape_live_clip_inset(from, to);
+                if let Some((hold_s, dur_s, slope)) =
+                    reshape_edge_restore_ramp(timing.duration_ns, right_inset, to.width)
+                {
+                    let anim = self.device.CreateAnimation()?;
+                    anim.SetAbsoluteBeginTime(begin)?;
+                    anim.AddCubic(0.0, right_inset as f32, 0.0, 0.0, 0.0)?;
+                    anim.AddCubic(hold_s, right_inset as f32, slope, 0.0, 0.0)?;
+                    anim.End(dur_s, to.width as f32)?;
+                    live_clip.SetRight(&anim)?;
                 } else {
-                    transform.SetScaleX2(a)?;
-                    transform.SetScaleY2(a)?;
+                    live_clip.SetRight2(to.width.max(1) as f32)?;
+                }
+                if let Some((hold_s, dur_s, slope)) =
+                    reshape_edge_restore_ramp(timing.duration_ns, bottom_inset, to.height)
+                {
+                    let anim = self.device.CreateAnimation()?;
+                    anim.SetAbsoluteBeginTime(begin)?;
+                    anim.AddCubic(0.0, bottom_inset as f32, 0.0, 0.0, 0.0)?;
+                    anim.AddCubic(hold_s, bottom_inset as f32, slope, 0.0, 0.0)?;
+                    anim.End(dur_s, to.height as f32)?;
+                    live_clip.SetBottom(&anim)?;
+                } else {
+                    live_clip.SetBottom2(to.height.max(1) as f32)?;
                 }
             }
             if let Some(effect) = &tile.fade {
@@ -961,7 +1127,7 @@ impl SlideDevice {
                         effect.SetOpacity2(0.0)?;
                     }
                     tile.handoff = None;
-                } else if tile.gpu_ready {
+                } else if !still_visible_during_motion(policy) || tile.gpu_ready {
                     effect.SetOpacity2(0.0)?;
                     tile.handoff = Some(HandoffState::Live);
                 } else {
@@ -1271,54 +1437,149 @@ mod tests {
     }
 
     #[test]
-    fn column_and_row_cover_the_clip_in_both_directions() {
-        let column = Rect::new(1953, 32, 895, 1736);
+    fn no_tile_enlarges_content_on_grow_shrink_or_reshape() {
+        let column = Rect::new(1953, 32, 896, 1736);
         let row = Rect::new(119, 32, 2729, 858);
-        for (from, to) in [(column, row), (row, column)] {
-            assert_eq!(
-                ResizeKind::between(from, to, TileMotion::Resize),
-                ResizeKind::Reshape
-            );
-            assert_eq!(
-                ResizeKind::between(from, to, TileMotion::Enter),
-                ResizeKind::Live
-            );
-            for i in 0..=60 {
-                let t = i as f64 / 60.;
-                let clip = Pose::interpolate(Pose::opaque(from), Pose::opaque(to), t).rect;
-                for image in [from, to] {
-                    let a = cover_scale(image, from);
-                    let b = cover_scale(image, to);
-                    let scale = a + (b - a) * t as f32;
-                    assert!((image.width as f32 * scale).round() + 1. >= clip.width as f32);
-                    assert!((image.height as f32 * scale).round() + 1. >= clip.height as f32);
-                }
-            }
-        }
+
+        // Column -> Row (Win + Up): width grows, height shrinks -> only bottom edge inset by 2 px.
+        assert_eq!(
+            ResizeKind::between(column, row, TileMotion::Resize),
+            ResizeKind::Reshape
+        );
+        assert_eq!(
+            ResizeKind::between(column, row, TileMotion::Enter),
+            ResizeKind::Live
+        );
+        assert_eq!(
+            reshape_live_clip_inset(column, row),
+            (row.width, row.height - RESHAPE_BORDER_INSET_PX)
+        );
+        let (hold_s, dur_s, slope) =
+            reshape_edge_restore_ramp(300_000_000, row.height - 2, row.height).unwrap();
+        assert!((hold_s - 0.27).abs() < 1e-9);
+        assert!((dur_s - 0.30).abs() < 1e-9);
+        assert!(
+            ((row.height - 2) as f64 + f64::from(slope) * (dur_s - hold_s) - row.height as f64)
+                .abs()
+                < 1e-3
+        );
+
+        // Row -> Column: width shrinks, height grows -> only right edge inset by 2 px.
+        assert_eq!(
+            ResizeKind::between(row, column, TileMotion::Resize),
+            ResizeKind::Reshape
+        );
+        assert_eq!(
+            reshape_live_clip_inset(row, column),
+            (column.width - RESHAPE_BORDER_INSET_PX, column.height)
+        );
+        assert!(reshape_edge_restore_ramp(300_000_000, column.height, column.height).is_none());
+
+        // Once settled at `to`, no edge is inset.
+        assert_eq!(reshape_live_clip_inset(row, row), (row.width, row.height));
+        assert_eq!(
+            reshape_live_clip_inset(column, column),
+            (column.width, column.height)
+        );
     }
 
     #[test]
-    fn a_partial_redraw_keeps_the_old_surface_proportional_and_fills_the_clip() {
-        for (width, height, w, h) in [
-            (1354, 1736, 2729, 1736),
-            (489, 1880, 1354, 1736),
-            (2729, 858, 1354, 1736),
-            (1354, 1736, 1354, 1736),
-        ] {
-            let old = Rect::new(0, 0, width, height);
-            let end = Rect::new(0, 0, w, h);
-            for i in 0..=60 {
-                let clip =
-                    Pose::interpolate(Pose::opaque(old), Pose::opaque(end), i as f64 / 60.).rect;
-                let scale = cover_scale(old, clip);
-                assert!(scale >= 1.);
-                assert!((width as f32 * scale).round() >= clip.width as f32);
-                assert!((height as f32 * scale).round() >= clip.height as f32);
-                if i == 0 {
-                    assert_eq!(scale, 1.);
-                }
-            }
+    fn grow_and_reshape_never_leave_smaller_still_on_top_during_motion() {
+        assert!(!still_visible_during_motion(HandoffPolicy::Grow));
+        assert!(!still_visible_during_motion(HandoffPolicy::Reshape));
+        assert!(still_visible_during_motion(HandoffPolicy::Shrink));
+        assert!(still_visible_during_motion(HandoffPolicy::GrowCached));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn solid_backdrop_surface_creates_and_updates_on_d3d11_dcomp() {
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC,
+            D3D11_USAGE_STAGING,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
+        let gpu = D3d11Context::new().expect("D3D11 device creation");
+        let device: IDCompositionDesktopDevice =
+            unsafe { DCompositionCreateDevice3(gpu.dxgi_device()) }
+                .expect("DCompositionCreateDevice3");
+        let (_visual, backdrop) =
+            create_solid_backdrop_with(&gpu, &device, [30, 30, 30, 255], 2729, 1736)
+                .expect("create_solid_backdrop_with initial color");
+        unsafe { device.Commit() }.expect("initial DComp commit");
+
+        fill_solid_surface_with(&gpu, &backdrop.surface, [77, 179, 51, 255])
+            .expect("fill_solid_surface_with updated color");
+        unsafe { device.Commit() }.expect("updated DComp commit");
+
+        // Verify the exact BGRA texel lands at (offset.x, offset.y) inside the DComp atlas.
+        let mut offset = POINT::default();
+        let texture: ID3D11Texture2D =
+            unsafe { backdrop.surface.BeginDraw(None, &mut offset) }.expect("BeginDraw readback");
+        let x = u32::try_from(offset.x).expect("non-negative x offset");
+        let y = u32::try_from(offset.y).expect("non-negative y offset");
+        let box_1x1 = D3D11_BOX {
+            left: x,
+            top: y,
+            front: 0,
+            right: x + 1,
+            bottom: y + 1,
+            back: 1,
+        };
+        let expected = [77u8, 179, 51, 255];
+        let staging_desc = D3D11_TEXTURE2D_DESC {
+            Width: 1,
+            Height: 1,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut staging = None;
+        unsafe {
+            gpu.immediate_context().UpdateSubresource(
+                &texture,
+                0,
+                Some(&box_1x1),
+                expected.as_ptr().cast(),
+                4,
+                4,
+            );
+            gpu.device()
+                .CreateTexture2D(&staging_desc, None, Some(&mut staging))
+                .expect("create 1x1 staging texture");
+            let staging = staging.expect("staging texture");
+            gpu.immediate_context().CopySubresourceRegion(
+                &staging,
+                0,
+                0,
+                0,
+                0,
+                &texture,
+                0,
+                Some(&box_1x1),
+            );
+            backdrop.surface.EndDraw().expect("EndDraw readback");
+            device.Commit().expect("final DComp commit");
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            gpu.immediate_context()
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .expect("map staging texture");
+            let actual = std::slice::from_raw_parts(mapped.pData.cast::<u8>(), 4);
+            let actual = [actual[0], actual[1], actual[2], actual[3]];
+            gpu.immediate_context().Unmap(&staging, 0);
+            assert_eq!(actual, expected);
         }
+        gpu.check_device_healthy()
+            .expect("D3D11 device remains healthy after backdrop updates");
     }
 
     #[test]
@@ -1415,10 +1676,6 @@ mod tests {
             let outgoing = value(503., 1012.);
             assert!((left + width - 2848.).abs() < 0.01);
             assert!((1354. - 0.01..=2729. + 0.01).contains(&width));
-            assert_eq!(
-                cover_scale(end, Rect::new(0, 0, width.round() as i32, 1736)),
-                1.
-            );
             assert!((incoming - (2757. - 2743. * clock.sample(t))).abs() < 0.01);
             assert!((outgoing - (503. + 509. * clock.sample(t))).abs() < 0.01);
         }
@@ -1664,13 +1921,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn still_is_never_enlarged_during_growth_or_shrink() {
-        assert!(!should_scale_still(ResizeKind::Live));
-        assert!(!should_scale_still(ResizeKind::Shrink));
-        assert!(should_scale_still(ResizeKind::Reshape));
     }
 
     #[test]

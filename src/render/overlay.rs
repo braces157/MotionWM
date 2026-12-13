@@ -416,7 +416,11 @@ impl OverlayPresenter {
                 continue;
             };
             if scene.phase.is_pending_start() && scene.generation == ready.generation {
-                let _ = scene.mark_pending_gpu_ready(ready.window);
+                if let Some(device) = &self.slide_device {
+                    let _ = device.on_pending_tile_ready(scene, ready);
+                } else {
+                    let _ = scene.mark_pending_gpu_ready(ready.window);
+                }
                 handled_pending = true;
             }
         }
@@ -447,7 +451,7 @@ impl OverlayPresenter {
             if !scene.phase.is_animating() || scene.generation != ready.generation {
                 continue;
             }
-            match device.mark_tile_ready(scene, ready.window, now_ns) {
+            match device.mark_tile_ready(scene, ready, now_ns) {
                 Ok(changed) => dirty |= changed,
                 Err(err) => {
                     SlideDevice::fallback(err);

@@ -1,10 +1,9 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::layout::WindowId;
-use crate::render::clock::wait_for_compositor_clock;
 
 const NS_PER_MS: u64 = 1_000_000;
 const SHRINK_HOLD_NUM: u128 = 86;
@@ -13,9 +12,9 @@ const GROW_CACHED_MIN_HOLD_NS: u64 = 16 * NS_PER_MS;
 const GROW_CACHED_FADE_NS: u64 = 24 * NS_PER_MS;
 const GROW_MAX_HOLD_CAP_NS: u64 = 180 * NS_PER_MS;
 const RESHAPE_MAX_HOLD_CAP_NS: u64 = 160 * NS_PER_MS;
-const WAIT_CAP_MAX_NS: u64 = 95 * NS_PER_MS;
+const WAIT_CAP_MAX_NS: u64 = 60 * NS_PER_MS;
 const SAMPLE_EDGE_INSET_PX: u32 = 20;
-const PROBE_TICK_TIMEOUT_MS: u32 = 12;
+const PROBE_ACTIVE_WAIT_MS: u64 = 8;
 
 /// Pixel tolerance when checking whether a window's frame bounds have settled
 /// on the requested target dimensions.
@@ -103,7 +102,7 @@ impl HandoffState {
     /// Maximum pre-expansion `PendingStart` wait budget so slow apps never
     /// stall animation start indefinitely.
     pub fn wait_cap_ns(transition_duration_ns: u64) -> u64 {
-        (transition_duration_ns / 3).min(WAIT_CAP_MAX_NS)
+        (transition_duration_ns / 4).min(WAIT_CAP_MAX_NS)
     }
 
     /// Records that the target window finished redrawing at `now_ns`. If
@@ -233,6 +232,9 @@ pub struct ProbeTarget {
 pub struct RedrawReady {
     pub generation: u64,
     pub window: WindowId,
+    /// Representative painted interior BGRA color (`[b, g, r, 255]`) sampled
+    /// from the captured WGC frame, or `None` on fallback / transparent frames.
+    pub fill_bgra: Option<[u8; 4]>,
 }
 
 /// Computes interior sample coordinates inside the newly grown width band
@@ -327,6 +329,47 @@ pub fn samples_cover_exposed_region(alphas: &[u8]) -> bool {
     painted.saturating_mul(4) >= alphas.len().saturating_mul(3)
 }
 
+/// Picks a representative painted interior BGRA color (`[b, g, r, 255]`) from
+/// captured pixel samples, ignoring unpainted `alpha == 0` pixels.
+///
+/// Prefers the most frequent opaque color when any color repeats across samples
+/// (typical for solid window backgrounds) and falls back to the per-channel
+/// median when all opaque samples are distinct. Returns `None` if no sample
+/// has `alpha > 0`.
+pub fn pick_backdrop_bgra(samples: &[[u8; 4]]) -> Option<[u8; 4]> {
+    let mut opaque: Vec<[u8; 3]> = Vec::with_capacity(samples.len());
+    for &[b, g, r, a] in samples {
+        if a > 0 {
+            opaque.push([b, g, r]);
+        }
+    }
+    if opaque.is_empty() {
+        return None;
+    }
+
+    let mut best_color = opaque[0];
+    let mut best_count = 0_usize;
+    for (idx, &candidate) in opaque.iter().enumerate() {
+        let count = opaque[idx..].iter().filter(|&&c| c == candidate).count();
+        if count > best_count {
+            best_count = count;
+            best_color = candidate;
+        }
+    }
+    if best_count > 1 {
+        return Some([best_color[0], best_color[1], best_color[2], 255]);
+    }
+
+    let mid = opaque.len() / 2;
+    let mut bs: Vec<u8> = opaque.iter().map(|c| c[0]).collect();
+    let mut gs: Vec<u8> = opaque.iter().map(|c| c[1]).collect();
+    let mut rs: Vec<u8> = opaque.iter().map(|c| c[2]).collect();
+    bs.sort_unstable();
+    gs.sort_unstable();
+    rs.sort_unstable();
+    Some([bs[mid], gs[mid], rs[mid], 255])
+}
+
 struct ProbeState {
     batch_seq: u64,
     targets: Vec<ProbeTarget>,
@@ -335,6 +378,7 @@ struct ProbeState {
 struct ProbeShared {
     state: Mutex<ProbeState>,
     wake: Condvar,
+    frame_signal: AtomicBool,
     shutdown: AtomicBool,
 }
 
@@ -358,6 +402,7 @@ impl RedrawProbe {
                 targets: Vec::new(),
             }),
             wake: Condvar::new(),
+            frame_signal: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
         });
         let worker_shared = Arc::clone(&shared);
@@ -491,8 +536,19 @@ where
             continue;
         }
 
-        if is_current_batch(&shared, active_batch_seq) && !shared.shutdown.load(Ordering::Acquire) {
-            let _ = wait_for_compositor_clock(PROBE_TICK_TIMEOUT_MS);
+        if !shared.shutdown.load(Ordering::Acquire) {
+            let guard = shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.batch_seq == active_batch_seq
+                && !shared.shutdown.load(Ordering::Acquire)
+                && !shared.frame_signal.swap(false, Ordering::AcqRel)
+            {
+                let _ = shared
+                    .wake
+                    .wait_timeout(guard, Duration::from_millis(PROBE_ACTIVE_WAIT_MS));
+            }
         }
     }
 }
@@ -508,6 +564,7 @@ where
 
     let mut active_batch_seq = 0_u64;
     let mut active: Vec<wgc::TrackedTarget> = Vec::new();
+    let mut sample_buf: Vec<[u8; 4]> = Vec::with_capacity(16);
     let mut alpha_buf: Vec<u8> = Vec::with_capacity(16);
 
     loop {
@@ -554,7 +611,7 @@ where
                 }
                 let tracker = wgc_ctx
                     .as_ref()
-                    .and_then(|ctx| wgc::WgcTargetSession::open(ctx, &target))
+                    .and_then(|ctx| wgc::WgcTargetSession::open(ctx, &target, &shared))
                     .map_or(
                         wgc::TargetTracker::Fallback {
                             ticks_remaining: None,
@@ -567,6 +624,8 @@ where
                 continue;
             }
         }
+
+        shared.frame_signal.store(false, Ordering::Release);
 
         let mut superseded = false;
         let mut i = 0;
@@ -586,25 +645,31 @@ where
 
             let entry = &mut active[i];
             let target = entry.target;
-            let ready = match &mut entry.tracker {
-                wgc::TargetTracker::Wgc(session) => wgc_ctx
-                    .as_ref()
-                    .is_some_and(|ctx| session.poll_ready(ctx, &backend, &target, &mut alpha_buf)),
+            let outcome = match &mut entry.tracker {
+                wgc::TargetTracker::Wgc(session) => {
+                    wgc_ctx.as_ref().map_or(wgc::PollOutcome::Pending, |ctx| {
+                        session.poll_ready(ctx, &backend, &target, &mut sample_buf, &mut alpha_buf)
+                    })
+                }
                 wgc::TargetTracker::Fallback { ticks_remaining } => match ticks_remaining {
                     Some(rem) => {
                         *rem = rem.saturating_sub(1);
-                        *rem == 0
+                        if *rem == 0 {
+                            wgc::PollOutcome::Ready(None)
+                        } else {
+                            wgc::PollOutcome::Pending
+                        }
                     }
                     None => {
                         if wgc::probe_target_fallback_ready(&backend, &target) {
                             *ticks_remaining = Some(2);
                         }
-                        false
+                        wgc::PollOutcome::Pending
                     }
                 },
             };
 
-            if ready {
+            if let wgc::PollOutcome::Ready(fill_bgra) = outcome {
                 let done = active.swap_remove(i);
                 // Explicitly drop WGC session & frame pool before emitting on_ready.
                 let target = done.target;
@@ -615,6 +680,7 @@ where
                     on_ready(RedrawReady {
                         generation: target.generation,
                         window: target.window,
+                        fill_bgra,
                     });
                 }
             } else {
@@ -627,11 +693,19 @@ where
             continue;
         }
 
-        if !active.is_empty()
-            && !shared.shutdown.load(Ordering::Acquire)
-            && is_current_batch(&shared, active_batch_seq)
-        {
-            let _ = wait_for_compositor_clock(PROBE_TICK_TIMEOUT_MS);
+        if !active.is_empty() && !shared.shutdown.load(Ordering::Acquire) {
+            let guard = shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.batch_seq == active_batch_seq
+                && !shared.shutdown.load(Ordering::Acquire)
+                && !shared.frame_signal.swap(false, Ordering::AcqRel)
+            {
+                let _ = shared
+                    .wake
+                    .wait_timeout(guard, Duration::from_millis(PROBE_ACTIVE_WAIT_MS));
+            }
         }
     }
 
@@ -640,6 +714,10 @@ where
 
 #[cfg(windows)]
 mod wgc {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    use windows::Foundation::TypedEventHandler;
     use windows::Graphics::Capture::{
         Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem,
         GraphicsCaptureSession,
@@ -664,8 +742,8 @@ mod wgc {
     use windows::core::Interface;
 
     use super::{
-        ProbeTarget, SETTLE_TOLERANCE_PX, bounds_settled, newly_exposed_sample_points,
-        samples_cover_exposed_region,
+        ProbeShared, ProbeTarget, SETTLE_TOLERANCE_PX, bounds_settled, newly_exposed_sample_points,
+        pick_backdrop_bgra, samples_cover_exposed_region,
     };
     use crate::render::d3d11::D3d11Context;
     use crate::win32::{PlatformBackend, Win32Backend};
@@ -748,16 +826,26 @@ mod wgc {
         }
     }
 
+    pub(super) enum PollOutcome {
+        Pending,
+        Ready(Option<[u8; 4]>),
+    }
+
     pub(super) struct WgcTargetSession {
         _item: GraphicsCaptureItem,
         pool: Direct3D11CaptureFramePool,
         session: GraphicsCaptureSession,
+        frame_arrived_token: Option<i64>,
         pool_size: SizeInt32,
         sample_points: Vec<(u32, u32)>,
     }
 
     impl WgcTargetSession {
-        pub(super) fn open(ctx: &WgcContext, target: &ProbeTarget) -> Option<Self> {
+        pub(super) fn open(
+            ctx: &WgcContext,
+            target: &ProbeTarget,
+            shared: &Arc<ProbeShared>,
+        ) -> Option<Self> {
             if target.hwnd == 0 || target.target_width <= 0 || target.target_height <= 0 {
                 return None;
             }
@@ -769,17 +857,38 @@ mod wgc {
                 return None;
             }
 
+            let pool_size = SizeInt32 {
+                Width: item_size.Width.max(target.target_width),
+                Height: item_size.Height.max(target.target_height),
+            };
+
             let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
                 &ctx.winrt_device,
                 DirectXPixelFormat::B8G8R8A8UIntNormalized,
                 2,
-                item_size,
+                pool_size,
             )
             .ok()?;
+
+            let wake_shared = Arc::clone(shared);
+            let handler = TypedEventHandler::new(move |_sender, _args| {
+                let _guard = wake_shared
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                wake_shared.frame_signal.store(true, Ordering::Release);
+                drop(_guard);
+                wake_shared.wake.notify_one();
+                Ok(())
+            });
+            let frame_arrived_token = pool.FrameArrived(&handler).ok();
 
             let session = match pool.CreateCaptureSession(&item) {
                 Ok(session) => session,
                 Err(_) => {
+                    if let Some(token) = frame_arrived_token {
+                        let _ = pool.RemoveFrameArrived(token);
+                    }
                     let _ = pool.Close();
                     return None;
                 }
@@ -788,6 +897,9 @@ mod wgc {
             // Never start WGC capture if the yellow capture border cannot be suppressed.
             if session.SetIsBorderRequired(false).is_err() {
                 let _ = session.Close();
+                if let Some(token) = frame_arrived_token {
+                    let _ = pool.RemoveFrameArrived(token);
+                }
                 let _ = pool.Close();
                 return None;
             }
@@ -795,6 +907,9 @@ mod wgc {
 
             if session.StartCapture().is_err() {
                 let _ = session.Close();
+                if let Some(token) = frame_arrived_token {
+                    let _ = pool.RemoveFrameArrived(token);
+                }
                 let _ = pool.Close();
                 return None;
             }
@@ -810,7 +925,8 @@ mod wgc {
                 _item: item,
                 pool,
                 session,
-                pool_size: item_size,
+                frame_arrived_token,
+                pool_size,
                 sample_points,
             })
         }
@@ -820,35 +936,43 @@ mod wgc {
             ctx: &WgcContext,
             backend: &Win32Backend,
             target: &ProbeTarget,
+            sample_buf: &mut Vec<[u8; 4]>,
             alpha_buf: &mut Vec<u8>,
-        ) -> bool {
+        ) -> PollOutcome {
             let mut latest: Option<FrameGuard> = None;
             while let Ok(frame) = self.pool.TryGetNextFrame() {
                 latest = Some(FrameGuard(frame));
             }
             let Some(frame) = latest else {
-                return false;
+                return PollOutcome::Pending;
             };
 
             let Ok(content_size) = frame.0.ContentSize() else {
-                return false;
+                return PollOutcome::Pending;
             };
             if content_size.Width <= 0 || content_size.Height <= 0 {
-                return false;
+                return PollOutcome::Pending;
             }
 
-            if content_size != self.pool_size
-                && self
+            if content_size.Width > self.pool_size.Width
+                || content_size.Height > self.pool_size.Height
+            {
+                let next_size = SizeInt32 {
+                    Width: content_size.Width.max(self.pool_size.Width),
+                    Height: content_size.Height.max(self.pool_size.Height),
+                };
+                if self
                     .pool
                     .Recreate(
                         &ctx.winrt_device,
                         DirectXPixelFormat::B8G8R8A8UIntNormalized,
                         2,
-                        content_size,
+                        next_size,
                     )
                     .is_ok()
-            {
-                self.pool_size = content_size;
+                {
+                    self.pool_size = next_size;
+                }
             }
 
             let grew =
@@ -869,17 +993,17 @@ mod wgc {
                     }))
             };
             if !size_settled {
-                return false;
+                return PollOutcome::Pending;
             }
 
             let Ok(surface) = frame.0.Surface() else {
-                return false;
+                return PollOutcome::Pending;
             };
             let Ok(access) = surface.cast::<IDirect3DDxgiInterfaceAccess>() else {
-                return false;
+                return PollOutcome::Pending;
             };
             let Ok(texture) = (unsafe { access.GetInterface::<ID3D11Texture2D>() }) else {
-                return false;
+                return PollOutcome::Pending;
             };
 
             let mut desc = D3D11_TEXTURE2D_DESC::default();
@@ -891,9 +1015,10 @@ mod wgc {
                 || (valid_w as i32) < target.target_width - SETTLE_TOLERANCE_PX
                 || (valid_h as i32) < target.target_height - SETTLE_TOLERANCE_PX
             {
-                return false;
+                return PollOutcome::Pending;
             }
 
+            sample_buf.clear();
             alpha_buf.clear();
             let d3d_ctx = ctx.d3d11.immediate_context();
             let max_x = valid_w - 1;
@@ -925,21 +1050,29 @@ mod wgc {
                         .Map(&ctx.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                         .is_err()
                     {
-                        return false;
+                        return PollOutcome::Pending;
                     }
-                    let alpha = *(mapped.pData as *const u8).add(3);
+                    let px = *(mapped.pData as *const [u8; 4]);
                     d3d_ctx.Unmap(&ctx.staging, 0);
-                    alpha_buf.push(alpha);
+                    sample_buf.push(px);
+                    alpha_buf.push(px[3]);
                 }
             }
 
-            samples_cover_exposed_region(alpha_buf)
+            if samples_cover_exposed_region(alpha_buf) {
+                PollOutcome::Ready(pick_backdrop_bgra(sample_buf))
+            } else {
+                PollOutcome::Pending
+            }
         }
     }
 
     impl Drop for WgcTargetSession {
         fn drop(&mut self) {
             let _ = self.session.Close();
+            if let Some(token) = self.frame_arrived_token.take() {
+                let _ = self.pool.RemoveFrameArrived(token);
+            }
             let _ = self.pool.Close();
         }
     }
@@ -1178,7 +1311,10 @@ mod tests {
 
         for duration in durations {
             assert!(HandoffState::wait_cap_ns(duration) <= WAIT_CAP_MAX_NS);
-            assert!(HandoffState::wait_cap_ns(duration) <= duration / 3);
+            assert_eq!(
+                HandoffState::wait_cap_ns(duration),
+                (duration / 4).min(60 * NS_PER_MS)
+            );
 
             for policy in ALL_POLICIES {
                 let state = HandoffState::new(1_000, duration, policy);
@@ -1275,6 +1411,35 @@ mod tests {
     }
 
     #[test]
+    fn pick_backdrop_bgra_prefers_painted_mode_ignores_alpha_zero_and_handles_empty() {
+        assert_eq!(pick_backdrop_bgra(&[]), None);
+        assert_eq!(
+            pick_backdrop_bgra(&[[10, 20, 30, 0], [40, 50, 60, 0]]),
+            None
+        );
+        // Ignores alpha == 0 samples and returns painted mode with alpha 255.
+        assert_eq!(
+            pick_backdrop_bgra(&[
+                [0, 0, 0, 0],
+                [30, 40, 50, 255],
+                [220, 10, 10, 255],
+                [30, 40, 50, 128],
+            ]),
+            Some([30, 40, 50, 255])
+        );
+        // Distinct opaque samples fall back to per-channel median with alpha 255.
+        assert_eq!(
+            pick_backdrop_bgra(&[[10, 100, 5, 255], [20, 150, 15, 255], [240, 200, 250, 255],]),
+            Some([20, 150, 15, 255])
+        );
+        // Single painted sample keeps its BGR and forces alpha 255.
+        assert_eq!(
+            pick_backdrop_bgra(&[[77, 179, 51, 200]]),
+            Some([77, 179, 51, 255])
+        );
+    }
+
+    #[test]
     fn bounds_settled_respects_two_pixel_tolerance() {
         assert!(bounds_settled(1200, 800, 1200, 800));
         assert!(bounds_settled(1198, 802, 1200, 800));
@@ -1319,6 +1484,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn wgc_probe_rejects_unpainted_dcomp_edge_and_fires_after_gpu_present() {
+        use crate::render::clock::wait_for_compositor_clock;
         use std::ffi::c_void;
         use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
         use windows::Win32::Graphics::Direct3D11::{ID3D11RenderTargetView, ID3D11Texture2D};
@@ -1554,13 +1720,19 @@ mod tests {
         }
 
         let ready = received.expect("RedrawProbe did not fire within 150 ms after GPU present");
-        assert_eq!(
-            ready,
-            RedrawReady {
-                generation: 42,
-                window: WindowId(99),
-            }
-        );
+        assert_eq!(ready.generation, 42);
+        assert_eq!(ready.window, WindowId(99));
+        let fill_bgra = ready
+            .fill_bgra
+            .expect("WGC readiness must report sampled painted interior BGRA color");
+        // Clear color [R=0.2, G=0.7, B=0.3, A=1.0] in BGRA8 is [77, 179, 51, 255].
+        let expected_bgra = [77_u8, 179, 51, 255];
+        for ch in 0..4 {
+            assert!(
+                fill_bgra[ch].abs_diff(expected_bgra[ch]) <= 2,
+                "fill_bgra channel {ch} mismatch: got {fill_bgra:?}, expected {expected_bgra:?}"
+            );
+        }
 
         probe.clear();
         drop(probe);

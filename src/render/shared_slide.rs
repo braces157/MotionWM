@@ -1763,7 +1763,7 @@ mod tests {
         let wait_deadline_ns = initial
             .start_ns
             .saturating_add(HandoffState::wait_cap_ns(initial.duration_ns));
-        assert_eq!(wait_deadline_ns, t0 + 95_000_000);
+        assert_eq!(wait_deadline_ns, t0 + 60_000_000);
 
         let mut phase = ScenePhase::PendingStart {
             wait_deadline_ns,

@@ -59,6 +59,12 @@ fn send_start_mask(mask: StartMask) -> bool {
 }
 
 #[cfg(windows)]
+fn is_key_physically_down(vk: u16) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }
+}
+
+#[cfg(windows)]
 fn route_key(ev: KeyEvent, injected: bool, tag: usize) -> bool {
     use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -78,6 +84,9 @@ fn route_key(ev: KeyEvent, injected: bool, tag: usize) -> bool {
             && ev.vk == vk::LWIN
             && !ev.is_key_down
             && state.router.win_down();
+    }
+    if ev.is_key_down {
+        state.router.sync_passed_keys(is_key_physically_down);
     }
     let was_resizing = state.router.in_resize_mode();
     let decision = state.router.route(ev);

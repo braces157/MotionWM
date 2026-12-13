@@ -164,6 +164,22 @@ impl HotkeyRouter {
         }
     }
 
+    /// Reconciles `Passed` keys and `LWIN` against physical OS key state so
+    /// key-ups missed during elevated windows, UAC prompts, lock screens, or
+    /// `ScreenClippingHost` (`Win + Shift + S`) cannot leave modifiers stuck.
+    /// Consumed and resize keys are untouched because Windows does not update
+    /// `GetAsyncKeyState` for keys swallowed by `WH_KEYBOARD_LL`.
+    pub fn sync_passed_keys(&mut self, is_physically_down: impl Fn(u16) -> bool) {
+        if self.win_down() && !is_physically_down(vk::LWIN) {
+            self.win = WinGesture::Up;
+        }
+        for (vk_idx, state) in self.keys.iter_mut().enumerate() {
+            if *state == KeyState::Passed && !is_physically_down(vk_idx as u16) {
+                *state = KeyState::Up;
+            }
+        }
+    }
+
     pub fn on_key(&mut self, ev: KeyEvent) -> InputAction {
         self.route(ev).action
     }

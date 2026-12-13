@@ -453,3 +453,40 @@ fn both_modifier_sides_and_previously_passed_repeats_keep_their_owner() {
     assert!(!router.route(up(vk::RSHIFT)).consume(false));
     assert!(!router.route(up(vk::LWIN)).consume(false));
 }
+
+#[test]
+fn stale_shift_and_win_after_snipping_shortcut_do_not_break_win_up_or_wincast() {
+    let mut router = HotkeyRouter::default();
+    // Simulate Win + Shift + S opening ScreenClippingHost, which swallows the key-ups.
+    assert!(!router.route(down(vk::LWIN)).consume(false));
+    assert!(!router.route(down(vk::LSHIFT)).consume(false));
+    assert!(!router.route(down(0x53)).consume(false)); // 'S'
+
+    // Later the user presses Win + Up without Shift held.
+    router.sync_passed_keys(|_| false);
+    assert!(!router.route(down(vk::LWIN)).consume(false));
+    router.sync_passed_keys(|k| k == vk::LWIN);
+    assert_eq!(
+        router.route(down(vk::UP)).action,
+        InputAction::Command(ManagerCommand::MoveDirection {
+            direction: Direction::Up,
+        })
+    );
+    router.mask_delivered();
+    // Consumed UP stays consumed on key repeat even though GetAsyncKeyState reports it up.
+    router.sync_passed_keys(|k| k == vk::LWIN);
+    assert_eq!(router.route(down(vk::UP)).action, InputAction::Consume);
+    assert!(router.route(up(vk::UP)).consume(false));
+    assert!(!router.route(up(vk::LWIN)).consume(false));
+
+    // A bare Left Win tap after a missed Win + Shift + S key-up still toggles Wincast.
+    assert!(!router.route(down(vk::LWIN)).consume(false));
+    assert!(!router.route(down(vk::LSHIFT)).consume(false));
+    assert!(!router.route(down(0x53)).consume(false));
+    router.sync_passed_keys(|_| false);
+    assert!(!router.route(down(vk::LWIN)).consume(false));
+    assert_eq!(
+        router.route(up(vk::LWIN)).action,
+        InputAction::ToggleWincast
+    );
+}

@@ -20,19 +20,25 @@ use crate::render::compositor::diagnostics::RejectReason;
 pub const GRID_DIM: usize = 16;
 pub const GRID_CELLS: usize = GRID_DIM * GRID_DIM;
 pub const STRIP_CELLS: usize = GRID_DIM;
-pub const RESIZE_GRID_CELLS: usize = GRID_CELLS + STRIP_CELLS * 2;
+/// 256 full-grid cells + 16 right outer-edge/strip + 16 bottom outer-edge/strip
+/// + 16 right seam-band + 16 bottom seam-band = 320 cells (5 KiB per slot).
+pub const RESIZE_GRID_CELLS: usize = GRID_CELLS + STRIP_CELLS * 4;
 const SUBGRID_SAMPLES_PER_CELL: u32 = 36; // 6x6 samples per tile
 const FLAT_SPREAD_MAX: u32 = 4;
 const NS_PER_MS: u64 = 1_000_000;
 
-/// Full 16x16 grid plus optional GPU-sampled newly exposed right/bottom resize strips.
+/// Full 16x16 grid plus dedicated GPU-sampled outer-edge and seam resize strips.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct ResizeGridResult {
     pub full: [TileCell; GRID_CELLS],
     pub right_strip: [TileCell; STRIP_CELLS],
     pub bottom_strip: [TileCell; STRIP_CELLS],
+    pub right_seam_strip: [TileCell; STRIP_CELLS],
+    pub bottom_seam_strip: [TileCell; STRIP_CELLS],
     pub has_right_strip: bool,
     pub has_bottom_strip: bool,
+    pub has_right_seam: bool,
+    pub has_bottom_seam: bool,
 }
 
 impl Default for ResizeGridResult {
@@ -41,8 +47,12 @@ impl Default for ResizeGridResult {
             full: [TileCell::default(); GRID_CELLS],
             right_strip: [TileCell::default(); STRIP_CELLS],
             bottom_strip: [TileCell::default(); STRIP_CELLS],
+            right_seam_strip: [TileCell::default(); STRIP_CELLS],
+            bottom_seam_strip: [TileCell::default(); STRIP_CELLS],
             has_right_strip: false,
             has_bottom_strip: false,
+            has_right_seam: false,
+            has_bottom_seam: false,
         }
     }
 }
@@ -121,7 +131,7 @@ impl TileCell {
     }
 }
 
-/// Complete structural summary derived from a 16x16 frame grid.
+/// Complete structural summary derived from a 16x16 frame grid plus exposed bands.
 #[derive(Copy, Clone, Debug)]
 pub struct FrameAnalysis {
     pub exposed_cells: usize,
@@ -134,6 +144,16 @@ pub struct FrameAnalysis {
     pub exposed_color_bgr: [u8; 3],
     pub exposed_edge_density: f32,
     pub unexposed_edge_density: f32,
+    pub unexposed_opaque_ratio: f32,
+    pub unexposed_non_black_ratio: f32,
+    pub unexposed_bg_bgr: Option<[u8; 3]>,
+    pub worst_band_opaque_ratio: f32,
+    pub worst_band_non_black_ratio: f32,
+    pub worst_band_dark_flat_ratio: f32,
+    pub worst_band_dark_bgr: Option<[u8; 3]>,
+    pub worst_band_is_seam: bool,
+    pub max_contiguous_dark_px: i32,
+    pub exposed_span_px: i32,
     pub interior_edge_density: f32,
     pub quadrant_edges: [f32; 4], // TL, TR, BL, BR
     pub dominant_interior_bgra: Option<[u8; 4]>,
@@ -164,10 +184,11 @@ pub fn analyze_tile_grid(
     new_w: i32,
     new_h: i32,
 ) -> FrameAnalysis {
-    analyze_grid_impl(cells, None, None, old_w, old_h, new_w, new_h)
+    analyze_grid_impl(cells, None, None, None, None, old_w, old_h, new_w, new_h)
 }
 
-/// Pure-Rust analyzer over the 16x16 GPU grid plus dedicated newly-exposed resize strips.
+/// Pure-Rust analyzer over the 16x16 GPU grid plus dedicated newly-exposed outer-edge
+/// and inner-seam resize strips.
 pub fn analyze_resize_grid(
     grid: &ResizeGridResult,
     old_w: i32,
@@ -179,6 +200,8 @@ pub fn analyze_resize_grid(
         &grid.full,
         grid.has_right_strip.then_some(&grid.right_strip),
         grid.has_bottom_strip.then_some(&grid.bottom_strip),
+        grid.has_right_seam.then_some(&grid.right_seam_strip),
+        grid.has_bottom_seam.then_some(&grid.bottom_seam_strip),
         old_w,
         old_h,
         new_w,
@@ -338,10 +361,70 @@ fn fold_cell_hash(mut hash: u64, cell: TileCell) -> u64 {
     hash.wrapping_mul(0x0000_0100_0000_01b3)
 }
 
+#[derive(Copy, Clone, Debug)]
+struct BandSummary {
+    opaque_ratio: f32,
+    non_black_ratio: f32,
+    dark_flat_ratio: f32,
+    dark_bgr: Option<[u8; 3]>,
+}
+
+fn summarize_band(cells: impl Iterator<Item = TileCell>) -> Option<BandSummary> {
+    let mut count = 0usize;
+    let mut samples_total = 0u64;
+    let mut opaque_sum = 0u64;
+    let mut non_black_sum = 0u64;
+    let mut dark_flat_count = 0usize;
+    let mut dark_color_sum = [0u64; 3];
+
+    for cell in cells {
+        let op = cell.opaque_count();
+        let nb = cell.non_black_count();
+        let bgra = cell.avg_bgra();
+        count += 1;
+        samples_total += u64::from(SUBGRID_SAMPLES_PER_CELL);
+        opaque_sum += u64::from(op);
+        non_black_sum += u64::from(nb);
+        if cell.is_flat() && op > 0 && is_dark_blank_bgr([bgra[0], bgra[1], bgra[2]]) {
+            dark_flat_count += 1;
+            dark_color_sum[0] += u64::from(bgra[0]);
+            dark_color_sum[1] += u64::from(bgra[1]);
+            dark_color_sum[2] += u64::from(bgra[2]);
+        }
+    }
+    if count == 0 || samples_total == 0 {
+        return None;
+    }
+    let dark_bgr = if dark_flat_count > 0 {
+        Some([
+            (dark_color_sum[0] / dark_flat_count as u64) as u8,
+            (dark_color_sum[1] / dark_flat_count as u64) as u8,
+            (dark_color_sum[2] / dark_flat_count as u64) as u8,
+        ])
+    } else {
+        None
+    };
+    Some(BandSummary {
+        opaque_ratio: opaque_sum as f32 / samples_total as f32,
+        non_black_ratio: non_black_sum as f32 / samples_total as f32,
+        dark_flat_ratio: dark_flat_count as f32 / count as f32,
+        dark_bgr,
+    })
+}
+
+fn bgr_matches_close(a: [u8; 3], b: [u8; 3], max_diff: u8) -> bool {
+    a[0].abs_diff(b[0]) <= max_diff
+        && a[1].abs_diff(b[1]) <= max_diff
+        && a[2].abs_diff(b[2]) <= max_diff
+}
+
+#[allow(clippy::too_many_arguments)]
 fn analyze_grid_impl(
     cells: &[TileCell; GRID_CELLS],
     right_strip: Option<&[TileCell; STRIP_CELLS]>,
     bottom_strip: Option<&[TileCell; STRIP_CELLS]>,
+    right_seam_strip: Option<&[TileCell; STRIP_CELLS]>,
+    bottom_seam_strip: Option<&[TileCell; STRIP_CELLS]>,
     old_w: i32,
     old_h: i32,
     new_w: i32,
@@ -358,8 +441,16 @@ fn analyze_grid_impl(
     let mut exposed = ExposedAccumulator::new();
     let mut unexposed_cells = 0usize;
     let mut unexposed_edge_sum = 0u64;
+    let mut unexposed_opaque_sum = 0u64;
+    let mut unexposed_non_black_sum = 0u64;
+    let mut unexposed_samples_total = 0u64;
+    let mut unexposed_flat_bins: [([u8; 3], u32, [u64; 3]); 16] = [([0; 3], 0, [0; 3]); 16];
+    let mut unexposed_flat_bin_len = 0usize;
     let mut unexposed_fallback_cells = 0usize;
     let mut unexposed_fallback_edge_sum = 0u64;
+    let mut unexposed_fallback_opaque_sum = 0u64;
+    let mut unexposed_fallback_non_black_sum = 0u64;
+    let mut unexposed_fallback_samples_total = 0u64;
 
     let mut interior_cells = 0usize;
     let mut interior_edge_sum = 0u64;
@@ -381,6 +472,7 @@ fn analyze_grid_impl(
             let cell = cells[ty * GRID_DIM + tx];
             let bgra = cell.avg_bgra();
             let op = cell.opaque_count();
+            let nb = cell.non_black_count();
             let edges = cell.edge_count();
 
             hash = fold_cell_hash(hash, cell);
@@ -424,20 +516,48 @@ fn analyze_grid_impl(
                 if strictly_unexposed {
                     unexposed_cells += 1;
                     unexposed_edge_sum += u64::from(edges);
+                    unexposed_opaque_sum += u64::from(op);
+                    unexposed_non_black_sum += u64::from(nb);
+                    unexposed_samples_total += u64::from(SUBGRID_SAMPLES_PER_CELL);
+                    if cell.is_flat() && op >= SUBGRID_SAMPLES_PER_CELL * 3 / 4 {
+                        let key = [bgra[0] >> 3, bgra[1] >> 3, bgra[2] >> 3];
+                        if let Some(bin) = unexposed_flat_bins[..unexposed_flat_bin_len]
+                            .iter_mut()
+                            .find(|b| b.0 == key)
+                        {
+                            bin.1 += 1;
+                            bin.2[0] += u64::from(bgra[0]);
+                            bin.2[1] += u64::from(bgra[1]);
+                            bin.2[2] += u64::from(bgra[2]);
+                        } else if unexposed_flat_bin_len < unexposed_flat_bins.len() {
+                            unexposed_flat_bins[unexposed_flat_bin_len] = (
+                                key,
+                                1,
+                                [u64::from(bgra[0]), u64::from(bgra[1]), u64::from(bgra[2])],
+                            );
+                            unexposed_flat_bin_len += 1;
+                        }
+                    }
                 } else if (!grew_w || cell_x_mid < ow) && (!grew_h || cell_y_mid < oh) {
                     unexposed_fallback_cells += 1;
                     unexposed_fallback_edge_sum += u64::from(edges);
+                    unexposed_fallback_opaque_sum += u64::from(op);
+                    unexposed_fallback_non_black_sum += u64::from(nb);
+                    unexposed_fallback_samples_total += u64::from(SUBGRID_SAMPLES_PER_CELL);
                 }
             }
         }
     }
 
-    if let Some(strip) = right_strip {
-        for &c in strip {
-            hash = fold_cell_hash(hash, c);
-        }
-    }
-    if let Some(strip) = bottom_strip {
+    for strip in [
+        right_strip,
+        bottom_strip,
+        right_seam_strip,
+        bottom_seam_strip,
+    ]
+    .into_iter()
+    .flatten()
+    {
         for &c in strip {
             hash = fold_cell_hash(hash, c);
         }
@@ -531,19 +651,171 @@ fn analyze_grid_impl(
         }
     }
 
+    // Hierarchical band inspection: independently check outer edge strips, inner seam
+    // bands, AND every exposed 2D grid column/row so no localized transparent hole,
+    // black edge, or seam gap can ever be diluted by aggregate interior averages.
+    struct WorstBands {
+        opaque_ratio: f32,
+        non_black_ratio: f32,
+        dark_flat_ratio: f32,
+        dark_bgr: Option<[u8; 3]>,
+        is_seam: bool,
+    }
+    impl WorstBands {
+        fn observe(&mut self, band: BandSummary, is_seam: bool) {
+            self.observe_alpha_and_black(band);
+            if band.dark_flat_ratio > self.dark_flat_ratio {
+                self.dark_flat_ratio = band.dark_flat_ratio;
+                self.dark_bgr = band.dark_bgr;
+                self.is_seam = is_seam;
+            }
+        }
+        fn observe_alpha_and_black(&mut self, band: BandSummary) {
+            if band.opaque_ratio < self.opaque_ratio {
+                self.opaque_ratio = band.opaque_ratio;
+            }
+            if band.non_black_ratio < self.non_black_ratio {
+                self.non_black_ratio = band.non_black_ratio;
+            }
+        }
+    }
+    let mut worst = WorstBands {
+        opaque_ratio: 1.0,
+        non_black_ratio: 1.0,
+        dark_flat_ratio: 0.0,
+        dark_bgr: None,
+        is_seam: false,
+    };
+    let mut max_contiguous_dark_px = 0i32;
+
+    if grew_w {
+        if let Some(strip) = right_strip {
+            for &c in strip {
+                exposed.hash = fold_cell_hash(exposed.hash, c);
+            }
+            if let Some(b) = summarize_band(strip.iter().copied()) {
+                worst.observe(b, false);
+            }
+        }
+        if let Some(strip) = right_seam_strip {
+            for &c in strip {
+                exposed.hash = fold_cell_hash(exposed.hash, c);
+            }
+            if let Some(b) = summarize_band(strip.iter().copied()) {
+                worst.observe(b, true);
+            }
+        }
+        // Inspect every exposed column (including outer columns 14..15 and seam column)
+        // across client-interior rows (skipping titlebar/status bar/rounded corners).
+        let cell_w = nw / (GRID_DIM as f32);
+        let mut dark_run_cols = 0i32;
+        for tx in 0..GRID_DIM {
+            let cell_x_lo = (tx as f32) * cell_w;
+            if cell_x_lo >= ow {
+                if let Some(b) =
+                    summarize_band((2..GRID_DIM - 2).map(|ty| cells[ty * GRID_DIM + tx]))
+                {
+                    let is_seam_col = cell_x_lo < ow + cell_w;
+                    // On narrow/outer-only checks where GPU strips were provided, inspect all
+                    // interior columns cleanly; on `analyze_tile_grid` without strips (synthetic
+                    // tests), keep outer chrome cols (tx >= 14) out of dark-flat false triggers
+                    // unless a real GPU strip is present, while ALWAYS checking opacity & pure black.
+                    if right_strip.is_some() || tx < GRID_DIM - 2 {
+                        worst.observe(b, is_seam_col);
+                        if b.dark_flat_ratio >= 0.85 {
+                            dark_run_cols += 1;
+                            max_contiguous_dark_px = max_contiguous_dark_px
+                                .max((dark_run_cols as f32 * cell_w).round() as i32);
+                        } else {
+                            dark_run_cols = 0;
+                        }
+                    } else {
+                        worst.observe_alpha_and_black(b);
+                    }
+                }
+            } else {
+                dark_run_cols = 0;
+            }
+        }
+    }
+
+    if grew_h {
+        if let Some(strip) = bottom_strip {
+            for &c in strip {
+                exposed.hash = fold_cell_hash(exposed.hash, c);
+            }
+            if let Some(b) = summarize_band(strip.iter().copied()) {
+                worst.observe(b, false);
+            }
+        }
+        if let Some(strip) = bottom_seam_strip {
+            for &c in strip {
+                exposed.hash = fold_cell_hash(exposed.hash, c);
+            }
+            if let Some(b) = summarize_band(strip.iter().copied()) {
+                worst.observe(b, true);
+            }
+        }
+        let cell_h = nh / (GRID_DIM as f32);
+        let mut dark_run_rows = 0i32;
+        for ty in 0..GRID_DIM {
+            let cell_y_lo = (ty as f32) * cell_h;
+            if cell_y_lo >= oh {
+                if let Some(b) =
+                    summarize_band((2..GRID_DIM - 2).map(|tx| cells[ty * GRID_DIM + tx]))
+                {
+                    let is_seam_row = cell_y_lo < oh + cell_h;
+                    if bottom_strip.is_some() || ty < GRID_DIM - 2 {
+                        worst.observe(b, is_seam_row);
+                        if b.dark_flat_ratio >= 0.85 {
+                            dark_run_rows += 1;
+                            max_contiguous_dark_px = max_contiguous_dark_px
+                                .max((dark_run_rows as f32 * cell_h).round() as i32);
+                        } else {
+                            dark_run_rows = 0;
+                        }
+                    } else {
+                        worst.observe_alpha_and_black(b);
+                    }
+                }
+            } else {
+                dark_run_rows = 0;
+            }
+        }
+    }
+
+    let worst_band_opaque_ratio = worst.opaque_ratio;
+    let worst_band_non_black_ratio = worst.non_black_ratio;
+    let worst_band_dark_flat_ratio = worst.dark_flat_ratio;
+    let worst_band_dark_bgr = worst.dark_bgr;
+    let worst_band_is_seam = worst.is_seam;
+
     if unexposed_cells == 0 {
         unexposed_cells = unexposed_fallback_cells;
         unexposed_edge_sum = unexposed_fallback_edge_sum;
+        unexposed_opaque_sum = unexposed_fallback_opaque_sum;
+        unexposed_non_black_sum = unexposed_fallback_non_black_sum;
+        unexposed_samples_total = unexposed_fallback_samples_total;
     }
 
     let exposed_cells = exposed.cells;
-    let exposed_opaque_ratio = if exposed.samples_total > 0 {
+    let agg_opaque_ratio = if exposed.samples_total > 0 {
         exposed.opaque_sum as f32 / exposed.samples_total as f32
     } else {
         0.0
     };
-    let exposed_non_black_ratio = if exposed.samples_total > 0 {
+    let exposed_opaque_ratio = if exposed_cells > 0 {
+        agg_opaque_ratio.min(worst_band_opaque_ratio)
+    } else {
+        0.0
+    };
+    let agg_non_black_ratio = if exposed.samples_total > 0 {
         exposed.non_black_sum as f32 / exposed.samples_total as f32
+    } else {
+        0.0
+    };
+    let exposed_non_black_ratio = if exposed_cells > 0 {
+        agg_non_black_ratio.min(worst_band_non_black_ratio)
     } else {
         0.0
     };
@@ -552,8 +824,13 @@ fn analyze_grid_impl(
     } else {
         0.0
     };
-    let exposed_dark_flat_ratio = if exposed_cells > 0 {
+    let agg_dark_flat_ratio = if exposed_cells > 0 {
         exposed.dark_flat_count as f32 / exposed_cells as f32
+    } else {
+        0.0
+    };
+    let exposed_dark_flat_ratio = if exposed_cells > 0 {
+        agg_dark_flat_ratio.max(worst_band_dark_flat_ratio)
     } else {
         0.0
     };
@@ -577,6 +854,24 @@ fn analyze_grid_impl(
     } else {
         0.0
     };
+    let unexposed_opaque_ratio = if unexposed_samples_total > 0 {
+        unexposed_opaque_sum as f32 / unexposed_samples_total as f32
+    } else {
+        1.0
+    };
+    let unexposed_non_black_ratio = if unexposed_samples_total > 0 {
+        unexposed_non_black_sum as f32 / unexposed_samples_total as f32
+    } else {
+        1.0
+    };
+    let unexposed_bg_bgr = unexposed_flat_bins[..unexposed_flat_bin_len]
+        .iter()
+        .max_by_key(|b| b.1)
+        .filter(|b| b.1 >= 2)
+        .map(|b| {
+            let w = u64::from(b.1);
+            [(b.2[0] / w) as u8, (b.2[1] / w) as u8, (b.2[2] / w) as u8]
+        });
     let interior_edge_density = if interior_cells > 0 {
         interior_edge_sum as f32 / interior_cells as f32
     } else {
@@ -624,6 +919,7 @@ fn analyze_grid_impl(
 
     let dw = new_w.saturating_sub(old_w);
     let dh = new_h.saturating_sub(old_h);
+    let exposed_span_px = dw.max(dh);
     let narrow_marginal_strip = (grew_w || grew_h)
         && dw <= 300
         && dh <= 300
@@ -641,6 +937,16 @@ fn analyze_grid_impl(
         exposed_color_bgr,
         exposed_edge_density,
         unexposed_edge_density,
+        unexposed_opaque_ratio,
+        unexposed_non_black_ratio,
+        unexposed_bg_bgr,
+        worst_band_opaque_ratio,
+        worst_band_non_black_ratio,
+        worst_band_dark_flat_ratio,
+        worst_band_dark_bgr,
+        worst_band_is_seam,
+        max_contiguous_dark_px,
+        exposed_span_px,
         interior_edge_density,
         quadrant_edges,
         dominant_interior_bgra,
@@ -689,7 +995,7 @@ impl StructuralPeak {
     /// `curr` represents genuine new UI painting beyond any previously observed peak
     /// (including native-DPI text/sidebar sharpening after `WM_DPICHANGED`).
     pub fn observe_growth(&mut self, curr: &FrameAnalysis) -> bool {
-        if self.resets >= 4 {
+        if self.resets >= 3 {
             return false;
         }
         let mut grew = false;
@@ -743,32 +1049,68 @@ pub fn evaluate_frame_analysis(
         return FrameVerdict::Rejected(RejectReason::EmptyContentSize);
     }
 
-    // 1. Alpha coverage check: unpainted DXGI/DirectComposition strips have alpha == 0.
-    if !is_transparent_app && analysis.exposed_opaque_ratio < 0.75 {
+    // 1. Alpha coverage check: unpainted DXGI/DirectComposition strips or holes have alpha == 0.
+    //    Check both aggregate opacity and localized per-band opacity (`worst_band_opaque_ratio`),
+    //    while respecting known transparent surfaces (either flagged or observed translucent in
+    //    the pre-resize unexposed region).
+    let effectively_transparent = is_transparent_app || analysis.unexposed_opaque_ratio < 0.90;
+    if !effectively_transparent
+        && (analysis.exposed_opaque_ratio < 0.75 || analysis.worst_band_opaque_ratio < 0.75)
+    {
         return FrameVerdict::Rejected(RejectReason::UnpaintedAlpha);
     }
 
-    // 2. Pure black unpainted strip rejection.
+    // 2. Pure black unpainted strip rejection (aggregate OR any localized edge/seam/interior band).
     if analysis.exposed_non_black_ratio <= 0.01 {
         return FrameVerdict::Rejected(RejectReason::DarkBlankFill);
     }
+    if analysis.worst_band_non_black_ratio <= 0.05 {
+        if analysis.unexposed_non_black_ratio < 0.15 {
+            // Legitimate pure-black OLED terminal/media canvas: confirm via quiescence.
+            return FrameVerdict::SuspectFlat(RejectReason::DarkBlankFill);
+        }
+        return FrameVerdict::Rejected(RejectReason::DarkBlankFill);
+    }
 
-    // 3. Flat dark Electron BrowserWindow backgroundColor fill (`#000000`..`#303030`).
-    //    Uses both strict uniform-color check and outlier-proof `exposed_dark_flat_ratio`
-    //    so 1-5 high-contrast scrollbar/toast/border cells cannot mask an 85%+ dark blank void.
+    // 3. Flat dark Electron BrowserWindow backgroundColor fill (`#000000`..`#303030`):
+    //    Checks aggregate exposed region AND localized outer-edge / seam / contiguous bands.
     let dark_blank_uniform = analysis.exposed_all_same_color
         && analysis.exposed_flat_ratio >= 0.85
         && is_dark_blank_bgr(analysis.exposed_color_bgr);
     let dark_blank_dominant =
         analysis.exposed_cells >= 12 && analysis.exposed_dark_flat_ratio >= 0.85;
-    if dark_blank_uniform || dark_blank_dominant {
+    let localized_dark_band = analysis.worst_band_dark_flat_ratio >= 0.85;
+    if dark_blank_uniform || dark_blank_dominant || localized_dark_band {
+        let band_matches_unexposed_dark_theme = analysis
+            .worst_band_dark_bgr
+            .or(Some(analysis.exposed_color_bgr))
+            .is_some_and(|band_bgr| {
+                analysis.unexposed_bg_bgr.is_some_and(|unexp| {
+                    is_dark_blank_bgr(unexp) && bgr_matches_close(band_bgr, unexp, 16)
+                })
+            });
+        let huge_contiguous_dark = analysis.max_contiguous_dark_px >= 500
+            || (analysis.exposed_span_px > 0
+                && analysis.max_contiguous_dark_px.saturating_mul(2) >= analysis.exposed_span_px
+                && analysis.exposed_span_px >= 500);
+
         if (analysis.narrow_vertical_only || analysis.narrow_marginal_strip)
             && analysis.interior_edge_density >= 0.5
         {
-            // A narrow/marginal non-black dark strip (<=300 px and <33% of window) on a
-            // dark-themed editor/IDE may be either a delayed unpainted gutter or legitimate
-            // empty dark background margin — hold via quiescence so unpainted gutters still
-            // wait for repaint while static dark editor margins confirm instead of timing out.
+            return FrameVerdict::SuspectFlat(RejectReason::DarkBlankFill);
+        }
+        // On a large resize of a dark-themed editor, a smaller localized dark outer edge
+        // matching the editor's OWN unexposed dark theme background may be legitimate empty
+        // margin to the right of code lines — hold via quiescence rather than permanently
+        // rejecting until timeout, while seam voids, mismatched gutters, and >=500 px voids
+        // remain hard Rejected.
+        if !dark_blank_uniform
+            && localized_dark_band
+            && !analysis.worst_band_is_seam
+            && !huge_contiguous_dark
+            && band_matches_unexposed_dark_theme
+            && analysis.interior_edge_density >= 0.5
+        {
             return FrameVerdict::SuspectFlat(RejectReason::DarkBlankFill);
         }
         return FrameVerdict::Rejected(RejectReason::DarkBlankFill);
@@ -809,7 +1151,10 @@ pub fn evaluate_frame_analysis(
             let right_avg = (tr + br) * 0.5;
             if left_max >= 0.8
                 && (right_avg <= 0.15
-                    || (right_avg <= left_max * 0.15 && right_avg <= 0.45)
+                    || (right_avg <= left_max * 0.30 && right_avg <= 1.2)
+                    || (analysis.unexposed_edge_density >= 1.5
+                        && analysis.exposed_edge_density <= analysis.unexposed_edge_density * 0.38
+                        && analysis.exposed_flat_ratio >= 0.55)
                     || (tl >= 1.2 && tr <= 0.08)
                     || (bl >= 1.2 && br <= 0.08))
             {
@@ -833,14 +1178,80 @@ pub fn evaluate_frame_analysis(
     FrameVerdict::Valid
 }
 
+/// Client rendering engine hint used to seed repaint protection before enough live
+/// samples accumulate; live evidence from actual frames always overrides the seed.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub enum ClientEngineHint {
+    #[default]
+    Unknown,
+    /// Native Win32 / Rust / GPU-direct client (fast single-stage repaint unless proven slow).
+    NativeFast,
+    /// Chromium / Electron / CEF (`Chrome_WidgetWin_*`) multi-stage compositor client.
+    ChromiumElectron,
+}
+
+impl ClientEngineHint {
+    /// Classifies a Win32 window class name without reading any private window titles.
+    pub fn from_window_class(class_name: &str) -> Self {
+        if class_name.starts_with("Chrome_WidgetWin_")
+            || class_name.starts_with("CefBrowserWindow")
+            || class_name.eq_ignore_ascii_case("Chrome_RenderWidgetHostHWND")
+        {
+            Self::ChromiumElectron
+        } else if !class_name.is_empty() {
+            Self::NativeFast
+        } else {
+            Self::Unknown
+        }
+    }
+}
+
+/// Transition category tracked separately per process so fast divider tweaks do not
+/// distort learned timings for expensive mixed-DPI transfers or aspect-ratio reshapes.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub enum TransitionCategory {
+    #[default]
+    SmallAdjustment,
+    SplitToFull,
+    LayoutReshape,
+    WorkspaceRestore,
+    MonitorDpiTransfer,
+    RapidReversal,
+}
+
+/// Learned per-category paint latency (measured from placement to first valid painted frame,
+/// strictly excluding policy stability/reversal wait).
+#[derive(Clone, Copy, Debug)]
+pub struct CategoryRepaintStats {
+    pub ewma_paint_ms: f64,
+    pub max_paint_ms: f64,
+    pub samples: u32,
+}
+
+impl Default for CategoryRepaintStats {
+    fn default() -> Self {
+        Self {
+            ewma_paint_ms: 85.0,
+            max_paint_ms: 85.0,
+            samples: 0,
+        }
+    }
+}
+
 /// Learned per-application repaint characteristics used for adaptive timing.
 #[derive(Clone, Copy, Debug)]
 pub struct AppRepaintStats {
+    pub engine_hint: ClientEngineHint,
     pub ewma_repaint_ms: f64,
     pub max_observed_ms: f64,
     pub baseline_edge_density: f32,
     pub transient_count: u32,
     pub blank_pane_count: u32,
+    /// Exponentially decayed instability scores (decay on clean frames, rise on failures).
+    pub transient_score: f32,
+    pub blank_score: f32,
+    pub consecutive_fast_clean: u32,
+    pub post_handoff_failures: u32,
     pub samples: u32,
     pub is_transparent: bool,
 }
@@ -848,27 +1259,61 @@ pub struct AppRepaintStats {
 impl Default for AppRepaintStats {
     fn default() -> Self {
         Self {
+            engine_hint: ClientEngineHint::Unknown,
             ewma_repaint_ms: 85.0,
             max_observed_ms: 85.0,
             baseline_edge_density: 0.0,
             transient_count: 0,
             blank_pane_count: 0,
+            transient_score: 0.0,
+            blank_score: 0.0,
+            consecutive_fast_clean: 0,
+            post_handoff_failures: 0,
             samples: 0,
             is_transparent: false,
         }
     }
 }
 
-/// Adaptive per-process repaint profiler so fast apps release quickly while slow
-/// Electron/Chromium apps receive targeted protection against delayed narrow/blank frames.
+/// Adaptive per-process & per-transition-category repaint profiler so native Rust/Win32
+/// apps stay fast while slow multi-stage Electron/Chromium apps receive targeted protection.
 #[derive(Default)]
 pub struct AppRepaintProfiler {
     by_pid: HashMap<u32, AppRepaintStats>,
+    by_category: HashMap<(u32, TransitionCategory), CategoryRepaintStats>,
 }
 
 impl AppRepaintProfiler {
     pub fn stats(&self, pid: u32) -> AppRepaintStats {
         self.by_pid.get(&pid).copied().unwrap_or_default()
+    }
+
+    pub fn category_stats(&self, pid: u32, category: TransitionCategory) -> CategoryRepaintStats {
+        self.by_category
+            .get(&(pid, category))
+            .copied()
+            .unwrap_or_else(|| {
+                let base = self.stats(pid);
+                CategoryRepaintStats {
+                    ewma_paint_ms: base.ewma_repaint_ms,
+                    max_paint_ms: base.max_observed_ms,
+                    samples: 0,
+                }
+            })
+    }
+
+    /// Seeds client engine identity (e.g. `ChromiumElectron` from `Chrome_WidgetWin_*`).
+    /// Never overwrites an already-set specific hint with `Unknown`.
+    pub fn set_client_engine_hint(&mut self, pid: u32, hint: ClientEngineHint) {
+        if pid == 0 || hint == ClientEngineHint::Unknown {
+            return;
+        }
+        let entry = self.by_pid.entry(pid).or_default();
+        if entry.engine_hint == ClientEngineHint::Unknown
+            || hint == ClientEngineHint::ChromiumElectron
+        {
+            entry.engine_hint = hint;
+        }
     }
 
     pub fn record_settled_frame(
@@ -879,43 +1324,115 @@ impl AppRepaintProfiler {
         saw_transient: bool,
         saw_blank_pane: bool,
     ) {
+        self.record_paint_sample(
+            pid,
+            TransitionCategory::SplitToFull,
+            repaint_ms,
+            interior_edge_density,
+            saw_transient,
+            saw_blank_pane,
+            false,
+        );
+    }
+
+    /// Records actual measured client paint latency (excluding policy dwell wait) for a
+    /// `(pid, category)` pair and updates decayed instability scores so historical blips
+    /// fade out when an application consistently paints cleanly.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_paint_sample(
+        &mut self,
+        pid: u32,
+        category: TransitionCategory,
+        client_paint_ms: f64,
+        interior_edge_density: f32,
+        saw_transient: bool,
+        saw_blank_pane: bool,
+        observed_transparent: bool,
+    ) {
+        let clamped_ms = client_paint_ms.clamp(8.0, 900.0);
         let entry = self.by_pid.entry(pid).or_default();
-        let clamped_ms = repaint_ms.clamp(8.0, 900.0);
         if entry.samples == 0 {
             entry.ewma_repaint_ms = clamped_ms;
             entry.max_observed_ms = clamped_ms;
             entry.baseline_edge_density = interior_edge_density;
         } else {
-            entry.ewma_repaint_ms = entry.ewma_repaint_ms * 0.7 + clamped_ms * 0.3;
-            entry.max_observed_ms = entry.max_observed_ms.max(clamped_ms);
+            // Do not let routine SmallAdjustment samples drag down the global EWMA of an
+            // app that repaints slowly on large growths/DPI changes.
+            let weight = if category == TransitionCategory::SmallAdjustment {
+                0.15
+            } else {
+                0.30
+            };
+            entry.ewma_repaint_ms = entry.ewma_repaint_ms * (1.0 - weight) + clamped_ms * weight;
+            // Decay peak gently so a single ancient spike does not freeze ceilings forever.
+            entry.max_observed_ms = (entry.max_observed_ms * 0.96).max(clamped_ms);
             if interior_edge_density > 0.0 {
                 entry.baseline_edge_density =
                     entry.baseline_edge_density * 0.7 + interior_edge_density * 0.3;
             }
         }
         entry.samples = entry.samples.saturating_add(1);
-        if saw_transient {
+        if observed_transparent {
+            entry.is_transparent = true;
+        }
+        // Decayed instability scores: clean frames decay past flakiness; bad frames raise it.
+        entry.transient_score = if saw_transient {
             entry.transient_count = entry.transient_count.saturating_add(1);
-        }
-        if saw_blank_pane {
+            (entry.transient_score * 0.80 + 1.0).min(4.0)
+        } else {
+            entry.transient_score * 0.80
+        };
+        entry.blank_score = if saw_blank_pane {
             entry.blank_pane_count = entry.blank_pane_count.saturating_add(1);
+            (entry.blank_score * 0.80 + 1.0).min(4.0)
+        } else {
+            entry.blank_score * 0.80
+        };
+        if !saw_transient && !saw_blank_pane && clamped_ms <= 90.0 {
+            entry.consecutive_fast_clean = entry.consecutive_fast_clean.saturating_add(1);
+        } else {
+            entry.consecutive_fast_clean = 0;
         }
+
+        let cat = self.by_category.entry((pid, category)).or_default();
+        if cat.samples == 0 {
+            cat.ewma_paint_ms = clamped_ms;
+            cat.max_paint_ms = clamped_ms;
+        } else {
+            cat.ewma_paint_ms = cat.ewma_paint_ms * 0.7 + clamped_ms * 0.3;
+            cat.max_paint_ms = (cat.max_paint_ms * 0.95).max(clamped_ms);
+        }
+        cat.samples = cat.samples.saturating_add(1);
+    }
+
+    /// Records a late incomplete/blank frame observed shortly AFTER native handoff so
+    /// subsequent transitions for `(pid, category)` increase protection automatically.
+    pub fn record_post_handoff_failure(&mut self, pid: u32, category: TransitionCategory) {
+        if pid == 0 {
+            return;
+        }
+        let entry = self.by_pid.entry(pid).or_default();
+        entry.post_handoff_failures = entry.post_handoff_failures.saturating_add(1);
+        entry.blank_pane_count = entry.blank_pane_count.saturating_add(1);
+        entry.blank_score = (entry.blank_score + 1.5).min(4.0);
+        entry.transient_score = (entry.transient_score + 1.0).min(4.0);
+        entry.consecutive_fast_clean = 0;
+        let cat = self.by_category.entry((pid, category)).or_default();
+        cat.ewma_paint_ms = cat.ewma_paint_ms.max(220.0);
+        cat.max_paint_ms = cat.max_paint_ms.max(360.0);
     }
 
     pub fn remove_pid(&mut self, pid: u32) {
         self.by_pid.remove(&pid);
+        self.by_category.retain(|&(p, _), _| p != pid);
     }
 
     /// Computes the adaptive reversal stale-frame guard (in 100 ns QPC ticks) for `pid`.
     ///
-    /// - When a transient narrow/blank resize ALREADY flushed (`saw_transient`),
-    ///   only a short 32 ms post-transient confirmation dwell is required.
-    /// - When a fresh structural hash delta proves the app repainted a new layout
-    ///   (`content_changed`), responsive apps confirm in 65 ms and slow/Electron apps
-    ///   confirm in 95 ms.
-    /// - When NO transient and NO structural change have been observed yet, protects
-    ///   adaptively based on the app's learned EWMA & transient history instead of
-    ///   forcing a flat 520 ms wait onto fast native windows.
+    /// Never uses an unconditional 32 ms shortcut for unstable or multi-stage Chromium/
+    /// Electron clients: observing an intermediate transient/blank frame on an unstable
+    /// client is evidence of multi-stage instability and retains an adaptive post-transient
+    /// confirmation window, while demonstrably fast native apps keep their low-latency path.
     pub fn reversal_guard_100ns(
         &self,
         pid: u32,
@@ -923,38 +1440,63 @@ impl AppRepaintProfiler {
         saw_transient: bool,
         content_changed: bool,
     ) -> i64 {
-        if saw_transient {
-            return 32 * 10_000;
-        }
         if !adaptive_enabled {
             return 65 * 10_000;
         }
         let st = self.stats(pid);
-        let is_slow_or_flaky =
-            st.transient_count > 0 || st.blank_pane_count > 0 || st.ewma_repaint_ms >= 130.0;
-        if is_slow_or_flaky {
-            // Do NOT let a live cursor/timer `content_hash` change short-circuit a proven
-            // flaky Electron/Chromium app before its queued pre-reversal resize flushes.
-            let ms = (st.ewma_repaint_ms * 1.45).clamp(320.0, 520.0) as i64;
+        let rev_cat = self.category_stats(pid, TransitionCategory::RapidReversal);
+        let eff_ewma = if rev_cat.samples > 0 {
+            st.ewma_repaint_ms.max(rev_cat.ewma_paint_ms)
+        } else {
+            st.ewma_repaint_ms
+        };
+        let is_multi_stage = self.is_multi_stage_app(pid);
+        if is_multi_stage {
+            // Observing a transient bad/narrow/blank frame on a multi-stage client is
+            // evidence of active resize instability (never proof that all remaining stages
+            // are done). Keep an evidence-based guard scaled to learned paint latency.
+            let ms = if saw_transient {
+                (eff_ewma * 0.90).clamp(240.0, 420.0) as i64
+            } else {
+                (eff_ewma * 1.45).clamp(320.0, 520.0) as i64
+            };
             return ms * 10_000;
         }
-        if content_changed {
-            return 55 * 10_000;
+        // Demonstrably fast native app (not multi-stage / not Chromium-seeded).
+        if st.samples >= 2 && eff_ewma <= 75.0 && st.blank_score < 0.25 {
+            let ms = if saw_transient {
+                48
+            } else if content_changed {
+                55
+            } else {
+                75
+            };
+            return ms * 10_000;
         }
-        if st.samples >= 2 && st.ewma_repaint_ms <= 75.0 {
-            // Verified responsive app: confirm rapidly without unnecessary stall.
-            75 * 10_000
-        } else {
-            // Unknown first-time app on a rapid reversal: moderate guard.
-            240 * 10_000
+        if saw_transient {
+            // Unknown app that just emitted a transient bad frame: treat cautiously.
+            return 180 * 10_000;
         }
+        if content_changed && st.engine_hint == ClientEngineHint::NativeFast {
+            return 65 * 10_000;
+        }
+        240 * 10_000
     }
 
-    /// Returns `true` for apps observed to paint asynchronously in multiple stages
-    /// (typically Electron/Chromium apps that emit blank panes or > 130 ms repaints).
+    /// Returns `true` for apps seeded as Chromium/Electron (unless overridden by >= 3
+    /// consecutive fast clean repaints) or empirically observed to paint slowly / in stages.
     pub fn is_multi_stage_app(&self, pid: u32) -> bool {
         let st = self.stats(pid);
-        st.transient_count > 0 || st.blank_pane_count > 0 || st.ewma_repaint_ms >= 130.0
+        let empirical_multi_stage =
+            st.blank_score >= 0.25 || st.transient_score >= 0.40 || st.ewma_repaint_ms >= 130.0;
+        if empirical_multi_stage {
+            return true;
+        }
+        if st.engine_hint == ClientEngineHint::ChromiumElectron {
+            // Seed conservatively until live evidence proves >= 3 consecutive fast clean repaints.
+            return st.consecutive_fast_clean < 3;
+        }
+        false
     }
 
     /// Computes temporal stability dwell (100 ns QPC ticks) and minimum post-submit wait
@@ -971,44 +1513,79 @@ impl AppRepaintProfiler {
         saw_reflow_delta: bool,
     ) -> (i64, i64) {
         let st = self.stats(pid);
+        let multi_stage = self.is_multi_stage_app(pid);
+        let dpi_cat = self.category_stats(pid, TransitionCategory::MonitorDpiTransfer);
+        let eff_dpi_ms = if dpi_cat.samples > 0 {
+            dpi_cat.ewma_paint_ms.max(st.ewma_repaint_ms)
+        } else {
+            st.ewma_repaint_ms
+        };
         let dwell_ms: i64 = if !large_change && !dpi_changed && !was_uncloaked_resize {
-            // Small single-strip divider adjustment already passed exposed-strip pixel
-            // validation; a short 32 ms confirmation avoids colliding with SmallAdjustment's
-            // 215 ms ceiling while still catching immediate blank reversions.
-            32
+            if saw_blank && multi_stage { 65 } else { 32 }
         } else if saw_reflow_delta {
             75
-        } else if saw_blank || dpi_changed || (was_uncloaked_resize && self.is_multi_stage_app(pid))
-        {
+        } else if saw_blank || dpi_changed || (was_uncloaked_resize && multi_stage) {
             115
         } else {
             75
         };
         let min_elapsed_ms: i64 = if dpi_changed && !saw_reflow_delta {
-            // Wait past the 320 ms monitor transfer slide for WM_DPICHANGED to finish
-            // rendering native-DPI UI (instead of accepting the 1.4x DWM-upscaled first frame).
-            let learned = if st.samples > 0 {
-                st.ewma_repaint_ms * 1.1
+            if !multi_stage && st.samples >= 2 && eff_dpi_ms <= 90.0 {
+                // Fast native app on mixed-DPI: brief settle without slowing it to 350 ms.
+                (eff_dpi_ms * 1.25).clamp(80.0, 180.0) as i64
             } else {
-                380.0
+                // Wait past the 320 ms monitor transfer slide for WM_DPICHANGED to finish
+                // rendering native-DPI UI (instead of accepting the 1.4x DWM-upscaled first frame).
+                let learned = if st.samples > 0 {
+                    eff_dpi_ms * 1.1
+                } else {
+                    380.0
+                };
+                learned.clamp(350.0, 500.0) as i64
+            }
+        } else if was_uncloaked_resize && !saw_reflow_delta && multi_stage {
+            let restore_cat = self.category_stats(pid, TransitionCategory::WorkspaceRestore);
+            let base = if restore_cat.samples > 0 {
+                st.ewma_repaint_ms.max(restore_cat.ewma_paint_ms)
+            } else {
+                st.ewma_repaint_ms
             };
-            learned.clamp(350.0, 500.0) as i64
-        } else if was_uncloaked_resize && !saw_reflow_delta && self.is_multi_stage_app(pid) {
-            (st.ewma_repaint_ms * 0.80).clamp(180.0, 280.0) as i64
+            (base * 0.85).clamp(240.0, 320.0) as i64
         } else {
             0
         };
         (dwell_ms * 10_000, min_elapsed_ms * 10_000)
     }
 
-    /// Computes how long a `SuspectFlat` frame must stay quiescent (no new frame arriving)
-    /// before being accepted as a legitimate minimal/blank pane rather than an unpainted buffer.
+    /// Computes how long a `SuspectFlat` frame must stay quiescent (no new exposed-region
+    /// change) before being accepted as a legitimate minimal/dark margin.
     pub fn flat_pane_quiescence_100ns(&self, pid: u32) -> i64 {
         let st = self.stats(pid);
-        if st.blank_pane_count > 0 || st.ewma_repaint_ms >= 150.0 {
+        if st.blank_score >= 0.25 || st.ewma_repaint_ms >= 150.0 || self.is_multi_stage_app(pid) {
             160 * 10_000
         } else {
             95 * 10_000
+        }
+    }
+
+    /// Category-aware quiescence window: small divider adjustments (`+35..54 px`) on
+    /// dark-themed editors confirm cleanly in `75 ms` (well inside their 215 ms budget,
+    /// while pure black `#000000` and transparent `alpha == 0` remain hard-rejected),
+    /// whereas large expansions and reshapes keep full multi-stage protection (`160 ms`).
+    pub fn flat_pane_quiescence_for_category_100ns(
+        &self,
+        pid: u32,
+        category: TransitionCategory,
+    ) -> i64 {
+        if category == TransitionCategory::SmallAdjustment {
+            let st = self.stats(pid);
+            if st.engine_hint == ClientEngineHint::ChromiumElectron {
+                110 * 10_000
+            } else {
+                75 * 10_000
+            }
+        } else {
+            self.flat_pane_quiescence_100ns(pid)
         }
     }
 
@@ -1020,12 +1597,33 @@ impl AppRepaintProfiler {
         base_extra_ns: u64,
         is_reversed: bool,
     ) -> u64 {
+        let cat = if is_reversed {
+            TransitionCategory::RapidReversal
+        } else {
+            TransitionCategory::SplitToFull
+        };
+        self.category_adaptive_extra_ns(pid, cat, base_extra_ns)
+    }
+
+    /// Computes a transition-category-aware post-slide wait ceiling (ns) for `(pid, category)`.
+    pub fn category_adaptive_extra_ns(
+        &self,
+        pid: u32,
+        category: TransitionCategory,
+        base_extra_ns: u64,
+    ) -> u64 {
         let st = self.stats(pid);
-        let learned_ms = (st.max_observed_ms * 1.25).clamp(120.0, 620.0) as u64;
+        let cat = self.category_stats(pid, category);
+        let peak_ms = if cat.samples > 0 {
+            cat.max_paint_ms.max(st.ewma_repaint_ms)
+        } else {
+            st.max_observed_ms
+        };
+        let learned_ms = (peak_ms * 1.25).clamp(120.0, 620.0) as u64;
         let adaptive = learned_ms * NS_PER_MS;
-        if is_reversed {
-            base_extra_ns.max(adaptive).min(620 * NS_PER_MS)
-        } else if st.samples >= 2 && st.ewma_repaint_ms <= 75.0 && st.blank_pane_count == 0 {
+        if category == TransitionCategory::RapidReversal {
+            base_extra_ns.max(adaptive).min(640 * NS_PER_MS)
+        } else if !self.is_multi_stage_app(pid) && st.samples >= 2 && st.ewma_repaint_ms <= 75.0 {
             base_extra_ns.min(220 * NS_PER_MS)
         } else {
             base_extra_ns.max(adaptive).min(560 * NS_PER_MS)
@@ -1065,6 +1663,8 @@ mod gpu_compute {
     const MAX_READBACK_SLOTS: usize = 16;
     const FLAG_RIGHT_STRIP: u32 = 1;
     const FLAG_BOTTOM_STRIP: u32 = 2;
+    const FLAG_RIGHT_SEAM: u32 = 4;
+    const FLAG_BOTTOM_SEAM: u32 = 8;
     const DEFAULT_MARGIN_PX: u32 = 4;
 
     const HLSL_GRID_SHADER: &str = r#"
@@ -1176,11 +1776,11 @@ TileCell SampleRect(
     return res;
 }
 
-[numthreads(16, 18, 1)]
+[numthreads(16, 20, 1)]
 void CSMain(uint3 tid : SV_DispatchThreadID) {
     uint tx = tid.x;
     uint ty = tid.y;
-    if (tx >= 16 || ty >= 18) return;
+    if (tx >= 16 || ty >= 20) return;
 
     uint maxX = (ValidW > 0) ? (ValidW - 1) : 0;
     uint maxY = (ValidH > 0) ? (ValidH - 1) : 0;
@@ -1205,10 +1805,72 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
             return;
         }
         uint dw = ValidW - OldW;
-        uint leftInset = (dw > 300u && dw * 3u >= ValidW) ? min(dw / 8u, 24u) : 0u;
-        uint rightInset = (dw > 180u) ? min(max(MarginPx, dw / 16u), 24u) : min(MarginPx, dw / 4u);
-        x0 = min(OldW + leftInset, maxX);
-        x1 = (ValidW > rightInset) ? max(x0 + 1u, ValidW - rightInset) : (x0 + 1u);
+        if (dw > 300u) {
+            uint rightInset = min(max(MarginPx, 8u), dw / 8u);
+            uint rx1 = (ValidW > rightInset) ? (ValidW - rightInset) : ValidW;
+            uint outerW = max(1u, min(dw / 5u, 160u));
+            x0 = max(OldW, (rx1 > outerW) ? (rx1 - outerW) : OldW);
+            x1 = max(x0 + 1u, rx1);
+        } else {
+            uint rightInset = (dw > 180u) ? min(max(MarginPx, dw / 16u), 16u) : min(MarginPx, dw / 4u);
+            x0 = min(OldW, maxX);
+            x1 = (ValidW > rightInset) ? max(x0 + 1u, ValidW - rightInset) : (x0 + 1u);
+        }
+        x1 = min(x1, ValidW);
+        clampMinX = x0;
+        clampMaxX = (x1 > 0u) ? (x1 - 1u) : x0;
+
+        uint yPad = (ValidH >= 64u) ? (ValidH / 16u) : min(MarginPx, ValidH / 4u);
+        uint ySpan = (ValidH > yPad * 2u) ? (ValidH - yPad * 2u) : ValidH;
+        y0 = yPad + (tx * ySpan) / 16u;
+        y1 = yPad + ((tx + 1u) * ySpan) / 16u;
+        y1 = max(y1, min(y0 + 1u, ValidH));
+        clampMinY = min(yPad, maxY);
+        clampMaxY = (maxY > yPad) ? (maxY - yPad) : maxY;
+    } else if (ty == 17) {
+        outIdx = 272u + tx;
+        if ((Flags & 2u) == 0u || ValidH <= OldH) {
+            TileCell zeroCell = { 0, 0, 0, 0 };
+            OutCells[outIdx] = zeroCell;
+            return;
+        }
+        uint dh = ValidH - OldH;
+        if (dh > 300u) {
+            uint botInset = min(max(MarginPx, 8u), dh / 8u);
+            uint by1 = (ValidH > botInset) ? (ValidH - botInset) : ValidH;
+            uint outerH = max(1u, min(dh / 5u, 160u));
+            y0 = max(OldH, (by1 > outerH) ? (by1 - outerH) : OldH);
+            y1 = max(y0 + 1u, by1);
+        } else {
+            uint botInset = (dh > 180u) ? min(max(MarginPx, dh / 16u), 16u) : min(MarginPx, dh / 4u);
+            y0 = min(OldH, maxY);
+            y1 = (ValidH > botInset) ? max(y0 + 1u, ValidH - botInset) : (y0 + 1u);
+        }
+        y1 = min(y1, ValidH);
+        clampMinY = y0;
+        clampMaxY = (y1 > 0u) ? (y1 - 1u) : y0;
+
+        uint xPad = (ValidW >= 64u) ? (ValidW / 16u) : min(MarginPx, ValidW / 4u);
+        uint xSpan = (ValidW > xPad * 2u) ? (ValidW - xPad * 2u) : ValidW;
+        x0 = xPad + (tx * xSpan) / 16u;
+        x1 = xPad + ((tx + 1u) * xSpan) / 16u;
+        x1 = max(x1, min(x0 + 1u, ValidW));
+        clampMinX = min(xPad, maxX);
+        clampMaxX = (maxX > xPad) ? (maxX - xPad) : maxX;
+    } else if (ty == 18) {
+        outIdx = 288u + tx;
+        if ((Flags & 4u) == 0u || ValidW <= OldW) {
+            TileCell zeroCell = { 0, 0, 0, 0 };
+            OutCells[outIdx] = zeroCell;
+            return;
+        }
+        uint dw = ValidW - OldW;
+        uint seamPad = min(8u, dw / 8u);
+        uint rightInset = min(max(MarginPx, 8u), dw / 8u);
+        uint seamW = max(1u, min(dw / 4u, 200u));
+        x0 = min(OldW + seamPad, maxX);
+        uint limitX = (ValidW > rightInset) ? (ValidW - rightInset) : ValidW;
+        x1 = min(max(x0 + 1u, x0 + seamW), max(x0 + 1u, limitX));
         x1 = min(x1, ValidW);
         clampMinX = x0;
         clampMaxX = (x1 > 0u) ? (x1 - 1u) : x0;
@@ -1221,17 +1883,19 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
         clampMinY = min(yPad, maxY);
         clampMaxY = (maxY > yPad) ? (maxY - yPad) : maxY;
     } else {
-        outIdx = 272u + tx;
-        if ((Flags & 2u) == 0u || ValidH <= OldH) {
+        outIdx = 304u + tx;
+        if ((Flags & 8u) == 0u || ValidH <= OldH) {
             TileCell zeroCell = { 0, 0, 0, 0 };
             OutCells[outIdx] = zeroCell;
             return;
         }
         uint dh = ValidH - OldH;
-        uint topInset = (dh > 300u && dh * 3u >= ValidH) ? min(dh / 8u, 24u) : 0u;
-        uint botInset = (dh > 180u) ? min(max(MarginPx, dh / 16u), 24u) : min(MarginPx, dh / 4u);
-        y0 = min(OldH + topInset, maxY);
-        y1 = (ValidH > botInset) ? max(y0 + 1u, ValidH - botInset) : (y0 + 1u);
+        uint seamPad = min(8u, dh / 8u);
+        uint botInset = min(max(MarginPx, 8u), dh / 8u);
+        uint seamH = max(1u, min(dh / 4u, 200u));
+        y0 = min(OldH + seamPad, maxY);
+        uint limitY = (ValidH > botInset) ? (ValidH - botInset) : ValidH;
+        y1 = min(max(y0 + 1u, y0 + seamH), max(y0 + 1u, limitY));
         y1 = min(y1, ValidH);
         clampMinY = y0;
         clampMaxY = (y1 > 0u) ? (y1 - 1u) : y0;
@@ -1329,6 +1993,8 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
         version: u64,
         has_right_strip: bool,
         has_bottom_strip: bool,
+        has_right_seam: bool,
+        has_bottom_seam: bool,
     }
 
     struct FallbackReadbackSlot {
@@ -1337,6 +2003,8 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
         version: u64,
         has_right_strip: bool,
         has_bottom_strip: bool,
+        has_right_seam: bool,
+        has_bottom_seam: bool,
     }
 
     /// Exclusively-owned, versioned asynchronous D3D11 compute-shader grid analyzer.
@@ -1425,10 +2093,10 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
         }
 
         fn create_fallback_staging_texture(&self) -> Option<ID3D11Texture2D> {
-            // 32x32 full grid (2x2 per 16x16 cell) + 32x2 right strip + 32x2 bottom strip.
+            // 32x32 full grid + 4 x (32x2) strip bands (right, bottom, right seam, bottom seam).
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: (GRID_DIM * 2) as u32,
-                Height: (GRID_DIM * 2 + 4) as u32,
+                Height: (GRID_DIM * 2 + 8) as u32,
                 MipLevels: 1,
                 ArraySize: 1,
                 Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -1524,6 +2192,8 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
                     version: 0,
                     has_right_strip: false,
                     has_bottom_strip: false,
+                    has_right_seam: false,
+                    has_bottom_seam: false,
                 });
             }
 
@@ -1543,6 +2213,8 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
                         version: 0,
                         has_right_strip: false,
                         has_bottom_strip: false,
+                        has_right_seam: false,
+                        has_bottom_seam: false,
                     });
                 }
             }
@@ -1552,6 +2224,8 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
             &mut self,
             has_right_strip: bool,
             has_bottom_strip: bool,
+            has_right_seam: bool,
+            has_bottom_seam: bool,
         ) -> Option<(usize, u64)> {
             let idx = if let Some(free) = self.compute_slots.iter().position(|s| !s.in_use) {
                 free
@@ -1564,6 +2238,8 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
                     version: 0,
                     has_right_strip: false,
                     has_bottom_strip: false,
+                    has_right_seam: false,
+                    has_bottom_seam: false,
                 });
                 idx
             } else {
@@ -1575,6 +2251,8 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
             slot.version = version;
             slot.has_right_strip = has_right_strip;
             slot.has_bottom_strip = has_bottom_strip;
+            slot.has_right_seam = has_right_seam;
+            slot.has_bottom_seam = has_bottom_seam;
             Some((idx, version))
         }
 
@@ -1582,6 +2260,8 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
             &mut self,
             has_right_strip: bool,
             has_bottom_strip: bool,
+            has_right_seam: bool,
+            has_bottom_seam: bool,
         ) -> Option<(usize, u64)> {
             let idx = if let Some(free) = self.fallback_slots.iter().position(|s| !s.in_use) {
                 free
@@ -1594,6 +2274,8 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
                     version: 0,
                     has_right_strip: false,
                     has_bottom_strip: false,
+                    has_right_seam: false,
+                    has_bottom_seam: false,
                 });
                 idx
             } else {
@@ -1605,6 +2287,8 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
             slot.version = version;
             slot.has_right_strip = has_right_strip;
             slot.has_bottom_strip = has_bottom_strip;
+            slot.has_right_seam = has_right_seam;
+            slot.has_bottom_seam = has_bottom_seam;
             Some((idx, version))
         }
 
@@ -1660,10 +2344,16 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
             }
             let ow = old_w.min(vw);
             let oh = old_h.min(vh);
-            let has_right_strip = vw > ow.saturating_add(2);
-            let has_bottom_strip = vh > oh.saturating_add(2);
+            let dw = vw.saturating_sub(ow);
+            let dh = vh.saturating_sub(oh);
+            let has_right_strip = dw > 2;
+            let has_bottom_strip = dh > 2;
+            let has_right_seam = dw > 300;
+            let has_bottom_seam = dh > 300;
             let flags = (u32::from(has_right_strip) * FLAG_RIGHT_STRIP)
-                | (u32::from(has_bottom_strip) * FLAG_BOTTOM_STRIP);
+                | (u32::from(has_bottom_strip) * FLAG_BOTTOM_STRIP)
+                | (u32::from(has_right_seam) * FLAG_RIGHT_SEAM)
+                | (u32::from(has_bottom_seam) * FLAG_BOTTOM_SEAM);
             let can_bind_srv = (tex_desc.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32) != 0;
 
             if can_bind_srv
@@ -1693,8 +2383,12 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
                 .is_ok()
                     && let Some(srv) = srv
                 {
-                    let (slot_idx, version) =
-                        self.acquire_compute_slot(has_right_strip, has_bottom_strip)?;
+                    let (slot_idx, version) = self.acquire_compute_slot(
+                        has_right_strip,
+                        has_bottom_strip,
+                        has_right_seam,
+                        has_bottom_seam,
+                    )?;
                     let params = GridParams {
                         valid_w: vw,
                         valid_h: vh,
@@ -1752,10 +2446,14 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
                 }
             }
 
-            // Fallback: copy 32x32 subsampled full grid + optional 32x2 right/bottom strips
+            // Fallback: copy 32x32 subsampled full grid + optional 32x2 outer-edge and seam strips
             // into an exclusively reserved staging texture.
-            let (slot_idx, version) =
-                self.acquire_fallback_slot(has_right_strip, has_bottom_strip)?;
+            let (slot_idx, version) = self.acquire_fallback_slot(
+                has_right_strip,
+                has_bottom_strip,
+                has_right_seam,
+                has_bottom_seam,
+            )?;
             let staging = &self.fallback_slots[slot_idx].texture;
             let max_x = vw.saturating_sub(1);
             let max_y = vh.saturating_sub(1);
@@ -1783,29 +2481,30 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
                     );
                 }
             };
-            for sy in 0..(GRID_DIM * 2) {
-                let y = (((sy as u64) * 2 + 1) * u64::from(vh) / (GRID_DIM as u64 * 4)) as u32;
-                let y = y.min(max_y);
-                for sx in 0..(GRID_DIM * 2) {
-                    let x = (((sx as u64) * 2 + 1) * u64::from(vw) / (GRID_DIM as u64 * 4)) as u32;
-                    let x = x.min(max_x);
-                    copy_px(sx as u32, sy as u32, x, y);
+            // Use asymmetric (2/7, 5/7) sub-cell offsets inside each 16x16 cell so the
+            // 2x2 fallback sampler avoids power-of-2 beat aliasing on periodic UI rows/grids.
+            for ty in 0..GRID_DIM {
+                let y0 = (u64::from(vh) * ty as u64) / GRID_DIM as u64;
+                let y1 = (u64::from(vh) * (ty + 1) as u64) / GRID_DIM as u64;
+                let y_span = y1.saturating_sub(y0);
+                for dy in 0..2u32 {
+                    let num = if dy == 0 { 2u64 } else { 5u64 };
+                    let y = (y0 + (num * y_span) / 7) as u32;
+                    let y = y.min(max_y);
+                    for tx in 0..GRID_DIM {
+                        let x0 = (u64::from(vw) * tx as u64) / GRID_DIM as u64;
+                        let x1 = (u64::from(vw) * (tx + 1) as u64) / GRID_DIM as u64;
+                        let x_span = x1.saturating_sub(x0);
+                        for dx in 0..2u32 {
+                            let num_x = if dx == 0 { 2u64 } else { 5u64 };
+                            let x = (x0 + (num_x * x_span) / 7) as u32;
+                            let x = x.min(max_x);
+                            copy_px((tx as u32) * 2 + dx, (ty as u32) * 2 + dy, x, y);
+                        }
+                    }
                 }
             }
-            if has_right_strip {
-                let dw = vw - ow;
-                let left_inset = if dw > 300 && dw.saturating_mul(3) >= vw {
-                    (dw / 8).min(24)
-                } else {
-                    0
-                };
-                let right_inset = if dw > 180 {
-                    DEFAULT_MARGIN_PX.max(dw / 16).min(24)
-                } else {
-                    DEFAULT_MARGIN_PX.min(dw / 4)
-                };
-                let sx0 = (ow + left_inset).min(max_x);
-                let sx1 = vw.saturating_sub(right_inset).max(sx0 + 1).min(vw);
+            let copy_vertical_strip = |dst_row: u32, sx0: u32, sx1: u32| {
                 let clamp_rx1 = sx1.saturating_sub(1).max(sx0);
                 let y_pad = if vh >= 64 {
                     vh / 16
@@ -1825,25 +2524,12 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
                         for dx in 0..2u32 {
                             let px = (sx0 + ((dx * 2 + 1) * sx1.saturating_sub(sx0)) / 4)
                                 .clamp(sx0, clamp_rx1);
-                            copy_px((cell as u32) * 2 + dx, (GRID_DIM * 2) as u32 + dy, px, py);
+                            copy_px((cell as u32) * 2 + dx, dst_row + dy, px, py);
                         }
                     }
                 }
-            }
-            if has_bottom_strip {
-                let dh = vh - oh;
-                let top_inset = if dh > 300 && dh.saturating_mul(3) >= vh {
-                    (dh / 8).min(24)
-                } else {
-                    0
-                };
-                let bot_inset = if dh > 180 {
-                    DEFAULT_MARGIN_PX.max(dh / 16).min(24)
-                } else {
-                    DEFAULT_MARGIN_PX.min(dh / 4)
-                };
-                let sy0 = (oh + top_inset).min(max_y);
-                let sy1 = vh.saturating_sub(bot_inset).max(sy0 + 1).min(vh);
+            };
+            let copy_horizontal_strip = |dst_row: u32, sy0: u32, sy1: u32| {
                 let clamp_by1 = sy1.saturating_sub(1).max(sy0);
                 let x_pad = if vw >= 64 {
                     vw / 16
@@ -1863,15 +2549,64 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
                         for dx in 0..2u32 {
                             let px = (sx0 + ((dx * 2 + 1) * sx1.saturating_sub(sx0)) / 4)
                                 .clamp(c_min_x, c_max_x);
-                            copy_px(
-                                (cell as u32) * 2 + dx,
-                                (GRID_DIM * 2 + 2) as u32 + dy,
-                                px,
-                                py,
-                            );
+                            copy_px((cell as u32) * 2 + dx, dst_row + dy, px, py);
                         }
                     }
                 }
+            };
+            if has_right_strip {
+                let (sx0, sx1) = if dw > 300 {
+                    let right_inset = DEFAULT_MARGIN_PX.max(8).min(dw / 8);
+                    let rx1 = vw.saturating_sub(right_inset);
+                    let outer_w = (dw / 5).clamp(1, 160);
+                    let sx0 = ow.max(rx1.saturating_sub(outer_w)).min(max_x);
+                    (sx0, rx1.max(sx0 + 1).min(vw))
+                } else {
+                    let right_inset = if dw > 180 {
+                        DEFAULT_MARGIN_PX.max(dw / 16).min(16)
+                    } else {
+                        DEFAULT_MARGIN_PX.min(dw / 4)
+                    };
+                    let sx0 = ow.min(max_x);
+                    (sx0, vw.saturating_sub(right_inset).max(sx0 + 1).min(vw))
+                };
+                copy_vertical_strip((GRID_DIM * 2) as u32, sx0, sx1);
+            }
+            if has_bottom_strip {
+                let (sy0, sy1) = if dh > 300 {
+                    let bot_inset = DEFAULT_MARGIN_PX.max(8).min(dh / 8);
+                    let by1 = vh.saturating_sub(bot_inset);
+                    let outer_h = (dh / 5).clamp(1, 160);
+                    let sy0 = oh.max(by1.saturating_sub(outer_h)).min(max_y);
+                    (sy0, by1.max(sy0 + 1).min(vh))
+                } else {
+                    let bot_inset = if dh > 180 {
+                        DEFAULT_MARGIN_PX.max(dh / 16).min(16)
+                    } else {
+                        DEFAULT_MARGIN_PX.min(dh / 4)
+                    };
+                    let sy0 = oh.min(max_y);
+                    (sy0, vh.saturating_sub(bot_inset).max(sy0 + 1).min(vh))
+                };
+                copy_horizontal_strip((GRID_DIM * 2 + 2) as u32, sy0, sy1);
+            }
+            if has_right_seam {
+                let seam_pad = 8u32.min(dw / 8);
+                let right_inset = DEFAULT_MARGIN_PX.max(8).min(dw / 8);
+                let seam_w = (dw / 4).clamp(1, 200);
+                let sx0 = (ow + seam_pad).min(max_x);
+                let limit_x = vw.saturating_sub(right_inset);
+                let sx1 = (sx0 + seam_w).min(limit_x.max(sx0 + 1)).min(vw);
+                copy_vertical_strip((GRID_DIM * 2 + 4) as u32, sx0, sx1);
+            }
+            if has_bottom_seam {
+                let seam_pad = 8u32.min(dh / 8);
+                let bot_inset = DEFAULT_MARGIN_PX.max(8).min(dh / 8);
+                let seam_h = (dh / 4).clamp(1, 200);
+                let sy0 = (oh + seam_pad).min(max_y);
+                let limit_y = vh.saturating_sub(bot_inset);
+                let sy1 = (sy0 + seam_h).min(limit_y.max(sy0 + 1)).min(vh);
+                copy_horizontal_strip((GRID_DIM * 2 + 6) as u32, sy0, sy1);
             }
             Some(PendingGridTicket {
                 slot: slot_idx,
@@ -1933,10 +2668,19 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
                         out.full.copy_from_slice(&slice[..GRID_CELLS]);
                         out.right_strip
                             .copy_from_slice(&slice[GRID_CELLS..GRID_CELLS + STRIP_CELLS]);
-                        out.bottom_strip
-                            .copy_from_slice(&slice[GRID_CELLS + STRIP_CELLS..RESIZE_GRID_CELLS]);
+                        out.bottom_strip.copy_from_slice(
+                            &slice[GRID_CELLS + STRIP_CELLS..GRID_CELLS + STRIP_CELLS * 2],
+                        );
+                        out.right_seam_strip.copy_from_slice(
+                            &slice[GRID_CELLS + STRIP_CELLS * 2..GRID_CELLS + STRIP_CELLS * 3],
+                        );
+                        out.bottom_seam_strip.copy_from_slice(
+                            &slice[GRID_CELLS + STRIP_CELLS * 3..RESIZE_GRID_CELLS],
+                        );
                         out.has_right_strip = slot.has_right_strip;
                         out.has_bottom_strip = slot.has_bottom_strip;
+                        out.has_right_seam = slot.has_right_seam;
+                        out.has_bottom_seam = slot.has_bottom_seam;
                         unsafe { ctx.Unmap(&slot.buffer, 0) };
                         slot.in_use = false;
                         Ok(true)
@@ -1989,8 +2733,24 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
                         } else {
                             out.bottom_strip = [TileCell::default(); STRIP_CELLS];
                         }
+                        if slot.has_right_seam {
+                            for cell in 0..STRIP_CELLS {
+                                out.right_seam_strip[cell] = read_2x2(cell, GRID_DIM * 2 + 4);
+                            }
+                        } else {
+                            out.right_seam_strip = [TileCell::default(); STRIP_CELLS];
+                        }
+                        if slot.has_bottom_seam {
+                            for cell in 0..STRIP_CELLS {
+                                out.bottom_seam_strip[cell] = read_2x2(cell, GRID_DIM * 2 + 6);
+                            }
+                        } else {
+                            out.bottom_seam_strip = [TileCell::default(); STRIP_CELLS];
+                        }
                         out.has_right_strip = slot.has_right_strip;
                         out.has_bottom_strip = slot.has_bottom_strip;
+                        out.has_right_seam = slot.has_right_seam;
+                        out.has_bottom_seam = slot.has_bottom_seam;
                         unsafe { ctx.Unmap(&slot.texture, 0) };
                         slot.in_use = false;
                         Ok(true)
@@ -2153,22 +2913,53 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_profiler_gives_fast_apps_short_guards_and_protects_slow_electron_apps() {
+    fn adaptive_profiler_gives_fast_apps_short_guards_and_never_drops_slow_apps_to_32ms() {
         let mut profiler = AppRepaintProfiler::default();
-        // Fast native app: 28 ms repaint, zero transients
+        // Fast native Rust app: 28 ms repaint, zero transients
+        profiler.set_client_engine_hint(100, ClientEngineHint::NativeFast);
         profiler.record_settled_frame(100, 28.0, 5.0, false, false);
         profiler.record_settled_frame(100, 32.0, 5.2, false, false);
-        // Slow Electron app: 340 ms repaint, observed transient narrow frame
-        profiler.record_settled_frame(200, 340.0, 6.0, true, true);
+        // Slow Electron app: 3 x 400 ms repaints with transients and blank panes
+        profiler.set_client_engine_hint(200, ClientEngineHint::ChromiumElectron);
+        for _ in 0..3 {
+            profiler.record_settled_frame(200, 400.0, 6.0, true, true);
+        }
 
         let fast_guard = profiler.reversal_guard_100ns(100, true, false, false);
+        let fast_after_transient = profiler.reversal_guard_100ns(100, true, true, true);
         let slow_guard = profiler.reversal_guard_100ns(200, true, false, false);
+        let slow_after_transient = profiler.reversal_guard_100ns(200, true, true, true);
         assert!(fast_guard <= 80 * 10_000, "fast_guard={fast_guard}");
-        assert!(slow_guard >= 350 * 10_000, "slow_guard={slow_guard}");
-        // Once a transient already flushed, even the slow app releases in 32 ms
-        assert_eq!(
-            profiler.reversal_guard_100ns(200, true, true, true),
-            32 * 10_000
+        assert!(
+            fast_after_transient <= 60 * 10_000,
+            "fast_after_transient={fast_after_transient}"
+        );
+        assert!(slow_guard >= 480 * 10_000, "slow_guard={slow_guard}");
+        // Observing a transient incomplete frame on an unstable Electron app must NOT
+        // drop the reversal guard to 32 ms!
+        assert!(
+            slow_after_transient >= 300 * 10_000,
+            "slow_after_transient={} ms (must not drop to 32 ms)",
+            slow_after_transient / 10_000
+        );
+
+        // Chromium seed protects cold start, then yields to evidence after >= 3 fast clean frames.
+        profiler.set_client_engine_hint(300, ClientEngineHint::ChromiumElectron);
+        assert!(profiler.is_multi_stage_app(300));
+        for _ in 0..3 {
+            profiler.record_paint_sample(
+                300,
+                TransitionCategory::SplitToFull,
+                40.0,
+                4.0,
+                false,
+                false,
+                false,
+            );
+        }
+        assert!(
+            !profiler.is_multi_stage_app(300),
+            "3 consecutive fast clean frames should override Chromium seed"
         );
     }
 
@@ -2686,5 +3477,357 @@ mod tests {
             );
         }
         assert_eq!(validator.in_use_count(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn gpu_large_resize_catches_outer_seam_and_middle_blind_spots_on_compute_and_fallback() {
+        let d3d = crate::render::d3d11::D3d11Context::new().expect("D3D11 context");
+
+        // Compact proportional textures exercising every Issue A blind-spot geometry
+        // (outer 320px edge, inner 320px seam, 600px/900px dark edge, 150px transparent hole,
+        // and Spotify 992x1880 with 110px transparent right edge) on BOTH compute AND fallback!
+        let painted_px = |x: u32, y: u32| -> [u8; 4] {
+            let v = if ((x / 4) + (y / 4)).is_multiple_of(2) {
+                205u8
+            } else {
+                48u8
+            };
+            [v, v.saturating_sub(8), v.saturating_sub(16), 255]
+        };
+
+        for disable_compute in [false, true] {
+            let label = if disable_compute {
+                "fallback"
+            } else {
+                "compute"
+            };
+            let mut validator = GpuGridValidator::new(d3d.clone());
+            if disable_compute {
+                validator.disable_compute_for_test();
+            }
+
+            // 1. Horizontal expansion 1354x256 -> 2729x256 (exact horizontal geometry from audit)
+            let h_cases: &[(&str, u32, u32, [u8; 4], FrameVerdict)] = &[
+                ("painted", 2729, 2729, [0, 0, 0, 255], FrameVerdict::Valid),
+                (
+                    "320px_black_edge",
+                    2409,
+                    2729,
+                    [0, 0, 0, 255],
+                    FrameVerdict::Rejected(RejectReason::DarkBlankFill),
+                ),
+                (
+                    "320px_transparent_edge",
+                    2409,
+                    2729,
+                    [0, 0, 0, 0],
+                    FrameVerdict::Rejected(RejectReason::UnpaintedAlpha),
+                ),
+                (
+                    "320px_dark_edge",
+                    2409,
+                    2729,
+                    [23, 14, 11, 255],
+                    FrameVerdict::Rejected(RejectReason::DarkBlankFill),
+                ),
+                (
+                    "320px_dark_seam",
+                    1354,
+                    1674,
+                    [23, 14, 11, 255],
+                    FrameVerdict::Rejected(RejectReason::DarkBlankFill),
+                ),
+                (
+                    "600px_dark_edge",
+                    2129,
+                    2729,
+                    [23, 14, 11, 255],
+                    FrameVerdict::Rejected(RejectReason::DarkBlankFill),
+                ),
+                (
+                    "150px_transparent_middle_hole",
+                    1704,
+                    1854,
+                    [0, 0, 0, 0],
+                    FrameVerdict::Rejected(RejectReason::UnpaintedAlpha),
+                ),
+            ];
+            for &(name, b0, b1, fill, expected) in h_cases {
+                let tex = create_test_bgra_texture(&d3d, 2729, 256, !disable_compute, |x, y| {
+                    if x >= b0 && x < b1 {
+                        fill
+                    } else {
+                        painted_px(x, y)
+                    }
+                });
+                let ticket = validator
+                    .dispatch_for_resize(&tex, 1354, 256, 2729, 256)
+                    .expect("dispatch h");
+                let mut res = ResizeGridResult::default();
+                assert!(
+                    validator
+                        .try_read_resize_grid(ticket, false, &mut res)
+                        .unwrap()
+                );
+                let a = analyze_resize_grid(&res, 1354, 256, 2729, 256);
+                assert_eq!(
+                    evaluate_frame_analysis(&a, 4.0, false),
+                    expected,
+                    "{label} horiz {name}: opaque={:.2} dark={:.2} non_blk={:.2}",
+                    a.exposed_opaque_ratio,
+                    a.exposed_dark_flat_ratio,
+                    a.exposed_non_black_ratio
+                );
+            }
+
+            // 2. Vertical expansion 256x857 -> 256x1736 (exact vertical geometry from audit)
+            let v_cases: &[(&str, u32, u32, [u8; 4], FrameVerdict)] = &[
+                ("painted", 1736, 1736, [0, 0, 0, 255], FrameVerdict::Valid),
+                (
+                    "320px_transparent_bottom",
+                    1416,
+                    1736,
+                    [0, 0, 0, 0],
+                    FrameVerdict::Rejected(RejectReason::UnpaintedAlpha),
+                ),
+                (
+                    "320px_black_bottom",
+                    1416,
+                    1736,
+                    [0, 0, 0, 255],
+                    FrameVerdict::Rejected(RejectReason::DarkBlankFill),
+                ),
+                (
+                    "320px_dark_seam",
+                    857,
+                    1177,
+                    [23, 14, 11, 255],
+                    FrameVerdict::Rejected(RejectReason::DarkBlankFill),
+                ),
+                (
+                    "150px_transparent_middle_hole",
+                    1207,
+                    1357,
+                    [0, 0, 0, 0],
+                    FrameVerdict::Rejected(RejectReason::UnpaintedAlpha),
+                ),
+            ];
+            for &(name, b0, b1, fill, expected) in v_cases {
+                let tex = create_test_bgra_texture(&d3d, 256, 1736, !disable_compute, |x, y| {
+                    if y >= b0 && y < b1 {
+                        fill
+                    } else {
+                        painted_px(x, y)
+                    }
+                });
+                let ticket = validator
+                    .dispatch_for_resize(&tex, 256, 857, 256, 1736)
+                    .expect("dispatch v");
+                let mut res = ResizeGridResult::default();
+                assert!(
+                    validator
+                        .try_read_resize_grid(ticket, false, &mut res)
+                        .unwrap()
+                );
+                let a = analyze_resize_grid(&res, 256, 857, 256, 1736);
+                assert_eq!(
+                    evaluate_frame_analysis(&a, 4.0, false),
+                    expected,
+                    "{label} vert {name}: opaque={:.2} dark={:.2} non_blk={:.2}",
+                    a.exposed_opaque_ratio,
+                    a.exposed_dark_flat_ratio,
+                    a.exposed_non_black_ratio
+                );
+            }
+
+            // 3. Spotify control (992x256, old_w=496 -> 992) with 110px transparent right edge [882, 992)
+            let spotify_hole =
+                create_test_bgra_texture(&d3d, 992, 256, !disable_compute, |x, y| {
+                    if x >= 882 {
+                        [0, 0, 0, 0]
+                    } else {
+                        painted_px(x, y)
+                    }
+                });
+            let t_sp = validator
+                .dispatch_for_resize(&spotify_hole, 496, 256, 992, 256)
+                .expect("dispatch spotify");
+            let mut g_sp = ResizeGridResult::default();
+            assert!(
+                validator
+                    .try_read_resize_grid(t_sp, false, &mut g_sp)
+                    .unwrap()
+            );
+            let a_sp = analyze_resize_grid(&g_sp, 496, 256, 992, 256);
+            assert!(
+                a_sp.exposed_opaque_ratio < 0.25,
+                "{label} Spotify 110px transparent edge opaque_ratio={:.2}",
+                a_sp.exposed_opaque_ratio
+            );
+            assert_eq!(
+                evaluate_frame_analysis(&a_sp, 4.0, false),
+                FrameVerdict::Rejected(RejectReason::UnpaintedAlpha),
+                "{label} Spotify 110px transparent right edge must be rejected"
+            );
+
+            // 4. Legitimately translucent window (unexposed half also translucent alpha=0)
+            //    must NOT be falsely rejected as UnpaintedAlpha.
+            let glass_tex = create_test_bgra_texture(&d3d, 992, 256, !disable_compute, |x, y| {
+                if (x + y).is_multiple_of(3) {
+                    [200, 200, 200, 255]
+                } else {
+                    [0, 0, 0, 0]
+                }
+            });
+            let t_gl = validator
+                .dispatch_for_resize(&glass_tex, 496, 256, 992, 256)
+                .expect("dispatch glass");
+            let mut g_gl = ResizeGridResult::default();
+            assert!(
+                validator
+                    .try_read_resize_grid(t_gl, false, &mut g_gl)
+                    .unwrap()
+            );
+            let a_gl = analyze_resize_grid(&g_gl, 496, 256, 992, 256);
+            assert_eq!(
+                evaluate_frame_analysis(&a_gl, 1.0, false),
+                FrameVerdict::Valid,
+                "{label} translucent window should be accepted"
+            );
+
+            assert_eq!(validator.in_use_count(), 0, "{label}: leaked readback slot");
+        }
+    }
+
+    #[test]
+    fn dark_editor_matching_outer_margin_uses_quiescence_while_mismatched_gutter_hard_rejects() {
+        let editor_bg = [28, 24, 24, 255];
+        let mismatched_gutter = [6, 6, 8, 255];
+
+        // Dark editor: unexposed half has code rows + flat #18181c editor background cells,
+        // newly exposed right half has code extending past old_w + 220px matching empty margin on outer right.
+        let matching_margin = make_grid(|tx, ty| {
+            if (tx >= 14 && (2..GRID_DIM - 2).contains(&ty))
+                || (tx < 8 && (ty == 4 || ty == 5 || ty == 10 || ty == 11))
+            {
+                flat_cell(editor_bg)
+            } else {
+                rich_cell(editor_bg)
+            }
+        });
+        let mut res_match = ResizeGridResult {
+            full: matching_margin,
+            has_right_strip: true,
+            ..ResizeGridResult::default()
+        };
+        res_match.right_strip = [flat_cell(editor_bg); STRIP_CELLS];
+        let a_match = analyze_resize_grid(&res_match, 1354, 1736, 2729, 1736);
+        assert_eq!(
+            evaluate_frame_analysis(&a_match, 4.0, false),
+            FrameVerdict::SuspectFlat(RejectReason::DarkBlankFill),
+            "matching dark editor outer margin should settle via quiescence rather than permanent reject"
+        );
+
+        // Same layout, but outer edge is mismatched dark blank void -> hard Rejected!
+        let mut res_mismatch = ResizeGridResult {
+            full: matching_margin,
+            has_right_strip: true,
+            ..ResizeGridResult::default()
+        };
+        res_mismatch.right_strip = [flat_cell(mismatched_gutter); STRIP_CELLS];
+        let a_mis = analyze_resize_grid(&res_mismatch, 1354, 1736, 2729, 1736);
+        assert_eq!(
+            evaluate_frame_analysis(&a_mis, 4.0, false),
+            FrameVerdict::Rejected(RejectReason::DarkBlankFill),
+            "mismatched dark gutter must remain hard Rejected"
+        );
+    }
+
+    #[test]
+    fn profiler_isolates_transition_categories_decays_instability_and_learns_post_handoff_failures()
+    {
+        let mut p = AppRepaintProfiler::default();
+        assert_eq!(
+            ClientEngineHint::from_window_class("Chrome_WidgetWin_1"),
+            ClientEngineHint::ChromiumElectron
+        );
+        assert_eq!(
+            ClientEngineHint::from_window_class("Zed::Window"),
+            ClientEngineHint::NativeFast
+        );
+
+        // Fast SmallAdjustment samples must not erase slow MonitorDpiTransfer history.
+        p.record_paint_sample(
+            501,
+            TransitionCategory::MonitorDpiTransfer,
+            420.0,
+            5.0,
+            true,
+            true,
+            false,
+        );
+        for _ in 0..4 {
+            p.record_paint_sample(
+                501,
+                TransitionCategory::SmallAdjustment,
+                35.0,
+                5.0,
+                false,
+                false,
+                false,
+            );
+        }
+        let dpi_extra = p.category_adaptive_extra_ns(
+            501,
+            TransitionCategory::MonitorDpiTransfer,
+            180 * 1_000_000,
+        );
+        let small_extra =
+            p.category_adaptive_extra_ns(501, TransitionCategory::SmallAdjustment, 180 * 1_000_000);
+        assert!(
+            dpi_extra >= 450 * 1_000_000,
+            "dpi_extra={} ms",
+            dpi_extra / 1_000_000
+        );
+        assert!(dpi_extra > small_extra);
+
+        // Post-handoff late blank failure elevates app immediately into multi-stage protection.
+        p.set_client_engine_hint(502, ClientEngineHint::NativeFast);
+        p.record_paint_sample(
+            502,
+            TransitionCategory::SplitToFull,
+            30.0,
+            4.0,
+            false,
+            false,
+            false,
+        );
+        assert!(!p.is_multi_stage_app(502));
+        p.record_post_handoff_failure(502, TransitionCategory::SplitToFull);
+        assert!(p.is_multi_stage_app(502));
+        let elevated = p.reversal_guard_100ns(502, true, true, true);
+        assert!(
+            elevated >= 240 * 10_000,
+            "elevated={} ms",
+            elevated / 10_000
+        );
+
+        // Instability decays cleanly back down after sustained clean frames.
+        for _ in 0..16 {
+            p.record_paint_sample(
+                502,
+                TransitionCategory::SplitToFull,
+                35.0,
+                4.0,
+                false,
+                false,
+                false,
+            );
+        }
+        assert!(
+            !p.is_multi_stage_app(502),
+            "instability score should decay after sustained clean fast frames"
+        );
     }
 }

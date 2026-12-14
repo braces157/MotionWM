@@ -706,6 +706,51 @@ mod win {
             Some((*meta, Rc::clone(&handle.surface)))
         }
 
+        /// Creates a standalone transient `IDCompositionSurface` from a provisional GPU
+        /// frame WITHOUT inserting it into the LRU destination cache, preventing unconfirmed
+        /// mid-reflow frames from poisoning future transitions.
+        pub fn create_provisional_surface(
+            &mut self,
+            gpu: &D3d11Context,
+            dcomp: &IDCompositionDesktopDevice,
+            extended_frame_bounds: Rect,
+            src_texture: &ID3D11Texture2D,
+            valid_w: u32,
+            valid_h: u32,
+        ) -> Result<Rc<IDCompositionSurface>> {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { src_texture.GetDesc(&mut desc) };
+            let copy_w = valid_w.min(desc.Width);
+            let copy_h = valid_h.min(desc.Height);
+            if copy_w == 0
+                || copy_h == 0
+                || (copy_w as i32).abs_diff(extended_frame_bounds.width)
+                    > POOL_SIZE_TOLERANCE_PX as u32
+                || (copy_h as i32).abs_diff(extended_frame_bounds.height)
+                    > POOL_SIZE_TOLERANCE_PX as u32
+            {
+                return Err(E_FAIL.into());
+            }
+            let surface = if let Some(idx) = self
+                .free_surfaces
+                .iter()
+                .position(|(w, h, s)| *w == copy_w && *h == copy_h && Rc::strong_count(s) == 1)
+            {
+                self.free_surfaces.swap_remove(idx).2
+            } else {
+                Rc::new(unsafe {
+                    dcomp.CreateSurface(
+                        copy_w,
+                        copy_h,
+                        DXGI_FORMAT_B8G8R8A8_UNORM,
+                        DXGI_ALPHA_MODE_PREMULTIPLIED,
+                    )?
+                })
+            };
+            blit_gpu_texture_to_dcomp(gpu, &surface, src_texture, copy_w, copy_h)?;
+            Ok(surface)
+        }
+
         /// Uploads a validated WGC `ID3D11Texture2D` directly into an immutable-while-displayed
         /// `IDCompositionSurface` using a GPU-to-GPU `CopySubresourceRegion`.
         #[allow(clippy::too_many_arguments)]

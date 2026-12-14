@@ -167,8 +167,8 @@ impl HandoffPlan {
     ) -> Self {
         let slide_end_ns = start_ns.saturating_add(duration_ns);
         let present_grace_ns = frame_period_ns.clamp(8 * NS_PER_MS, 17 * NS_PER_MS);
-        let large_reflow = to.width.saturating_sub(from.width) > LARGE_REFLOW_DELTA_PX
-            || to.height.saturating_sub(from.height) > LARGE_REFLOW_DELTA_PX;
+        let large_reflow = to.width.abs_diff(from.width) > LARGE_REFLOW_DELTA_PX as u32
+            || to.height.abs_diff(from.height) > LARGE_REFLOW_DELTA_PX as u32;
 
         match shape {
             TileTransitionShape::ConstantSize
@@ -189,7 +189,7 @@ impl HandoffPlan {
                 let extra = if large_reflow {
                     adaptive_extra_ns.clamp(BASE_REPAINT_LIMIT_NS, 340 * NS_PER_MS)
                 } else {
-                    BASE_REPAINT_LIMIT_NS
+                    adaptive_extra_ns.clamp(BASE_REPAINT_LIMIT_NS, 240 * NS_PER_MS)
                 };
                 Self {
                     probe_not_before_ns: 0,
@@ -279,6 +279,31 @@ impl HandoffPlan {
         let observed = frame_ns.unwrap_or(now_ns).min(now_ns);
         let presented = observed.saturating_add(self.present_grace_ns);
         presented.max(self.slide_end_ns).min(self.hard_deadline_ns)
+    }
+
+    /// Computes the earliest safe overlay retirement timestamp when committing an optional
+    /// Layer 4 visual blend (`blend_ns`) at `now_ns`.
+    ///
+    /// - When `blend_ns == 0` (direct pixel-aligned cut), native settle timing (`frame_ns`)
+    ///   governs eligibility so already-settled apps reveal immediately with zero extra wait.
+    /// - When `blend_ns > 0`, guarantees the newly submitted DirectComposition visual blend
+    ///   actually completes presentation (`now_ns + blend_ns + present_grace_ns`) instead of
+    ///   allowing an older capture timestamp to hide the stage in the same pass!
+    pub fn release_time_with_visual_commit(
+        &self,
+        now_ns: u64,
+        frame_ns: Option<u64>,
+        blend_ns: u64,
+    ) -> u64 {
+        let native_ready = self.release_time_for_frame(now_ns, frame_ns);
+        if blend_ns == 0 {
+            native_ready
+        } else {
+            let visual_done = now_ns
+                .saturating_add(blend_ns)
+                .saturating_add(self.present_grace_ns);
+            native_ready.max(visual_done)
+        }
     }
 
     /// Selects the handoff fade duration for retiring the compositor stage.
@@ -380,5 +405,36 @@ mod tests {
             check_native_alignment(None, None, target),
             NativeAlignment::Unavailable
         );
+    }
+
+    #[test]
+    fn visual_blend_commit_never_retires_in_same_pass_as_stale_capture_timestamp() {
+        // Reproduces Issue E from electron-ba399a7:
+        // MonitorEnter slide_end = 320 ms, frame captured at 370 ms, processed at 440 ms.
+        let src = Rect::new(0, 0, 1000, 1800);
+        let dst = Rect::new(119, 32, 1354, 1736);
+        let plan = HandoffPlan::build(
+            TileTransitionShape::MonitorEnter { cached_dest: false },
+            0,
+            320 * NS_PER_MS,
+            8_333_333,
+            src,
+            dst,
+            true,
+            false,
+            520 * NS_PER_MS,
+        );
+        let now_ns = 440 * NS_PER_MS;
+        let frame_ns = Some(370 * NS_PER_MS);
+
+        // Direct aligned cut (blend_ns = 0) may retire immediately at 440 ms (386 <= 440).
+        let direct_release = plan.release_time_with_visual_commit(now_ns, frame_ns, 0);
+        assert_eq!(direct_release, 386 * NS_PER_MS);
+        assert!(now_ns >= direct_release);
+
+        // A 32 ms visual blend committed at 440 ms MUST NOT retire at 440 ms!
+        let blend_release = plan.release_time_with_visual_commit(now_ns, frame_ns, 32 * NS_PER_MS);
+        assert_eq!(blend_release, (440 + 32 + 16) * NS_PER_MS);
+        assert!(blend_release > now_ns);
     }
 }

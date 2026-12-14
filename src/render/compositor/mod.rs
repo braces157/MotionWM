@@ -365,10 +365,14 @@ mod active {
                     capture,
                     ..
                 } => {
-                    let mut capture_targets =
-                        compositor.after_placement(timeline, hwnd_by_window, |pid, base, rev| {
-                            capture.adaptive_post_slide_extra_ns(pid, base, rev)
-                        });
+                    let mut capture_targets = compositor.after_placement(
+                        timeline,
+                        hwnd_by_window,
+                        |pid, category, engine_hint, base| {
+                            capture.set_client_engine_hint(pid, engine_hint);
+                            capture.category_adaptive_extra_ns(pid, category, base)
+                        },
+                    );
                     capture_targets.retain(|t| !hidden_windows.contains(&t.window));
                     if !capture_targets.is_empty() {
                         capture.track(generation, capture_targets);
@@ -421,17 +425,27 @@ mod active {
                                 generation,
                                 monitor_id,
                                 ..
+                            }
+                            | CaptureEvent::ProvisionalFrame {
+                                window,
+                                generation,
+                                monitor_id,
+                                ..
                             } => capture.take_validated_frame(window, generation, monitor_id),
                             CaptureEvent::CacheSnapshotReady {
                                 window, monitor_id, ..
                             } => capture.take_validated_frame(window, 0, monitor_id),
-                            CaptureEvent::FrameRejected { .. } => None,
+                            CaptureEvent::FrameRejected { .. }
+                            | CaptureEvent::ReadinessRevoked { .. } => None,
                         };
                         compositor.on_capture_event(
                             event,
                             captured,
                             origin.elapsed().as_nanos() as u64,
                         );
+                    }
+                    for (gen_id, win, mon) in compositor.take_committed_handoffs() {
+                        capture.notify_handoff_committed(gen_id, win, mon);
                     }
                     if got {
                         compositor.update_capture_session_count(capture.active_session_count());
@@ -452,8 +466,15 @@ mod active {
                 Self::Legacy { overlays, .. } => {
                     overlays.present_frame(timeline, now_ns, workspace_area)
                 }
-                Self::Hybrid { compositor, .. } => {
-                    compositor.present_frame(timeline, now_ns, workspace_area)
+                Self::Hybrid {
+                    compositor,
+                    capture,
+                    ..
+                } => {
+                    compositor.present_frame(timeline, now_ns, workspace_area);
+                    for (gen_id, win, mon) in compositor.take_committed_handoffs() {
+                        capture.notify_handoff_committed(gen_id, win, mon);
+                    }
                 }
             }
         }
@@ -462,7 +483,16 @@ mod active {
             match self {
                 Self::Native { .. } => {}
                 Self::Legacy { overlays, .. } => overlays.tick_post_slide_hold(now_ns),
-                Self::Hybrid { compositor, .. } => compositor.tick_post_slide_hold(now_ns),
+                Self::Hybrid {
+                    compositor,
+                    capture,
+                    ..
+                } => {
+                    compositor.tick_post_slide_hold(now_ns);
+                    for (gen_id, win, mon) in compositor.take_committed_handoffs() {
+                        capture.notify_handoff_committed(gen_id, win, mon);
+                    }
+                }
             }
         }
 
@@ -556,7 +586,7 @@ mod active {
                     let pool = compositor.pool_stats();
                     let diag = compositor.diagnostics_summary();
                     format!(
-                        "renderer=hybrid, vram_mib={:.1}, cached={}, cache_hits={}, cache_misses={}, sessions={}, timeouts={}, fallbacks={}",
+                        "renderer=hybrid, vram_mib={:.1}, cached={}, cache_hits={}, cache_misses={}, sessions={}, timeouts={}, fallbacks={}, revoked={}",
                         pool.total_bytes as f64 / (1024.0 * 1024.0),
                         pool.active_entries,
                         pool.hits,
@@ -564,6 +594,7 @@ mod active {
                         capture.active_session_count(),
                         diag.timeout_handoffs,
                         diag.fallback_count,
+                        diag.revoked_readiness_count,
                     )
                 }
             }

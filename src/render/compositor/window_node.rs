@@ -30,6 +30,7 @@ mod win_node {
     use crate::render::compositor::handoff::{HandoffPlan, TileTransitionShape};
     use crate::render::compositor::scheduler::{LocalTransferPath, win_sched};
     use crate::render::compositor::state::{HandoffReason, WindowStateMachine};
+    use crate::render::compositor::validation::{ClientEngineHint, TransitionCategory};
     use crate::render::d3d11::D3d11Context;
     use crate::timeline::{Pose, SlideTiming};
 
@@ -245,9 +246,12 @@ mod win_node {
         pub end_pose: Pose,
         pub source_frame: Rect,
         pub source_dpi: u32,
+        pub engine_hint: ClientEngineHint,
+        pub category: TransitionCategory,
         pub was_uncloaked: bool,
         pub needs_snapshot_sync: bool,
         pub validated_ready_at_ns: Option<u64>,
+        pub blend_committed_ns: Option<u64>,
         pub validated_reason: Option<HandoffReason>,
         pub has_validated_gpu_surface: bool,
         pub last_content_hash: Option<u64>,
@@ -374,9 +378,12 @@ mod win_node {
                 end_pose: Pose::default(),
                 source_frame: Rect::default(),
                 source_dpi: 0,
+                engine_hint: ClientEngineHint::Unknown,
+                category: TransitionCategory::SmallAdjustment,
                 was_uncloaked: false,
                 needs_snapshot_sync: false,
                 validated_ready_at_ns: None,
+                blend_committed_ns: None,
                 validated_reason: None,
                 has_validated_gpu_surface: false,
                 last_content_hash: None,
@@ -471,12 +478,15 @@ mod win_node {
             self.local_path = None;
             self.needs_snapshot_sync = false;
             self.validated_ready_at_ns = None;
+            self.blend_committed_ns = None;
             self.validated_reason = None;
             self.has_validated_gpu_surface = false;
             self.pending_reshape_surface = None;
             self.source_content_size = (0, 0);
             self.source_covers_end = false;
             self.source_dpi = 0;
+            self.engine_hint = ClientEngineHint::Unknown;
+            self.category = TransitionCategory::SmallAdjustment;
             self.was_uncloaked = false;
         }
 
@@ -533,6 +543,7 @@ mod win_node {
             self.pending_reshape_surface = None;
             self.has_validated_gpu_surface = false;
             self.validated_ready_at_ns = None;
+            self.blend_committed_ns = None;
             self.validated_reason = None;
             self.needs_snapshot_sync = false;
             self.set_border_color(gpu, border_bgra)?;
@@ -628,6 +639,7 @@ mod win_node {
             self.pending_reshape_surface = None;
             self.has_validated_gpu_surface = false;
             self.validated_ready_at_ns = None;
+            self.blend_committed_ns = None;
             self.validated_reason = None;
             self.source_content_size = source_content_size;
             self.source_covers_end = source_covers_end;
@@ -959,8 +971,14 @@ mod win_node {
 
                 // For Shrink, keep full original source visible until 86% of duration,
                 // then crossfade smoothly into the live resized window across the final 14%
-                // using a fresh IDCompositionEffectGroup.
+                // using a fresh IDCompositionEffectGroup — EXCEPT on large (>300 px)
+                // Chromium/Electron shrinks (e.g. split restore 2729 -> 1354), which reflow
+                // panels asynchronously (~350 ms) and instead wait for validated Layer 4!
+                let large_chromium_shrink = self.engine_hint == ClientEngineHint::ChromiumElectron
+                    && (self.source_frame.width.saturating_sub(to.rect.width) > 300
+                        || self.source_frame.height.saturating_sub(to.rect.height) > 300);
                 if matches!(self.shape, TileTransitionShape::Shrink)
+                    && !large_chromium_shrink
                     && let Some(ref lv) = self.live
                 {
                     let fx = device.CreateEffectGroup()?;

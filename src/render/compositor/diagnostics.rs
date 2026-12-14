@@ -10,6 +10,7 @@ use std::collections::VecDeque;
 
 use crate::layout::WindowId;
 use crate::render::compositor::state::{HandoffReason, RecoveryReason};
+use crate::render::compositor::validation::{ClientEngineHint, TransitionCategory};
 use crate::timeline::TransitionKind;
 
 const DEFAULT_RING_CAPACITY: usize = 256;
@@ -38,16 +39,29 @@ pub struct TransitionRecord {
     pub window: WindowId,
     pub monitor_id: u32,
     pub transition_kind: TransitionKind,
+    pub category: Option<TransitionCategory>,
+    pub engine_hint: Option<ClientEngineHint>,
+    pub source_dpi: u32,
+    pub target_dpi: u32,
+    pub source_size: (i32, i32),
+    pub target_size: (i32, i32),
     pub input_ns: u64,
     pub first_visible_ns: Option<u64>,
     pub native_placed_ns: Option<u64>,
     pub capture_startup_us: Option<u64>,
     pub cache_hit: bool,
     pub cache_age_ms: Option<u64>,
+    pub first_provisional_ns: Option<u64>,
     pub first_valid_frame_ns: Option<u64>,
     pub rejected_counts: u32,
+    pub revoked_counts: u32,
     pub last_reject_reason: Option<RejectReason>,
     pub confirmed_repaint_ns: Option<u64>,
+    pub blend_committed_ns: Option<u64>,
+    pub blend_duration_ns: u64,
+    pub last_frame_seq: u64,
+    pub newest_received_seq: u64,
+    pub client_paint_ms: Option<f64>,
     pub exposed_cells: Option<usize>,
     pub readback_slot: Option<(usize, u64)>,
     pub upload_ok: Option<bool>,
@@ -70,6 +84,7 @@ pub struct DiagnosticsSummary {
     pub timeout_handoffs: u64,
     pub interrupted_transitions: u64,
     pub rejected_frames: u64,
+    pub revoked_readiness_count: u64,
     pub fallback_count: u64,
     pub device_errors: u64,
     pub current_vram_bytes: usize,
@@ -164,16 +179,29 @@ impl DiagnosticsRecorder {
             window,
             monitor_id: 0,
             transition_kind,
+            category: None,
+            engine_hint: None,
+            source_dpi: 0,
+            target_dpi: 0,
+            source_size: (0, 0),
+            target_size: (0, 0),
             input_ns,
             first_visible_ns: None,
             native_placed_ns: None,
             capture_startup_us: None,
             cache_hit,
             cache_age_ms: None,
+            first_provisional_ns: None,
             first_valid_frame_ns: None,
             rejected_counts: 0,
+            revoked_counts: 0,
             last_reject_reason: None,
             confirmed_repaint_ns: None,
+            blend_committed_ns: None,
+            blend_duration_ns: 0,
+            last_frame_seq: 0,
+            newest_received_seq: 0,
+            client_paint_ms: None,
             exposed_cells: None,
             readback_slot: None,
             upload_ok: None,
@@ -185,6 +213,107 @@ impl DiagnosticsRecorder {
             vram_bytes: self.summary.current_vram_bytes,
             active_capture_sessions: self.summary.active_capture_sessions,
         });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_transition_profile(
+        &mut self,
+        generation: u64,
+        window: WindowId,
+        monitor_id: u32,
+        category: TransitionCategory,
+        engine_hint: ClientEngineHint,
+        source_dpi: u32,
+        target_dpi: u32,
+        source_size: (i32, i32),
+        target_size: (i32, i32),
+    ) {
+        if !self.enabled {
+            return;
+        }
+        if let Some(rec) = self.find_mut_mon(generation, window, monitor_id) {
+            rec.category = Some(category);
+            rec.engine_hint = Some(engine_hint);
+            rec.source_dpi = source_dpi;
+            rec.target_dpi = target_dpi;
+            rec.source_size = source_size;
+            rec.target_size = target_size;
+        }
+    }
+
+    pub fn mark_provisional_frame(
+        &mut self,
+        generation: u64,
+        window: WindowId,
+        monitor_id: u32,
+        now_ns: u64,
+        frame_seq: u64,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        if let Some(rec) = self.find_mut_mon(generation, window, monitor_id) {
+            rec.first_provisional_ns.get_or_insert(now_ns);
+            rec.last_frame_seq = rec.last_frame_seq.max(frame_seq);
+        }
+    }
+
+    pub fn record_revocation(
+        &mut self,
+        generation: u64,
+        window: WindowId,
+        monitor_id: u32,
+        frame_seq: u64,
+        reason: RejectReason,
+    ) {
+        self.summary.revoked_readiness_count =
+            self.summary.revoked_readiness_count.saturating_add(1);
+        if !self.enabled {
+            return;
+        }
+        if let Some(rec) = self.find_mut_mon(generation, window, monitor_id) {
+            rec.revoked_counts = rec.revoked_counts.saturating_add(1);
+            rec.last_reject_reason = Some(reason);
+            rec.newest_received_seq = rec.newest_received_seq.max(frame_seq);
+        }
+    }
+
+    pub fn record_visual_blend(
+        &mut self,
+        generation: u64,
+        window: WindowId,
+        monitor_id: u32,
+        committed_ns: u64,
+        blend_duration_ns: u64,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        if let Some(rec) = self.find_mut_mon(generation, window, monitor_id) {
+            rec.blend_committed_ns = Some(committed_ns);
+            rec.blend_duration_ns = blend_duration_ns;
+        }
+    }
+
+    pub fn record_frame_sequence(
+        &mut self,
+        generation: u64,
+        window: WindowId,
+        monitor_id: u32,
+        frame_seq: u64,
+        newest_received_seq: u64,
+        client_paint_ms: Option<f64>,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        if let Some(rec) = self.find_mut_mon(generation, window, monitor_id) {
+            rec.last_frame_seq = frame_seq;
+            rec.newest_received_seq = newest_received_seq;
+            if client_paint_ms.is_some() {
+                rec.client_paint_ms = client_paint_ms;
+            }
+        }
     }
 
     pub fn set_transition_context(
@@ -359,16 +488,34 @@ impl DiagnosticsRecorder {
             rec.vram_bytes = vram_bytes;
             rec.active_capture_sessions = active_capture_sessions;
             eprintln!(
-                "[hybrid-diag] gen={} win={} mon={} kind={:?} hit={} age_ms={:?} int={} rej={}({:?}) exp={:?} slot={:?} upload={:?} confirm_ms={:?} retire_ms={:.1} reason={:?} vram_mb={:.1}",
+                "[hybrid-diag] gen={} win={} mon={} kind={:?} cat={:?} eng={:?} dpi={}->{} sz={}x{}->{}x{} hit={} age_ms={:?} int={} rej={}({:?}) rev={} seq={}/{} paint_ms={:?} blend_ms={:?} exp={:?} slot={:?} upload={:?} confirm_ms={:?} retire_ms={:.1} reason={:?} vram_mb={:.1}",
                 rec.generation,
                 rec.window.0,
                 rec.monitor_id,
                 rec.transition_kind,
+                rec.category,
+                rec.engine_hint,
+                rec.source_dpi,
+                rec.target_dpi,
+                rec.source_size.0,
+                rec.source_size.1,
+                rec.target_size.0,
+                rec.target_size.1,
                 rec.cache_hit,
                 rec.cache_age_ms,
                 rec.interrupted,
                 rec.rejected_counts,
                 rec.last_reject_reason,
+                rec.revoked_counts,
+                rec.last_frame_seq,
+                rec.newest_received_seq,
+                rec.client_paint_ms.map(|m| (m * 10.0).round() / 10.0),
+                rec.blend_committed_ns.map(|b| {
+                    (
+                        ((b.saturating_sub(rec.input_ns)) as f64 / 1e5).round() / 10.0,
+                        rec.blend_duration_ns / 1_000_000,
+                    )
+                }),
                 rec.exposed_cells,
                 rec.readback_slot,
                 rec.upload_ok,

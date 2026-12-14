@@ -28,8 +28,8 @@ mod win_scene {
     use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowExW, GWL_EXSTYLE, GetShellWindow, GetWindowLongW, GetWindowRect, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos, WS_EX_TOPMOST,
+        FindWindowExW, GWL_EXSTYLE, GetClassNameW, GetShellWindow, GetWindowLongW, GetWindowRect,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos, WS_EX_TOPMOST,
     };
     use windows::core::{HRESULT, IUnknown, Interface, PCSTR, Result, w};
 
@@ -51,6 +51,7 @@ mod win_scene {
         DESTINATION_CACHE_MAX_AGE, GpuTexturePool, TexturePoolConfig, TexturePoolStats,
         WARM_CACHE_REFRESH_AGE,
     };
+    use crate::render::compositor::validation::{ClientEngineHint, TransitionCategory};
     use crate::render::compositor::window_node::{
         LiveThumbVisual, SharedThumbHandle, StillSource, WindowNode,
     };
@@ -105,6 +106,58 @@ mod win_scene {
                 }
             )
             && shape.exposes_new_pixels()
+    }
+
+    /// Queries the Win32 window class name without reading private titles to seed
+    /// `ClientEngineHint` (e.g. `Chrome_WidgetWin_*` -> `ChromiumElectron`).
+    fn query_client_engine_hint(hwnd: isize) -> ClientEngineHint {
+        if hwnd == 0 {
+            return ClientEngineHint::Unknown;
+        }
+        let mut buf = [0u16; 64];
+        let len = unsafe { GetClassNameW(HWND(hwnd as *mut _), &mut buf) };
+        if len <= 0 {
+            return ClientEngineHint::Unknown;
+        }
+        let class_name = String::from_utf16_lossy(&buf[..len as usize]);
+        ClientEngineHint::from_window_class(&class_name)
+    }
+
+    /// Classifies a tile transition into a dedicated repaint-profile category so small
+    /// adjustments never pollute mixed-DPI or rapid-reversal paint histories.
+    pub(crate) fn classify_transition_category(
+        shape: TileTransitionShape,
+        source_frame: Rect,
+        end_rect: Rect,
+        is_monitor_transfer: bool,
+        is_reversed_growth: bool,
+        dpi_changed: bool,
+        was_uncloaked_resize: bool,
+    ) -> TransitionCategory {
+        if is_reversed_growth {
+            TransitionCategory::RapidReversal
+        } else if dpi_changed || is_monitor_transfer {
+            TransitionCategory::MonitorDpiTransfer
+        } else if was_uncloaked_resize {
+            TransitionCategory::WorkspaceRestore
+        } else if matches!(shape, TileTransitionShape::Reshape { .. }) {
+            TransitionCategory::LayoutReshape
+        } else if matches!(
+            shape,
+            TileTransitionShape::Grow {
+                is_divider: true,
+                ..
+            }
+        ) {
+            TransitionCategory::SmallAdjustment
+        } else if matches!(shape, TileTransitionShape::Grow { .. })
+            && (end_rect.width.saturating_sub(source_frame.width) > 300
+                || end_rect.height.saturating_sub(source_frame.height) > 300)
+        {
+            TransitionCategory::SplitToFull
+        } else {
+            TransitionCategory::SmallAdjustment
+        }
     }
 
     /// Runtime settings for [`HybridCompositor`].
@@ -415,6 +468,7 @@ mod win_scene {
         last_transition_was_rapid_transfer: bool,
         last_transition_kind: TransitionKind,
         last_warm_attempt: HashMap<WindowId, Instant>,
+        retired_handoffs: Vec<(u64, WindowId, u32)>,
     }
 
     impl HybridCompositor {
@@ -447,7 +501,15 @@ mod win_scene {
                 last_transition_was_rapid_transfer: false,
                 last_transition_kind: TransitionKind::ReflowOrSwap,
                 last_warm_attempt: HashMap::with_capacity(16),
+                retired_handoffs: Vec::with_capacity(8),
             })
+        }
+
+        /// Drains `(generation, window, monitor_id)` tuples for nodes whose native handoff
+        /// just committed so [`HybridCaptureManager`] can transition them out of active
+        /// pre-handoff monitoring.
+        pub fn take_committed_handoffs(&mut self) -> Vec<(u64, WindowId, u32)> {
+            std::mem::take(&mut self.retired_handoffs)
         }
 
         pub fn gpu_context(&self) -> D3d11Context {
@@ -760,10 +822,12 @@ mod win_scene {
                         };
                     }
                     let source_dpi = unsafe { GetDpiForWindow(HWND(hwnd as *mut _)) };
+                    let engine_hint = query_client_engine_hint(hwnd);
                     node.hwnd = hwnd;
                     node.pid = pid;
                     node.shape = shape;
                     node.source_dpi = source_dpi;
+                    node.engine_hint = engine_hint;
                     node.was_uncloaked = was_uncloaked;
 
                     // Drive explicit state machine
@@ -1184,7 +1248,7 @@ mod win_scene {
             &mut self,
             timeline: &mut MotionTimeline,
             hwnd_by_window: &HashMap<WindowId, isize>,
-            adaptive_extra_fn: impl Fn(u32, u64, bool) -> u64,
+            adaptive_extra_fn: impl Fn(u32, TransitionCategory, ClientEngineHint, u64) -> u64,
         ) -> Vec<CaptureTarget> {
             let now_ns = self.origin.elapsed().as_nanos() as u64;
             let any_non_ws = self
@@ -1317,6 +1381,26 @@ mod win_scene {
                     let extreme_growth = node.end_pose.rect.width
                         > node.source_frame.width.saturating_mul(2)
                         || node.end_pose.rect.height > node.source_frame.height.saturating_mul(2);
+                    // Uncloaked + resized tiles on MoveAndFollow AND large (>300 px)
+                    // Chromium/Electron shrinks (e.g. 2729 -> 1354 split restore) need
+                    // repaint protection so multi-stage React/Blink layout reflow finishes
+                    // before native handoff!
+                    let was_uncloaked_resize =
+                        !node.was_uncloaked && node.source_frame != node.end_pose.rect;
+                    let is_large_chromium_shrink =
+                        matches!(node.shape, TileTransitionShape::Shrink)
+                            && node.engine_hint == ClientEngineHint::ChromiumElectron
+                            && (node
+                                .source_frame
+                                .width
+                                .saturating_sub(node.end_pose.rect.width)
+                                > 300
+                                || node
+                                    .source_frame
+                                    .height
+                                    .saturating_sub(node.end_pose.rect.height)
+                                    > 300);
+                    let needs_reflow_guard = was_uncloaked_resize || is_large_chromium_shrink;
                     let base_extra = if is_reversed_growth {
                         480 * 1_000_000
                     } else if dpi_changed || (is_monitor_transfer && extreme_growth) {
@@ -1325,22 +1409,42 @@ mod win_scene {
                         520 * 1_000_000
                     } else if is_monitor_transfer {
                         320 * 1_000_000
+                    } else if needs_reflow_guard {
+                        280 * 1_000_000
                     } else {
                         180 * 1_000_000
                     };
+                    let effective_shape = if needs_reflow_guard {
+                        TileTransitionShape::Grow {
+                            cached_dest: false,
+                            is_divider: false,
+                        }
+                    } else {
+                        node.shape
+                    };
+                    let category = classify_transition_category(
+                        effective_shape,
+                        node.source_frame,
+                        node.end_pose.rect,
+                        is_monitor_transfer,
+                        is_reversed_growth,
+                        dpi_changed,
+                        needs_reflow_guard,
+                    );
+                    node.category = category;
                     let adaptive_extra =
-                        adaptive_extra_fn(node.pid, base_extra, is_reversed_growth);
-
-                    // Uncloaked + resized tile on MoveAndFollow needs repaint protection!
-                    let effective_shape =
-                        if !node.was_uncloaked && node.source_frame != node.end_pose.rect {
-                            TileTransitionShape::Grow {
-                                cached_dest: false,
-                                is_divider: false,
-                            }
-                        } else {
-                            node.shape
-                        };
+                        adaptive_extra_fn(node.pid, category, node.engine_hint, base_extra);
+                    self.diag.set_transition_profile(
+                        stage.active_generation,
+                        node.window,
+                        stage.monitor_id,
+                        category,
+                        node.engine_hint,
+                        node.source_dpi,
+                        stage.dpi_x,
+                        (node.source_frame.width, node.source_frame.height),
+                        (node.end_pose.rect.width, node.end_pose.rect.height),
+                    );
 
                     let plan = HandoffPlan::build(
                         effective_shape,
@@ -1381,12 +1485,13 @@ mod win_scene {
                             previous_content_hash: node.last_content_hash,
                             deadline_ns: plan.hard_deadline_ns,
                             adaptive_protection: self.config.adaptive_repaint_protection,
-                            was_uncloaked_resize: !node.was_uncloaked
-                                && node.source_frame != node.end_pose.rect,
+                            was_uncloaked_resize: needs_reflow_guard,
                             source_dpi: node.source_dpi,
                             target_dpi: stage.dpi_x,
                             monitor_id: stage.monitor_id,
                             cache_only: false,
+                            category,
+                            engine_hint: node.engine_hint,
                         });
                     }
                 }
@@ -1478,6 +1583,8 @@ mod win_scene {
                     target_dpi: stage.dpi_x,
                     monitor_id: stage.monitor_id,
                     cache_only: true,
+                    category: TransitionCategory::SmallAdjustment,
+                    engine_hint: query_client_engine_hint(hwnd),
                 });
             }
             targets
@@ -1503,6 +1610,199 @@ mod win_scene {
                         Some(monitor_id),
                         reason,
                     );
+                }
+                CaptureEvent::ProvisionalFrame {
+                    generation,
+                    window,
+                    monitor_id,
+                    dominant_bg_bgra,
+                    interior_edge_density,
+                    content_hash,
+                    frame_ns: _,
+                    frame_seq,
+                    exposed_cells,
+                    readback_slot,
+                } => {
+                    self.diag
+                        .mark_provisional_frame(generation, window, monitor_id, now_ns, frame_seq);
+                    self.pool.update_window_appearance(
+                        window,
+                        dominant_bg_bgra,
+                        interior_edge_density,
+                    );
+                    let target_stage_idx = {
+                        let candidates: Vec<(u32, u64, bool, TileTransitionShape)> =
+                            self.stages
+                                .iter()
+                                .map(|s| {
+                                    let (active, shape) =
+                                        s.nodes.get(&window).map_or(
+                                            (false, TileTransitionShape::ConstantSize),
+                                            |n| (n.sm.is_active(), n.shape),
+                                        );
+                                    (s.monitor_id, s.active_generation, active, shape)
+                                })
+                                .collect();
+                        select_capture_target_stage(&candidates, monitor_id, generation)
+                    };
+                    // Only materialize a provisional Layer 4 texture when the node is currently
+                    // displaying a cold scaled source without a crisp cached destination — NEVER
+                    // overwrite a complete `cached_dest` or pollute `GpuTexturePool` with an
+                    // unconfirmed mid-reflow provisional frame!
+                    let wants_provisional_surface = target_stage_idx
+                        .and_then(|idx| self.stages.get(idx))
+                        .and_then(|s| s.nodes.get(&window))
+                        .is_some_and(|n| {
+                            n.sm.is_active()
+                                && n.shape.exposes_new_pixels()
+                                && n.should_scale_source()
+                                && !n.has_validated_gpu_surface
+                        });
+                    let mut uploaded_surface = None;
+                    let mut upload_ok: Option<bool> = None;
+                    if wants_provisional_surface
+                        && self.config.gpu_surface_cache
+                        && let Some(frame) = captured
+                        && frame.generation == generation
+                        && frame.monitor_id == monitor_id
+                        && let Some(stage_idx) = target_stage_idx
+                    {
+                        let s = &self.stages[stage_idx];
+                        if let Some(n) = s.nodes.get(&window) {
+                            if let Ok(surf) = self.pool.create_provisional_surface(
+                                &self.dev.gpu,
+                                &self.dev.dcomp,
+                                n.end_pose.rect,
+                                &frame.texture,
+                                frame.width,
+                                frame.height,
+                            ) {
+                                uploaded_surface = Some(surf);
+                                upload_ok = Some(true);
+                            } else {
+                                upload_ok = Some(false);
+                            }
+                        }
+                    }
+                    self.diag.record_validation_detail(
+                        generation,
+                        window,
+                        monitor_id,
+                        exposed_cells,
+                        readback_slot,
+                        upload_ok,
+                    );
+                    // Present provisional usable texture on Layer 4 WITHOUT setting
+                    // `validated_ready_at_ns` or authorizing native handoff!
+                    let mut dirty = false;
+                    if let Some(stage_idx) = target_stage_idx
+                        && let Some(stage) = self.stages.get_mut(stage_idx)
+                        && let Some(node) = stage.nodes.get_mut(&window)
+                        && node.sm.is_active()
+                    {
+                        node.last_content_hash = Some(content_hash);
+                        if let Some(bg) = dominant_bg_bgra {
+                            let _ = node.set_backdrop_color(&self.dev.gpu, bg);
+                            dirty = true;
+                        }
+                        if let Some(ref surf) = uploaded_surface
+                            && node.shape.exposes_new_pixels()
+                        {
+                            let defer_fg =
+                                matches!(node.shape, TileTransitionShape::Reshape { .. })
+                                    && matches!(
+                                        node.sm.state(),
+                                        WindowCompositorState::Compositing { .. }
+                                            | WindowCompositorState::Preparing { .. }
+                                    );
+                            let in_wait = matches!(
+                                node.sm.state(),
+                                WindowCompositorState::WaitingForNativeFrame { .. }
+                            );
+                            let fade = if !defer_fg
+                                && node.should_scale_source()
+                                && !node.has_validated_gpu_surface
+                            {
+                                24_000_000
+                            } else {
+                                0
+                            };
+                            if node
+                                .present_validated_gpu_surface(
+                                    &self.dev.dcomp,
+                                    self.origin,
+                                    surf.clone(),
+                                    now_ns,
+                                    fade,
+                                    defer_fg,
+                                )
+                                .is_ok()
+                            {
+                                if fade > 0 {
+                                    node.blend_committed_ns = Some(now_ns);
+                                    self.diag.record_visual_blend(
+                                        generation, window, monitor_id, now_ns, fade,
+                                    );
+                                    if in_wait {
+                                        let grace =
+                                            node.plan.map_or(16_000_000, |p| p.present_grace_ns);
+                                        node.sm.apply(NodeEvent::ExtendWaitDeadline {
+                                            generation,
+                                            min_deadline_ns: now_ns
+                                                .saturating_add(fade)
+                                                .saturating_add(grace),
+                                        });
+                                    }
+                                }
+                                dirty = true;
+                            }
+                        }
+                    }
+                    if dirty {
+                        let _ = unsafe { self.dev.dcomp.Commit() };
+                    }
+                }
+                CaptureEvent::ReadinessRevoked {
+                    generation,
+                    window,
+                    monitor_id,
+                    frame_seq,
+                    reason,
+                } => {
+                    self.diag
+                        .record_revocation(generation, window, monitor_id, frame_seq, reason);
+                    let target_stage_idx = {
+                        let candidates: Vec<(u32, u64, bool, TileTransitionShape)> =
+                            self.stages
+                                .iter()
+                                .map(|s| {
+                                    let (active, shape) =
+                                        s.nodes.get(&window).map_or(
+                                            (false, TileTransitionShape::ConstantSize),
+                                            |n| (n.sm.is_active(), n.shape),
+                                        );
+                                    (s.monitor_id, s.active_generation, active, shape)
+                                })
+                                .collect();
+                        select_capture_target_stage(&candidates, monitor_id, generation)
+                    };
+                    if let Some(stage_idx) = target_stage_idx
+                        && let Some(stage) = self.stages.get_mut(stage_idx)
+                        && let Some(node) = stage.nodes.get_mut(&window)
+                        && node.sm.is_active()
+                    {
+                        // Revoke handoff authorization while keeping the immutable valid
+                        // Layer 4 GPU texture visible on screen!
+                        node.validated_ready_at_ns = None;
+                        node.validated_reason = None;
+                        node.sm.apply(NodeEvent::RevokeReadiness { generation });
+                        if self.config.diagnostics {
+                            eprintln!(
+                                "[hybrid] revoke gen={generation} win={} mon={monitor_id} seq={frame_seq} reason={reason:?}",
+                                window.0
+                            );
+                        }
+                    }
                 }
                 CaptureEvent::CacheSnapshotReady {
                     window,
@@ -1566,6 +1866,9 @@ mod win_scene {
                     saw_transient: _,
                     exposed_cells,
                     readback_slot,
+                    frame_seq,
+                    newest_received_seq,
+                    client_paint_ms,
                     reason,
                 } => {
                     let is_bounds_fallback = reason == HandoffReason::BoundsFallback;
@@ -1576,6 +1879,14 @@ mod win_scene {
                             Some(monitor_id),
                             now_ns,
                             capture_startup_us,
+                        );
+                        self.diag.record_frame_sequence(
+                            generation,
+                            window,
+                            monitor_id,
+                            frame_seq,
+                            newest_received_seq,
+                            client_paint_ms,
                         );
                         self.pool.update_window_appearance(
                             window,
@@ -1682,23 +1993,45 @@ mod win_scene {
                             }
                         }
 
-                        // Immediately display crisp, validated destination GPU surface!
-                        // On in-flight Reshape (where one axis is still shrinking), bind onto
-                        // Layer 1 behind source_layer so growing edges fill seamlessly without
-                        // a mid-reshape seam, then promote to Layer 4 at MotionDeadlineReached.
+                        // Issue E: Distinguish direct pixel-aligned cuts from newly submitted
+                        // Layer 4 visual blends. Avoid unnecessary crossfades when already
+                        // pixel-aligned (cached_dest or prior ProvisionalFrame on Layer 4),
+                        // and whenever a blend IS started, ensure it has time to present
+                        // before retiring the stage!
+                        let in_wait = matches!(
+                            node.sm.state(),
+                            WindowCompositorState::WaitingForNativeFrame { .. }
+                        );
+                        let already_pixel_aligned = node.has_validated_gpu_surface
+                            || (!node.should_scale_source()
+                                && !matches!(node.shape, TileTransitionShape::Shrink));
+                        let mut applied_fade_ns = 0u64;
+
                         if let Some(ref surf) = uploaded_surface
-                            && node.shape.exposes_new_pixels()
+                            && (node.shape.exposes_new_pixels()
+                                || node.plan.is_some_and(|p| p.wait_reason.is_some()))
                         {
-                            let defer_fg =
-                                matches!(node.shape, TileTransitionShape::Reshape { .. })
-                                    && matches!(
-                                        node.sm.state(),
-                                        WindowCompositorState::Compositing { .. }
-                                            | WindowCompositorState::Preparing { .. }
-                                    );
-                            let fade = if !defer_fg && node.should_scale_source() {
-                                32_000_000
-                            } else if !defer_fg && node.shape.allows_aligned_crossfade(true) {
+                            let defer_fg = matches!(
+                                node.shape,
+                                TileTransitionShape::Reshape { .. } | TileTransitionShape::Shrink
+                            ) && matches!(
+                                node.sm.state(),
+                                WindowCompositorState::Compositing { .. }
+                                    | WindowCompositorState::Preparing { .. }
+                            );
+                            let fade = if defer_fg {
+                                0
+                            } else if in_wait && already_pixel_aligned {
+                                // Already displaying a 1:1 aligned texture at final bounds:
+                                // use a direct 0 ms atomic cut (no redundant crossfade!).
+                                0
+                            } else if (node.should_scale_source()
+                                || matches!(node.shape, TileTransitionShape::Shrink))
+                                && !node.has_validated_gpu_surface
+                            {
+                                // Smooth transition from scaled/cropped source -> crisp 1:1 validated GPU surface.
+                                if in_wait { 24_000_000 } else { 32_000_000 }
+                            } else if !in_wait && node.shape.allows_aligned_crossfade(true) {
                                 16_000_000
                             } else {
                                 0
@@ -1714,23 +2047,39 @@ mod win_scene {
                                 )
                                 .is_ok()
                             {
+                                applied_fade_ns = fade;
+                                if fade > 0 {
+                                    node.blend_committed_ns = Some(now_ns);
+                                    self.diag.record_visual_blend(
+                                        generation, window, monitor_id, now_ns, fade,
+                                    );
+                                }
                                 dirty = true;
                             }
                         }
 
-                        let release_at = node
-                            .plan
-                            .map_or(now_ns, |p| p.release_time_for_frame(now_ns, frame_ns));
+                        // Respect any already-running provisional Layer 4 blend too so we never
+                        // retire mid-blend on a closely-spaced provisional -> ready sequence!
+                        let existing_blend_rem_ns = node
+                            .blend_committed_ns
+                            .map_or(0, |b| b.saturating_add(24_000_000).saturating_sub(now_ns));
+                        let effective_blend_ns = applied_fade_ns.max(existing_blend_rem_ns);
+                        let release_at = node.plan.map_or(now_ns, |p| {
+                            p.release_time_with_visual_commit(now_ns, frame_ns, effective_blend_ns)
+                        });
                         node.validated_ready_at_ns = Some(release_at);
                         node.validated_reason = Some(reason);
+                        if in_wait && effective_blend_ns > 0 {
+                            node.sm.apply(NodeEvent::ExtendWaitDeadline {
+                                generation,
+                                min_deadline_ns: release_at,
+                            });
+                        }
 
-                        // If already in WaitingForNativeFrame and alignment + release_at satisfied,
+                        // If already in WaitingForNativeFrame and alignment + release_at satisfied
+                        // (only true on direct aligned cuts; never when a visual blend was just started),
                         // begin synchronized handoff right now!
-                        if matches!(
-                            node.sm.state(),
-                            WindowCompositorState::WaitingForNativeFrame { .. }
-                        ) && now_ns >= release_at
-                        {
+                        if in_wait && now_ns >= release_at {
                             let align = check_native_alignment(
                                 backend.extended_frame_bounds(node.hwnd),
                                 Win32Backend::raw_window_rect(node.hwnd),
@@ -1764,6 +2113,8 @@ mod win_scene {
                                         dirty = true;
                                     }
                                     NodeAction::RevealNativeAndIdle { generation, reason } => {
+                                        self.retired_handoffs
+                                            .push((generation, window, monitor_id));
                                         self.diag.mark_retired_on_monitor(
                                             generation,
                                             window,
@@ -1931,6 +2282,11 @@ mod win_scene {
                                 dirty = true;
                             }
                             NodeAction::RevealNativeAndIdle { generation, reason } => {
+                                self.retired_handoffs.push((
+                                    generation,
+                                    node.window,
+                                    stage.monitor_id,
+                                ));
                                 self.diag.mark_retired_on_monitor(
                                     generation,
                                     node.window,
@@ -2023,6 +2379,11 @@ mod win_scene {
                                     dirty = true;
                                 }
                                 NodeAction::RevealNativeAndIdle { generation, reason } => {
+                                    self.retired_handoffs.push((
+                                        generation,
+                                        node.window,
+                                        stage.monitor_id,
+                                    ));
                                     self.diag.mark_retired_on_monitor(
                                         generation,
                                         node.window,
@@ -2051,6 +2412,8 @@ mod win_scene {
                         timeout_fade_ns: 0,
                     }) {
                         NodeAction::RevealNativeAndIdle { generation, reason } => {
+                            self.retired_handoffs
+                                .push((generation, node.window, stage.monitor_id));
                             self.diag.mark_retired_on_monitor(
                                 generation,
                                 node.window,

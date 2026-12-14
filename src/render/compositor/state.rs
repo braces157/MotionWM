@@ -101,6 +101,17 @@ pub enum NodeEvent {
         fade_ns: u64,
         reason: HandoffReason,
     },
+    /// Revokes provisional frame readiness when a newer incomplete/invalidating frame
+    /// arrives before native handoff commits, preserving compositor protection.
+    RevokeReadiness {
+        generation: u64,
+    },
+    /// Extends the active `WaitingForNativeFrame` hard deadline just enough to let an
+    /// already-validated Layer 4 visual blend finish presenting before stage retirement.
+    ExtendWaitDeadline {
+        generation: u64,
+        min_deadline_ns: u64,
+    },
     MotionDeadlineReached {
         generation: u64,
         now_ns: u64,
@@ -296,6 +307,51 @@ impl WindowStateMachine {
                 WindowCompositorState::WaitingForNativeFrame {
                     generation: cur, ..
                 } if cur == generation => self.enter_handoff(generation, now_ns, fade_ns, reason),
+                _ => NodeAction::IgnoredStaleGeneration,
+            },
+            NodeEvent::RevokeReadiness { generation } => match self.state {
+                WindowCompositorState::Compositing {
+                    generation: cur,
+                    started_ns,
+                    deadline_ns,
+                    ..
+                } if cur == generation => {
+                    self.state = WindowCompositorState::Compositing {
+                        generation,
+                        started_ns,
+                        deadline_ns,
+                        validated_reason: None,
+                    };
+                    NodeAction::None
+                }
+                WindowCompositorState::WaitingForNativeFrame {
+                    generation: cur, ..
+                } if cur == generation => NodeAction::None,
+                _ => NodeAction::IgnoredStaleGeneration,
+            },
+            NodeEvent::ExtendWaitDeadline {
+                generation,
+                min_deadline_ns,
+            } => match self.state {
+                WindowCompositorState::WaitingForNativeFrame {
+                    generation: cur,
+                    slide_end_ns,
+                    hard_deadline_ns,
+                    reason,
+                } if cur == generation => {
+                    // Cap extension at +64 ms beyond the existing deadline so a blend
+                    // grace extension can never create an unbounded hold.
+                    let capped = min_deadline_ns.min(hard_deadline_ns.saturating_add(64_000_000));
+                    if capped > hard_deadline_ns {
+                        self.state = WindowCompositorState::WaitingForNativeFrame {
+                            generation,
+                            slide_end_ns,
+                            hard_deadline_ns: capped,
+                            reason,
+                        };
+                    }
+                    NodeAction::None
+                }
                 _ => NodeAction::IgnoredStaleGeneration,
             },
             NodeEvent::MotionDeadlineReached {
@@ -647,6 +703,77 @@ mod tests {
             NodeAction::RevealNativeAndIdle {
                 generation: 7,
                 reason: HandoffReason::BoundsFallback,
+            }
+        );
+    }
+
+    #[test]
+    fn revoked_readiness_holds_at_motion_deadline_and_extend_wait_preserves_blend() {
+        let mut sm = WindowStateMachine::new();
+        sm.apply(NodeEvent::BeginPrepare {
+            generation: 12,
+            now_ns: 0,
+        });
+        sm.apply(NodeEvent::CommitMotion {
+            generation: 12,
+            started_ns: 0,
+            deadline_ns: 220_000_000,
+        });
+        // Provisional validation arrives during motion...
+        sm.apply(NodeEvent::FrameValidated {
+            generation: 12,
+            now_ns: 150_000_000,
+            fade_ns: 0,
+            reason: HandoffReason::ValidatedFrame,
+        });
+        // ...then a newer incomplete Electron frame arrives and revokes readiness!
+        assert_eq!(
+            sm.apply(NodeEvent::RevokeReadiness { generation: 11 }),
+            NodeAction::IgnoredStaleGeneration
+        );
+        assert_eq!(
+            sm.apply(NodeEvent::RevokeReadiness { generation: 12 }),
+            NodeAction::None
+        );
+        // Reaching motion deadline MUST enter WaitingForNativeFrame, NOT reveal prematurely!
+        assert_eq!(
+            sm.apply(NodeEvent::MotionDeadlineReached {
+                generation: 12,
+                now_ns: 220_000_000,
+                wait_if_unready: Some((450_000_000, WaitReason::ExposedRegionPaint)),
+                handoff_fade_ns: 0,
+            }),
+            NodeAction::EnterWait {
+                generation: 12,
+                reason: WaitReason::ExposedRegionPaint,
+                hard_deadline_ns: 450_000_000,
+            }
+        );
+        // Extending wait deadline for a 32ms visual blend prevents false BoundedTimeout at 450ms.
+        assert_eq!(
+            sm.apply(NodeEvent::ExtendWaitDeadline {
+                generation: 12,
+                min_deadline_ns: 488_000_000,
+            }),
+            NodeAction::None
+        );
+        assert_eq!(
+            sm.apply(NodeEvent::Tick {
+                now_ns: 460_000_000,
+                timeout_fade_ns: 0,
+            }),
+            NodeAction::None
+        );
+        assert_eq!(
+            sm.apply(NodeEvent::FrameValidated {
+                generation: 12,
+                now_ns: 488_000_000,
+                fade_ns: 0,
+                reason: HandoffReason::ValidatedFrame,
+            }),
+            NodeAction::RevealNativeAndIdle {
+                generation: 12,
+                reason: HandoffReason::ValidatedFrame,
             }
         );
     }

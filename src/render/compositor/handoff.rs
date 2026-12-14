@@ -215,9 +215,12 @@ impl HandoffPlan {
                     }
                 } else {
                     let base = if is_monitor_transfer || large_reflow {
+                        let reflow_floor = LARGE_REFLOW_MIN_BUDGET_NS
+                            .max(adaptive_extra_ns.saturating_add(160 * NS_PER_MS))
+                            .min(720 * NS_PER_MS);
                         slide_end_ns
                             .saturating_add(BASE_TRANSFER_EXTRA_NS.max(adaptive_extra_ns))
-                            .max(start_ns.saturating_add(LARGE_REFLOW_MIN_BUDGET_NS))
+                            .max(start_ns.saturating_add(reflow_floor))
                     } else {
                         slide_end_ns.saturating_add(
                             BASE_REPAINT_LIMIT_NS.max(adaptive_extra_ns.min(240 * NS_PER_MS)),

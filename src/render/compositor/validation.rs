@@ -131,6 +131,16 @@ impl TileCell {
     }
 }
 
+/// Safe uniform background colors sampled per vertical band (for horizontal growth)
+/// and per horizontal column band (for vertical growth). Only genuinely low-edge,
+/// low-spread uniform background cells contribute; text/icon cells fall back to
+/// `dominant_interior_bgra` so text is never smeared into large regions.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct SafeEdgeBands {
+    pub right_bands: [[u8; 4]; GRID_DIM],
+    pub bottom_bands: [[u8; 4]; GRID_DIM],
+}
+
 /// Complete structural summary derived from a 16x16 frame grid plus exposed bands.
 #[derive(Copy, Clone, Debug)]
 pub struct FrameAnalysis {
@@ -157,12 +167,163 @@ pub struct FrameAnalysis {
     pub interior_edge_density: f32,
     pub quadrant_edges: [f32; 4], // TL, TR, BL, BR
     pub dominant_interior_bgra: Option<[u8; 4]>,
+    pub edge_bands: Option<SafeEdgeBands>,
     pub content_hash: u64,
     pub exposed_hash: u64,
     pub narrow_vertical_only: bool,
     pub narrow_marginal_strip: bool,
     pub large_horizontal_growth: bool,
     pub large_vertical_growth: bool,
+}
+
+/// Extracts safe uniform background continuation bands from the 16x16 GPU grid.
+///
+/// Any row or column lacking genuinely uniform, low-edge background cells falls back
+/// strictly to `fallback_bg`, preventing text, icons, scrollbars, or images from
+/// smearing into growing regions.
+pub fn extract_safe_edge_bands(
+    cells: &[TileCell; GRID_CELLS],
+    fallback_bg: [u8; 4],
+) -> SafeEdgeBands {
+    let fallback = [fallback_bg[0], fallback_bg[1], fallback_bg[2], 255];
+    let fallback_bright = fallback[0].max(fallback[1]).max(fallback[2]);
+    let is_uniform_bg = |c: TileCell| -> bool {
+        if c.opaque_count() < 30 || c.edge_count() > 4 || c.spread() > 14 {
+            return false;
+        }
+        // Allow genuine dark OLED / dark-mode backgrounds (`#08080c`, `#0b0a0f`), while
+        // still rejecting uninitialized pure `[0, 0, 0]` black inside bright/medium apps.
+        let bg = c.avg_bgra();
+        let max_ch = bg[0].max(bg[1]).max(bg[2]);
+        max_ch > 0 || fallback_bright < 16
+    };
+    let color_dist = |a: [u8; 4], b: [u8; 4]| -> u32 {
+        u32::from(a[0].abs_diff(b[0]))
+            + u32::from(a[1].abs_diff(b[1]))
+            + u32::from(a[2].abs_diff(b[2]))
+    };
+    let pick_dominant = |samples: &[[u8; 4]], min_agree: usize| -> Option<[u8; 4]> {
+        if samples.len() < min_agree {
+            return None;
+        }
+        let mut best_count = 0usize;
+        let mut best_sum = [0u32; 3];
+        for &cand in samples {
+            let mut count = 0usize;
+            let mut sum = [0u32; 3];
+            for &other in samples {
+                if color_dist(cand, other) <= 18 {
+                    count += 1;
+                    sum[0] += u32::from(other[0]);
+                    sum[1] += u32::from(other[1]);
+                    sum[2] += u32::from(other[2]);
+                }
+            }
+            if count > best_count {
+                best_count = count;
+                best_sum = sum;
+            }
+        }
+        if best_count >= min_agree {
+            let n = best_count as u32;
+            Some([
+                (best_sum[0] / n) as u8,
+                (best_sum[1] / n) as u8,
+                (best_sum[2] / n) as u8,
+                255,
+            ])
+        } else {
+            None
+        }
+    };
+
+    let mut right_bands = [fallback; GRID_DIM];
+    for (gy, dst) in right_bands.iter_mut().enumerate() {
+        // Prioritize the uniform interior columns closest to the growing right seam (`11..15`
+        // for body rows, `6..14` for top/bottom chrome) so subtle gradients/accents deeper
+        // inside the window never create a visible color step at the growing edge; fall back
+        // to `8..15` (`4..14` for chrome) if the edge-adjacent strip contains dense text/UI.
+        let (near_range, wide_range) = if gy == 0 || gy == GRID_DIM - 1 {
+            (6..14, 4..14)
+        } else {
+            (11..15, 8..15)
+        };
+        let mut samples = [[0u8; 4]; GRID_DIM];
+        let mut len = 0usize;
+        for gx in near_range {
+            let c = cells[gy * GRID_DIM + gx];
+            if is_uniform_bg(c) {
+                let bg = c.avg_bgra();
+                samples[len] = [bg[0], bg[1], bg[2], 255];
+                len += 1;
+            }
+        }
+        if let Some(color) = pick_dominant(&samples[..len], 2) {
+            *dst = color;
+            continue;
+        }
+        len = 0;
+        for gx in wide_range {
+            let c = cells[gy * GRID_DIM + gx];
+            if is_uniform_bg(c) {
+                let bg = c.avg_bgra();
+                samples[len] = [bg[0], bg[1], bg[2], 255];
+                len += 1;
+            }
+        }
+        if let Some(color) = pick_dominant(&samples[..len], 2) {
+            *dst = color;
+        }
+    }
+
+    let mut bottom_bands = [fallback; GRID_DIM];
+    for (gx, dst) in bottom_bands.iter_mut().enumerate() {
+        // Prioritize rows closest to the growing bottom seam (`11..15`, avoiding bottom
+        // status bar row 15), falling back to `8..15` when lower rows contain text.
+        let mut samples = [[0u8; 4]; GRID_DIM];
+        let mut len = 0usize;
+        for gy in 11..15 {
+            let c = cells[gy * GRID_DIM + gx];
+            if is_uniform_bg(c) {
+                let bg = c.avg_bgra();
+                samples[len] = [bg[0], bg[1], bg[2], 255];
+                len += 1;
+            }
+        }
+        if let Some(color) = pick_dominant(&samples[..len], 2) {
+            *dst = color;
+            continue;
+        }
+        len = 0;
+        for gy in 8..15 {
+            let c = cells[gy * GRID_DIM + gx];
+            if is_uniform_bg(c) {
+                let bg = c.avg_bgra();
+                samples[len] = [bg[0], bg[1], bg[2], 255];
+                len += 1;
+            }
+        }
+        if let Some(color) = pick_dominant(&samples[..len], 2) {
+            *dst = color;
+        }
+    }
+
+    // Suppress isolated 1-band outliers so a stray blank cell between text lines never stripes.
+    let smooth_spikes = |bands: &mut [[u8; 4]; GRID_DIM]| {
+        let orig = *bands;
+        for i in 1..(GRID_DIM - 1) {
+            if color_dist(orig[i - 1], orig[i + 1]) <= 18 && color_dist(orig[i], orig[i - 1]) > 24 {
+                bands[i] = orig[i - 1];
+            }
+        }
+    };
+    smooth_spikes(&mut right_bands);
+    smooth_spikes(&mut bottom_bands);
+
+    SafeEdgeBands {
+        right_bands,
+        bottom_bands,
+    }
 }
 
 /// Verdict produced by [`evaluate_frame_analysis`].
@@ -926,6 +1087,8 @@ fn analyze_grid_impl(
         && dw.saturating_mul(3) < new_w
         && dh.saturating_mul(3) < new_h;
 
+    let edge_bands = dominant_interior_bgra.map(|bg| extract_safe_edge_bands(cells, bg));
+
     FrameAnalysis {
         exposed_cells,
         exposed_opaque_ratio,
@@ -950,6 +1113,7 @@ fn analyze_grid_impl(
         interior_edge_density,
         quadrant_edges,
         dominant_interior_bgra,
+        edge_bands,
         content_hash: hash,
         exposed_hash: exposed.hash,
         narrow_vertical_only,
@@ -1614,19 +1778,36 @@ impl AppRepaintProfiler {
     ) -> u64 {
         let st = self.stats(pid);
         let cat = self.category_stats(pid, category);
+        let multi_stage = self.is_multi_stage_app(pid);
         let peak_ms = if cat.samples > 0 {
             cat.max_paint_ms.max(st.ewma_repaint_ms)
         } else {
             st.max_observed_ms
         };
-        let learned_ms = (peak_ms * 1.25).clamp(120.0, 620.0) as u64;
+        // Multi-stage apps also run a temporal stability dwell (~115 ms) AFTER the first
+        // valid paint frame arrives; include that confirmation headroom in the adaptive ceiling
+        // so slow Chromium reflows finish cleanly instead of aborting into BoundedTimeout
+        // mid-dwell, while fast apps still release immediately upon confirmation.
+        let dwell_headroom = if multi_stage
+            && matches!(
+                category,
+                TransitionCategory::SplitToFull
+                    | TransitionCategory::LayoutReshape
+                    | TransitionCategory::MonitorDpiTransfer
+                    | TransitionCategory::RapidReversal
+            ) {
+            115.0
+        } else {
+            0.0
+        };
+        let learned_ms = (peak_ms * 1.25 + dwell_headroom).clamp(120.0, 620.0) as u64;
         let adaptive = learned_ms * NS_PER_MS;
         if category == TransitionCategory::RapidReversal {
             base_extra_ns.max(adaptive).min(640 * NS_PER_MS)
-        } else if !self.is_multi_stage_app(pid) && st.samples >= 2 && st.ewma_repaint_ms <= 75.0 {
+        } else if !multi_stage && st.samples >= 2 && st.ewma_repaint_ms <= 75.0 {
             base_extra_ns.min(220 * NS_PER_MS)
         } else {
-            base_extra_ns.max(adaptive).min(560 * NS_PER_MS)
+            base_extra_ns.max(adaptive).min(600 * NS_PER_MS)
         }
     }
 }
@@ -3828,6 +4009,66 @@ mod tests {
         assert!(
             !p.is_multi_stage_app(502),
             "instability score should decay after sustained clean fast frames"
+        );
+    }
+
+    #[test]
+    fn safe_edge_bands_never_smear_text_rows_and_preserve_uniform_chrome_and_sidebar() {
+        let editor_bg = [24, 22, 26, 255];
+        let title_bg = [44, 42, 48, 255];
+        let sidebar_bg = [34, 32, 38, 255];
+        let text_bright = [220, 220, 220, 255];
+
+        let mut grid = [TileCell::from_stats(36, 36, 0, 2, editor_bg, 22, 26, 4); GRID_CELLS];
+        // Row 0: uniform titlebar chrome
+        for cell in &mut grid[0..GRID_DIM] {
+            *cell = TileCell::from_stats(36, 36, 0, 2, title_bg, 42, 48, 4);
+        }
+        // Columns 0..3 (rows 1..15): uniform sidebar
+        for gy in 1..GRID_DIM {
+            for gx in 0..3 {
+                grid[gy * GRID_DIM + gx] =
+                    TileCell::from_stats(36, 36, 0, 2, sidebar_bg, 32, 38, 4);
+            }
+        }
+        // Row 5 (all right interior columns): dense text/code with high edges and spread!
+        for gx in 4..GRID_DIM {
+            grid[5 * GRID_DIM + gx] = TileCell::from_stats(36, 36, 18, 96, text_bright, 24, 220, 8);
+        }
+
+        let bands = extract_safe_edge_bands(&grid, editor_bg);
+        assert_eq!(
+            bands.right_bands[0], title_bg,
+            "uniform titlebar chrome should continue cleanly horizontally"
+        );
+        assert_eq!(
+            bands.right_bands[5], editor_bg,
+            "dense text row must NEVER smear bright text into growing area; must fall back to editor_bg"
+        );
+        assert_eq!(
+            bands.bottom_bands[1], sidebar_bg,
+            "uniform sidebar column should continue cleanly vertically"
+        );
+        assert_eq!(
+            bands.bottom_bands[10], editor_bg,
+            "uniform editor column should continue cleanly vertically"
+        );
+
+        // Dark-mode edge matching: seam-adjacent dark OLED background `#0b0a0f` (`non_black == 0`)
+        // must be preferred over a brighter accent gradient deeper inside the window.
+        let oled_dark = [15, 10, 11, 255];
+        let bright_accent = [49, 30, 42, 255];
+        let mut dark_grid = [TileCell::from_stats(36, 0, 0, 2, oled_dark, 10, 15, 3); GRID_CELLS];
+        for gy in 1..(GRID_DIM - 1) {
+            for gx in 6..11 {
+                dark_grid[gy * GRID_DIM + gx] =
+                    TileCell::from_stats(36, 36, 0, 2, bright_accent, 30, 49, 4);
+            }
+        }
+        let dark_bands = extract_safe_edge_bands(&dark_grid, oled_dark);
+        assert_eq!(
+            dark_bands.right_bands[6], oled_dark,
+            "dark seam-adjacent background must match `#0b0a0f` without bright accent seam"
         );
     }
 }

@@ -25,16 +25,31 @@ pub mod live {
     use crate::recovery::{EMERGENCY_STOP_EVENT_NAME, RecoveryJournal};
     use crate::render::clock::CompositorPacer;
     use crate::render::compositor::ActiveRenderer;
+    use crate::render::compositor::scene::query_window_title_hash;
     use crate::rules::{RuleEngine, WindowRuleAction};
     use crate::win32::events::{SystemEvent, SystemEventWindow, WinEventWatcher};
     use crate::win32::hooks::KeyboardHookGuard;
     use crate::win32::{PlatformBackend, Win32Backend};
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::System::SystemInformation::GetTickCount64;
     use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
     use windows::Win32::UI::WindowsAndMessaging::{
         MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PostMessageW, PostThreadMessageW,
         QS_ALLINPUT, WM_CLOSE, WM_NULL,
     };
+
+    fn last_input_tick_ms() -> u32 {
+        let mut info = LASTINPUTINFO {
+            cbSize: size_of::<LASTINPUTINFO>() as u32,
+            dwTime: 0,
+        };
+        if unsafe { GetLastInputInfo(&mut info) }.as_bool() {
+            info.dwTime
+        } else {
+            0
+        }
+    }
 
     enum IpcCommand {
         Request {
@@ -439,6 +454,10 @@ pub mod live {
         let mut last_foreground = None;
         let mut pending_focus: Option<PendingFocus> = None;
         let mut last_settle_poll = Instant::now();
+        let mut last_wm_activity_tick_ms: u64 = unsafe { GetTickCount64() };
+        let mut last_seen_input_tick: u32 = last_input_tick_ms();
+        let mut last_idle_cursor = cursor_position();
+        let mut last_title_hashes: HashMap<WindowId, u64> = HashMap::with_capacity(16);
         let mut pending_hides = PendingHides::default();
         let mut pending_decorations = PendingDecorations::default();
         let mut due_decorations: Vec<WindowId> = Vec::new();
@@ -559,6 +578,9 @@ pub mod live {
             let mut reload_requested = false;
             // 1. Drain keyboard actions (highest priority: immediate response).
             while let Ok(action) = input_rx.try_recv() {
+                if !matches!(action, InputAction::PassThrough | InputAction::Consume) {
+                    last_wm_activity_tick_ms = unsafe { GetTickCount64() };
+                }
                 match action {
                     InputAction::ToggleWincast => {
                         if config.input.route_launcher_to_cursor_monitor
@@ -792,6 +814,7 @@ pub mod live {
                 if !renderer.is_visible() {
                     pacer.set_active(false);
                     renderer.finish_capture();
+                    last_wm_activity_tick_ms = unsafe { GetTickCount64() };
                     warm_visible_cache(
                         controller.model(),
                         &hwnd_by_win,
@@ -817,6 +840,7 @@ pub mod live {
                 if !renderer.is_visible() {
                     pacer.set_active(false);
                     renderer.finish_capture();
+                    last_wm_activity_tick_ms = unsafe { GetTickCount64() };
                     warm_visible_cache(
                         controller.model(),
                         &hwnd_by_win,
@@ -855,14 +879,45 @@ pub mod live {
                     if !renderer.is_visible() {
                         pacer.set_active(false);
                         renderer.finish_capture();
+                        last_wm_activity_tick_ms = unsafe { GetTickCount64() };
+                        warm_visible_cache(
+                            controller.model(),
+                            &hwnd_by_win,
+                            &mut renderer,
+                            origin.elapsed().as_nanos() as u64,
+                        );
                     }
                 }
                 if renderer.is_visible() {
+                    last_wm_activity_tick_ms = unsafe { GetTickCount64() };
                     controller.poll_watchdogs(now_ms, |area| renderer.hide_preview(area));
                     if !renderer.is_visible() {
                         pacer.set_active(false);
                         renderer.clear_capture();
                     }
+                } else if !controller.has_active_previews() {
+                    // Detect in-app tab/document/scroll changes while idle so cached destination
+                    // textures from earlier tabs/scroll positions never flash on the next resize.
+                    let now_tick = unsafe { GetTickCount64() };
+                    let inp_tick = last_input_tick_ms();
+                    let cur_pos = cursor_position();
+                    if let Some(fg_hwnd) = foreground
+                        && let Some(meta) = by_hwnd.get(&fg_hwnd)
+                    {
+                        let wid = meta.window_id;
+                        let th = query_window_title_hash(fg_hwnd);
+                        let title_changed = last_title_hashes
+                            .insert(wid, th)
+                            .is_some_and(|prev| prev != 0 && th != 0 && prev != th);
+                        let user_acted_in_app = inp_tick != last_seen_input_tick
+                            && now_tick.saturating_sub(last_wm_activity_tick_ms) >= 350
+                            && (cur_pos == last_idle_cursor || mouse_pressed());
+                        if title_changed || user_acted_in_app {
+                            renderer.invalidate_user_content(wid);
+                        }
+                    }
+                    last_seen_input_tick = inp_tick;
+                    last_idle_cursor = cur_pos;
                 }
             }
 

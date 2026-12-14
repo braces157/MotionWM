@@ -45,6 +45,15 @@ pub struct TransitionRecord {
     pub target_dpi: u32,
     pub source_size: (i32, i32),
     pub target_size: (i32, i32),
+    pub source_tex_size: (i32, i32),
+    pub dest_tex_size: (i32, i32),
+    pub render_strategy: Option<&'static str>,
+    pub source_backing_kind: Option<&'static str>,
+    pub dest_backing_kind: Option<&'static str>,
+    pub cache_lookup: Option<&'static str>,
+    pub cache_evict_reason: Option<&'static str>,
+    pub applied_scale: (f32, f32),
+    pub max_non_uniform_scale: f32,
     pub input_ns: u64,
     pub first_visible_ns: Option<u64>,
     pub native_placed_ns: Option<u64>,
@@ -53,6 +62,7 @@ pub struct TransitionRecord {
     pub cache_age_ms: Option<u64>,
     pub first_provisional_ns: Option<u64>,
     pub first_valid_frame_ns: Option<u64>,
+    pub dest_replace_ns: Option<u64>,
     pub rejected_counts: u32,
     pub revoked_counts: u32,
     pub last_reject_reason: Option<RejectReason>,
@@ -185,6 +195,15 @@ impl DiagnosticsRecorder {
             target_dpi: 0,
             source_size: (0, 0),
             target_size: (0, 0),
+            source_tex_size: (0, 0),
+            dest_tex_size: (0, 0),
+            render_strategy: None,
+            source_backing_kind: None,
+            dest_backing_kind: None,
+            cache_lookup: None,
+            cache_evict_reason: None,
+            applied_scale: (1.0, 1.0),
+            max_non_uniform_scale: 1.0,
             input_ns,
             first_visible_ns: None,
             native_placed_ns: None,
@@ -193,6 +212,7 @@ impl DiagnosticsRecorder {
             cache_age_ms: None,
             first_provisional_ns: None,
             first_valid_frame_ns: None,
+            dest_replace_ns: None,
             rejected_counts: 0,
             revoked_counts: 0,
             last_reject_reason: None,
@@ -238,6 +258,72 @@ impl DiagnosticsRecorder {
             rec.target_dpi = target_dpi;
             rec.source_size = source_size;
             rec.target_size = target_size;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_render_strategy(
+        &mut self,
+        generation: u64,
+        window: WindowId,
+        monitor_id: u32,
+        strategy: &'static str,
+        source_backing_kind: &'static str,
+        dest_backing_kind: &'static str,
+        cache_lookup: &'static str,
+        source_tex_size: (i32, i32),
+        dest_tex_size: (i32, i32),
+        applied_scale: (f32, f32),
+    ) {
+        if !self.enabled {
+            return;
+        }
+        if let Some(rec) = self.find_mut_mon(generation, window, monitor_id) {
+            rec.render_strategy = Some(strategy);
+            rec.source_backing_kind = Some(source_backing_kind);
+            rec.dest_backing_kind = Some(dest_backing_kind);
+            rec.cache_lookup = Some(cache_lookup);
+            rec.source_tex_size = source_tex_size;
+            rec.dest_tex_size = dest_tex_size;
+            rec.applied_scale = applied_scale;
+            let sx = applied_scale.0.max(0.01);
+            let sy = applied_scale.1.max(0.01);
+            let non_uniform = (sx / sy).max(sy / sx);
+            rec.max_non_uniform_scale = rec.max_non_uniform_scale.max(non_uniform);
+        }
+    }
+
+    pub fn mark_dest_replaced(
+        &mut self,
+        generation: u64,
+        window: WindowId,
+        monitor_id: u32,
+        now_ns: u64,
+        dest_tex_size: (i32, i32),
+    ) {
+        if !self.enabled {
+            return;
+        }
+        if let Some(rec) = self.find_mut_mon(generation, window, monitor_id) {
+            rec.dest_replace_ns.get_or_insert(now_ns);
+            if dest_tex_size.0 > 0 && dest_tex_size.1 > 0 {
+                rec.dest_tex_size = dest_tex_size;
+            }
+        }
+    }
+
+    pub fn record_cache_eviction(
+        &mut self,
+        generation: u64,
+        window: WindowId,
+        monitor_id: u32,
+        reason: &'static str,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        if let Some(rec) = self.find_mut_mon(generation, window, monitor_id) {
+            rec.cache_evict_reason = Some(reason);
         }
     }
 
@@ -488,7 +574,7 @@ impl DiagnosticsRecorder {
             rec.vram_bytes = vram_bytes;
             rec.active_capture_sessions = active_capture_sessions;
             eprintln!(
-                "[hybrid-diag] gen={} win={} mon={} kind={:?} cat={:?} eng={:?} dpi={}->{} sz={}x{}->{}x{} hit={} age_ms={:?} int={} rej={}({:?}) rev={} seq={}/{} paint_ms={:?} blend_ms={:?} exp={:?} slot={:?} upload={:?} confirm_ms={:?} retire_ms={:.1} reason={:?} vram_mb={:.1}",
+                "[hybrid-diag] gen={} win={} mon={} kind={:?} cat={:?} eng={:?} dpi={}->{} sz={}x{}->{}x{} tex={}x{}->{}x{} strat={} src={} dst={} lookup={} evict={:?} scale={:.2}x{:.2} nu={:.2} hit={} age_ms={:?} int={} rej={}({:?}) rev={} seq={}/{} paint_ms={:?} prov_ms={:?} repl_ms={:?} blend_ms={:?} exp={:?} slot={:?} upload={:?} confirm_ms={:?} retire_ms={:.1} reason={:?} vram_mb={:.1}",
                 rec.generation,
                 rec.window.0,
                 rec.monitor_id,
@@ -501,6 +587,18 @@ impl DiagnosticsRecorder {
                 rec.source_size.1,
                 rec.target_size.0,
                 rec.target_size.1,
+                rec.source_tex_size.0,
+                rec.source_tex_size.1,
+                rec.dest_tex_size.0,
+                rec.dest_tex_size.1,
+                rec.render_strategy.unwrap_or("-"),
+                rec.source_backing_kind.unwrap_or("-"),
+                rec.dest_backing_kind.unwrap_or("-"),
+                rec.cache_lookup.unwrap_or("-"),
+                rec.cache_evict_reason,
+                rec.applied_scale.0,
+                rec.applied_scale.1,
+                rec.max_non_uniform_scale,
                 rec.cache_hit,
                 rec.cache_age_ms,
                 rec.interrupted,
@@ -510,6 +608,10 @@ impl DiagnosticsRecorder {
                 rec.last_frame_seq,
                 rec.newest_received_seq,
                 rec.client_paint_ms.map(|m| (m * 10.0).round() / 10.0),
+                rec.first_provisional_ns
+                    .map(|ns| ((ns.saturating_sub(rec.input_ns)) as f64 / 1e5).round() / 10.0),
+                rec.dest_replace_ns
+                    .map(|ns| ((ns.saturating_sub(rec.input_ns)) as f64 / 1e5).round() / 10.0),
                 rec.blend_committed_ns.map(|b| {
                     (
                         ((b.saturating_sub(rec.input_ns)) as f64 / 1e5).round() / 10.0,

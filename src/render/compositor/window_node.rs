@@ -1,19 +1,45 @@
 //! Persistent per-window DirectComposition visual node.
 //!
 //! Each `WindowNode` owns reusable COM visuals, transforms, clips, opacity
-//! effects, GPU-sampled interior backdrop, cached destination backing,
-//! immutable displayed GPU snapshot references, validated WGC GPU surface
-//! layer, and native-thickness animated border overlays matching
-//! `focused_border_hex` / `unfocused_border_hex`.
+//! effects, GPU-sampled interior backdrop and safe uniform-band continuation
+//! layers, cached destination backing, immutable displayed GPU snapshot
+//! references, validated WGC GPU surface layer, and native-thickness animated
+//! border overlays matching `focused_border_hex` / `unfocused_border_hex`.
+//!
+//! ## Native-Scale Content Principle
+//! Same-DPI window resizing NEVER stretches source UI textures non-uniformly:
+//! `compute_source_content_scale` returns `(1.0, 1.0)` on same-DPI transitions
+//! and strictly uniform `(dpi_ratio, dpi_ratio)` ONLY when `source_backing_dpi`
+//! differs from `target_dpi` (preventing double DPI scaling and aspect distortion).
+
+/// Computes the exact source-texture scale `(sx, sy)` to apply to Layer 2 (`source_layer`).
+///
+/// - Same-DPI transitions (or unknown DPI): strictly `(1.0, 1.0)` — window geometry
+///   animates independently from application content so text, icons, and sidebars
+///   never stretch horizontally or vertically.
+/// - Mixed-DPI transitions where `source_backing_dpi != target_dpi`: strictly uniform
+///   `(dpi_ratio, dpi_ratio)` clamped to `[0.5, 2.0]` (1.000 aspect ratio) so UI
+///   features match the destination display's physical DPI without double-scaling.
+#[inline]
+pub fn compute_source_content_scale(source_backing_dpi: u32, target_dpi: u32) -> (f32, f32) {
+    if source_backing_dpi != 0 && target_dpi != 0 && source_backing_dpi != target_dpi {
+        let ratio = (target_dpi as f32 / source_backing_dpi as f32).clamp(0.5, 2.0);
+        (ratio, ratio)
+    } else {
+        (1.0, 1.0)
+    }
+}
 
 #[cfg(windows)]
 mod win_node {
     use std::rc::Rc;
     use std::time::Instant;
 
+    use super::compute_source_content_scale;
     use windows::Win32::Foundation::{E_FAIL, HWND, POINT};
     use windows::Win32::Graphics::Direct3D11::{D3D11_BOX, ID3D11Texture2D};
     use windows::Win32::Graphics::DirectComposition::{
+        DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR,
         DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, IDCompositionDesktopDevice,
         IDCompositionEffectGroup, IDCompositionRectangleClip, IDCompositionScaleTransform,
         IDCompositionSurface, IDCompositionVisual2,
@@ -30,7 +56,9 @@ mod win_node {
     use crate::render::compositor::handoff::{HandoffPlan, TileTransitionShape};
     use crate::render::compositor::scheduler::{LocalTransferPath, win_sched};
     use crate::render::compositor::state::{HandoffReason, WindowStateMachine};
-    use crate::render::compositor::validation::{ClientEngineHint, TransitionCategory};
+    use crate::render::compositor::validation::{
+        ClientEngineHint, GRID_DIM, SafeEdgeBands, TransitionCategory,
+    };
     use crate::render::d3d11::D3d11Context;
     use crate::timeline::{Pose, SlideTiming};
 
@@ -246,6 +274,8 @@ mod win_node {
         pub end_pose: Pose,
         pub source_frame: Rect,
         pub source_dpi: u32,
+        pub source_backing_dpi: u32,
+        pub target_dpi: u32,
         pub engine_hint: ClientEngineHint,
         pub category: TransitionCategory,
         pub was_uncloaked: bool,
@@ -267,11 +297,14 @@ mod win_node {
         group_fade: Option<IDCompositionEffectGroup>,
         pub popin_scale: IDCompositionScaleTransform,
 
-        // Layer 0: GPU interior-sampled solid backdrop
-        _backdrop_visual: IDCompositionVisual2,
+        // Layer 0: GPU interior-sampled solid backdrop + safe uniform-band continuation strips
+        backdrop_visual: IDCompositionVisual2,
         backdrop_surface: IDCompositionSurface,
+        right_bands_surface: IDCompositionSurface,
+        bottom_bands_surface: IDCompositionSurface,
         backdrop_scale: IDCompositionScaleTransform,
         backdrop_bgra: [u8; 4],
+        current_edge_bands: Option<SafeEdgeBands>,
 
         // Layer 1: Cached destination-sized GPU snapshot (for Grow/Reshape/Enter)
         dest_visual: IDCompositionVisual2,
@@ -283,7 +316,7 @@ mod win_node {
         source_scale: IDCompositionScaleTransform,
         source_gpu_visual: IDCompositionVisual2,
         source_backing: Option<StillSource>,
-        source_content_size: (i32, i32),
+        pub source_content_size: (i32, i32),
         source_covers_end: bool,
 
         // Layer 3: Live DWM shared visual (only attached when safe or during Shrink reveal)
@@ -320,7 +353,38 @@ mod win_node {
                     DXGI_ALPHA_MODE_PREMULTIPLIED,
                 )?
             };
+            let right_bands_surface = unsafe {
+                device.CreateSurface(
+                    1,
+                    GRID_DIM as u32,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                    DXGI_ALPHA_MODE_PREMULTIPLIED,
+                )?
+            };
+            let bottom_bands_surface = unsafe {
+                device.CreateSurface(
+                    GRID_DIM as u32,
+                    1,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                    DXGI_ALPHA_MODE_PREMULTIPLIED,
+                )?
+            };
             fill_1x1_surface(gpu, &backdrop_surface, DEFAULT_BACKDROP_BGRA)?;
+            let default_strip = [DEFAULT_BACKDROP_BGRA; GRID_DIM];
+            fill_band_surface(
+                gpu,
+                &right_bands_surface,
+                1,
+                GRID_DIM as u32,
+                &default_strip,
+            )?;
+            fill_band_surface(
+                gpu,
+                &bottom_bands_surface,
+                GRID_DIM as u32,
+                1,
+                &default_strip,
+            )?;
             let backdrop_visual = unsafe { device.CreateVisual()? };
             let backdrop_scale = unsafe { device.CreateScaleTransform()? };
 
@@ -353,9 +417,8 @@ mod win_node {
                 source_scale.SetScaleX2(1.0)?;
                 source_scale.SetScaleY2(1.0)?;
                 source_layer.SetTransform(&source_scale)?;
-                source_layer.SetBitmapInterpolationMode(
-                    windows::Win32::Graphics::DirectComposition::DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR,
-                )?;
+                source_layer
+                    .SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR)?;
 
                 // Deterministic back-to-front visual stack inside the clipped group.
                 group.AddVisual(&backdrop_visual, false, None)?;
@@ -378,6 +441,8 @@ mod win_node {
                 end_pose: Pose::default(),
                 source_frame: Rect::default(),
                 source_dpi: 0,
+                source_backing_dpi: 0,
+                target_dpi: 0,
                 engine_hint: ClientEngineHint::Unknown,
                 category: TransitionCategory::SmallAdjustment,
                 was_uncloaked: false,
@@ -393,10 +458,13 @@ mod win_node {
                 clip,
                 group_fade: None,
                 popin_scale,
-                _backdrop_visual: backdrop_visual,
+                backdrop_visual,
                 backdrop_surface,
+                right_bands_surface,
+                bottom_bands_surface,
                 backdrop_scale,
                 backdrop_bgra: DEFAULT_BACKDROP_BGRA,
+                current_edge_bands: None,
                 dest_visual,
                 dest_surface: None,
                 source_layer,
@@ -424,6 +492,27 @@ mod win_node {
             if self.backdrop_bgra != bgra {
                 fill_1x1_surface(gpu, &self.backdrop_surface, bgra)?;
                 self.backdrop_bgra = bgra;
+            }
+            Ok(())
+        }
+
+        pub fn set_edge_bands(&mut self, gpu: &D3d11Context, bands: SafeEdgeBands) -> Result<()> {
+            if self.current_edge_bands != Some(bands) {
+                fill_band_surface(
+                    gpu,
+                    &self.right_bands_surface,
+                    1,
+                    GRID_DIM as u32,
+                    &bands.right_bands,
+                )?;
+                fill_band_surface(
+                    gpu,
+                    &self.bottom_bands_surface,
+                    GRID_DIM as u32,
+                    1,
+                    &bands.bottom_bands,
+                )?;
+                self.current_edge_bands = Some(bands);
             }
             Ok(())
         }
@@ -485,6 +574,8 @@ mod win_node {
             self.source_content_size = (0, 0);
             self.source_covers_end = false;
             self.source_dpi = 0;
+            self.source_backing_dpi = 0;
+            self.target_dpi = 0;
             self.engine_hint = ClientEngineHint::Unknown;
             self.category = TransitionCategory::SmallAdjustment;
             self.was_uncloaked = false;
@@ -494,32 +585,52 @@ mod win_node {
             self.source_backing.is_some()
         }
 
-        /// Returns `true` when this node is growing/reshaping/entering WITHOUT an exact-size
-        /// destination texture, so `source_layer` should scale smoothly on the GPU to fill
-        /// every growing axis instead of exposing a solid dark backdrop bar.
-        pub fn should_scale_source(&self) -> bool {
-            self.source_backing.is_some()
-                && self.dest_surface.is_none()
-                && !self.source_covers_end
-                && self.source_content_size.0 > 0
-                && self.source_content_size.1 > 0
-                && matches!(
-                    self.shape,
-                    TileTransitionShape::Grow { .. }
-                        | TileTransitionShape::Reshape { .. }
-                        | TileTransitionShape::MonitorEnter { .. }
-                )
+        pub fn has_dest_layer(&self) -> bool {
+            self.dest_surface.is_some()
         }
 
-        fn source_scale_for_rect(&self, rect: Rect) -> (f32, f32) {
-            if !self.should_scale_source() {
+        /// Returns the uniform source content scale applied to Layer 2 (`(1.0, 1.0)` on all
+        /// same-DPI resizes; uniform `target_dpi / source_backing_dpi` on mixed-DPI transfers).
+        pub fn applied_source_scale(&self) -> (f32, f32) {
+            if self.source_backing.is_none() || self.source_covers_end {
                 return (1.0, 1.0);
             }
-            let sw = self.source_content_size.0.max(1) as f32;
-            let sh = self.source_content_size.1.max(1) as f32;
-            let sx = (rect.width.max(1) as f32 / sw).max(1.0);
-            let sy = (rect.height.max(1) as f32 / sh).max(1.0);
-            (sx, sy)
+            compute_source_content_scale(self.source_backing_dpi, self.target_dpi)
+        }
+
+        /// Effective physical pixel span occupied by Layer 2 (`source_layer`) in target-stage
+        /// coordinates after uniform DPI compensation (never stretched non-uniformly).
+        fn effective_source_span(&self) -> (i32, i32) {
+            let (sx, sy) = self.applied_source_scale();
+            let sw = if self.source_content_size.0 > 0 {
+                self.source_content_size.0
+            } else {
+                self.source_frame.width
+            };
+            let sh = if self.source_content_size.1 > 0 {
+                self.source_content_size.1
+            } else {
+                self.source_frame.height
+            };
+            (
+                ((sw.max(0) as f32) * sx).round() as i32,
+                ((sh.max(0) as f32) * sy).round() as i32,
+            )
+        }
+
+        /// Attaches a freshly captured 1:1 provisional destination surface onto Layer 1
+        /// (`dest_visual`, behind Layer 2 `source_layer`) so newly exposed right/bottom
+        /// regions populate immediately with real destination UI while `[0..src_w, 0..src_h]`
+        /// remains rock-solid at native scale during active motion!
+        pub fn attach_provisional_dest_layer(
+            &mut self,
+            surface: Rc<IDCompositionSurface>,
+        ) -> Result<()> {
+            unsafe {
+                self.dest_visual.SetContent(surface.as_ref())?;
+            }
+            self.dest_surface = Some(surface);
+            Ok(())
         }
 
         /// Fast-path divider repeat retarget: keeps the original crisp pre-burst
@@ -560,28 +671,24 @@ mod win_node {
                 .max(start_pose.rect.height)
                 .max(end_pose.rect.height)
                 .max(1);
-            let scaling_source = self.should_scale_source();
-            let grow_x =
-                !scaling_source && !self.source_covers_end && max_w > self.source_frame.width + 2;
-            let grow_y =
-                !scaling_source && !self.source_covers_end && max_h > self.source_frame.height + 2;
-            if scaling_source {
-                unsafe {
-                    self.source_layer.SetClip(None)?;
-                }
-            } else if (grow_x || grow_y)
-                && self.source_frame.width > GROW_EDGE_CLIP_INSET_PX * 2
-                && self.source_frame.height > GROW_EDGE_CLIP_INSET_PX * 2
+            let (eff_w, eff_h) = self.effective_source_span();
+            let grow_x = !self.source_covers_end && max_w > eff_w + 2;
+            let grow_y = !self.source_covers_end && max_h > eff_h + 2;
+            let src_w = self.source_content_size.0.max(self.source_frame.width);
+            let src_h = self.source_content_size.1.max(self.source_frame.height);
+            if (grow_x || grow_y)
+                && src_w > GROW_EDGE_CLIP_INSET_PX * 2
+                && src_h > GROW_EDGE_CLIP_INSET_PX * 2
             {
                 let cr = if grow_x {
-                    self.source_frame.width - GROW_EDGE_CLIP_INSET_PX
+                    src_w - GROW_EDGE_CLIP_INSET_PX
                 } else {
-                    self.source_frame.width
+                    src_w
                 };
                 let cb = if grow_y {
-                    self.source_frame.height - GROW_EDGE_CLIP_INSET_PX
+                    src_h - GROW_EDGE_CLIP_INSET_PX
                 } else {
-                    self.source_frame.height
+                    src_h
                 };
                 unsafe {
                     self.source_clip.SetLeft2(0.0)?;
@@ -596,9 +703,58 @@ mod win_node {
             self.current_pose = start_pose;
             self.end_pose = end_pose;
             self.apply_static_pose(device, area, start_pose)?;
+            self.configure_backdrop_layer(true, grow_x, grow_y, eff_w, eff_h, max_w, max_h)?;
+            Ok(())
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn configure_backdrop_layer(
+            &self,
+            show_backdrop: bool,
+            grow_x: bool,
+            grow_y: bool,
+            eff_src_w: i32,
+            eff_src_h: i32,
+            max_w: i32,
+            max_h: i32,
+        ) -> Result<()> {
             unsafe {
-                self.backdrop_scale.SetScaleX2(max_w as f32)?;
-                self.backdrop_scale.SetScaleY2(max_h as f32)?;
+                if !show_backdrop {
+                    self.backdrop_scale.SetScaleX2(0.0)?;
+                    self.backdrop_scale.SetScaleY2(0.0)?;
+                    return Ok(());
+                }
+                if grow_x && !grow_y && self.current_edge_bands.is_some() {
+                    // Horizontal grow or column->row reshape: continue uniform horizontal bands
+                    // (titlebar, editor canvas, status bar) aligned vertically with Layer 2.
+                    self.backdrop_visual.SetBitmapInterpolationMode(
+                        DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    )?;
+                    self.backdrop_visual.SetContent(&self.right_bands_surface)?;
+                    self.backdrop_scale.SetScaleX2(max_w.max(1) as f32)?;
+                    self.backdrop_scale.SetScaleY2(
+                        eff_src_h.max(max_h).max(GRID_DIM as i32) as f32 / GRID_DIM as f32,
+                    )?;
+                } else if grow_y && !grow_x && self.current_edge_bands.is_some() {
+                    // Vertical grow: continue uniform vertical column bands (sidebar vs editor)
+                    // aligned horizontally with Layer 2.
+                    self.backdrop_visual.SetBitmapInterpolationMode(
+                        DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    )?;
+                    self.backdrop_visual
+                        .SetContent(&self.bottom_bands_surface)?;
+                    self.backdrop_scale.SetScaleX2(
+                        eff_src_w.max(max_w).max(GRID_DIM as i32) as f32 / GRID_DIM as f32,
+                    )?;
+                    self.backdrop_scale.SetScaleY2(max_h.max(1) as f32)?;
+                } else {
+                    self.backdrop_visual.SetBitmapInterpolationMode(
+                        DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                    )?;
+                    self.backdrop_visual.SetContent(&self.backdrop_surface)?;
+                    self.backdrop_scale.SetScaleX2(max_w.max(1) as f32)?;
+                    self.backdrop_scale.SetScaleY2(max_h.max(1) as f32)?;
+                }
             }
             Ok(())
         }
@@ -612,9 +768,12 @@ mod win_node {
             dest_backing: Option<Rc<IDCompositionSurface>>,
             source_backing: Option<StillSource>,
             source_content_size: (i32, i32),
+            source_backing_dpi: u32,
+            target_dpi: u32,
             source_covers_end: bool,
             live_visual: Option<LiveThumbVisual>,
             backdrop_bgra: Option<[u8; 4]>,
+            edge_bands: Option<SafeEdgeBands>,
             border_bgra: [u8; 4],
             show_border_overlay: bool,
             area: Rect,
@@ -642,10 +801,15 @@ mod win_node {
             self.blend_committed_ns = None;
             self.validated_reason = None;
             self.source_content_size = source_content_size;
+            self.source_backing_dpi = source_backing_dpi;
+            self.target_dpi = target_dpi;
             self.source_covers_end = source_covers_end;
 
             if let Some(bg) = backdrop_bgra {
                 self.set_backdrop_color(gpu, bg)?;
+            }
+            if let Some(bands) = edge_bands {
+                self.set_edge_bands(gpu, bands)?;
             }
             self.set_border_color(gpu, border_bgra)?;
 
@@ -658,7 +822,8 @@ mod win_node {
                 self.dest_surface = None;
             }
 
-            // Layer 2: Source snapshot (clipped inset on growing edges so old borders never form seams)
+            // Layer 2: Native-scale (or uniform DPI-compensated) source snapshot clipped inset
+            // on growing edges so old borders never create internal vertical/horizontal seams.
             let max_w = source_frame
                 .width
                 .max(start_pose.rect.width)
@@ -669,6 +834,11 @@ mod win_node {
                 .max(start_pose.rect.height)
                 .max(end_pose.rect.height)
                 .max(1);
+
+            let mut grow_x = false;
+            let mut grow_y = false;
+            let mut eff_w = source_frame.width;
+            let mut eff_h = source_frame.height;
 
             if let Some(src) = source_backing {
                 match &src {
@@ -681,33 +851,25 @@ mod win_node {
                         self.source_layer.AddVisual(visual, false, None)?;
                     },
                 }
-                let scaling_source = self.dest_surface.is_none()
-                    && !source_covers_end
-                    && source_content_size.0 > 0
-                    && source_content_size.1 > 0
-                    && matches!(
-                        self.shape,
-                        TileTransitionShape::Grow { .. }
-                            | TileTransitionShape::Reshape { .. }
-                            | TileTransitionShape::MonitorEnter { .. }
-                    );
-                let grow_x =
-                    !scaling_source && !source_covers_end && max_w > source_frame.width + 2;
-                let grow_y =
-                    !scaling_source && !source_covers_end && max_h > source_frame.height + 2;
+                self.source_backing = Some(src);
+                (eff_w, eff_h) = self.effective_source_span();
+                grow_x = !source_covers_end && max_w > eff_w + 2;
+                grow_y = !source_covers_end && max_h > eff_h + 2;
+                let src_w = source_content_size.0.max(source_frame.width);
+                let src_h = source_content_size.1.max(source_frame.height);
                 if (grow_x || grow_y)
-                    && source_frame.width > GROW_EDGE_CLIP_INSET_PX * 2
-                    && source_frame.height > GROW_EDGE_CLIP_INSET_PX * 2
+                    && src_w > GROW_EDGE_CLIP_INSET_PX * 2
+                    && src_h > GROW_EDGE_CLIP_INSET_PX * 2
                 {
                     let cr = if grow_x {
-                        source_frame.width - GROW_EDGE_CLIP_INSET_PX
+                        src_w - GROW_EDGE_CLIP_INSET_PX
                     } else {
-                        source_frame.width
+                        src_w
                     };
                     let cb = if grow_y {
-                        source_frame.height - GROW_EDGE_CLIP_INSET_PX
+                        src_h - GROW_EDGE_CLIP_INSET_PX
                     } else {
-                        source_frame.height
+                        src_h
                     };
                     unsafe {
                         self.source_clip.SetLeft2(0.0)?;
@@ -717,7 +879,6 @@ mod win_node {
                         self.source_layer.SetClip(&self.source_clip)?;
                     }
                 }
-                self.source_backing = Some(src);
             } else {
                 self.source_backing = None;
             }
@@ -757,8 +918,8 @@ mod win_node {
             self.source_frame = source_frame;
             self.apply_static_pose(device, area, start_pose)?;
 
-            // Only show Layer 0 solid backdrop on transitions that can expose growing/reshaping
-            // gutters; hide on ConstantSize / PopIn / MonitorLeave so workspace fades stay pure.
+            // Only show Layer 0 backdrop / uniform-band continuation on transitions that can
+            // expose growing/reshaping gutters; hide on ConstantSize / PopIn / MonitorLeave.
             let show_backdrop = matches!(
                 self.shape,
                 TileTransitionShape::Grow { .. }
@@ -766,15 +927,15 @@ mod win_node {
                     | TileTransitionShape::MonitorEnter { .. }
                     | TileTransitionShape::Shrink
             );
-            unsafe {
-                if show_backdrop {
-                    self.backdrop_scale.SetScaleX2(max_w as f32)?;
-                    self.backdrop_scale.SetScaleY2(max_h as f32)?;
-                } else {
-                    self.backdrop_scale.SetScaleX2(0.0)?;
-                    self.backdrop_scale.SetScaleY2(0.0)?;
-                }
-            }
+            self.configure_backdrop_layer(
+                show_backdrop,
+                grow_x,
+                grow_y,
+                eff_w,
+                eff_h,
+                max_w,
+                max_h,
+            )?;
             Ok(())
         }
 
@@ -816,7 +977,7 @@ mod win_node {
                     self.group_fade = Some(fx);
                 }
             }
-            let (ssx, ssy) = self.source_scale_for_rect(rect);
+            let (ssx, ssy) = self.applied_source_scale();
             unsafe {
                 self.source_scale.SetScaleX2(ssx)?;
                 self.source_scale.SetScaleY2(ssy)?;
@@ -932,24 +1093,12 @@ mod win_node {
                     }
                 }
 
-                // Smoothly scale cold growing/reshaping/entering source snapshots on the GPU
-                // in exact lockstep with the tile bounds so zero black/dark bars ever appear.
-                let (ssx0, ssy0) = self.source_scale_for_rect(from.rect);
-                let (ssx1, ssy1) = self.source_scale_for_rect(to.rect);
-                if (ssx0 - ssx1).abs() > 1e-4 {
-                    let asx =
-                        win_sched::create_curve_animation(device, x_timing, begin_qpc, ssx0, ssx1)?;
-                    self.source_scale.SetScaleX(&asx)?;
-                } else {
-                    self.source_scale.SetScaleX2(ssx1)?;
-                }
-                if (ssy0 - ssy1).abs() > 1e-4 {
-                    let asy =
-                        win_sched::create_curve_animation(device, y_timing, begin_qpc, ssy0, ssy1)?;
-                    self.source_scale.SetScaleY(&asy)?;
-                } else {
-                    self.source_scale.SetScaleY2(ssy1)?;
-                }
+                // Keep Layer 2 at strict 1:1 native scale on same-DPI resizes (or uniform
+                // DPI compensation ONLY when `source_backing_dpi != target_dpi`) — NEVER
+                // stretch application text, icons, or sidebars across growing axes!
+                let (ssx, ssy) = self.applied_source_scale();
+                self.source_scale.SetScaleX2(ssx)?;
+                self.source_scale.SetScaleY2(ssy)?;
 
                 let a0 = f32::from(from.alpha) / 255.0;
                 let a1 = f32::from(to.alpha) / 255.0;
@@ -1079,6 +1228,51 @@ mod win_node {
         }
     }
 
+    pub fn fill_band_surface(
+        gpu: &D3d11Context,
+        surface: &IDCompositionSurface,
+        width: u32,
+        height: u32,
+        pixels: &[[u8; 4]],
+    ) -> Result<()> {
+        let count = (width as usize).saturating_mul(height as usize);
+        if count == 0 || pixels.len() < count {
+            return Err(E_FAIL.into());
+        }
+        let mut buf = Vec::with_capacity(count * 4);
+        for px in &pixels[..count] {
+            buf.extend_from_slice(&[px[0], px[1], px[2], 255u8]);
+        }
+        let _guard = gpu.lock_context();
+        let mut offset = POINT::default();
+        let tex: ID3D11Texture2D = unsafe { surface.BeginDraw(None, &mut offset)? };
+        let (Ok(x), Ok(y)) = (u32::try_from(offset.x), u32::try_from(offset.y)) else {
+            let _ = unsafe { surface.EndDraw() };
+            return Err(E_FAIL.into());
+        };
+        let dst_box = D3D11_BOX {
+            left: x,
+            top: y,
+            front: 0,
+            right: x + width,
+            bottom: y + height,
+            back: 1,
+        };
+        let row_pitch = width * 4;
+        unsafe {
+            gpu.immediate_context().UpdateSubresource(
+                &tex,
+                0,
+                Some(&dst_box),
+                buf.as_ptr().cast(),
+                row_pitch,
+                row_pitch * height,
+            );
+            surface.EndDraw()?;
+        }
+        Ok(())
+    }
+
     pub fn fill_1x1_surface(
         gpu: &D3d11Context,
         surface: &IDCompositionSurface,
@@ -1156,3 +1350,30 @@ mod win_node {
 pub use win_node::{
     DEFAULT_BACKDROP_BGRA, LiveThumbVisual, SharedThumbHandle, StillSource, WindowNode,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_content_scale_is_strictly_1_to_1_on_same_dpi_and_uniform_without_doubling_on_mixed_dpi()
+     {
+        // Same-monitor grow/reshape (e.g. 1354x1736 -> 2729x858 at 168 DPI): strictly 1.0x1.0!
+        assert_eq!(compute_source_content_scale(168, 168), (1.0, 1.0));
+        assert_eq!(compute_source_content_scale(120, 120), (1.0, 1.0));
+        assert_eq!(compute_source_content_scale(0, 168), (1.0, 1.0));
+
+        // Mixed-DPI portrait 125% (120) -> primary 175% (168): uniform 1.4x1.4 (1.000 aspect ratio)
+        let (sx, sy) = compute_source_content_scale(120, 168);
+        assert!((sx - 1.4).abs() < 1e-4);
+        assert_eq!(sx, sy);
+
+        // Mixed-DPI primary 175% (168) -> portrait 125% (120): uniform 0.714x0.714
+        let (sx_down, sy_down) = compute_source_content_scale(168, 120);
+        assert!((sx_down - (120.0 / 168.0)).abs() < 1e-4);
+        assert_eq!(sx_down, sy_down);
+
+        // Target-DPI cached texture on mixed-DPI transfer has source_backing_dpi == target_dpi -> 1.0!
+        assert_eq!(compute_source_content_scale(168, 168), (1.0, 1.0));
+    }
+}

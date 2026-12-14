@@ -15,7 +15,7 @@ use crate::layout::WindowId;
 use crate::render::compositor::diagnostics::RejectReason;
 use crate::render::compositor::state::HandoffReason;
 use crate::render::compositor::validation::{
-    AppRepaintProfiler, ClientEngineHint, TransitionCategory,
+    AppRepaintProfiler, ClientEngineHint, SafeEdgeBands, TransitionCategory,
 };
 
 const PROBE_ACTIVE_WAIT_MS: u64 = 3;
@@ -84,6 +84,7 @@ pub enum CaptureEvent {
         window: WindowId,
         monitor_id: u32,
         dominant_bg_bgra: Option<[u8; 4]>,
+        edge_bands: Option<SafeEdgeBands>,
         interior_edge_density: f32,
         content_hash: u64,
         frame_ns: Option<u64>,
@@ -106,6 +107,7 @@ pub enum CaptureEvent {
         window: WindowId,
         monitor_id: u32,
         dominant_bg_bgra: Option<[u8; 4]>,
+        edge_bands: Option<SafeEdgeBands>,
         interior_edge_density: f32,
         content_hash: u64,
         frame_ns: Option<u64>,
@@ -127,6 +129,7 @@ pub enum CaptureEvent {
         width: u32,
         height: u32,
         dominant_bg_bgra: Option<[u8; 4]>,
+        edge_bands: Option<SafeEdgeBands>,
         interior_edge_density: f32,
         content_hash: u64,
     },
@@ -714,6 +717,7 @@ mod win_worker {
     use crate::model::HandleFingerprint;
     use crate::render::compositor::diagnostics::RejectReason;
     use crate::render::compositor::state::HandoffReason;
+    use crate::render::compositor::validation::SafeEdgeBands;
     use crate::render::compositor::validation::{
         FrameAnalysis, FrameVerdict, GpuGridValidator, PendingGridTicket, ResizeGridResult,
         StructuralPeak, analyze_resize_grid, evaluate_frame_analysis,
@@ -919,6 +923,7 @@ mod win_worker {
         content_hash: u64,
         exposed_hash: u64,
         dominant_bg: Option<[u8; 4]>,
+        edge_bands: Option<SafeEdgeBands>,
         interior_edge_density: f32,
         frame_ns: Option<u64>,
         client_paint_ms: Option<f64>,
@@ -952,6 +957,7 @@ mod win_worker {
         /// (because a newer same-size frame is queued or confirmation dwell is still running).
         Provisional {
             dominant_bg_bgra: Option<[u8; 4]>,
+            edge_bands: Option<SafeEdgeBands>,
             interior_edge_density: f32,
             content_hash: u64,
             frame_ns: Option<u64>,
@@ -968,6 +974,7 @@ mod win_worker {
         },
         Ready {
             dominant_bg_bgra: Option<[u8; 4]>,
+            edge_bands: Option<SafeEdgeBands>,
             interior_edge_density: f32,
             content_hash: u64,
             frame_ns: Option<u64>,
@@ -1582,6 +1589,7 @@ mod win_worker {
                         let done = self.pending_confirmation.take().unwrap();
                         return PollResult::Ready {
                             dominant_bg_bgra: done.last_analysis.dominant_interior_bgra,
+                            edge_bands: done.last_analysis.edge_bands,
                             interior_edge_density: done.last_analysis.interior_edge_density,
                             content_hash: done.last_analysis.content_hash,
                             frame_ns: done.frame_ns,
@@ -1610,6 +1618,7 @@ mod win_worker {
                         let done = self.pending_quiescence.take().unwrap();
                         return PollResult::Ready {
                             dominant_bg_bgra: done.dominant_bg,
+                            edge_bands: done.edge_bands,
                             interior_edge_density: done.interior_edge_density,
                             content_hash: done.content_hash,
                             frame_ns: done.frame_ns,
@@ -1749,6 +1758,7 @@ mod win_worker {
                                 content_hash: analysis.content_hash,
                                 exposed_hash: analysis.exposed_hash,
                                 dominant_bg: analysis.dominant_interior_bgra,
+                                edge_bands: analysis.edge_bands,
                                 interior_edge_density: analysis.interior_edge_density,
                                 frame_ns: inflight.frame_ns,
                                 client_paint_ms: paint_ms,
@@ -1787,6 +1797,7 @@ mod win_worker {
                         return if captured.is_some() {
                             PollResult::Provisional {
                                 dominant_bg_bgra: analysis.dominant_interior_bgra,
+                                edge_bands: analysis.edge_bands,
                                 interior_edge_density: analysis.interior_edge_density,
                                 content_hash: analysis.content_hash,
                                 frame_ns: inflight.frame_ns,
@@ -1825,6 +1836,7 @@ mod win_worker {
                         }
                         return PollResult::Provisional {
                             dominant_bg_bgra: analysis.dominant_interior_bgra,
+                            edge_bands: analysis.edge_bands,
                             interior_edge_density: analysis.interior_edge_density,
                             content_hash: analysis.content_hash,
                             frame_ns: inflight.frame_ns,
@@ -1838,6 +1850,7 @@ mod win_worker {
                     if target.cache_only {
                         return PollResult::Ready {
                             dominant_bg_bgra: analysis.dominant_interior_bgra,
+                            edge_bands: analysis.edge_bands,
                             interior_edge_density: analysis.interior_edge_density,
                             content_hash: analysis.content_hash,
                             frame_ns: inflight.frame_ns,
@@ -1934,6 +1947,7 @@ mod win_worker {
                                 let done = self.pending_confirmation.take().unwrap();
                                 return PollResult::Ready {
                                     dominant_bg_bgra: done.last_analysis.dominant_interior_bgra,
+                                    edge_bands: done.last_analysis.edge_bands,
                                     interior_edge_density: done.last_analysis.interior_edge_density,
                                     content_hash: done.last_analysis.content_hash,
                                     frame_ns: done.frame_ns,
@@ -1992,6 +2006,7 @@ mod win_worker {
                             if provisional_copy.is_some() {
                                 return PollResult::Provisional {
                                     dominant_bg_bgra: analysis.dominant_interior_bgra,
+                                    edge_bands: analysis.edge_bands,
                                     interior_edge_density: analysis.interior_edge_density,
                                     content_hash: analysis.content_hash,
                                     frame_ns: inflight.frame_ns,
@@ -2012,6 +2027,7 @@ mod win_worker {
                     self.pending_confirmation = None;
                     PollResult::Ready {
                         dominant_bg_bgra: analysis.dominant_interior_bgra,
+                        edge_bands: analysis.edge_bands,
                         interior_edge_density: analysis.interior_edge_density,
                         content_hash: analysis.content_hash,
                         frame_ns: inflight.frame_ns,
@@ -2060,10 +2076,12 @@ mod win_worker {
             confirmed_via_quiescence: bool,
         },
         /// Native handoff already committed; briefly observing passively (zero UI events,
-        /// never re-flashing overlays) to teach `AppRepaintProfiler` about late failures.
+        /// never re-flashing overlays) to teach `AppRepaintProfiler` about late failures
+        /// and optionally populate the resting-window destination cache after a timeout.
         PostHandoffWatch {
             until: Instant,
             confirmed_via_quiescence: bool,
+            refresh_cache_on_valid: bool,
         },
     }
 
@@ -2302,16 +2320,25 @@ mod win_worker {
                             should_monitor_until_handoff(&active[idx].target, is_multi)
                         };
                     if keep_post_watch {
-                        let confirmed_via_quiescence = matches!(
-                            active[idx].phase,
-                            EntryPhase::MonitoringUntilHandoff {
-                                confirmed_via_quiescence: true,
-                                ..
-                            }
-                        );
+                        let (confirmed_via_quiescence, refresh_cache_on_valid) =
+                            match active[idx].phase {
+                                EntryPhase::MonitoringUntilHandoff {
+                                    confirmed_via_quiescence,
+                                    ..
+                                } => (confirmed_via_quiescence, false),
+                                // Retired while still `Validating` (e.g. BoundedTimeout): capture
+                                // the first settled valid frame passively into the GPU cache!
+                                EntryPhase::Validating => (false, true),
+                                EntryPhase::PostHandoffWatch {
+                                    confirmed_via_quiescence,
+                                    refresh_cache_on_valid,
+                                    ..
+                                } => (confirmed_via_quiescence, refresh_cache_on_valid),
+                            };
                         active[idx].phase = EntryPhase::PostHandoffWatch {
                             until: Instant::now() + Duration::from_millis(POST_HANDOFF_WATCH_MS),
                             confirmed_via_quiescence,
+                            refresh_cache_on_valid,
                         };
                     } else {
                         let done = active.swap_remove(idx);
@@ -2356,23 +2383,39 @@ mod win_worker {
                     let mut retained_post_watch = Vec::new();
                     for mut leftover in std::mem::take(&mut active) {
                         let keep_post_watch = warm.config.warm_retention_ms > 0
+                            && !leftover.target.cache_only
                             && matches!(leftover.tracker, Tracker::Wgc(_))
                             && matches!(
                                 leftover.phase,
                                 EntryPhase::MonitoringUntilHandoff { .. }
                                     | EntryPhase::PostHandoffWatch { .. }
+                                    | EntryPhase::Validating
                             );
                         if keep_post_watch {
-                            if let EntryPhase::MonitoringUntilHandoff {
-                                confirmed_via_quiescence,
-                                ..
-                            } = leftover.phase
-                            {
-                                leftover.phase = EntryPhase::PostHandoffWatch {
-                                    until: Instant::now()
-                                        + Duration::from_millis(POST_HANDOFF_WATCH_MS),
+                            match leftover.phase {
+                                EntryPhase::MonitoringUntilHandoff {
                                     confirmed_via_quiescence,
-                                };
+                                    ..
+                                } => {
+                                    leftover.phase = EntryPhase::PostHandoffWatch {
+                                        until: Instant::now()
+                                            + Duration::from_millis(POST_HANDOFF_WATCH_MS),
+                                        confirmed_via_quiescence,
+                                        refresh_cache_on_valid: false,
+                                    };
+                                }
+                                EntryPhase::Validating => {
+                                    // Transition ended via BoundedTimeout without caching the
+                                    // settled destination: keep the warm WGC session alive
+                                    // briefly so the first settled valid frame populates the cache!
+                                    leftover.phase = EntryPhase::PostHandoffWatch {
+                                        until: Instant::now()
+                                            + Duration::from_millis(POST_HANDOFF_WATCH_MS),
+                                        confirmed_via_quiescence: false,
+                                        refresh_cache_on_valid: true,
+                                    };
+                                }
+                                EntryPhase::PostHandoffWatch { .. } => {}
                             }
                             retained_post_watch.push(leftover);
                         } else if !leftover.target.cache_only
@@ -2400,16 +2443,12 @@ mod win_worker {
                     active.retain(|e| e.target.window != w);
                     warm.remove_window(w);
                 }
-                let effective_targets = if !new_targets.is_empty() || invalidate {
-                    new_targets
-                } else if active.is_empty() && !warm_targets.is_empty() {
-                    warm_targets
-                } else {
-                    Vec::new()
-                };
-                if !effective_targets.is_empty() || invalidate {
+                let has_live_validation = active
+                    .iter()
+                    .any(|e| !matches!(e.phase, EntryPhase::PostHandoffWatch { .. }));
+                if !new_targets.is_empty() || invalidate {
                     let mut previous = std::mem::take(&mut active);
-                    for target in effective_targets {
+                    for target in new_targets {
                         if shared.shutdown.load(Ordering::Acquire)
                             || !is_current_batch(&shared, active_batch_seq)
                         {
@@ -2466,6 +2505,51 @@ mod win_worker {
                             s.release_in_flight(&mut c.validator);
                         }
                     }
+                } else if !has_live_validation && !warm_targets.is_empty() {
+                    // Run resting-window cache warming even while `PostHandoffWatch` entries
+                    // are still passively observing (previously dropped on the floor!).
+                    for target in warm_targets {
+                        if shared.shutdown.load(Ordering::Acquire)
+                            || !is_current_batch(&shared, active_batch_seq)
+                        {
+                            break;
+                        }
+                        if origin.elapsed().as_nanos() as u64 >= target.deadline_ns {
+                            continue;
+                        }
+                        if let Some(existing) = active.iter_mut().find(|e| {
+                            e.target.window == target.window
+                                && e.target.monitor_id == target.monitor_id
+                                && (e.target.target_width - target.target_width).abs()
+                                    <= SETTLE_TOLERANCE_PX
+                                && (e.target.target_height - target.target_height).abs()
+                                    <= SETTLE_TOLERANCE_PX
+                                && e.target.target_dpi == target.target_dpi
+                        }) {
+                            if let EntryPhase::PostHandoffWatch {
+                                refresh_cache_on_valid,
+                                ..
+                            } = &mut existing.phase
+                            {
+                                *refresh_cache_on_valid = true;
+                            }
+                            continue;
+                        }
+                        if active.iter().any(|e| e.target.window == target.window) {
+                            continue;
+                        }
+                        if let Some(session) = capture_ctx
+                            .as_mut()
+                            .and_then(|ctx| WgcSession::open(ctx, &target, None, &shared))
+                        {
+                            active.push(ActiveEntry {
+                                target,
+                                started_at: Instant::now(),
+                                phase: EntryPhase::Validating,
+                                tracker: Tracker::Wgc(Box::new(session)),
+                            });
+                        }
+                    }
                 }
                 shared
                     .active_sessions
@@ -2489,10 +2573,47 @@ mod win_worker {
                 let now_ns = origin.elapsed().as_nanos() as u64;
                 let phase = active[i].phase;
                 match phase {
-                    EntryPhase::PostHandoffWatch { until, .. } => {
+                    EntryPhase::PostHandoffWatch {
+                        until,
+                        refresh_cache_on_valid,
+                        ..
+                    } => {
                         if Instant::now() >= until {
                             let expired = active.swap_remove(i);
-                            if let Tracker::Wgc(s) = expired.tracker {
+                            if let Tracker::Wgc(mut s) = expired.tracker {
+                                // If the window stayed completely clean through the entire
+                                // post-handoff watch without emitting a new static frame, promote
+                                // its already-validated pre-timeout snapshot into the cache.
+                                if refresh_cache_on_valid
+                                    && let Some(conf) = s.pending_confirmation.take()
+                                    && let Some(mut frame) = conf.captured
+                                {
+                                    let (w, h) = (frame.width, frame.height);
+                                    frame.generation = 0;
+                                    let t = expired.target;
+                                    store_validated_frame(&shared, t, frame);
+                                    if !shared.shutdown.load(Ordering::Acquire)
+                                        && is_current_batch(&shared, active_batch_seq)
+                                    {
+                                        on_event(CaptureEvent::CacheSnapshotReady {
+                                            window: t.window,
+                                            hwnd: t.hwnd,
+                                            pid: t.pid,
+                                            monitor_id: t.monitor_id,
+                                            dpi_x: t.target_dpi,
+                                            width: w,
+                                            height: h,
+                                            dominant_bg_bgra: conf
+                                                .last_analysis
+                                                .dominant_interior_bgra,
+                                            edge_bands: conf.last_analysis.edge_bands,
+                                            interior_edge_density: conf
+                                                .last_analysis
+                                                .interior_edge_density,
+                                            content_hash: conf.last_analysis.content_hash,
+                                        });
+                                    }
+                                }
                                 warm.park(
                                     expired.target,
                                     *s,
@@ -2519,16 +2640,22 @@ mod win_worker {
                     }
                     EntryPhase::Validating => {
                         if now_ns >= active[i].target.deadline_ns {
-                            let expired = active.swap_remove(i);
-                            if !expired.target.cache_only
-                                && let Tracker::Wgc(s) = expired.tracker
+                            if !active[i].target.cache_only
+                                && matches!(active[i].tracker, Tracker::Wgc(_))
                             {
-                                warm.park(
-                                    expired.target,
-                                    *s,
-                                    capture_ctx.as_mut().map(|c| &mut c.validator),
-                                );
-                            } else if let Tracker::Wgc(mut s) = expired.tracker
+                                // Keep the WGC session briefly in passive PostHandoffWatch so
+                                // late failures teach the profiler and settled frames still cache.
+                                active[i].phase = EntryPhase::PostHandoffWatch {
+                                    until: Instant::now()
+                                        + Duration::from_millis(POST_HANDOFF_WATCH_MS),
+                                    confirmed_via_quiescence: false,
+                                    refresh_cache_on_valid: true,
+                                };
+                                i += 1;
+                                continue;
+                            }
+                            let expired = active.swap_remove(i);
+                            if let Tracker::Wgc(mut s) = expired.tracker
                                 && let Some(c) = capture_ctx.as_mut()
                             {
                                 s.release_in_flight(&mut c.validator);
@@ -2574,6 +2701,7 @@ mod win_worker {
                             if *rem == 0 {
                                 PollResult::Ready {
                                     dominant_bg_bgra: None,
+                                    edge_bands: None,
                                     interior_edge_density: 0.0,
                                     content_hash: 0,
                                     frame_ns: None,
@@ -2620,6 +2748,7 @@ mod win_worker {
                     }
                     PollResult::Provisional {
                         dominant_bg_bgra,
+                        edge_bands,
                         interior_edge_density,
                         content_hash,
                         frame_ns,
@@ -2628,44 +2757,83 @@ mod win_worker {
                         readback_slot,
                         captured,
                     } => {
-                        // Never emit UI events during passive post-handoff watch.
-                        if !matches!(phase, EntryPhase::PostHandoffWatch { .. })
-                            && !target.cache_only
-                        {
-                            let should_emit = match phase {
-                                EntryPhase::MonitoringUntilHandoff {
-                                    last_content_hash, ..
-                                } => content_hash != last_content_hash,
-                                _ => true,
-                            };
-                            if should_emit {
-                                if let EntryPhase::MonitoringUntilHandoff {
-                                    last_content_hash,
-                                    ..
-                                } = &mut active[i].phase
-                                {
-                                    *last_content_hash = content_hash;
-                                }
-                                if let Some(frame) = captured {
+                        match phase {
+                            EntryPhase::PostHandoffWatch {
+                                refresh_cache_on_valid: true,
+                                ..
+                            } => {
+                                // Passively populate resting destination cache after a timeout
+                                // using the already-open WGC session (zero UI events / zero flash).
+                                if let Some(mut frame) = captured {
+                                    let (w, h) = (frame.width, frame.height);
+                                    if let EntryPhase::PostHandoffWatch {
+                                        refresh_cache_on_valid,
+                                        ..
+                                    } = &mut active[i].phase
+                                    {
+                                        *refresh_cache_on_valid = false;
+                                    }
+                                    frame.generation = 0;
                                     store_validated_frame(&shared, target, frame);
-                                }
-                                if !shared.shutdown.load(Ordering::Acquire)
-                                    && is_current_batch(&shared, active_batch_seq)
-                                {
-                                    on_event(CaptureEvent::ProvisionalFrame {
-                                        generation: target.generation,
-                                        window: target.window,
-                                        monitor_id: target.monitor_id,
-                                        dominant_bg_bgra,
-                                        interior_edge_density,
-                                        content_hash,
-                                        frame_ns,
-                                        frame_seq,
-                                        exposed_cells,
-                                        readback_slot,
-                                    });
+                                    if !shared.shutdown.load(Ordering::Acquire)
+                                        && is_current_batch(&shared, active_batch_seq)
+                                    {
+                                        on_event(CaptureEvent::CacheSnapshotReady {
+                                            window: target.window,
+                                            hwnd: target.hwnd,
+                                            pid: target.pid,
+                                            monitor_id: target.monitor_id,
+                                            dpi_x: target.target_dpi,
+                                            width: w,
+                                            height: h,
+                                            dominant_bg_bgra,
+                                            edge_bands,
+                                            interior_edge_density,
+                                            content_hash,
+                                        });
+                                    }
                                 }
                             }
+                            EntryPhase::PostHandoffWatch { .. } => {}
+                            _ if !target.cache_only => {
+                                let should_emit = match phase {
+                                    EntryPhase::MonitoringUntilHandoff {
+                                        last_content_hash,
+                                        ..
+                                    } => content_hash != last_content_hash,
+                                    _ => true,
+                                };
+                                if should_emit {
+                                    if let EntryPhase::MonitoringUntilHandoff {
+                                        last_content_hash,
+                                        ..
+                                    } = &mut active[i].phase
+                                    {
+                                        *last_content_hash = content_hash;
+                                    }
+                                    if let Some(frame) = captured {
+                                        store_validated_frame(&shared, target, frame);
+                                    }
+                                    if !shared.shutdown.load(Ordering::Acquire)
+                                        && is_current_batch(&shared, active_batch_seq)
+                                    {
+                                        on_event(CaptureEvent::ProvisionalFrame {
+                                            generation: target.generation,
+                                            window: target.window,
+                                            monitor_id: target.monitor_id,
+                                            dominant_bg_bgra,
+                                            edge_bands,
+                                            interior_edge_density,
+                                            content_hash,
+                                            frame_ns,
+                                            frame_seq,
+                                            exposed_cells,
+                                            readback_slot,
+                                        });
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                         i += 1;
                     }
@@ -2712,6 +2880,7 @@ mod win_worker {
                     },
                     PollResult::Ready {
                         dominant_bg_bgra,
+                        edge_bands,
                         interior_edge_density,
                         content_hash,
                         frame_ns,
@@ -2779,6 +2948,7 @@ mod win_worker {
                                         width,
                                         height,
                                         dominant_bg_bgra,
+                                        edge_bands,
                                         interior_edge_density,
                                         content_hash,
                                     });
@@ -2789,6 +2959,7 @@ mod win_worker {
                                     window: target.window,
                                     monitor_id: target.monitor_id,
                                     dominant_bg_bgra,
+                                    edge_bands,
                                     interior_edge_density,
                                     content_hash,
                                     frame_ns,

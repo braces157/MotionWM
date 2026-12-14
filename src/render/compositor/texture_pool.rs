@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use crate::layout::{Rect, WindowId};
+use crate::render::compositor::validation::SafeEdgeBands;
 
 /// Default maximum cached GPU surfaces retained simultaneously across all windows.
 pub const DEFAULT_POOL_MAX_SURFACES: usize = 16;
@@ -38,6 +39,52 @@ pub enum TextureValidity {
     StaleGeneration,
 }
 
+/// Specific reason a GPU cache lookup missed (exported to optional diagnostics).
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum CacheMissReason {
+    Disabled,
+    WindowNotCached,
+    SizeMismatch,
+    DpiMismatch,
+    ExpiredAge,
+    StaleUserContent,
+}
+
+impl CacheMissReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "Disabled",
+            Self::WindowNotCached => "WindowNotCached",
+            Self::SizeMismatch => "SizeMismatch",
+            Self::DpiMismatch => "DpiMismatch",
+            Self::ExpiredAge => "ExpiredAge",
+            Self::StaleUserContent => "StaleUserContent",
+        }
+    }
+}
+
+/// Specific reason a cached GPU variant was evicted.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum CacheEvictReason {
+    VariantCap,
+    SurfaceCap,
+    VramBudget,
+    ExpiredTtl,
+    StaleContent,
+}
+
+impl CacheEvictReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::VariantCap => "VariantCap",
+            Self::SurfaceCap => "SurfaceCap",
+            Self::VramBudget => "VramBudget",
+            Self::ExpiredTtl => "ExpiredTtl",
+            Self::StaleContent => "StaleContent",
+        }
+    }
+}
+
 /// Complete metadata tracked for every GPU snapshot in the pool.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GpuTextureMeta {
@@ -56,7 +103,11 @@ pub struct GpuTextureMeta {
     pub generation: u64,
     pub validity: TextureValidity,
     pub dominant_bg_bgra: Option<[u8; 4]>,
+    pub edge_bands: Option<SafeEdgeBands>,
     pub baseline_edge_density: f32,
+    pub content_hash: u64,
+    pub title_hash: u64,
+    pub content_epoch: u64,
     pub last_used: Instant,
 }
 
@@ -116,10 +167,12 @@ struct WindowSlot<T> {
 
 struct WindowPoolState<T> {
     min_generation: u64,
+    content_epoch: u64,
     pinned_visible: bool,
     interaction_rank: u64,
     last_known_good_idx: Option<usize>,
     dominant_bg_bgra: Option<[u8; 4]>,
+    edge_bands: Option<SafeEdgeBands>,
     baseline_edge_density: f32,
     variants: Vec<WindowSlot<T>>,
 }
@@ -128,10 +181,12 @@ impl<T> Default for WindowPoolState<T> {
     fn default() -> Self {
         Self {
             min_generation: 0,
+            content_epoch: 0,
             pinned_visible: false,
             interaction_rank: 0,
             last_known_good_idx: None,
             dominant_bg_bgra: None,
+            edge_bands: None,
             baseline_edge_density: 0.0,
             variants: Vec::new(),
         }
@@ -146,6 +201,7 @@ pub struct TexturePoolCore<T> {
     total_bytes: usize,
     rank_clock: u64,
     stats: TexturePoolStats,
+    last_evict_reason: Option<CacheEvictReason>,
 }
 
 impl<T> Default for TexturePoolCore<T> {
@@ -168,6 +224,7 @@ impl<T> TexturePoolCore<T> {
             total_bytes: 0,
             rank_clock: 0,
             stats: TexturePoolStats::default(),
+            last_evict_reason: None,
         }
     }
 
@@ -212,11 +269,66 @@ impl<T> TexturePoolCore<T> {
         entry.interaction_rank = self.rank_clock;
     }
 
-    /// Returns the last-known-good interior backdrop color and baseline structural
-    /// density for `window`, even if the exact destination size isn't cached yet.
-    pub fn window_appearance_hint(&self, window: WindowId) -> (Option<[u8; 4]>, f32) {
-        self.windows.get(&window).map_or((None, 0.0), |st| {
-            (st.dominant_bg_bgra, st.baseline_edge_density)
+    pub fn last_evict_reason(&self) -> Option<CacheEvictReason> {
+        self.last_evict_reason
+    }
+
+    pub fn content_epoch(&self, window: WindowId) -> u64 {
+        self.windows.get(&window).map_or(0, |st| st.content_epoch)
+    }
+
+    /// Marks all previously cached snapshots of `window` as content-stale (e.g. after
+    /// user tab switch, scrolling, or document editing) while preserving safe background
+    /// color / edge-band appearance hints so cold-cache rendering stays seamless.
+    pub fn invalidate_user_content(&mut self, window: WindowId) {
+        let entry = self.windows.entry(window).or_default();
+        entry.content_epoch = entry.content_epoch.saturating_add(1);
+        self.last_evict_reason = Some(CacheEvictReason::StaleContent);
+    }
+
+    /// Checks whether a newly captured resting snapshot at `(w, h, dpi)` drifted in
+    /// `content_hash` or `title_hash` relative to the previous snapshot at the same size;
+    /// if so, bumps `content_epoch` so older size variants are rejected as stale content.
+    pub fn check_content_drift_and_bump_epoch(
+        &mut self,
+        window: WindowId,
+        width: u32,
+        height: u32,
+        dpi_x: u32,
+        new_content_hash: u64,
+        new_title_hash: u64,
+    ) -> bool {
+        let Some(st) = self.windows.get_mut(&window) else {
+            return false;
+        };
+        let drifted = st.variants.iter().any(|slot| {
+            slot.meta.validity == TextureValidity::Valid
+                && slot
+                    .meta
+                    .matches_size_and_dpi(width as i32, height as i32, dpi_x)
+                && ((new_content_hash != 0
+                    && slot.meta.content_hash != 0
+                    && slot.meta.content_hash != new_content_hash)
+                    || (new_title_hash != 0
+                        && slot.meta.title_hash != 0
+                        && slot.meta.title_hash != new_title_hash))
+        });
+        if drifted {
+            st.content_epoch = st.content_epoch.saturating_add(1);
+            self.last_evict_reason = Some(CacheEvictReason::StaleContent);
+        }
+        drifted
+    }
+
+    /// Returns the last-known-good interior backdrop color, safe uniform edge continuation
+    /// bands, and baseline structural density for `window`, even if the exact destination
+    /// size isn't cached yet.
+    pub fn window_appearance_hint(
+        &self,
+        window: WindowId,
+    ) -> (Option<[u8; 4]>, Option<SafeEdgeBands>, f32) {
+        self.windows.get(&window).map_or((None, None, 0.0), |st| {
+            (st.dominant_bg_bgra, st.edge_bands, st.baseline_edge_density)
         })
     }
 
@@ -252,6 +364,7 @@ impl<T> TexturePoolCore<T> {
                     self.total_bytes = self.total_bytes.saturating_sub(slot.meta.byte_size);
                     self.total_entries = self.total_entries.saturating_sub(1);
                     self.stats.evictions = self.stats.evictions.saturating_add(1);
+                    self.last_evict_reason = Some(CacheEvictReason::ExpiredTtl);
                     false
                 } else {
                     true
@@ -277,22 +390,87 @@ impl<T> TexturePoolCore<T> {
         max_age: Duration,
         now: Instant,
     ) -> Option<(&GpuTextureMeta, &T)> {
-        let st = self.windows.get_mut(&window)?;
-        let idx = st
-            .variants
-            .iter()
-            .enumerate()
-            .filter(|(_, slot)| {
-                slot.meta.validity == TextureValidity::Valid
-                    && slot.meta.matches_size_and_dpi(width, height, dpi_x)
-                    && now.saturating_duration_since(slot.meta.captured_at) <= max_age
-            })
-            .max_by_key(|(_, slot)| (slot.meta.captured_qpc_100ns, slot.meta.captured_at))
-            .map(|(i, _)| i);
+        self.lookup_detailed(window, width, height, dpi_x, max_age, 0, now)
+            .ok()
+    }
 
-        let Some(idx) = idx else {
+    /// Looks up the freshest validated, non-stale texture matching `(window, width, height, dpi_x)`,
+    /// returning the exact [`CacheMissReason`] on miss for diagnostics.
+    #[allow(clippy::too_many_arguments)]
+    pub fn lookup_detailed(
+        &mut self,
+        window: WindowId,
+        width: i32,
+        height: i32,
+        dpi_x: u32,
+        max_age: Duration,
+        current_title_hash: u64,
+        now: Instant,
+    ) -> Result<(&GpuTextureMeta, &T), CacheMissReason> {
+        let Some(st) = self.windows.get_mut(&window) else {
             self.stats.misses = self.stats.misses.saturating_add(1);
-            return None;
+            return Err(CacheMissReason::WindowNotCached);
+        };
+        if st.variants.is_empty() {
+            self.stats.misses = self.stats.misses.saturating_add(1);
+            return Err(CacheMissReason::WindowNotCached);
+        }
+
+        let current_epoch = st.content_epoch;
+        let mut saw_size_match = false;
+        let mut saw_size_and_dpi = false;
+        let mut saw_fresh = false;
+        let mut best_idx: Option<usize> = None;
+        let mut best_key: (i64, Instant) = (i64::MIN, now);
+
+        for (i, slot) in st.variants.iter().enumerate() {
+            if slot.meta.validity != TextureValidity::Valid {
+                continue;
+            }
+            let size_ok = width > 0
+                && height > 0
+                && (slot.meta.content_width as i32).abs_diff(width)
+                    <= POOL_SIZE_TOLERANCE_PX as u32
+                && (slot.meta.content_height as i32).abs_diff(height)
+                    <= POOL_SIZE_TOLERANCE_PX as u32;
+            if !size_ok {
+                continue;
+            }
+            saw_size_match = true;
+            if slot.meta.dpi_x != dpi_x {
+                continue;
+            }
+            saw_size_and_dpi = true;
+            if now.saturating_duration_since(slot.meta.captured_at) > max_age {
+                continue;
+            }
+            saw_fresh = true;
+            let stale_content = slot.meta.content_epoch < current_epoch
+                || (current_title_hash != 0
+                    && slot.meta.title_hash != 0
+                    && slot.meta.title_hash != current_title_hash);
+            if stale_content {
+                continue;
+            }
+            let key = (slot.meta.captured_qpc_100ns, slot.meta.captured_at);
+            if best_idx.is_none() || key > best_key {
+                best_idx = Some(i);
+                best_key = key;
+            }
+        }
+
+        let Some(idx) = best_idx else {
+            self.stats.misses = self.stats.misses.saturating_add(1);
+            let reason = if saw_fresh {
+                CacheMissReason::StaleUserContent
+            } else if saw_size_and_dpi {
+                CacheMissReason::ExpiredAge
+            } else if saw_size_match {
+                CacheMissReason::DpiMismatch
+            } else {
+                CacheMissReason::SizeMismatch
+            };
+            return Err(reason);
         };
 
         self.rank_clock = self.rank_clock.wrapping_add(1);
@@ -300,7 +478,7 @@ impl<T> TexturePoolCore<T> {
         st.variants[idx].meta.last_used = now;
         self.stats.hits = self.stats.hits.saturating_add(1);
         let slot = &st.variants[idx];
-        Some((&slot.meta, &slot.payload))
+        Ok((&slot.meta, &slot.payload))
     }
 
     /// Returns `true` if a valid snapshot matching `(window, width, height, dpi_x)` is
@@ -319,6 +497,7 @@ impl<T> TexturePoolCore<T> {
         };
         st.variants.iter().any(|slot| {
             slot.meta.validity == TextureValidity::Valid
+                && slot.meta.content_epoch >= st.content_epoch
                 && slot.meta.matches_size_and_dpi(width, height, dpi_x)
                 && now.saturating_duration_since(slot.meta.captured_at) <= max_age
         })
@@ -353,6 +532,7 @@ impl<T> TexturePoolCore<T> {
             .iter()
             .filter(|slot| {
                 slot.meta.validity == TextureValidity::Valid
+                    && slot.meta.content_epoch >= st.content_epoch
                     && now.saturating_duration_since(slot.meta.captured_at) <= max_age
             })
             .max_by_key(|slot| score(&slot.meta))
@@ -454,6 +634,7 @@ impl<T> TexturePoolCore<T> {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.meta.byte_size);
                 self.total_entries = self.total_entries.saturating_sub(1);
                 self.stats.evictions = self.stats.evictions.saturating_add(1);
+                self.last_evict_reason = Some(CacheEvictReason::VariantCap);
             }
         }
 
@@ -466,6 +647,9 @@ impl<T> TexturePoolCore<T> {
         if meta.dominant_bg_bgra.is_some() {
             st.dominant_bg_bgra = meta.dominant_bg_bgra;
         }
+        if meta.edge_bands.is_some() {
+            st.edge_bands = meta.edge_bands;
+        }
         if meta.baseline_edge_density > 0.0 {
             st.baseline_edge_density = if st.baseline_edge_density == 0.0 {
                 meta.baseline_edge_density
@@ -474,6 +658,8 @@ impl<T> TexturePoolCore<T> {
             };
         }
         let byte_size = meta.byte_size;
+        let mut meta = meta;
+        meta.content_epoch = st.content_epoch;
         st.variants.push(WindowSlot { meta, payload });
         st.last_known_good_idx = newest_valid_index(&st.variants);
         self.total_bytes = self.total_bytes.saturating_add(byte_size);
@@ -487,11 +673,15 @@ impl<T> TexturePoolCore<T> {
         &mut self,
         window: WindowId,
         dominant_bg: Option<[u8; 4]>,
+        edge_bands: Option<SafeEdgeBands>,
         edge_density: f32,
     ) {
         let st = self.windows.entry(window).or_default();
         if dominant_bg.is_some() {
             st.dominant_bg_bgra = dominant_bg;
+        }
+        if edge_bands.is_some() {
+            st.edge_bands = edge_bands;
         }
         if edge_density > 0.0 {
             st.baseline_edge_density = if st.baseline_edge_density == 0.0 {
@@ -507,6 +697,11 @@ impl<T> TexturePoolCore<T> {
             && (self.total_entries >= self.config.max_surfaces
                 || self.total_bytes.saturating_add(incoming_bytes) > self.config.max_bytes)
         {
+            let reason = if self.total_entries >= self.config.max_surfaces {
+                CacheEvictReason::SurfaceCap
+            } else {
+                CacheEvictReason::VramBudget
+            };
             // Priority order for eviction: unpinned (hidden workspace) first, then lowest
             // interaction rank / oldest `last_used`. Never evict actively displayed textures.
             let mut best: Option<(WindowId, usize, (bool, Instant, u64))> = None;
@@ -529,6 +724,7 @@ impl<T> TexturePoolCore<T> {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.meta.byte_size);
                 self.total_entries = self.total_entries.saturating_sub(1);
                 self.stats.evictions = self.stats.evictions.saturating_add(1);
+                self.last_evict_reason = Some(reason);
                 st.last_known_good_idx = newest_valid_index(&st.variants);
             }
         }
@@ -560,10 +756,11 @@ mod win {
     use windows::core::Result;
 
     use super::{
-        GpuTextureMeta, POOL_SIZE_TOLERANCE_PX, TexturePoolConfig, TexturePoolCore,
-        TexturePoolStats, TextureValidity,
+        CacheEvictReason, CacheMissReason, GpuTextureMeta, POOL_SIZE_TOLERANCE_PX,
+        TexturePoolConfig, TexturePoolCore, TexturePoolStats, TextureValidity,
     };
     use crate::layout::{Rect, WindowId};
+    use crate::render::compositor::validation::SafeEdgeBands;
     use crate::render::d3d11::D3d11Context;
 
     /// Immutable-while-displayed DirectComposition GPU surface handle.
@@ -624,7 +821,37 @@ mod win {
             self.core.advance_generation(window, generation);
         }
 
-        pub fn window_appearance_hint(&self, window: WindowId) -> (Option<[u8; 4]>, f32) {
+        pub fn last_evict_reason(&self) -> Option<CacheEvictReason> {
+            self.core.last_evict_reason()
+        }
+
+        pub fn invalidate_user_content(&mut self, window: WindowId) {
+            self.core.invalidate_user_content(window);
+        }
+
+        pub fn check_content_drift_and_bump_epoch(
+            &mut self,
+            window: WindowId,
+            width: u32,
+            height: u32,
+            dpi_x: u32,
+            new_content_hash: u64,
+            new_title_hash: u64,
+        ) -> bool {
+            self.core.check_content_drift_and_bump_epoch(
+                window,
+                width,
+                height,
+                dpi_x,
+                new_content_hash,
+                new_title_hash,
+            )
+        }
+
+        pub fn window_appearance_hint(
+            &self,
+            window: WindowId,
+        ) -> (Option<[u8; 4]>, Option<SafeEdgeBands>, f32) {
             self.core.window_appearance_hint(window)
         }
 
@@ -632,10 +859,11 @@ mod win {
             &mut self,
             window: WindowId,
             dominant_bg: Option<[u8; 4]>,
+            edge_bands: Option<SafeEdgeBands>,
             edge_density: f32,
         ) {
             self.core
-                .update_window_appearance(window, dominant_bg, edge_density);
+                .update_window_appearance(window, dominant_bg, edge_bands, edge_density);
         }
 
         pub fn clear(&mut self) {
@@ -660,10 +888,30 @@ mod win {
             dpi_x: u32,
             max_age: Duration,
         ) -> Option<(GpuTextureMeta, Rc<IDCompositionSurface>)> {
-            let (meta, handle) =
-                self.core
-                    .lookup(window, width, height, dpi_x, max_age, Instant::now())?;
-            Some((*meta, Rc::clone(&handle.surface)))
+            self.lookup_detailed(window, width, height, dpi_x, max_age, 0)
+                .ok()
+        }
+
+        pub fn lookup_detailed(
+            &mut self,
+            window: WindowId,
+            width: i32,
+            height: i32,
+            dpi_x: u32,
+            max_age: Duration,
+            current_title_hash: u64,
+        ) -> std::result::Result<(GpuTextureMeta, Rc<IDCompositionSurface>), CacheMissReason>
+        {
+            let (meta, handle) = self.core.lookup_detailed(
+                window,
+                width,
+                height,
+                dpi_x,
+                max_age,
+                current_title_hash,
+                Instant::now(),
+            )?;
+            Ok((*meta, Rc::clone(&handle.surface)))
         }
 
         pub fn has_fresh_snapshot(
@@ -771,7 +1019,10 @@ mod win {
             captured_qpc_100ns: i64,
             generation: u64,
             dominant_bg_bgra: Option<[u8; 4]>,
+            edge_bands: Option<SafeEdgeBands>,
             baseline_edge_density: f32,
+            content_hash: u64,
+            title_hash: u64,
         ) -> Result<Rc<IDCompositionSurface>> {
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             unsafe { src_texture.GetDesc(&mut desc) };
@@ -789,6 +1040,7 @@ mod win {
             }
 
             let now = Instant::now();
+            let current_epoch = self.core.content_epoch(window);
             if let Some((meta, handle)) = self.core.find_reusable_mut(
                 window,
                 copy_w,
@@ -810,13 +1062,27 @@ mod win {
                 if dominant_bg_bgra.is_some() {
                     meta.dominant_bg_bgra = dominant_bg_bgra;
                 }
+                if edge_bands.is_some() {
+                    meta.edge_bands = edge_bands;
+                }
                 if baseline_edge_density > 0.0 {
                     meta.baseline_edge_density = baseline_edge_density;
                 }
+                if content_hash != 0 {
+                    meta.content_hash = content_hash;
+                }
+                if title_hash != 0 {
+                    meta.title_hash = title_hash;
+                }
+                meta.content_epoch = current_epoch;
                 meta.last_used = now;
                 let surface = Rc::clone(&handle.surface);
-                self.core
-                    .update_window_appearance(window, dominant_bg_bgra, baseline_edge_density);
+                self.core.update_window_appearance(
+                    window,
+                    dominant_bg_bgra,
+                    edge_bands,
+                    baseline_edge_density,
+                );
                 return Ok(surface);
             }
 
@@ -858,7 +1124,11 @@ mod win {
                 generation,
                 validity: TextureValidity::Valid,
                 dominant_bg_bgra,
+                edge_bands,
                 baseline_edge_density,
+                content_hash,
+                title_hash,
+                content_epoch: current_epoch,
                 last_used: now,
             };
             let result = Rc::clone(&surface);
@@ -952,7 +1222,11 @@ mod tests {
             generation,
             validity,
             dominant_bg_bgra: Some([30, 28, 34, 255]),
+            edge_bands: None,
             baseline_edge_density: 0.25,
+            content_hash: 0xABCD,
+            title_hash: 0x1111,
+            content_epoch: 0,
             last_used: at,
         }
     }
@@ -1051,5 +1325,110 @@ mod tests {
             })
             .is_some()
         );
+    }
+
+    #[test]
+    fn lookup_detailed_reports_exact_miss_reasons_and_stale_user_content_invalidation() {
+        let mut pool: TexturePoolCore<Rc<&'static str>> = TexturePoolCore::default();
+        let t0 = Instant::now();
+        assert_eq!(
+            pool.lookup_detailed(WindowId(1), 2729, 858, 168, Duration::from_secs(60), 0, t0)
+                .err(),
+            Some(CacheMissReason::WindowNotCached)
+        );
+
+        let mut m = mk_meta(1, 2729, 858, 168, 1, TextureValidity::Valid, t0, 10);
+        m.title_hash = 0xAAA1;
+        m.content_hash = 0x1111;
+        assert!(pool.insert_validated(m, Rc::new("tab_a_row"), |p| Rc::strong_count(p) == 1));
+
+        // Different size -> SizeMismatch
+        assert_eq!(
+            pool.lookup_detailed(
+                WindowId(1),
+                2729,
+                1736,
+                168,
+                Duration::from_secs(60),
+                0xAAA1,
+                t0
+            )
+            .err(),
+            Some(CacheMissReason::SizeMismatch)
+        );
+        // Different DPI -> DpiMismatch
+        assert_eq!(
+            pool.lookup_detailed(
+                WindowId(1),
+                2729,
+                858,
+                120,
+                Duration::from_secs(60),
+                0xAAA1,
+                t0
+            )
+            .err(),
+            Some(CacheMissReason::DpiMismatch)
+        );
+        // Expired age -> ExpiredAge
+        assert_eq!(
+            pool.lookup_detailed(
+                WindowId(1),
+                2729,
+                858,
+                168,
+                Duration::from_secs(10),
+                0xAAA1,
+                t0 + Duration::from_secs(20)
+            )
+            .err(),
+            Some(CacheMissReason::ExpiredAge)
+        );
+        // Same tab -> Hit
+        assert_eq!(
+            pool.lookup_detailed(
+                WindowId(1),
+                2729,
+                858,
+                168,
+                Duration::from_secs(60),
+                0xAAA1,
+                t0
+            )
+            .ok()
+            .map(|(_, p)| **p),
+            Some("tab_a_row")
+        );
+        // Tab switched (title hash changed) -> StaleUserContent immediately!
+        assert_eq!(
+            pool.lookup_detailed(
+                WindowId(1),
+                2729,
+                858,
+                168,
+                Duration::from_secs(60),
+                0xBBB2,
+                t0
+            )
+            .err(),
+            Some(CacheMissReason::StaleUserContent)
+        );
+        // User scroll/edit without title change -> invalidate_user_content marks stale!
+        pool.invalidate_user_content(WindowId(1));
+        assert_eq!(
+            pool.lookup_detailed(
+                WindowId(1),
+                2729,
+                858,
+                168,
+                Duration::from_secs(60),
+                0xAAA1,
+                t0
+            )
+            .err(),
+            Some(CacheMissReason::StaleUserContent)
+        );
+        // Safe backdrop appearance hint is still preserved after stale-content invalidation!
+        assert!(pool.window_appearance_hint(WindowId(1)).0.is_some());
     }
 }

@@ -29,7 +29,8 @@ mod win_scene {
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::WindowsAndMessaging::{
         FindWindowExW, GWL_EXSTYLE, GetClassNameW, GetShellWindow, GetWindowLongW, GetWindowRect,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos, WS_EX_TOPMOST,
+        GetWindowTextW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos,
+        WS_EX_TOPMOST,
     };
     use windows::core::{HRESULT, IUnknown, Interface, PCSTR, Result, w};
 
@@ -48,8 +49,8 @@ mod win_scene {
         HandoffReason, NodeAction, NodeEvent, RecoveryReason, WindowCompositorState,
     };
     use crate::render::compositor::texture_pool::{
-        DESTINATION_CACHE_MAX_AGE, GpuTexturePool, TexturePoolConfig, TexturePoolStats,
-        WARM_CACHE_REFRESH_AGE,
+        CacheMissReason, DESTINATION_CACHE_MAX_AGE, GpuTexturePool, TexturePoolConfig,
+        TexturePoolStats, WARM_CACHE_REFRESH_AGE,
     };
     use crate::render::compositor::validation::{ClientEngineHint, TransitionCategory};
     use crate::render::compositor::window_node::{
@@ -121,6 +122,25 @@ mod win_scene {
         }
         let class_name = String::from_utf16_lossy(&buf[..len as usize]);
         ClientEngineHint::from_window_class(&class_name)
+    }
+
+    /// Computes a non-reversible 64-bit FNV-1a hash of the window title to detect browser
+    /// tab switches and document switches immediately without storing or logging any text.
+    pub fn query_window_title_hash(hwnd: isize) -> u64 {
+        if hwnd == 0 {
+            return 0;
+        }
+        let mut buf = [0u16; 256];
+        let len = unsafe { GetWindowTextW(HWND(hwnd as *mut _), &mut buf) };
+        if len <= 0 {
+            return 0;
+        }
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for &unit in &buf[..len as usize] {
+            hash ^= u64::from(unit);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash.max(1)
     }
 
     /// Classifies a tile transition into a dedicated repaint-profile category so small
@@ -467,7 +487,9 @@ mod win_scene {
         last_transfer_at: Option<Instant>,
         last_transition_was_rapid_transfer: bool,
         last_transition_kind: TransitionKind,
-        last_warm_attempt: HashMap<WindowId, Instant>,
+        /// Per-(window, width, height, dpi) warm-attempt throttle so moving a window to a
+        /// brand-new dimension (e.g. split -> full) is never locked out by an earlier size!
+        last_warm_attempt: HashMap<(WindowId, i32, i32, u32), Instant>,
         retired_handoffs: Vec<(u64, WindowId, u32)>,
     }
 
@@ -550,6 +572,12 @@ mod win_scene {
 
         pub fn set_visible_windows(&mut self, visible: &[WindowId]) {
             self.pool.set_visible_windows(visible);
+        }
+
+        pub fn invalidate_user_content(&mut self, window: WindowId) {
+            self.pool.invalidate_user_content(window);
+            self.last_warm_attempt
+                .retain(|(w, _, _, _), _| *w != window);
         }
 
         pub fn overlay_handles(&self) -> Vec<isize> {
@@ -778,29 +806,32 @@ mod win_scene {
                     let is_leave = local_path.is_some_and(|p| p.leaving);
                     let is_popin = start_pose.alpha != end_pose.alpha && !stage.is_workspace_slide;
 
-                    // Check GPU texture pool for cached destination texture (for Grow/Reshape/Enter)
-                    // AND cached source texture (to avoid cold DWM_TNP_FREEZE stalls!).
+                    // Check GPU texture pool for a fresh, non-stale cached destination texture
+                    // AND capture the exact lookup result for diagnostics.
+                    let current_title_hash = query_window_title_hash(hwnd);
                     let mut cache_age_ms: Option<u64> = None;
-                    let cached_dest = if self.config.gpu_surface_cache
-                        && !is_leave
-                        && !is_popin
-                        && !divider
-                        && !stage.is_workspace_slide
-                    {
-                        self.pool
-                            .lookup(
-                                target.window,
-                                end_pose.rect.width,
-                                end_pose.rect.height,
-                                stage.dpi_x,
-                                DESTINATION_CACHE_MAX_AGE,
-                            )
-                            .map(|(meta, surf)| {
+                    let mut dest_tex_size = (0i32, 0i32);
+                    let (cached_dest, dest_lookup_label) = if !self.config.gpu_surface_cache {
+                        (None, CacheMissReason::Disabled.as_str())
+                    } else if !is_leave && !is_popin && !divider && !stage.is_workspace_slide {
+                        match self.pool.lookup_detailed(
+                            target.window,
+                            end_pose.rect.width,
+                            end_pose.rect.height,
+                            stage.dpi_x,
+                            DESTINATION_CACHE_MAX_AGE,
+                            current_title_hash,
+                        ) {
+                            Ok((meta, surf)) => {
                                 cache_age_ms = Some(meta.captured_at.elapsed().as_millis() as u64);
-                                surf
-                            })
+                                dest_tex_size =
+                                    (meta.content_width as i32, meta.content_height as i32);
+                                (Some(surf), "Hit")
+                            }
+                            Err(reason) => (None, reason.as_str()),
+                        }
                     } else {
-                        None
+                        (None, "Skipped")
                     };
 
                     let mut shape = TileTransitionShape::classify(
@@ -878,17 +909,45 @@ mod win_scene {
                             stage.monitor_id,
                             cache_age_ms,
                         );
+                        self.diag.set_render_strategy(
+                            generation,
+                            target.window,
+                            stage.monitor_id,
+                            "DividerFastRetarget",
+                            "RetainedSource",
+                            "None",
+                            dest_lookup_label,
+                            node.source_content_size,
+                            (0, 0),
+                            crate::render::compositor::window_node::compute_source_content_scale(
+                                node.source_backing_dpi,
+                                node.target_dpi,
+                            ),
+                        );
                         continue;
                     }
 
-                    let (bg_hint, _) = self.pool.window_appearance_hint(target.window);
+                    let (bg_hint, edge_bands_hint, _) =
+                        self.pool.window_appearance_hint(target.window);
 
-                    // Select source snapshot:
-                    // 1. For Enter/Grow with cached destination covering end_rect -> use cached GPU surface!
-                    // 2. For Shrink/Reshape/Leave/Divider -> check fresh GPU pool hit for `source_frame`,
-                    //    otherwise capture cold frozen DWM thumbnail (requires 1 sync before SetWindowPos).
+                    // Unified native-scale source & layered destination selection:
+                    // 1. NEVER replace a currently visible same-DPI window on Layer 2 with an
+                    //    older cached destination texture (keeps live Tab B / scroll state on
+                    //    screen and makes cold & warm paths behave identically!).
+                    // 2. Attach `cached_dest` on Layer 1 BEHIND Layer 2 for Grow/Reshape/Enter
+                    //    so newly exposed regions show crisp 1:1 UI while `[0..src_w, 0..src_h]`
+                    //    preserves the current live source at strict 1.0x1.0 scale.
+                    // 3. Only use `cached_dest` directly as Layer 2 when the window was cloaked
+                    //    (`!was_uncloaked`) or returning from an extreme narrow portrait sliver
+                    //    across mixed DPI where a fresh non-stale target-DPI snapshot exists.
                     let mut source_backing: Option<StillSource> = None;
+                    let mut source_backing_kind: &'static str = "None";
                     let mut source_content_size = (source_frame.width, source_frame.height);
+                    let mut source_backing_dpi = if source_dpi != 0 {
+                        source_dpi
+                    } else {
+                        stage.dpi_x
+                    };
                     let mut source_covers_end = false;
                     let mut needs_sync = false;
                     let mut cache_hit = cached_dest.is_some();
@@ -896,39 +955,35 @@ mod win_scene {
                     let pad_l = raw.map_or(0, |r| (source_frame.x - r.x).max(0));
                     let pad_t = raw.map_or(0, |r| (source_frame.y - r.y).max(0));
 
-                    if matches!(
-                        shape,
-                        TileTransitionShape::MonitorEnter { cached_dest: true }
-                            | TileTransitionShape::Grow {
-                                cached_dest: true,
-                                is_divider: false
-                            }
-                    ) && let Some(ref dest_surf) = cached_dest
-                    {
+                    let src_ar =
+                        source_frame.width.max(1) as f32 / source_frame.height.max(1) as f32;
+                    let end_ar =
+                        end_pose.rect.width.max(1) as f32 / end_pose.rect.height.max(1) as f32;
+                    let extreme_aspect = (src_ar / end_ar).max(end_ar / src_ar) >= 2.2;
+                    let dpi_differs = source_dpi != 0 && source_dpi != stage.dpi_x;
+
+                    let use_cached_dest_as_source = cached_dest.is_some()
+                        && (!was_uncloaked || (is_enter && dpi_differs && extreme_aspect));
+
+                    if use_cached_dest_as_source && let Some(ref dest_surf) = cached_dest {
                         source_backing = Some(StillSource::GpuSurface(dest_surf.clone()));
+                        source_backing_kind = "CachedDest";
                         source_content_size = (end_pose.rect.width, end_pose.rect.height);
+                        source_backing_dpi = stage.dpi_x;
                         source_covers_end = true;
                     } else if !matches!(
                         shape,
                         TileTransitionShape::ConstantSize | TileTransitionShape::PopIn
                     ) {
-                        // On extreme cross-aspect MonitorEnter/Grow (e.g. a narrow 320px portrait
-                        // sliver returning to a 2729px landscape monitor), prefer a cached
-                        // aspect-matched landscape surface over stretching a tiny portrait sliver.
-                        let src_ar =
-                            source_frame.width.max(1) as f32 / source_frame.height.max(1) as f32;
-                        let end_ar =
-                            end_pose.rect.width.max(1) as f32 / end_pose.rect.height.max(1) as f32;
-                        let extreme_aspect = (src_ar / end_ar).max(end_ar / src_ar) >= 2.2;
+                        // On extreme cross-aspect mixed-DPI Enter (e.g. a narrow 320px portrait
+                        // sliver returning to a 2729px landscape monitor), prefer a fresh
+                        // non-stale target-DPI aspect-matched surface when available.
                         let aspect_match = if self.config.gpu_surface_cache
                             && !divider
+                            && is_enter
+                            && dpi_differs
                             && extreme_aspect
-                            && matches!(
-                                shape,
-                                TileTransitionShape::MonitorEnter { .. }
-                                    | TileTransitionShape::Grow { .. }
-                                    | TileTransitionShape::Reshape { .. }
-                            ) {
+                        {
                             self.pool.best_aspect_match(
                                 target.window,
                                 end_pose.rect.width,
@@ -944,17 +999,23 @@ mod win_scene {
                                 / meta.content_height.max(1) as f32;
                             let cand_diff = (cand_ar / end_ar).max(end_ar / cand_ar);
                             let src_diff = (src_ar / end_ar).max(end_ar / src_ar);
-                            if cand_diff * 1.25 < src_diff {
+                            let title_ok = current_title_hash == 0
+                                || meta.title_hash == 0
+                                || meta.title_hash == current_title_hash;
+                            if title_ok && cand_diff * 1.25 < src_diff {
                                 source_backing = Some(StillSource::GpuSurface(surf));
+                                source_backing_kind = "AspectCache";
                                 source_content_size =
                                     (meta.content_width as i32, meta.content_height as i32);
+                                source_backing_dpi = meta.dpi_x;
                                 cache_hit = true;
                                 cache_age_ms = Some(meta.captured_at.elapsed().as_millis() as u64);
                             }
                         }
 
                         if source_backing.is_none() {
-                            // Try very fresh (< 2s) GPU snapshot of source_frame to skip WaitForCommitCompletion.
+                            // Try very fresh (< 2s) non-stale GPU snapshot of source_frame to
+                            // skip WaitForCommitCompletion while guaranteeing current content!
                             let lookup_dpi = if source_dpi != 0 {
                                 source_dpi
                             } else {
@@ -962,17 +1023,20 @@ mod win_scene {
                             };
                             if self.config.gpu_surface_cache
                                 && !divider
-                                && let Some((meta, src_surf)) = self.pool.lookup(
+                                && let Ok((meta, src_surf)) = self.pool.lookup_detailed(
                                     target.window,
                                     source_frame.width,
                                     source_frame.height,
                                     lookup_dpi,
                                     Duration::from_secs(2),
+                                    current_title_hash,
                                 )
                             {
                                 source_backing = Some(StillSource::GpuSurface(src_surf));
+                                source_backing_kind = "GpuSource";
                                 source_content_size =
                                     (meta.content_width as i32, meta.content_height as i32);
+                                source_backing_dpi = meta.dpi_x;
                                 cache_hit = true;
                                 cache_age_ms = Some(meta.captured_at.elapsed().as_millis() as u64);
                             } else if was_uncloaked
@@ -994,7 +1058,9 @@ mod win_scene {
                                     visual: vis,
                                     _thumb: thumb,
                                 });
+                                source_backing_kind = "DwmFrozen";
                                 source_content_size = (source_frame.width, source_frame.height);
+                                source_backing_dpi = lookup_dpi;
                                 needs_sync = true;
                             } else if self.config.gpu_surface_cache
                                 && let Some((meta, lkg)) = self.pool.best_aspect_match(
@@ -1006,8 +1072,10 @@ mod win_scene {
                                 )
                             {
                                 source_backing = Some(StillSource::GpuSurface(lkg));
+                                source_backing_kind = "AspectCache";
                                 source_content_size =
                                     (meta.content_width as i32, meta.content_height as i32);
+                                source_backing_dpi = meta.dpi_x;
                                 cache_hit = true;
                                 cache_age_ms = Some(meta.captured_at.elapsed().as_millis() as u64);
                             }
@@ -1063,18 +1131,32 @@ mod win_scene {
                             | TileTransitionShape::MonitorEnter { .. }
                     );
 
-                    // For Reshape with cached destination, attach `cached_dest` on Layer 1 behind `source`!
-                    let dest_layer_surface = if matches!(
-                        shape,
-                        TileTransitionShape::Reshape { cached_dest: true }
-                            | TileTransitionShape::Grow {
-                                cached_dest: true,
-                                is_divider: true
-                            }
-                    ) {
+                    // Attach non-stale `cached_dest` on Layer 1 behind native-scale Layer 2 for
+                    // Grow, Reshape, and MonitorEnter so newly exposed axes reveal crisp 1:1 UI!
+                    let dest_layer_surface = if !source_covers_end
+                        && matches!(
+                            shape,
+                            TileTransitionShape::Reshape { cached_dest: true }
+                                | TileTransitionShape::Grow {
+                                    cached_dest: true,
+                                    ..
+                                }
+                                | TileTransitionShape::MonitorEnter { cached_dest: true }
+                        ) {
                         cached_dest
                     } else {
                         None
+                    };
+                    let dest_backing_kind: &'static str = if dest_layer_surface.is_some() {
+                        "CachedDest"
+                    } else if shape.exposes_new_pixels() {
+                        if edge_bands_hint.is_some() {
+                            "SafeBands"
+                        } else {
+                            "SolidBackdrop"
+                        }
+                    } else {
+                        "None"
                     };
 
                     node.needs_snapshot_sync = needs_sync;
@@ -1087,9 +1169,12 @@ mod win_scene {
                             dest_layer_surface,
                             source_backing,
                             source_content_size,
+                            source_backing_dpi,
+                            stage.dpi_x,
                             source_covers_end,
                             live_visual,
                             bg_hint,
+                            edge_bands_hint,
                             border_bgra,
                             show_border,
                             stage.area,
@@ -1102,6 +1187,25 @@ mod win_scene {
                         node.reset_to_idle();
                         continue;
                     }
+
+                    let applied_scale = node.applied_source_scale();
+                    let render_strategy: &'static str = match shape {
+                        TileTransitionShape::ConstantSize
+                        | TileTransitionShape::PopIn
+                        | TileTransitionShape::MonitorLeave => "DirectLive",
+                        TileTransitionShape::Shrink => "NativeCropShrink",
+                        TileTransitionShape::Grow { .. }
+                        | TileTransitionShape::Reshape { .. }
+                        | TileTransitionShape::MonitorEnter { .. } => {
+                            if (applied_scale.0 - 1.0).abs() > 1e-3 {
+                                "UniformDpiLayered"
+                            } else if node.has_dest_layer() || source_covers_end {
+                                "LayeredCachedDest"
+                            } else {
+                                "NativeSourceBandFill"
+                            }
+                        }
+                    };
 
                     if unsafe { stage.tiles_layer.AddVisual(&node.group, false, None) }.is_ok() {
                         node.attached_to_scene = true;
@@ -1121,6 +1225,18 @@ mod win_scene {
                         target.window,
                         stage.monitor_id,
                         cache_age_ms,
+                    );
+                    self.diag.set_render_strategy(
+                        generation,
+                        target.window,
+                        stage.monitor_id,
+                        render_strategy,
+                        source_backing_kind,
+                        dest_backing_kind,
+                        dest_lookup_label,
+                        source_content_size,
+                        dest_tex_size,
+                        applied_scale,
                     );
                 }
 
@@ -1531,13 +1647,6 @@ mod win_scene {
                 if hwnd == 0 || !backend.is_uncloaked(hwnd) {
                     continue;
                 }
-                if self
-                    .last_warm_attempt
-                    .get(&window)
-                    .is_some_and(|t| now.saturating_duration_since(*t) < Duration::from_secs(15))
-                {
-                    continue;
-                }
                 let Some(ext) = backend.extended_frame_bounds(hwnd) else {
                     continue;
                 };
@@ -1551,6 +1660,14 @@ mod win_scene {
                 else {
                     continue;
                 };
+                let warm_key = (window, ext.width, ext.height, stage.dpi_x);
+                if self
+                    .last_warm_attempt
+                    .get(&warm_key)
+                    .is_some_and(|t| now.saturating_duration_since(*t) < Duration::from_secs(3))
+                {
+                    continue;
+                }
                 if self.pool.has_fresh_snapshot(
                     window,
                     ext.width,
@@ -1563,7 +1680,7 @@ mod win_scene {
                 let Some(pid) = Win32Backend::current_pid(hwnd) else {
                     continue;
                 };
-                self.last_warm_attempt.insert(window, now);
+                self.last_warm_attempt.insert(warm_key, now);
                 targets.push(CaptureTarget {
                     generation: 0,
                     window,
@@ -1616,6 +1733,7 @@ mod win_scene {
                     window,
                     monitor_id,
                     dominant_bg_bgra,
+                    edge_bands,
                     interior_edge_density,
                     content_hash,
                     frame_ns: _,
@@ -1628,6 +1746,7 @@ mod win_scene {
                     self.pool.update_window_appearance(
                         window,
                         dominant_bg_bgra,
+                        edge_bands,
                         interior_edge_density,
                     );
                     let target_stage_idx = {
@@ -1645,20 +1764,21 @@ mod win_scene {
                                 .collect();
                         select_capture_target_stage(&candidates, monitor_id, generation)
                     };
-                    // Only materialize a provisional Layer 4 texture when the node is currently
-                    // displaying a cold scaled source without a crisp cached destination — NEVER
-                    // overwrite a complete `cached_dest` or pollute `GpuTexturePool` with an
-                    // unconfirmed mid-reflow provisional frame!
+                    // Materialize a standalone transient provisional surface whenever the node
+                    // lacks a validated Layer 4 surface and does not already have a cached Layer 1
+                    // destination — NEVER pollutes `GpuTexturePool` with unconfirmed frames!
                     let wants_provisional_surface = target_stage_idx
                         .and_then(|idx| self.stages.get(idx))
                         .and_then(|s| s.nodes.get(&window))
                         .is_some_and(|n| {
                             n.sm.is_active()
-                                && n.shape.exposes_new_pixels()
-                                && n.should_scale_source()
+                                && (n.shape.exposes_new_pixels()
+                                    || n.plan.is_some_and(|p| p.wait_reason.is_some()))
                                 && !n.has_validated_gpu_surface
+                                && !n.has_dest_layer()
                         });
                     let mut uploaded_surface = None;
+                    let mut prov_tex_size = (0i32, 0i32);
                     let mut upload_ok: Option<bool> = None;
                     if wants_provisional_surface
                         && self.config.gpu_surface_cache
@@ -1677,6 +1797,7 @@ mod win_scene {
                                 frame.width,
                                 frame.height,
                             ) {
+                                prov_tex_size = (frame.width as i32, frame.height as i32);
                                 uploaded_surface = Some(surf);
                                 upload_ok = Some(true);
                             } else {
@@ -1692,8 +1813,12 @@ mod win_scene {
                         readback_slot,
                         upload_ok,
                     );
-                    // Present provisional usable texture on Layer 4 WITHOUT setting
-                    // `validated_ready_at_ns` or authorizing native handoff!
+                    // Progressive native-scale destination reveal:
+                    // - While sliding (`Compositing | Preparing`), bind provisional 1:1 surface
+                    //   onto Layer 1 BEHIND Layer 2 so newly exposed areas populate immediately!
+                    // - Once landed (`WaitingForNativeFrame`), smoothly fade 24 ms onto Layer 4
+                    //   at matching 1:1 internal UI scale (ZERO zoom snap!), WITHOUT authorizing
+                    //   final native handoff yet!
                     let mut dirty = false;
                     if let Some(stage_idx) = target_stage_idx
                         && let Some(stage) = self.stages.get_mut(stage_idx)
@@ -1705,56 +1830,63 @@ mod win_scene {
                             let _ = node.set_backdrop_color(&self.dev.gpu, bg);
                             dirty = true;
                         }
+                        if let Some(bands) = edge_bands {
+                            let _ = node.set_edge_bands(&self.dev.gpu, bands);
+                            dirty = true;
+                        }
                         if let Some(ref surf) = uploaded_surface
-                            && node.shape.exposes_new_pixels()
+                            && (node.shape.exposes_new_pixels()
+                                || node.plan.is_some_and(|p| p.wait_reason.is_some()))
                         {
-                            let defer_fg =
-                                matches!(node.shape, TileTransitionShape::Reshape { .. })
-                                    && matches!(
-                                        node.sm.state(),
-                                        WindowCompositorState::Compositing { .. }
-                                            | WindowCompositorState::Preparing { .. }
-                                    );
                             let in_wait = matches!(
                                 node.sm.state(),
                                 WindowCompositorState::WaitingForNativeFrame { .. }
                             );
-                            let fade = if !defer_fg
-                                && node.should_scale_source()
-                                && !node.has_validated_gpu_surface
-                            {
-                                24_000_000
+                            if !in_wait {
+                                if node.attach_provisional_dest_layer(surf.clone()).is_ok() {
+                                    self.diag.mark_dest_replaced(
+                                        generation,
+                                        window,
+                                        monitor_id,
+                                        now_ns,
+                                        prov_tex_size,
+                                    );
+                                    dirty = true;
+                                }
                             } else {
-                                0
-                            };
-                            if node
-                                .present_validated_gpu_surface(
-                                    &self.dev.dcomp,
-                                    self.origin,
-                                    surf.clone(),
-                                    now_ns,
-                                    fade,
-                                    defer_fg,
-                                )
-                                .is_ok()
-                            {
-                                if fade > 0 {
+                                let fade = 24_000_000u64;
+                                if node
+                                    .present_validated_gpu_surface(
+                                        &self.dev.dcomp,
+                                        self.origin,
+                                        surf.clone(),
+                                        now_ns,
+                                        fade,
+                                        false,
+                                    )
+                                    .is_ok()
+                                {
                                     node.blend_committed_ns = Some(now_ns);
                                     self.diag.record_visual_blend(
                                         generation, window, monitor_id, now_ns, fade,
                                     );
-                                    if in_wait {
-                                        let grace =
-                                            node.plan.map_or(16_000_000, |p| p.present_grace_ns);
-                                        node.sm.apply(NodeEvent::ExtendWaitDeadline {
-                                            generation,
-                                            min_deadline_ns: now_ns
-                                                .saturating_add(fade)
-                                                .saturating_add(grace),
-                                        });
-                                    }
+                                    self.diag.mark_dest_replaced(
+                                        generation,
+                                        window,
+                                        monitor_id,
+                                        now_ns,
+                                        prov_tex_size,
+                                    );
+                                    let grace =
+                                        node.plan.map_or(16_000_000, |p| p.present_grace_ns);
+                                    node.sm.apply(NodeEvent::ExtendWaitDeadline {
+                                        generation,
+                                        min_deadline_ns: now_ns
+                                            .saturating_add(fade)
+                                            .saturating_add(grace),
+                                    });
+                                    dirty = true;
                                 }
-                                dirty = true;
                             }
                         }
                     }
@@ -1813,8 +1945,9 @@ mod win_scene {
                     width,
                     height,
                     dominant_bg_bgra,
+                    edge_bands,
                     interior_edge_density,
-                    content_hash: _,
+                    content_hash,
                 } => {
                     if !self.config.gpu_surface_cache || self.is_visible() {
                         return;
@@ -1832,6 +1965,15 @@ mod win_scene {
                     {
                         return;
                     }
+                    let title_hash = query_window_title_hash(hwnd);
+                    self.pool.check_content_drift_and_bump_epoch(
+                        window,
+                        frame.width,
+                        frame.height,
+                        dpi_x,
+                        content_hash,
+                        title_hash,
+                    );
                     let raw_bounds = Win32Backend::raw_window_rect(hwnd).unwrap_or(ext);
                     let min_gen = self.pool.min_generation(window);
                     let _ = self.pool.upload_validated(
@@ -1850,7 +1992,10 @@ mod win_scene {
                         frame.frame_qpc_100ns,
                         min_gen,
                         dominant_bg_bgra,
+                        edge_bands,
                         interior_edge_density,
+                        content_hash,
+                        title_hash,
                     );
                     self.diag.update_resources(self.pool.stats().total_bytes, 0);
                 }
@@ -1859,6 +2004,7 @@ mod win_scene {
                     window,
                     monitor_id,
                     dominant_bg_bgra,
+                    edge_bands,
                     interior_edge_density,
                     content_hash,
                     frame_ns,
@@ -1891,6 +2037,7 @@ mod win_scene {
                         self.pool.update_window_appearance(
                             window,
                             dominant_bg_bgra,
+                            edge_bands,
                             interior_edge_density,
                         );
                     }
@@ -1915,7 +2062,9 @@ mod win_scene {
 
                     // Upload validated GPU texture directly into immutable GpuTexturePool surface!
                     let mut uploaded_surface = None;
+                    let mut uploaded_tex_size = (0i32, 0i32);
                     let mut upload_ok: Option<bool> = None;
+                    let evictions_before = self.pool.stats().evictions;
                     if !is_bounds_fallback
                         && self.config.gpu_surface_cache
                         && let Some(frame) = captured
@@ -1929,6 +2078,7 @@ mod win_scene {
                                 (s.monitor_id, s.dpi_x, n.hwnd, n.pid, n.end_pose.rect);
                             let raw_bounds =
                                 Win32Backend::raw_window_rect(hwnd).unwrap_or(end_rect);
+                            let title_hash = query_window_title_hash(hwnd);
                             match self.pool.upload_validated(
                                 &self.dev.gpu,
                                 &self.dev.dcomp,
@@ -1945,11 +2095,25 @@ mod win_scene {
                                 frame.frame_qpc_100ns,
                                 generation,
                                 dominant_bg_bgra,
+                                edge_bands,
                                 interior_edge_density,
+                                content_hash,
+                                title_hash,
                             ) {
                                 Ok(surf) => {
+                                    uploaded_tex_size = (frame.width as i32, frame.height as i32);
                                     uploaded_surface = Some(surf);
                                     upload_ok = Some(true);
+                                    if self.pool.stats().evictions > evictions_before
+                                        && let Some(ev_reason) = self.pool.last_evict_reason()
+                                    {
+                                        self.diag.record_cache_eviction(
+                                            generation,
+                                            window,
+                                            monitor_id,
+                                            ev_reason.as_str(),
+                                        );
+                                    }
                                 }
                                 Err(err) => {
                                     upload_ok = Some(false);
@@ -1991,30 +2155,31 @@ mod win_scene {
                                 let _ = node.set_backdrop_color(&self.dev.gpu, bg);
                                 dirty = true;
                             }
+                            if let Some(bands) = edge_bands {
+                                let _ = node.set_edge_bands(&self.dev.gpu, bands);
+                                dirty = true;
+                            }
                         }
 
-                        // Issue E: Distinguish direct pixel-aligned cuts from newly submitted
-                        // Layer 4 visual blends. Avoid unnecessary crossfades when already
-                        // pixel-aligned (cached_dest or prior ProvisionalFrame on Layer 4),
-                        // and whenever a blend IS started, ensure it has time to present
-                        // before retiring the stage!
+                        // Issue E + Section 9: Both Layer 2 and Layer 4 are at native 1:1 scale
+                        // (or uniform DPI scale on mixed-DPI). Avoid redundant crossfades when
+                        // Layer 4 already shows a fresh 1:1 destination, and whenever a 24 ms
+                        // crossfade IS committed, guarantee it completes before stage hide!
                         let in_wait = matches!(
                             node.sm.state(),
                             WindowCompositorState::WaitingForNativeFrame { .. }
                         );
-                        let already_pixel_aligned = node.has_validated_gpu_surface
-                            || (!node.should_scale_source()
-                                && !matches!(node.shape, TileTransitionShape::Shrink));
+                        let already_pixel_aligned = node.has_validated_gpu_surface;
                         let mut applied_fade_ns = 0u64;
 
                         if let Some(ref surf) = uploaded_surface
                             && (node.shape.exposes_new_pixels()
                                 || node.plan.is_some_and(|p| p.wait_reason.is_some()))
                         {
+                            // While still sliding (`Compositing | Preparing`), bind onto Layer 1
+                            // behind native-scale Layer 2 so newly exposed axes populate cleanly
+                            // without popping Layer 2 mid-motion, then promote at MotionDeadline!
                             let defer_fg = matches!(
-                                node.shape,
-                                TileTransitionShape::Reshape { .. } | TileTransitionShape::Shrink
-                            ) && matches!(
                                 node.sm.state(),
                                 WindowCompositorState::Compositing { .. }
                                     | WindowCompositorState::Preparing { .. }
@@ -2022,19 +2187,15 @@ mod win_scene {
                             let fade = if defer_fg {
                                 0
                             } else if in_wait && already_pixel_aligned {
-                                // Already displaying a 1:1 aligned texture at final bounds:
+                                // Already displaying a 1:1 aligned destination texture on Layer 4:
                                 // use a direct 0 ms atomic cut (no redundant crossfade!).
                                 0
-                            } else if (node.should_scale_source()
-                                || matches!(node.shape, TileTransitionShape::Shrink))
-                                && !node.has_validated_gpu_surface
-                            {
-                                // Smooth transition from scaled/cropped source -> crisp 1:1 validated GPU surface.
-                                if in_wait { 24_000_000 } else { 32_000_000 }
-                            } else if !in_wait && node.shape.allows_aligned_crossfade(true) {
-                                16_000_000
+                            } else if in_wait {
+                                // Smooth 24 ms crossfade from native-scale Layer 2 + Layer 0/1
+                                // into identical-scale Layer 4 destination.
+                                24_000_000
                             } else {
-                                0
+                                16_000_000
                             };
                             if node
                                 .present_validated_gpu_surface(
@@ -2048,6 +2209,13 @@ mod win_scene {
                                 .is_ok()
                             {
                                 applied_fade_ns = fade;
+                                self.diag.mark_dest_replaced(
+                                    generation,
+                                    window,
+                                    monitor_id,
+                                    now_ns,
+                                    uploaded_tex_size,
+                                );
                                 if fade > 0 {
                                     node.blend_committed_ns = Some(now_ns);
                                     self.diag.record_visual_blend(
@@ -2531,7 +2699,9 @@ mod win_scene {
 }
 
 #[cfg(windows)]
-pub use win_scene::{HybridCompositor, HybridCompositorConfig, parse_hex_bgra};
+pub use win_scene::{
+    HybridCompositor, HybridCompositorConfig, parse_hex_bgra, query_window_title_hash,
+};
 
 #[cfg(all(windows, test))]
 mod tests {

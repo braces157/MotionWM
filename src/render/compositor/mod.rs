@@ -276,6 +276,12 @@ mod active {
             }
         }
 
+        pub fn invalidate_user_content(&mut self, window: WindowId) {
+            if let Self::Hybrid { compositor, .. } = self {
+                compositor.invalidate_user_content(window);
+            }
+        }
+
         pub fn warm_visible_windows(&mut self, visible: &[(WindowId, isize, Rect)], now_ns: u64) {
             if let Self::Hybrid {
                 compositor,

@@ -309,6 +309,8 @@ pub mod live {
             &display_report.displays,
             origin,
             config.motion.compositor_slides,
+            config.motion.gpu_surface_cache,
+            config.appearance.rounded_corners,
         );
         let ui_thread = unsafe { GetCurrentThreadId() };
         let wake = move || {
@@ -319,10 +321,11 @@ pub mod live {
             wake();
         });
         let (ready_tx, ready_rx) = mpsc::channel::<RedrawReady>();
-        let redraw_probe = RedrawProbe::spawn(origin, move |ready| {
-            let _ = ready_tx.send(ready);
-            wake();
-        });
+        let redraw_probe =
+            RedrawProbe::spawn_with_gpu(origin, overlays.gpu_context(), move |ready| {
+                let _ = ready_tx.send(ready);
+                wake();
+            });
 
         let mut next_win_id: u32 = 1;
         let mut by_hwnd: HashMap<isize, ManagedMeta> = HashMap::new();
@@ -736,6 +739,8 @@ pub mod live {
             // 4. Drain named-pipe CLI IPC requests.
             let previous_modes = config.layout.modes();
             let previous_compositor_slides = config.motion.compositor_slides;
+            let previous_gpu_surface_cache = config.motion.gpu_surface_cache;
+            let previous_rounded_corners = config.appearance.rounded_corners;
             let reset_previews = drain_ipc_requests(
                 &ipc_rx,
                 reload_requested,
@@ -763,6 +768,12 @@ pub mod live {
             if previous_compositor_slides != config.motion.compositor_slides {
                 overlays.set_compositor_slides(config.motion.compositor_slides);
             }
+            if previous_gpu_surface_cache != config.motion.gpu_surface_cache {
+                overlays.set_gpu_surface_cache(config.motion.gpu_surface_cache);
+            }
+            if previous_rounded_corners != config.appearance.rounded_corners {
+                overlays.set_rounded_corners(config.appearance.rounded_corners);
+            }
             if layout_changed {
                 apply_layout_defaults(controller.model_mut(), Some(previous_modes), &config);
                 reapply_visible_bounds(&mut controller, &by_hwnd, &config);
@@ -773,8 +784,18 @@ pub mod live {
             }
 
             // 5. Apply redraw-readiness notifications and render compositor-clock-paced frames.
+            let mut got_ready = false;
             while let Ok(ready) = ready_rx.try_recv() {
-                overlays.on_redraw_ready(ready, origin.elapsed().as_nanos() as u64);
+                got_ready = true;
+                let captured = redraw_probe.take_captured_frame(ready.window);
+                overlays.on_redraw_ready(ready, captured, origin.elapsed().as_nanos() as u64);
+            }
+            if got_ready && !controller.has_active_previews() && overlays.has_post_slide_hold() {
+                overlays.tick_post_slide_hold(origin.elapsed().as_nanos() as u64);
+                if !overlays.is_visible() {
+                    pacer.set_active(false);
+                    redraw_probe.finish();
+                }
             }
             if tick_rx.try_recv().is_ok() {
                 let frame_ns = origin.elapsed().as_nanos() as u64;
@@ -1161,6 +1182,7 @@ pub mod live {
                 hwnd_by_win.remove(&id);
                 pending_decorations.remove(id);
                 overlays.remove_source(id, |area| controller.cancel_preview(Some(area)));
+                redraw_probe.evict_window(id);
                 execute_and_animate(
                     controller,
                     overlays,
@@ -1279,6 +1301,7 @@ pub mod live {
                     overlays.remove_source(meta.window_id, |area| {
                         controller.cancel_preview(Some(area))
                     });
+                    redraw_probe.evict_window(meta.window_id);
                     execute_and_animate(
                         controller,
                         overlays,
@@ -1381,7 +1404,12 @@ pub mod live {
                 pacer.set_active(false);
                 redraw_probe.clear();
                 if let Ok(rep) = inspect_displays(config.gap_config()) {
-                    overlays.rebuild(&rep.displays, config.motion.compositor_slides);
+                    overlays.rebuild(
+                        &rep.displays,
+                        config.motion.compositor_slides,
+                        config.motion.gpu_surface_cache,
+                        config.appearance.rounded_corners,
+                    );
                     if let Some(ws) = bar_ws {
                         ws.update_snapshot(build_bar_snapshot(
                             controller.model(),

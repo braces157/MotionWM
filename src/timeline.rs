@@ -285,7 +285,7 @@ pub struct TrackTarget {
     pub native_scale: bool,
 }
 
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+#[derive(Copy, Clone, Debug)]
 struct MotionTrack {
     window: WindowId,
     start: Pose,
@@ -293,6 +293,7 @@ struct MotionTrack {
     current: Pose,
     last_committed: Option<Pose>,
     native_scale: bool,
+    curve: SlideCurve,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -310,7 +311,7 @@ pub enum FrameStatus {
     Completed { dirty_count: usize },
 }
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Debug)]
 enum SlideCurve {
     Preset(Easing),
     Expansion,
@@ -449,6 +450,15 @@ impl MotionTimeline {
     }
 
     #[cfg(windows)]
+    pub(crate) fn track_progress(&self, window: WindowId) -> f64 {
+        self.tracks
+            .iter()
+            .find(|track| track.window == window)
+            .map_or(self.slide_curve, |track| track.curve)
+            .sample(self.sampled_t)
+    }
+
+    #[cfg(windows)]
     pub(crate) fn uses_glide(&self) -> bool {
         self.motion.window_easing == Easing::Glide
     }
@@ -518,16 +528,59 @@ impl MotionTimeline {
         })
     }
 
+    // Computes a single track's incoming 4-edge velocity projected onto its new
+    // displacement so each window keeps its own continuous velocity on multi-window
+    // interruptions without inheriting an unrelated neighbor's speed.
+    fn track_continuation_slope(
+        old: &MotionTrack,
+        old_duration_ns: u64,
+        sampled_t: f64,
+        target: &TrackTarget,
+        duration_ns: u64,
+    ) -> Option<(f64, f64)> {
+        if duration_ns == 0 || old_duration_ns == 0 {
+            return None;
+        }
+        let new_edges = [
+            f64::from(target.end.rect.left()) - f64::from(old.current.rect.left()),
+            f64::from(target.end.rect.top()) - f64::from(old.current.rect.top()),
+            f64::from(target.end.rect.right()) - f64::from(old.current.rect.right()),
+            f64::from(target.end.rect.bottom()) - f64::from(old.current.rect.bottom()),
+        ];
+        let new_mag_sq: f64 = new_edges.iter().map(|&d| d * d).sum();
+        if new_mag_sq <= 0.0 {
+            return None;
+        }
+        let old_edges = [
+            f64::from(old.end.rect.left()) - f64::from(old.start.rect.left()),
+            f64::from(old.end.rect.top()) - f64::from(old.start.rect.top()),
+            f64::from(old.end.rect.right()) - f64::from(old.start.rect.right()),
+            f64::from(old.end.rect.bottom()) - f64::from(old.start.rect.bottom()),
+        ];
+        if old_edges.iter().all(|&d| d == 0.0) {
+            return None;
+        }
+        let dot: f64 = old_edges
+            .iter()
+            .zip(new_edges.iter())
+            .map(|(&o, &n)| o * n)
+            .sum();
+        let rate = old.curve.derivative(sampled_t);
+        let min_speed = 120.0 / 1e9;
+        let max_edge = new_edges.iter().map(|d| d.abs()).fold(0.0f64, f64::max);
+        let min_slope = min_speed * duration_ns as f64 / max_edge;
+        let slope = if dot > 0.0 {
+            let projected = (dot * rate / old_duration_ns as f64 / new_mag_sq) * duration_ns as f64;
+            projected.max(min_slope).min(3.0)
+        } else {
+            min_slope.min(3.0)
+        };
+        Some((new_mag_sq, slope))
+    }
+
     // Preserve incoming 4-edge velocity across interrupted window resizes,
     // reflows, swaps, and small adjustments on the dominant moving track.
     fn window_continuation_slope(&self, targets: &[TrackTarget], duration_ns: u64) -> Option<f64> {
-        if duration_ns == 0 || self.duration_ns == 0 {
-            return None;
-        }
-        let rate = self.slide_curve.derivative(self.sampled_t);
-        let inv_old_dur = 1.0 / self.duration_ns as f64;
-        let min_speed = 120.0 / 1e9;
-
         let mut best_mag_sq = 0.0f64;
         let mut best_slope = None;
 
@@ -539,37 +592,17 @@ impl MotionTimeline {
             else {
                 continue;
             };
-            let new_edges = [
-                f64::from(target.end.rect.left()) - f64::from(old.current.rect.left()),
-                f64::from(target.end.rect.top()) - f64::from(old.current.rect.top()),
-                f64::from(target.end.rect.right()) - f64::from(old.current.rect.right()),
-                f64::from(target.end.rect.bottom()) - f64::from(old.current.rect.bottom()),
-            ];
-            let new_mag_sq: f64 = new_edges.iter().map(|&d| d * d).sum();
-            if new_mag_sq <= best_mag_sq {
-                continue;
+            if let Some((mag_sq, slope)) = Self::track_continuation_slope(
+                old,
+                self.duration_ns,
+                self.sampled_t,
+                target,
+                duration_ns,
+            ) && mag_sq > best_mag_sq
+            {
+                best_mag_sq = mag_sq;
+                best_slope = Some(slope);
             }
-            let old_edges = [
-                f64::from(old.end.rect.left()) - f64::from(old.start.rect.left()),
-                f64::from(old.end.rect.top()) - f64::from(old.start.rect.top()),
-                f64::from(old.end.rect.right()) - f64::from(old.start.rect.right()),
-                f64::from(old.end.rect.bottom()) - f64::from(old.start.rect.bottom()),
-            ];
-            let dot: f64 = old_edges
-                .iter()
-                .zip(new_edges.iter())
-                .map(|(&o, &n)| o * n)
-                .sum();
-            let max_edge = new_edges.iter().map(|d| d.abs()).fold(0.0f64, f64::max);
-            let min_slope = min_speed * duration_ns as f64 / max_edge;
-            let slope = if dot > 0.0 {
-                let projected = (dot * rate * inv_old_dur / new_mag_sq) * duration_ns as f64;
-                projected.max(min_slope).min(3.0)
-            } else {
-                min_slope.min(3.0)
-            };
-            best_mag_sq = new_mag_sq;
-            best_slope = Some(slope);
         }
 
         best_slope
@@ -584,6 +617,9 @@ impl MotionTimeline {
         targets: &[TrackTarget],
     ) {
         let redirecting = self.can_redirect(now_ns);
+        let prev_sliding = self.sliding;
+        let prev_duration_ns = self.duration_ns;
+        let prev_sampled_t = self.sampled_t;
         let duration_ns = self.duration_ms(kind).saturating_mul(1_000_000);
         let sliding = kind == TransitionKind::WorkspaceSwitch;
         let easing = if sliding {
@@ -591,17 +627,18 @@ impl MotionTimeline {
         } else {
             self.motion.window_easing
         };
+        let default_window_curve = SlideCurve::window(&self.motion, kind, targets);
         self.slide_curve = if easing == Easing::Linear {
             SlideCurve::Preset(Easing::Linear)
         } else if !sliding {
-            if redirecting && !self.sliding {
+            if redirecting && !prev_sliding {
                 self.window_continuation_slope(targets, duration_ns)
                     .map(SlideCurve::Continuation)
-                    .unwrap_or_else(|| SlideCurve::window(&self.motion, kind, targets))
+                    .unwrap_or(default_window_curve)
             } else {
-                SlideCurve::window(&self.motion, kind, targets)
+                default_window_curve
             }
-        } else if redirecting && self.sliding {
+        } else if redirecting && prev_sliding {
             self.continuation_slope(targets, duration_ns)
                 .map(SlideCurve::Continuation)
                 .unwrap_or(SlideCurve::Preset(self.motion.workspace_easing))
@@ -609,7 +646,7 @@ impl MotionTimeline {
             SlideCurve::Preset(self.motion.workspace_easing)
         };
         self.sampled_t = 0.0;
-        if !redirecting || self.sliding != sliding {
+        if !redirecting || prev_sliding != sliding {
             self.composed_ns = None;
         }
         self.sliding = sliding;
@@ -624,23 +661,53 @@ impl MotionTimeline {
             return;
         }
 
-        // Preserve current visible poses on stack/in-place without heap allocation for <= 32 tracks.
-        let mut prev_poses = [(WindowId(0), Pose::default()); 32];
+        // Preserve current visible poses & per-track curves on stack without heap
+        // allocation for <= 32 tracks.
+        let mut prev_tracks = [MotionTrack {
+            window: WindowId(0),
+            start: Pose::default(),
+            end: Pose::default(),
+            current: Pose::default(),
+            last_committed: None,
+            native_scale: false,
+            curve: SlideCurve::Preset(Easing::EaseOut),
+        }; 32];
         let prev_len = if redirecting {
-            self.tracks.len().min(prev_poses.len())
+            self.tracks.len().min(prev_tracks.len())
         } else {
             0
         };
-        for (slot, track) in prev_poses.iter_mut().zip(self.tracks.iter()).take(prev_len) {
-            *slot = (track.window, track.current);
+        for (slot, &track) in prev_tracks
+            .iter_mut()
+            .zip(self.tracks.iter())
+            .take(prev_len)
+        {
+            *slot = track;
         }
 
+        let per_track_continuation =
+            redirecting && !sliding && !prev_sliding && easing != Easing::Linear;
         self.tracks.clear();
         for target in targets {
-            let start = prev_poses[..prev_len]
+            let prev = prev_tracks[..prev_len]
                 .iter()
-                .find(|&&(id, _)| id == target.window)
-                .map_or(target.start, |&(_, pose)| pose);
+                .find(|track| track.window == target.window);
+            let start = prev.map_or(target.start, |track| track.current);
+            let curve = if per_track_continuation {
+                prev.and_then(|old| {
+                    Self::track_continuation_slope(
+                        old,
+                        prev_duration_ns,
+                        prev_sampled_t,
+                        target,
+                        duration_ns,
+                    )
+                    .map(|(_, slope)| SlideCurve::Continuation(slope))
+                })
+                .unwrap_or(default_window_curve)
+            } else {
+                self.slide_curve
+            };
             self.tracks.push(MotionTrack {
                 window: target.window,
                 start,
@@ -648,6 +715,7 @@ impl MotionTimeline {
                 current: start,
                 last_committed: None,
                 native_scale: target.native_scale,
+                curve,
             });
         }
         self.active = true;
@@ -662,9 +730,19 @@ impl MotionTimeline {
         }
         self.composed_ns = Some(frame_ns);
         self.sampled_t = ((frame_ns - self.started_ns) as f64 / self.duration_ns as f64).min(1.0);
-        let progress = self.slide_curve.sample(self.sampled_t);
         for track in &mut self.tracks {
+            let progress = track.curve.sample(self.sampled_t);
             track.current = Pose::interpolate(track.start, track.end, progress);
+        }
+    }
+
+    #[cfg(windows)]
+    fn adjusted_curve(&self, curve: SlideCurve, delay: u64, duration_ns: u64) -> SlideCurve {
+        match curve {
+            SlideCurve::Continuation(m) if delay != 0 && self.duration_ns != 0 => {
+                SlideCurve::Continuation(m * duration_ns as f64 / self.duration_ns as f64)
+            }
+            curve => curve,
         }
     }
 
@@ -681,12 +759,7 @@ impl MotionTimeline {
         let duration_ns = self.duration_ns - delay;
         // Preserve the wall-clock deadline and incoming pixels/second velocity
         // when DComp already composed a frame ahead of the redirect command.
-        let curve = match self.slide_curve {
-            SlideCurve::Continuation(m) if delay != 0 => {
-                SlideCurve::Continuation(m * duration_ns as f64 / self.duration_ns as f64)
-            }
-            curve => curve,
-        };
+        let curve = self.adjusted_curve(self.slide_curve, delay, duration_ns);
         Some(SlideTiming {
             start_ns: self.started_ns.saturating_add(delay),
             duration_ns,
@@ -694,6 +767,23 @@ impl MotionTimeline {
             // A redirect can replace the preset with a continuation curve.
             // Keep the original axis policy through that replacement.
             shared_axes: self.uses_glide() || self.motion.window_easing == Easing::Linear,
+        })
+    }
+
+    /// Returns per-window [`SlideTiming`] preserving that specific track's
+    /// continuation velocity across multi-window interruptions.
+    #[cfg(windows)]
+    pub(crate) fn track_resize_timing(&self, window: WindowId) -> Option<SlideTiming> {
+        let base = self.resize_timing()?;
+        let delay = base.start_ns.saturating_sub(self.started_ns);
+        let track_curve = self
+            .tracks
+            .iter()
+            .find(|track| track.window == window)
+            .map_or(self.slide_curve, |track| track.curve);
+        Some(SlideTiming {
+            curve: self.adjusted_curve(track_curve, delay, base.duration_ns),
+            ..base
         })
     }
 
@@ -790,6 +880,17 @@ impl MotionTimeline {
     /// Apply the native clock only after a successful commit. Legacy fallback keeps its lead.
     #[cfg(windows)]
     pub(crate) fn commit_slide_timing(&mut self, timing: SlideTiming) {
+        let old_duration = self.duration_ns;
+        let delay = timing.start_ns.saturating_sub(self.started_ns);
+        if delay != 0 && old_duration != 0 {
+            for track in &mut self.tracks {
+                if let SlideCurve::Continuation(m) = track.curve {
+                    track.curve = SlideCurve::Continuation(
+                        m * timing.duration_ns as f64 / old_duration as f64,
+                    );
+                }
+            }
+        }
         self.started_ns = timing.start_ns;
         self.duration_ns = timing.duration_ns;
         self.slide_curve = timing.curve;
@@ -845,10 +946,10 @@ impl MotionTimeline {
         let sample = elapsed.saturating_add(self.slide_lead_ns.unwrap_or(0));
         let t = (sample as f64 / self.duration_ns as f64).min(1.0);
         self.sampled_t = t;
-        let progress = self.slide_curve.sample(t);
 
         let mut dirty_count = 0usize;
         for track in &mut self.tracks {
+            let progress = track.curve.sample(t);
             let next_pose = Pose::interpolate(track.start, track.end, progress);
             let dirty = track.last_committed != Some(next_pose);
             track.current = next_pose;
@@ -1324,5 +1425,80 @@ fn redirected_resize_aligns_timing_to_composed_frame_with_continuous_velocity() 
     assert!(
         (old_w_speed - new_w_speed).abs() < 1e-12,
         "old_w_speed={old_w_speed} new_w_speed={new_w_speed}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn multi_window_interruption_preserves_independent_per_track_velocity() {
+    let mut timeline = MotionTimeline::with_capacity(3);
+    timeline.set_motion(MotionSection {
+        compositor_slides: true,
+        window_easing: Easing::Glide,
+        reflow_or_swap_ms: 300,
+        ..MotionSection::DEFAULT
+    });
+
+    // Window 1 moves right by 600 px; Window 2 moves right by 200 px; Window 3 starts static.
+    let w1 = TrackTarget {
+        window: WindowId(1),
+        start: Pose::opaque(Rect::new(0, 0, 400, 800)),
+        end: Pose::opaque(Rect::new(600, 0, 400, 800)),
+        native_scale: false,
+    };
+    let w2 = TrackTarget {
+        window: WindowId(2),
+        start: Pose::opaque(Rect::new(800, 0, 400, 800)),
+        end: Pose::opaque(Rect::new(1000, 0, 400, 800)),
+        native_scale: false,
+    };
+    let w3 = TrackTarget {
+        window: WindowId(3),
+        start: Pose::opaque(Rect::new(1400, 0, 400, 800)),
+        end: Pose::opaque(Rect::new(1400, 0, 400, 800)),
+        native_scale: false,
+    };
+    timeline.start_or_retarget(1, 0, TransitionKind::ReflowOrSwap, &[w1, w2, w3]);
+    let mut frame = Vec::with_capacity(3);
+    timeline.evaluate_frame(90_000_000, &mut frame);
+
+    let p1 = frame[0].pose;
+    let p2 = frame[1].pose;
+    // Interrupt: W1 continues right (+400), W2 reverses left (-400), W3 begins moving down (+300).
+    let next = [
+        TrackTarget {
+            window: WindowId(1),
+            start: w1.end,
+            end: Pose::opaque(Rect::new(p1.rect.x + 400, 0, 400, 800)),
+            native_scale: false,
+        },
+        TrackTarget {
+            window: WindowId(2),
+            start: w2.end,
+            end: Pose::opaque(Rect::new(p2.rect.x - 400, 0, 400, 800)),
+            native_scale: false,
+        },
+        TrackTarget {
+            window: WindowId(3),
+            start: w3.end,
+            end: Pose::opaque(Rect::new(1400, 300, 400, 800)),
+            native_scale: false,
+        },
+    ];
+    timeline.start_or_retarget(2, 90_000_000, TransitionKind::ReflowOrSwap, &next);
+
+    let t1 = timeline.track_resize_timing(WindowId(1)).unwrap();
+    let t2 = timeline.track_resize_timing(WindowId(2)).unwrap();
+    let t3 = timeline.track_resize_timing(WindowId(3)).unwrap();
+    // W1 continues with high positive incoming slope; W2 reverses cleanly with small min slope;
+    // W3 is newly moving and starts with fresh Glide curve (derivative(0) == 0).
+    assert!(t1.derivative(0.0) > 1.0, "W1 should preserve high velocity");
+    assert!(
+        t2.derivative(0.0) < t1.derivative(0.0),
+        "reversing W2 must not inherit W1's forward speed"
+    );
+    assert!(
+        t3.derivative(0.0) <= 0.05,
+        "newly moving W3 must not jump with W1's speed"
     );
 }

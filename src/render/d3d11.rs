@@ -1,4 +1,6 @@
 use std::fmt;
+#[cfg(windows)]
+use std::sync::{Arc, Mutex, MutexGuard};
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum DriverBackend {
@@ -27,14 +29,22 @@ impl fmt::Display for D3d11Error {
 
 impl std::error::Error for D3d11Error {}
 
-/// Reusable Direct3D 11 device & immediate context owned by MotionWM for DirectComposition surfaces.
+/// Reusable Direct3D 11 device & immediate context owned by MotionWM for DirectComposition
+/// surfaces and shared with Windows Graphics Capture for zero-copy GPU texture caching.
 #[cfg(windows)]
+#[derive(Clone)]
 pub struct D3d11Context {
     device: windows::Win32::Graphics::Direct3D11::ID3D11Device,
     context: windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
     dxgi_device: windows::Win32::Graphics::Dxgi::IDXGIDevice,
     backend: DriverBackend,
+    context_lock: Arc<Mutex<()>>,
 }
+
+#[cfg(windows)]
+unsafe impl Send for D3d11Context {}
+#[cfg(windows)]
+unsafe impl Sync for D3d11Context {}
 
 #[cfg(windows)]
 impl D3d11Context {
@@ -46,8 +56,9 @@ impl D3d11Context {
         };
         use windows::Win32::Graphics::Direct3D11::{
             D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice,
+            ID3D11Multithread,
         };
-        use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+        use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGIDevice1};
         use windows::core::Interface;
 
         let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
@@ -97,11 +108,26 @@ impl D3d11Context {
             .cast()
             .map_err(|e| D3d11Error::DxgiCastFailed(e.to_string()))?;
 
+        // Enable driver-level multithread protection so DirectComposition (UI thread)
+        // and WGC capture/probing (worker thread) can share one D3D11 GPU device.
+        if let Ok(mt) = context.cast::<ID3D11Multithread>() {
+            unsafe {
+                let _ = mt.SetMultithreadProtected(true);
+            }
+        }
+        // Keep DXGI frame latency at 1 frame to minimize compositor queuing delay.
+        if let Ok(dxgi1) = dxgi_device.cast::<IDXGIDevice1>() {
+            unsafe {
+                let _ = dxgi1.SetMaximumFrameLatency(1);
+            }
+        }
+
         Ok(Self {
             device,
             context,
             dxgi_device,
             backend,
+            context_lock: Arc::new(Mutex::new(())),
         })
     }
 
@@ -119,6 +145,14 @@ impl D3d11Context {
 
     pub fn dxgi_device(&self) -> &windows::Win32::Graphics::Dxgi::IDXGIDevice {
         &self.dxgi_device
+    }
+
+    /// Acquires the immediate-context serialization guard for multi-call GPU
+    /// sequences (`BeginDraw`/`CopySubresourceRegion`/`EndDraw` or `Map`/`Unmap`).
+    pub fn lock_context(&self) -> MutexGuard<'_, ()> {
+        self.context_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Checks whether the GPU adapter was reset or removed (display sleep / TDR).

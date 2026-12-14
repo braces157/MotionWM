@@ -32,6 +32,9 @@ enabled = true
 # Experimental live DirectComposition slides on Windows 11 x64 build 26300.
 # Other builds and unsupported transitions use standard DWM thumbnails.
 compositor_slides = true
+# Cache WGC-captured window textures in DirectComposition GPU surfaces across
+# transitions (bounded LRU, falls back cleanly to DWM stills when cold).
+gpu_surface_cache = true
 # Choose "balanced" for a gentler start, "ease_out" for the original curve,
 # "smooth" for cubic Bézier easing, or "linear" for constant speed.
 # "glide" crosses tiles directly and fades workspaces in place.

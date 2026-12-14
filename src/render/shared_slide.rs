@@ -29,6 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::GetShellWindow;
 use windows::core::{HRESULT, IUnknown, Interface, PCSTR, Result, w};
 
 use super::d3d11::D3d11Context;
+use super::gpu_cache::{CACHE_ENTRY_TTL, GpuSurfaceCache};
 use super::readiness::{HandoffPolicy, HandoffState, ProbeTarget, RedrawReady};
 use crate::layout::{Rect, ResizeAxis, WindowId};
 use crate::timeline::{
@@ -117,6 +118,8 @@ pub(super) struct ResizeScene {
     interrupted_repaint: bool,
     pub(super) waiting_for_pixels: bool,
     pub(super) phase: ScenePhase,
+    frame_period_ns: u64,
+    corner_radius_px: f32,
     target: Rc<CompositionTarget>,
     root: IDCompositionVisual2,
     _wallpaper: Thumbnail,
@@ -434,14 +437,39 @@ fn shrink_opacity_ramp(duration_ns: u64) -> Option<(f64, f64, f32)> {
     Some((hold_s, dur_s, (-1.0 / fade_s) as f32))
 }
 
-const COLD_ENTER_MIN_HOLD_NS: u64 = 120 * 1_000_000;
-const ENTER_PROBE_DELAY_NS: u64 = 100 * 1_000_000;
-const ENTER_SIDEBAR_GRACE_NS: u64 = 24 * 1_000_000;
-const ENTER_SETTLE_MAX_EXTRA_NS: u64 = 280 * 1_000_000;
-const ENTER_HANDOFF_FADE_NS: u64 = 24 * 1_000_000;
-const REPAINT_LIMIT_NS: u64 = 120 * 1_000_000;
-const RESIZE_PRESENT_GRACE_NS: u64 = 17 * 1_000_000;
-const REVERSAL_PRESENT_GRACE_NS: u64 = 50 * 1_000_000;
+const COLD_ENTER_MIN_HOLD_NS: u64 = 60 * 1_000_000;
+const ENTER_PROBE_DELAY_NS: u64 = 35 * 1_000_000;
+const ENTER_SIDEBAR_GRACE_NS: u64 = 16 * 1_000_000;
+const ENTER_SETTLE_MAX_EXTRA_NS: u64 = 240 * 1_000_000;
+const REVERSAL_SETTLE_MAX_EXTRA_NS: u64 = 120 * 1_000_000;
+const ENTER_HANDOFF_FADE_NS: u64 = 16 * 1_000_000;
+const REPAINT_LIMIT_NS: u64 = 110 * 1_000_000;
+const RESIZE_PRESENT_GRACE_MIN_NS: u64 = 8 * 1_000_000;
+const RESIZE_PRESENT_GRACE_MAX_NS: u64 = 17 * 1_000_000;
+const REVERSAL_PRESENT_GRACE_NS: u64 = 16 * 1_000_000;
+
+/// Freshness ceiling for reusing a GPU-cached texture as the *starting* source
+/// frame (avoiding `DWM_TNP_FREEZE` + `WaitForCommitCompletion()` during rapid
+/// resize bursts and back-and-forth transitions).
+const FRESH_SOURCE_GPU_CACHE_AGE: Duration = Duration::from_millis(1200);
+
+pub(super) fn monitor_frame_period_ns(refresh_hz: Option<u32>) -> u64 {
+    refresh_hz
+        .filter(|&hz| hz > 1)
+        .map_or(RESIZE_PRESENT_GRACE_MAX_NS, |hz| {
+            (1_000_000_000u64 / u64::from(hz))
+                .clamp(RESIZE_PRESENT_GRACE_MIN_NS, RESIZE_PRESENT_GRACE_MAX_NS)
+        })
+}
+
+pub(super) fn window_corner_radius_px(dpi_x: u32, rounded_corners: bool) -> f32 {
+    if !rounded_corners || dpi_x == 0 {
+        0.0
+    } else {
+        // Windows 11 DWMWCP_ROUND radius is 8 logical pixels scaled by monitor DPI.
+        8.0 * (dpi_x as f32 / 96.0)
+    }
+}
 
 /// Motion ends on time. Keep the last image at its destination until the
 /// resized client has painted, with a bounded wait if capture is unavailable.
@@ -454,6 +482,7 @@ enum PostSlideHold {
     Resize {
         end_ns: u64,
         release_ns: u64,
+        present_grace_ns: u64,
     },
     WaitingForLive {
         slide_end_ns: u64,
@@ -461,8 +490,10 @@ enum PostSlideHold {
         not_before_ns: u64,
     },
     ReversedGrowth {
+        start_ns: u64,
         end_ns: u64,
         release_ns: u64,
+        present_grace_ns: u64,
     },
     FadingOut {
         done_at_ns: u64,
@@ -471,17 +502,25 @@ enum PostSlideHold {
 }
 
 impl PostSlideHold {
-    // Rapid reversals can leave more than one DPI resize queued on the
-    // client thread. Extend only the deadline, never the ready path.
+    // Rapid reversals can leave more than one DPI resize queued on the client
+    // thread. Bound extra wait tightly so stationary previews never stall past ~450 ms.
     fn interrupted_transfer(mut self) -> Self {
         match &mut self {
-            Self::Reflow { release_ns, .. }
-            | Self::ReversedGrowth { release_ns, .. }
-            | Self::WaitingForLive {
-                max_release_ns: release_ns,
+            Self::Reflow { release_ns, .. } => {
+                *release_ns = release_ns.saturating_add(REVERSAL_SETTLE_MAX_EXTRA_NS / 2);
+            }
+            Self::WaitingForLive {
+                slide_end_ns,
+                max_release_ns,
                 ..
             } => {
-                *release_ns = release_ns.saturating_add(ENTER_SETTLE_MAX_EXTRA_NS);
+                let cap = slide_end_ns.saturating_add(ENTER_SETTLE_MAX_EXTRA_NS);
+                *max_release_ns = (*max_release_ns).max(cap);
+            }
+            Self::ReversedGrowth {
+                end_ns, release_ns, ..
+            } => {
+                *release_ns = end_ns.saturating_add(REVERSAL_SETTLE_MAX_EXTRA_NS);
             }
             _ => {}
         }
@@ -490,9 +529,6 @@ impl PostSlideHold {
 
     fn reflow(start_ns: u64, duration_ns: u64, motion: TileMotion, monitor_transfer: bool) -> Self {
         let end_ns = start_ns.saturating_add(duration_ns);
-        // A cold DPI change can finish well after a short transfer. Use the
-        // same late-paint budget as a cached transfer, without delaying a
-        // client that is already painted.
         let extra = if monitor_transfer {
             ENTER_SETTLE_MAX_EXTRA_NS
         } else {
@@ -508,10 +544,12 @@ impl PostSlideHold {
         }
     }
 
-    fn resize(end_ns: u64) -> Self {
+    fn resize(end_ns: u64, frame_period_ns: u64) -> Self {
         Self::Resize {
             end_ns,
             release_ns: end_ns.saturating_add(REPAINT_LIMIT_NS),
+            present_grace_ns: frame_period_ns
+                .clamp(RESIZE_PRESENT_GRACE_MIN_NS, RESIZE_PRESENT_GRACE_MAX_NS),
         }
     }
 
@@ -529,45 +567,46 @@ impl PostSlideHold {
     }
 
     // Full -> narrow -> full can briefly deliver a painted frame of the first
-    // full layout, followed by the delayed narrow frame. Keep the complete
-    // still until a new capture at the destination can observe the last resize.
-    fn protect_reversed_growth(&mut self) {
-        if let Self::WaitingForLive {
-            slide_end_ns,
-            max_release_ns,
-            ..
-        } = *self
-        {
+    // full layout, followed by the delayed narrow frame. Probe concurrently
+    // from the start with QPC dwell confirmation and a tight <=120 ms post-slide cap.
+    fn protect_reversed_growth(&mut self, start_ns: u64, frame_period_ns: u64) {
+        if let Self::WaitingForLive { slide_end_ns, .. } = *self {
             *self = Self::ReversedGrowth {
+                start_ns,
                 end_ns: slide_end_ns,
-                // Leave room for the final presentation when a queued resize
-                // consumes the ordinary transfer budget.
-                release_ns: max_release_ns.saturating_add(REPAINT_LIMIT_NS),
+                release_ns: slide_end_ns.saturating_add(REVERSAL_SETTLE_MAX_EXTRA_NS),
+                present_grace_ns: frame_period_ns.max(REVERSAL_PRESENT_GRACE_NS),
             };
         }
     }
 
-    fn mark_ready(&mut self, now_ns: u64) -> Option<(u64, u64)> {
+    fn mark_ready(&mut self, now_ns: u64, frame_ns: Option<u64>) -> Option<(u64, u64)> {
+        let observed_ns = frame_ns.unwrap_or(now_ns).min(now_ns);
         if let Self::Reflow { release_ns, .. } = self {
             *release_ns = (*release_ns).min(now_ns.saturating_add(ENTER_HANDOFF_FADE_NS));
             return None;
         }
-        if let Self::Resize { end_ns, release_ns } = self {
-            // Let the desktop present a captured frame while the divider is
-            // still travelling. Never release the preview mid-animation.
-            let presented = now_ns.saturating_add(RESIZE_PRESENT_GRACE_NS);
+        if let Self::Resize {
+            end_ns,
+            release_ns,
+            present_grace_ns,
+        } = self
+        {
+            // Anchor presentation grace to the actual compositor capture timestamp
+            // so already-painted frames release right at motion end with zero stall.
+            let presented = observed_ns.saturating_add(*present_grace_ns);
             *release_ns = (*release_ns).min(presented.max(*end_ns));
             return None;
         }
-        if let Self::ReversedGrowth { release_ns, end_ns } = self {
-            // The live thumbnail was registered at half width. Fading into
-            // that crop can flash a blank right half even after WGC confirms
-            // a full frame. Hand the still directly to the native window.
-            *release_ns = (*release_ns).min(
-                now_ns
-                    .saturating_add(REVERSAL_PRESENT_GRACE_NS)
-                    .max(*end_ns),
-            );
+        if let Self::ReversedGrowth {
+            release_ns,
+            end_ns,
+            present_grace_ns,
+            ..
+        } = self
+        {
+            let presented = observed_ns.saturating_add(*present_grace_ns);
+            *release_ns = (*release_ns).min(presented.max(*end_ns));
             return None;
         }
         if let Self::WaitingForLive {
@@ -577,8 +616,8 @@ impl PostSlideHold {
         } = *self
         {
             // Schedule against the compositor clock now, so an early repaint
-            // can finish its fade by the last motion frame even on a busy UI thread.
-            let fade_start_ns = now_ns
+            // finishes its synchronized crossfade right on the last motion frame.
+            let fade_start_ns = observed_ns
                 .saturating_add(ENTER_SIDEBAR_GRACE_NS)
                 .max(slide_end_ns.saturating_sub(ENTER_HANDOFF_FADE_NS))
                 .min(max_release_ns)
@@ -626,13 +665,18 @@ impl PostSlideHold {
                 not_before_ns,
                 release_ns,
             } => Some((not_before_ns, release_ns)),
-            Self::ReversedGrowth { end_ns, release_ns } => Some((end_ns, release_ns)),
-            // Overlap the GPU readback and presentation grace with the tail
-            // of motion. Avoid sampling every intermediate key repeat.
-            Self::Resize { end_ns, release_ns } => Some((
-                end_ns.saturating_sub(2 * RESIZE_PRESENT_GRACE_NS),
+            Self::ReversedGrowth {
+                start_ns,
+                end_ns,
+                release_ns,
+                ..
+            } => Some((
+                start_ns.saturating_add(ENTER_PROBE_DELAY_NS).min(end_ns),
                 release_ns,
             )),
+            // Start probing immediately after SetWindowPos so fast repaints
+            // confirm during motion and release at `end_ns` with zero extra wait.
+            Self::Resize { release_ns, .. } => Some((0, release_ns)),
             Self::WaitingForLive {
                 not_before_ns,
                 max_release_ns,
@@ -655,6 +699,7 @@ fn fill_solid_surface_with(
     surface: &IDCompositionSurface,
     bgra: [u8; 4],
 ) -> Result<()> {
+    let _guard = gpu.lock_context();
     let mut offset = POINT::default();
     let texture: ID3D11Texture2D = unsafe { surface.BeginDraw(None, &mut offset)? };
     let Ok(x) = u32::try_from(offset.x) else {
@@ -731,11 +776,19 @@ fn create_solid_backdrop_with(
 const STILL_CACHE_TTL_ENTER: Duration = Duration::from_secs(60);
 const STILL_CACHE_TTL_RESIZE: Duration = Duration::from_secs(10);
 
+#[allow(dead_code)]
+enum StillBacking {
+    /// Legacy DWM frozen thumbnail visual (`DWM_TNP_FREEZE`).
+    Dwm(Thumbnail),
+    /// Persistent DirectComposition GPU surface populated from WGC (`ID3D11Texture2D`).
+    GpuSurface(IDCompositionSurface),
+}
+
 pub(super) struct Still {
     frame: Rect,
     captured_at: Instant,
     visual: IDCompositionVisual2,
-    _image: Thumbnail,
+    _backing: StillBacking,
 }
 
 fn popin_scale_factors(rect: Rect, end: Rect) -> (f32, f32) {
@@ -1001,17 +1054,50 @@ impl ResizeScene {
         Ok(())
     }
 
+    pub(super) fn tile_end_rect(&self, window: WindowId) -> Option<Rect> {
+        self.tiles.get(&window).map(|tile| tile.end_rect)
+    }
+
     pub(super) fn stage_root(&self) -> Result<()> {
         unsafe { self.target.handle.SetRoot(&self.root) }
     }
 }
 
 impl SlideDevice {
+    pub(super) fn gpu_context(&self) -> D3d11Context {
+        self.gpu.clone()
+    }
+
+    pub(super) fn dcomp(&self) -> &IDCompositionDesktopDevice {
+        &self.device
+    }
+
+    fn gpu_surface_still(
+        &self,
+        surface: IDCompositionSurface,
+        frame: Rect,
+        captured_at: Instant,
+    ) -> Result<Still> {
+        let visual = unsafe { self.device.CreateVisual()? };
+        unsafe {
+            visual.SetContent(&surface)?;
+        }
+        Ok(Still {
+            frame,
+            captured_at,
+            visual,
+            _backing: StillBacking::GpuSurface(surface),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn resize_scene(
         &self,
         dest: isize,
         area: Rect,
         generation: u64,
+        frame_period_ns: u64,
+        corner_radius_px: f32,
         previous: Option<&ResizeScene>,
         slide: Option<&SharedSlide>,
     ) -> Result<ResizeScene> {
@@ -1045,6 +1131,8 @@ impl SlideDevice {
                 .is_some_and(|scene| scene.monitor_transfer && scene.has_post_slide_hold()),
             waiting_for_pixels: false,
             phase: ScenePhase::StaticFallback,
+            frame_period_ns,
+            corner_radius_px,
             root,
             target,
             _wallpaper: thumb,
@@ -1060,6 +1148,7 @@ impl SlideDevice {
         scene: &mut ResizeScene,
         previous: Option<&mut ResizeScene>,
         still_cache: &mut HashMap<WindowId, Still>,
+        gpu_cache: Option<&mut GpuSurfaceCache>,
         source: isize,
         id: WindowId,
         start: Pose,
@@ -1094,6 +1183,17 @@ impl SlideDevice {
         unsafe {
             clip.SetLeft2(0.0)?;
             clip.SetTop2(0.0)?;
+            if scene.corner_radius_px > 0.0 {
+                let r = scene.corner_radius_px;
+                clip.SetTopLeftRadiusX2(r)?;
+                clip.SetTopLeftRadiusY2(r)?;
+                clip.SetTopRightRadiusX2(r)?;
+                clip.SetTopRightRadiusY2(r)?;
+                clip.SetBottomLeftRadiusX2(r)?;
+                clip.SetBottomLeftRadiusY2(r)?;
+                clip.SetBottomRightRadiusX2(r)?;
+                clip.SetBottomRightRadiusY2(r)?;
+            }
             group.SetClip(&clip)?;
             // With a null reference, false appends above existing children.
             // The controller submits the focused tile last.
@@ -1140,8 +1240,34 @@ impl SlideDevice {
             }
             still = Some(saved);
         }
-        // The monitor cache holds old destinations. For a shrink or reshape
-        // always take the current full-sized source before native placement.
+        // Prefer the persistent GPU texture cache (WGC -> IDCompositionSurface)
+        // for returning destinations and warm back-and-forth source frames.
+        if still.is_none()
+            && !popin
+            && let Some(cache) = gpu_cache
+        {
+            if !leaving
+                && !divider
+                && kind == ResizeKind::Live
+                && let Some((meta, surface)) =
+                    cache.lookup(id, end.rect.width, end.rect.height, CACHE_ENTRY_TTL)
+                && let Ok(gpu_still) = self.gpu_surface_still(surface, meta.frame, meta.captured_at)
+            {
+                still = Some(gpu_still);
+            } else if !divider
+                && (leaving
+                    || frame.width.abs_diff(end.rect.width) > 2
+                    || frame.height.abs_diff(end.rect.height) > 2)
+                && let Some((meta, surface)) =
+                    cache.lookup(id, frame.width, frame.height, FRESH_SOURCE_GPU_CACHE_AGE)
+                && let Ok(gpu_still) = self.gpu_surface_still(surface, frame, meta.captured_at)
+            {
+                // Warm GPU surface matches current source bounds: skip DWM_TNP_FREEZE
+                // and skip the 8-17 ms WaitForCommitCompletion() stall before placement.
+                still = Some(gpu_still);
+            }
+        }
+        // Fallback to per-monitor DWM still cache for destination reuse when cold.
         if still.is_none() && !popin && !leaving && !divider && kind == ResizeKind::Live {
             let ttl = if motion == TileMotion::Enter {
                 STILL_CACHE_TTL_ENTER
@@ -1171,7 +1297,7 @@ impl SlideDevice {
                 frame,
                 captured_at: Instant::now(),
                 visual,
-                _image: handle,
+                _backing: StillBacking::Dwm(handle),
             });
             fresh_still = true;
         }
@@ -1703,7 +1829,7 @@ impl SlideDevice {
                 }
                 dirty = true;
             }
-            if let Some((start_ns, fade_ns)) = hold.mark_ready(now_ns)
+            if let Some((start_ns, fade_ns)) = hold.mark_ready(now_ns, ready.frame_ns)
                 && let Some(effect) = &tile.fade
             {
                 self.apply_fade(effect, start_ns, fade_ns)?;
@@ -1905,6 +2031,7 @@ impl SlideDevice {
                 if to.width > from.width || to.height > from.height {
                     tile.post_slide_hold = Some(PostSlideHold::resize(
                         timing.start_ns.saturating_add(timing.duration_ns),
+                        scene.frame_period_ns,
                     ));
                 }
                 return Ok(());
@@ -1956,7 +2083,7 @@ impl SlideDevice {
                                     )
                             }))
                     {
-                        hold.protect_reversed_growth();
+                        hold.protect_reversed_growth(timing.start_ns, scene.frame_period_ns);
                     }
                     tile.post_slide_hold = Some(hold);
                 } else {
@@ -2260,8 +2387,8 @@ mod tests {
             assert_eq!(hold.poll(now), None);
             assert!(hold.is_active());
         }
-        assert_eq!(hold.mark_ready(325_000_000), None);
-        hold.poll(340_000_000);
+        assert_eq!(hold.mark_ready(325_000_000, None), None);
+        hold.poll(325_000_000 + ENTER_HANDOFF_FADE_NS - 1);
         assert!(hold.is_active());
         hold.poll(325_000_000 + ENTER_HANDOFF_FADE_NS);
         assert!(!hold.is_active());
@@ -2286,7 +2413,7 @@ mod tests {
             );
             hold.poll(451_000_000);
             assert!(hold.is_active());
-            assert_eq!(hold.mark_ready(452_000_000), None);
+            assert_eq!(hold.mark_ready(452_000_000, None), None);
             hold.poll(452_000_000 + ENTER_HANDOFF_FADE_NS);
             assert!(!hold.is_active());
         }
@@ -2294,37 +2421,39 @@ mod tests {
 
     #[test]
     fn divider_waits_for_the_last_repaint_without_extending_motion() {
-        let end = 105_000_000;
-        let mut painted = PostSlideHold::resize(end);
-        let (probe_at, _) = painted.probe_window().unwrap();
-        assert!(probe_at < end - RESIZE_PRESENT_GRACE_NS);
-        assert_eq!(painted.mark_ready(probe_at), None);
+        let end = 95_000_000;
+        let hz120 = monitor_frame_period_ns(Some(120));
+        let mut painted = PostSlideHold::resize(end, hz120);
+        assert_eq!(painted.probe_window(), Some((0, end + REPAINT_LIMIT_NS)));
+        // Early capture at 40 ms releases right at motion end (95 ms) with zero stall.
+        assert_eq!(painted.mark_ready(45_000_000, Some(40_000_000)), None);
         painted.poll(end - 1);
         assert!(painted.is_active());
         painted.poll(end);
         assert!(!painted.is_active());
 
-        let mut fast = PostSlideHold::resize(end);
-        assert_eq!(fast.mark_ready(end - 1), None);
+        // Late capture at end-1 ms adds one 120 Hz refresh period (~8.3 ms), not 17 ms.
+        let mut fast = PostSlideHold::resize(end, hz120);
+        assert_eq!(fast.mark_ready(end - 1, Some(end - 1)), None);
         fast.poll(end);
         assert!(fast.is_active());
-        fast.poll(end + 17_000_000);
+        fast.poll(end + hz120);
         assert!(!fast.is_active());
 
-        let mut slow = PostSlideHold::resize(end);
+        let mut slow = PostSlideHold::resize(end, hz120);
         assert!(slow.is_active());
         assert!(slow.probe_window().unwrap().1 > end);
         slow.poll(end);
         assert!(slow.is_active());
-        assert_eq!(slow.mark_ready(156_000_000), None);
-        slow.poll(156_000_000);
+        assert_eq!(slow.mark_ready(140_000_000, Some(138_000_000)), None);
+        slow.poll(140_000_000);
         assert!(slow.is_active());
-        slow.poll(180_000_000);
+        slow.poll(138_000_000 + hz120);
         assert!(!slow.is_active());
 
-        let mut hung = PostSlideHold::resize(end);
-        assert_eq!(hung.mark_ready(end + 119_000_000), None);
-        hung.poll(end + 120_000_000);
+        let mut hung = PostSlideHold::resize(end, hz120);
+        assert_eq!(hung.mark_ready(end + REPAINT_LIMIT_NS - 1, None), None);
+        hung.poll(end + REPAINT_LIMIT_NS);
         assert!(!hung.is_active());
     }
 
@@ -2509,33 +2638,44 @@ mod tests {
     fn interrupted_transfer_protects_delayed_paint_without_penalizing_ready_frames() {
         let initial = PostSlideHold::new(0, 320_000_000);
         let mut slow = initial.interrupted_transfer();
-        assert_eq!(slow.poll(764_000_000), None);
+        assert_eq!(slow.poll(500_000_000), None);
         assert!(slow.is_active());
-        assert!(slow.mark_ready(780_000_000).is_some());
-        slow.poll(830_000_000);
+        assert!(slow.mark_ready(510_000_000, Some(506_000_000)).is_some());
+        slow.poll(550_000_000);
         assert!(!slow.is_active());
         let mut normal = initial;
         let mut fast = initial.interrupted_transfer();
-        assert_eq!(fast.mark_ready(225_000_000), normal.mark_ready(225_000_000));
+        assert_eq!(
+            fast.mark_ready(225_000_000, Some(220_000_000)),
+            normal.mark_ready(225_000_000, Some(220_000_000))
+        );
         let mut hung = initial.interrupted_transfer();
-        assert!(hung.poll(880_000_000).is_some());
-        hung.poll(905_000_000);
+        let cap = 320_000_000 + ENTER_SETTLE_MAX_EXTRA_NS;
+        assert!(hung.poll(cap).is_some());
+        hung.poll(cap + ENTER_HANDOFF_FADE_NS);
         assert!(!hung.is_active());
     }
 
     #[test]
-    fn reversed_neighbor_waits_for_a_destination_capture_and_desktop_presentation() {
+    fn reversed_neighbor_probes_concurrently_and_stays_under_450ms_cap() {
+        let hz120 = monitor_frame_period_ns(Some(120));
         let mut hold = PostSlideHold::new(0, 320_000_000);
-        hold.protect_reversed_growth();
+        hold.protect_reversed_growth(0, hz120);
         let mut hold = hold.interrupted_transfer();
-        assert_eq!(hold.probe_window(), Some((320_000_000, 1_000_000_000)));
+        let expected_cap = 320_000_000 + REVERSAL_SETTLE_MAX_EXTRA_NS;
+        assert!(expected_cap <= 450_000_000);
+        assert_eq!(
+            hold.probe_window(),
+            Some((ENTER_PROBE_DELAY_NS, expected_cap))
+        );
         let mut timed_out = hold;
-        assert_eq!(timed_out.poll(1_000_000_000), None);
+        assert_eq!(timed_out.poll(expected_cap), None);
         assert!(!timed_out.is_active());
-        assert_eq!(hold.mark_ready(860_000_000), None);
-        hold.poll(909_000_000);
+        // Ready frame at 340 ms releases promptly after 16 ms presentation grace.
+        assert_eq!(hold.mark_ready(342_000_000, Some(340_000_000)), None);
+        hold.poll(355_000_000);
         assert!(hold.is_active());
-        assert_eq!(hold.poll(910_000_000), None);
+        assert_eq!(hold.poll(356_000_000), None);
         assert!(!hold.is_active());
     }
 
@@ -2548,17 +2688,17 @@ mod tests {
         assert!(!hold_cached_image(TileMotion::Resize, true, half, half));
         assert!(hold_cached_image(TileMotion::Enter, true, half, half));
         let mut hold = PostSlideHold::new(0, 320_000_000);
-        for t in [320, 520, 534, 551] {
+        for t in [320, 460, 500, 520] {
             assert_eq!(hold.poll(t * 1_000_000), None);
             assert!(hold.is_active());
         }
         assert_eq!(
-            hold.mark_ready(565_000_000),
-            Some((589_000_000, 24_000_000))
+            hold.mark_ready(530_000_000, Some(528_000_000)),
+            Some((544_000_000, ENTER_HANDOFF_FADE_NS))
         );
-        hold.poll(612_000_000);
+        hold.poll(544_000_000 + ENTER_HANDOFF_FADE_NS - 1);
         assert!(hold.is_active());
-        hold.poll(613_000_000);
+        hold.poll(544_000_000 + ENTER_HANDOFF_FADE_NS);
         assert!(!hold.is_active());
     }
 
@@ -3359,31 +3499,35 @@ mod tests {
         assert_eq!(
             slow.probe_window(),
             Some((
-                start + 100 * 1_000_000,
+                start + ENTER_PROBE_DELAY_NS,
                 slide_end + ENTER_SETTLE_MAX_EXTRA_NS
             ))
         );
         assert_eq!(slow.poll(slide_end), None);
         assert!(slow.is_active());
         assert_eq!(
-            slow.mark_ready(start + 570 * 1_000_000),
-            Some((start + 594 * 1_000_000, ENTER_HANDOFF_FADE_NS))
+            slow.mark_ready(start + 500 * 1_000_000, Some(start + 498 * 1_000_000)),
+            Some((
+                start + 498 * 1_000_000 + ENTER_SIDEBAR_GRACE_NS,
+                ENTER_HANDOFF_FADE_NS
+            ))
         );
         assert_eq!(slow.probe_window(), None);
         assert!(slow.is_active());
-        assert_eq!(slow.poll(start + 617 * 1_000_000), None);
+        let done_at = start + 498 * 1_000_000 + ENTER_SIDEBAR_GRACE_NS + ENTER_HANDOFF_FADE_NS;
+        assert_eq!(slow.poll(done_at - 1), None);
         assert!(slow.is_active());
-        assert_eq!(slow.poll(start + 618 * 1_000_000), None);
+        assert_eq!(slow.poll(done_at), None);
         assert!(!slow.is_active());
 
         // Ready early enough to complete the entire fade during motion.
         let mut fast = PostSlideHold::new(start, dur);
         let fade_start = slide_end - ENTER_HANDOFF_FADE_NS;
         assert_eq!(
-            fast.mark_ready(start + 190 * 1_000_000),
+            fast.mark_ready(start + 190 * 1_000_000, Some(start + 185 * 1_000_000)),
             Some((fade_start, ENTER_HANDOFF_FADE_NS))
         );
-        assert_eq!(fast.mark_ready(start + 195 * 1_000_000), None);
+        assert_eq!(fast.mark_ready(start + 195 * 1_000_000, None), None);
         assert_eq!(fast.poll(slide_end - 1), None);
         assert!(fast.is_active());
         assert_eq!(fast.poll(slide_end), None);
@@ -3396,5 +3540,11 @@ mod tests {
         assert_eq!(hung.poll(cap), Some((cap, ENTER_HANDOFF_FADE_NS)));
         assert_eq!(hung.poll(cap + ENTER_HANDOFF_FADE_NS), None);
         assert!(!hung.is_active());
+
+        // Verify DPI-scaled rounded corner radius calculation matches Win11 DWMWCP_ROUND.
+        assert!((window_corner_radius_px(96, true) - 8.0).abs() < 0.01);
+        assert!((window_corner_radius_px(120, true) - 10.0).abs() < 0.01);
+        assert!((window_corner_radius_px(168, true) - 14.0).abs() < 0.01);
+        assert_eq!(window_corner_radius_px(168, false), 0.0);
     }
 }

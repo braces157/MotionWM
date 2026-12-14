@@ -83,6 +83,7 @@ pub enum Easing {
 pub struct MotionSection {
     pub enabled: bool,
     pub compositor_slides: bool,
+    pub gpu_surface_cache: bool,
     pub workspace_easing: Easing,
     pub window_easing: Easing,
     pub workspace_switch_ms: u64,
@@ -97,6 +98,7 @@ impl MotionSection {
     pub const DEFAULT: Self = Self {
         enabled: true,
         compositor_slides: false,
+        gpu_surface_cache: true,
         workspace_easing: Easing::EaseOut,
         window_easing: Easing::EaseOut,
         workspace_switch_ms: 500,

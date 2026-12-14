@@ -13,10 +13,15 @@ const GROW_CACHED_MIN_HOLD_NS: u64 = 16 * NS_PER_MS;
 const GROW_CACHED_FADE_NS: u64 = 24 * NS_PER_MS;
 const WAIT_CAP_MAX_NS: u64 = 60 * NS_PER_MS;
 const SAMPLE_EDGE_INSET_PX: u32 = 20;
-// Two sample lines with three points each on each of two growing axes.
-const MAX_SAMPLE_POINTS: usize = 2 * 3 * 2;
-const PROBE_ACTIVE_WAIT_MS: u64 = 8;
+// Two sample lines with three points each on each of two growing axes,
+// plus optional 4 interior anchor points for narrow dark-footer transfers.
+const MAX_SAMPLE_POINTS: usize = 2 * 3 * 2 + 4;
+const PROBE_ACTIVE_WAIT_MS: u64 = 4;
 const FLAT_SPREAD_TOLERANCE: u8 = 4;
+/// QPC dwell window (in 100 ns units) confirming a reversed full-size frame
+/// is not immediately followed by a queued narrow/blank resize.
+#[cfg(windows)]
+const REVERSAL_DWELL_100NS: i64 = 65 * 10_000;
 
 /// Pixel tolerance when checking whether a window's frame bounds have settled
 /// on the requested target dimensions.
@@ -241,6 +246,19 @@ pub struct ProbeTarget {
     pub deadline_ns: u64,
 }
 
+/// GPU-resident window frame copied from WGC on the shared D3D11 device
+/// with zero CPU full-frame readback.
+#[cfg(windows)]
+pub struct CapturedFrame {
+    pub texture: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+    pub width: u32,
+    pub height: u32,
+    pub frame_qpc_100ns: i64,
+}
+
+#[cfg(windows)]
+unsafe impl Send for CapturedFrame {}
+
 /// Readiness notification emitted once a tracked window has painted its newly
 /// exposed pixels on the GPU (via WGC) or settled on the fallback path.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -250,6 +268,9 @@ pub struct RedrawReady {
     /// Representative painted interior BGRA color (`[b, g, r, 255]`) sampled
     /// from the captured WGC frame, or `None` on fallback / transparent frames.
     pub fill_bgra: Option<[u8; 4]>,
+    /// Monotonic `origin`-relative timestamp (ns) of the actual captured WGC
+    /// frame (`SystemRelativeTime`), or `None` when unavailable (fallback path).
+    pub frame_ns: Option<u64>,
 }
 
 /// Computes interior sample coordinates inside the newly grown width band
@@ -380,6 +401,33 @@ pub fn samples_cover_exposed_region_bgra(samples: &[[u8; 4]]) -> bool {
     spread > FLAT_SPREAD_TOLERANCE || !is_dark_blank_fill(min_bgr)
 }
 
+/// Validates narrow vertical-only growth (e.g. landscape -> portrait transfer
+/// where only the bottom status/input strip is newly exposed) using exposed
+/// points for opacity/non-black coverage and combined exposed + interior
+/// anchors for UI color variation.
+pub fn samples_cover_with_interior(exposed: &[[u8; 4]], interior: &[[u8; 4]]) -> bool {
+    if samples_cover_exposed_region_bgra(exposed) {
+        return true;
+    }
+    if exposed.is_empty() || interior.is_empty() {
+        return false;
+    }
+    let mut painted = 0_usize;
+    let mut has_non_black = false;
+    for &[b, g, r, a] in exposed {
+        if a > 0 {
+            painted += 1;
+            if (b | g | r) != 0 {
+                has_non_black = true;
+            }
+        }
+    }
+    if !has_non_black || painted.saturating_mul(4) < exposed.len().saturating_mul(3) {
+        return false;
+    }
+    samples_cover_exposed_region_bgra(interior)
+}
+
 fn is_dark_blank_fill(bgr: [u8; 3]) -> bool {
     let max = bgr[0].max(bgr[1]).max(bgr[2]);
     let min = bgr[0].min(bgr[1]).min(bgr[2]);
@@ -435,6 +483,8 @@ struct ProbeState {
     submitted_100ns: Option<i64>,
     #[cfg(windows)]
     invalidate: bool,
+    #[cfg(windows)]
+    evict_windows: Vec<WindowId>,
 }
 
 struct ProbeShared {
@@ -442,19 +492,41 @@ struct ProbeShared {
     wake: Condvar,
     frame_signal: AtomicBool,
     shutdown: AtomicBool,
+    #[cfg(windows)]
+    captured_frames: Mutex<Vec<(WindowId, CapturedFrame)>>,
     #[cfg(all(windows, test))]
     reuse_count: std::sync::atomic::AtomicUsize,
 }
 
-/// Off-UI-thread GPU redraw readiness prober. Keeps up to two recently
-/// painted WGC sessions for bursts, then releases them and sleeps indefinitely.
+/// Off-UI-thread GPU redraw readiness prober. Keeps up to six recently
+/// painted WGC sessions warm across bursts and transfers, publishes GPU-only
+/// frame snapshots on the shared D3D11 device, and sleeps indefinitely at rest.
 pub struct RedrawProbe {
     shared: Arc<ProbeShared>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl RedrawProbe {
-    pub fn spawn<F>(origin: Instant, mut on_ready: F) -> Self
+    pub fn spawn<F>(origin: Instant, on_ready: F) -> Self
+    where
+        F: FnMut(RedrawReady) + Send + 'static,
+    {
+        #[cfg(windows)]
+        {
+            Self::spawn_with_gpu(origin, None, on_ready)
+        }
+        #[cfg(not(windows))]
+        {
+            Self::spawn_inner(origin, on_ready)
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn spawn_with_gpu<F>(
+        origin: Instant,
+        shared_gpu: Option<crate::render::d3d11::D3d11Context>,
+        mut on_ready: F,
+    ) -> Self
     where
         F: FnMut(RedrawReady) + Send + 'static,
     {
@@ -463,8 +535,35 @@ impl RedrawProbe {
             wake: Condvar::new(),
             frame_signal: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
+            captured_frames: Mutex::new(Vec::with_capacity(8)),
             #[cfg(all(windows, test))]
             reuse_count: Default::default(),
+        });
+        let worker_shared = Arc::clone(&shared);
+
+        let worker = std::thread::Builder::new()
+            .name("motionwm-redraw-probe".to_owned())
+            .spawn(move || {
+                run_probe_worker(worker_shared, origin, shared_gpu, &mut on_ready);
+            })
+            .expect("spawn redraw probe thread");
+
+        Self {
+            shared,
+            worker: Some(worker),
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn spawn_inner<F>(origin: Instant, mut on_ready: F) -> Self
+    where
+        F: FnMut(RedrawReady) + Send + 'static,
+    {
+        let shared = Arc::new(ProbeShared {
+            state: Mutex::new(ProbeState::default()),
+            wake: Condvar::new(),
+            frame_signal: AtomicBool::new(false),
+            shutdown: AtomicBool::new(false),
         });
         let worker_shared = Arc::clone(&shared);
 
@@ -479,6 +578,42 @@ impl RedrawProbe {
             shared,
             worker: Some(worker),
         }
+    }
+
+    /// Takes the most recently validated GPU frame for `window`, if any.
+    #[cfg(windows)]
+    pub fn take_captured_frame(&self, window: WindowId) -> Option<CapturedFrame> {
+        let mut frames = self
+            .shared
+            .captured_frames
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let idx = frames.iter().position(|(id, _)| *id == window)?;
+        Some(frames.swap_remove(idx).1)
+    }
+
+    /// Immediately releases any cached WGC session and captured GPU texture for
+    /// a closed or minimized window.
+    pub fn evict_window(&self, window: WindowId) {
+        #[cfg(windows)]
+        {
+            if let Ok(mut frames) = self.shared.captured_frames.lock() {
+                frames.retain(|(id, _)| *id != window);
+            }
+            let mut guard = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !guard.evict_windows.contains(&window) {
+                guard.evict_windows.push(window);
+            }
+            guard.batch_seq = guard.batch_seq.wrapping_add(1);
+            drop(guard);
+            self.shared.wake.notify_one();
+        }
+        #[cfg(not(windows))]
+        let _ = window;
     }
 
     /// Replaces the active probe batch and wakes the worker thread.
@@ -627,13 +762,17 @@ where
 }
 
 #[cfg(windows)]
-fn run_probe_worker<F>(shared: Arc<ProbeShared>, origin: Instant, on_ready: &mut F)
-where
+fn run_probe_worker<F>(
+    shared: Arc<ProbeShared>,
+    origin: Instant,
+    shared_gpu: Option<crate::render::d3d11::D3d11Context>,
+    on_ready: &mut F,
+) where
     F: FnMut(RedrawReady),
 {
     let _ro_guard = wgc::RoInitGuard::init();
     let backend = crate::win32::Win32Backend::new();
-    let wgc_ctx = wgc::WgcContext::new();
+    let wgc_ctx = wgc::WgcContext::new(shared_gpu);
 
     let mut active_batch_seq = 0_u64;
     let mut active: Vec<wgc::TrackedTarget> = Vec::new();
@@ -671,55 +810,66 @@ where
                     std::mem::take(&mut guard.targets),
                     guard.submitted_100ns,
                     std::mem::take(&mut guard.invalidate),
+                    std::mem::take(&mut guard.evict_windows),
                 ))
             } else {
                 None
             }
         };
 
-        if let Some((new_targets, submitted, invalidate)) = next_batch {
+        if let Some((new_targets, submitted, invalidate, evict_windows)) = next_batch {
             if invalidate {
                 active.clear();
                 warm = wgc::SessionCache::default();
+                if let Ok(mut frames) = shared.captured_frames.lock() {
+                    frames.clear();
+                }
             }
-            let mut previous = std::mem::take(&mut active);
-            for target in new_targets {
-                if shared.shutdown.load(Ordering::Acquire)
-                    || !is_current_batch(&shared, active_batch_seq)
-                {
-                    break;
+            for win in evict_windows {
+                active.retain(|entry| entry.target.window != win);
+                warm.remove_window(win);
+            }
+            if !new_targets.is_empty() || invalidate {
+                let mut previous = std::mem::take(&mut active);
+                for target in new_targets {
+                    if shared.shutdown.load(Ordering::Acquire)
+                        || !is_current_batch(&shared, active_batch_seq)
+                    {
+                        break;
+                    }
+                    if origin.elapsed().as_nanos() as u64 >= target.deadline_ns {
+                        continue;
+                    }
+                    let tracker = wgc_ctx
+                        .as_ref()
+                        .and_then(|ctx| {
+                            let reused = submitted.and_then(|time| {
+                                warm.take(&mut previous, &target)?
+                                    .retarget(ctx, &target, time)
+                            });
+                            #[cfg(test)]
+                            if reused.is_some() {
+                                shared.reuse_count.fetch_add(1, Ordering::Relaxed);
+                            }
+                            reused.or_else(|| {
+                                wgc::WgcTargetSession::open(ctx, &target, submitted, &shared)
+                            })
+                        })
+                        .map_or(
+                            wgc::TargetTracker::Fallback {
+                                ticks_remaining: None,
+                            },
+                            wgc::TargetTracker::Wgc,
+                        );
+                    active.push(wgc::TrackedTarget { target, tracker });
                 }
-                if origin.elapsed().as_nanos() as u64 >= target.deadline_ns {
-                    continue;
+                // Park any previously active WGC sessions that were not retargeted
+                // in this batch so switching focus/windows keeps them warm.
+                for leftover in previous {
+                    if let wgc::TargetTracker::Wgc(session) = leftover.tracker {
+                        warm.park(leftover.target, session);
+                    }
                 }
-                if target.defer_capture {
-                    drop(warm.take(&mut previous, &target));
-                    active.push(wgc::TrackedTarget {
-                        target,
-                        tracker: wgc::TargetTracker::Deferred,
-                    });
-                    continue;
-                }
-                let tracker = wgc_ctx
-                    .as_ref()
-                    .and_then(|ctx| {
-                        let reused = submitted.and_then(|time| {
-                            warm.take(&mut previous, &target)?
-                                .retarget(ctx, &target, time)
-                        });
-                        #[cfg(test)]
-                        if reused.is_some() {
-                            shared.reuse_count.fetch_add(1, Ordering::Relaxed);
-                        }
-                        reused.or_else(|| wgc::WgcTargetSession::open(ctx, &target, &shared))
-                    })
-                    .map_or(
-                        wgc::TargetTracker::Fallback {
-                            ticks_remaining: None,
-                        },
-                        wgc::TargetTracker::Wgc,
-                    );
-                active.push(wgc::TrackedTarget { target, tracker });
             }
             if active.is_empty() {
                 continue;
@@ -740,7 +890,10 @@ where
 
             let now_ns = origin.elapsed().as_nanos() as u64;
             if now_ns >= active[i].target.deadline_ns {
-                active.swap_remove(i);
+                let expired = active.swap_remove(i);
+                if let wgc::TargetTracker::Wgc(session) = expired.tracker {
+                    warm.park(expired.target, session);
+                }
                 continue;
             }
             if now_ns < active[i].target.not_before_ns {
@@ -751,28 +904,20 @@ where
             let entry = &mut active[i];
             let target = entry.target;
             let outcome = match &mut entry.tracker {
-                wgc::TargetTracker::Deferred => {
-                    entry.tracker = wgc_ctx
-                        .as_ref()
-                        .and_then(|ctx| wgc::WgcTargetSession::open(ctx, &target, &shared))
-                        .map_or(
-                            wgc::TargetTracker::Fallback {
-                                ticks_remaining: None,
-                            },
-                            wgc::TargetTracker::Wgc,
-                        );
-                    wgc::PollOutcome::Pending
-                }
                 wgc::TargetTracker::Wgc(session) => {
                     wgc_ctx.as_ref().map_or(wgc::PollOutcome::Pending, |ctx| {
-                        session.poll_ready(ctx, &backend, &target, &mut sample_buf)
+                        session.poll_ready(ctx, &backend, &target, origin, &mut sample_buf)
                     })
                 }
                 wgc::TargetTracker::Fallback { ticks_remaining } => match ticks_remaining {
                     Some(rem) => {
                         *rem = rem.saturating_sub(1);
                         if *rem == 0 {
-                            wgc::PollOutcome::Ready(None)
+                            wgc::PollOutcome::Ready {
+                                fill_bgra: None,
+                                frame_ns: None,
+                                captured: None,
+                            }
                         } else {
                             wgc::PollOutcome::Pending
                         }
@@ -786,11 +931,29 @@ where
                 },
             };
 
-            if let wgc::PollOutcome::Ready(fill_bgra) = outcome {
-                // Send the sampled value first. Closing a capture session can
-                // block for several frames and the renderer needs no GPU handle.
+            if let wgc::PollOutcome::Ready {
+                fill_bgra,
+                frame_ns,
+                captured,
+            } = outcome
+            {
+                // Publish GPU snapshot & emit readiness first so the UI thread
+                // never waits behind WGC session housekeeping.
                 let done = active.swap_remove(i);
                 let target = done.target;
+                if let Some(frame) = captured
+                    && let Ok(mut frames) = shared.captured_frames.lock()
+                {
+                    if let Some((_, slot)) = frames.iter_mut().find(|(id, _)| *id == target.window)
+                    {
+                        *slot = frame;
+                    } else {
+                        if frames.len() >= 8 {
+                            frames.remove(0);
+                        }
+                        frames.push((target.window, frame));
+                    }
+                }
                 if !shared.shutdown.load(Ordering::Acquire)
                     && is_current_batch(&shared, active_batch_seq)
                 {
@@ -798,6 +961,7 @@ where
                         generation: target.generation,
                         window: target.window,
                         fill_bgra,
+                        frame_ns,
                     });
                 }
                 if let wgc::TargetTracker::Wgc(session) = done.tracker {
@@ -849,7 +1013,7 @@ mod wgc {
     use windows::Win32::Foundation::{HWND, LPARAM, RPC_E_CHANGED_MODE, WPARAM};
     use windows::Win32::Graphics::Direct3D11::{
         D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
-        D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, ID3D11Texture2D,
+        D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, ID3D11Texture2D,
     };
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
     use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
@@ -864,9 +1028,11 @@ mod wgc {
     use windows::core::Interface;
 
     use super::{
-        MAX_SAMPLE_POINTS, ProbeShared, ProbeTarget, SETTLE_TOLERANCE_PX, bounds_settled,
-        newly_exposed_sample_points, pick_backdrop_bgra, samples_cover_exposed_region_bgra,
+        CapturedFrame, MAX_SAMPLE_POINTS, ProbeShared, ProbeTarget, REVERSAL_DWELL_100NS,
+        SETTLE_TOLERANCE_PX, bounds_settled, newly_exposed_sample_points, pick_backdrop_bgra,
+        samples_cover_exposed_region_bgra, samples_cover_with_interior,
     };
+    use crate::layout::WindowId;
     use crate::model::HandleFingerprint;
     use crate::render::d3d11::D3d11Context;
     use crate::win32::{PlatformBackend, Win32Backend};
@@ -884,8 +1050,15 @@ mod wgc {
         i64::try_from(i128::from(ticks) * 10_000_000 / i128::from(frequency)).ok()
     }
 
-    const WARM_TTL: Duration = Duration::from_millis(1600);
-    const WARM_CAPACITY: usize = 2;
+    fn frame_qpc_to_origin_ns(origin: Instant, frame_qpc_100ns: i64) -> Option<u64> {
+        let now_qpc = qpc_100ns()?;
+        let now_ns = origin.elapsed().as_nanos() as u64;
+        let age_100ns = now_qpc.saturating_sub(frame_qpc_100ns).max(0) as u64;
+        Some(now_ns.saturating_sub(age_100ns.saturating_mul(100)))
+    }
+
+    const WARM_TTL: Duration = Duration::from_millis(8000);
+    const WARM_CAPACITY: usize = 6;
 
     #[derive(Default)]
     pub(super) struct SessionCache(VecDeque<(Instant, TrackedTarget)>);
@@ -893,7 +1066,10 @@ mod wgc {
     impl SessionCache {
         pub(super) fn park(&mut self, target: ProbeTarget, session: WgcTargetSession) {
             session.listening.store(false, Ordering::Release);
-            if self.0.len() == WARM_CAPACITY {
+            // Replace any older parked session for the same window.
+            self.0
+                .retain(|(_, entry)| entry.target.window != target.window);
+            if self.0.len() >= WARM_CAPACITY {
                 self.0.pop_front();
             }
             self.0.push_back((
@@ -903,6 +1079,10 @@ mod wgc {
                     tracker: TargetTracker::Wgc(session),
                 },
             ));
+        }
+
+        pub(super) fn remove_window(&mut self, window: WindowId) {
+            self.0.retain(|(_, entry)| entry.target.window != window);
         }
 
         pub(super) fn next_expiry(&self) -> Option<Instant> {
@@ -932,7 +1112,7 @@ mod wgc {
             };
             match entry.tracker {
                 TargetTracker::Wgc(session) => Some(session),
-                TargetTracker::Deferred | TargetTracker::Fallback { .. } => None,
+                TargetTracker::Fallback { .. } => None,
             }
         }
     }
@@ -959,14 +1139,19 @@ mod wgc {
 
     pub(super) struct WgcContext {
         d3d11: D3d11Context,
+        shared_with_compositor: bool,
         winrt_device: IDirect3DDevice,
         interop: IGraphicsCaptureItemInterop,
         staging: ID3D11Texture2D,
     }
 
     impl WgcContext {
-        pub(super) fn new() -> Option<Self> {
-            let d3d11 = D3d11Context::new().ok()?;
+        pub(super) fn new(shared_gpu: Option<D3d11Context>) -> Option<Self> {
+            let shared_with_compositor = shared_gpu.is_some();
+            let d3d11 = match shared_gpu {
+                Some(gpu) => gpu,
+                None => D3d11Context::new().ok()?,
+            };
             let inspectable =
                 unsafe { CreateDirect3D11DeviceFromDXGIDevice(d3d11.dxgi_device()) }.ok()?;
             let winrt_device: IDirect3DDevice = inspectable.cast().ok()?;
@@ -1000,9 +1185,74 @@ mod wgc {
 
             Some(Self {
                 d3d11,
+                shared_with_compositor,
                 winrt_device,
                 interop,
                 staging,
+            })
+        }
+
+        fn copy_gpu_snapshot(
+            &self,
+            src_texture: &ID3D11Texture2D,
+            width: u32,
+            height: u32,
+            frame_qpc_100ns: i64,
+        ) -> Option<CapturedFrame> {
+            if !self.shared_with_compositor || width == 0 || height == 0 {
+                return None;
+            }
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: 0,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut dst = None;
+            unsafe {
+                self.d3d11
+                    .device()
+                    .CreateTexture2D(&desc, None, Some(&mut dst))
+                    .ok()?;
+            }
+            let dst = dst?;
+            let src_box = D3D11_BOX {
+                left: 0,
+                top: 0,
+                front: 0,
+                right: width,
+                bottom: height,
+                back: 1,
+            };
+            {
+                let _guard = self.d3d11.lock_context();
+                unsafe {
+                    self.d3d11.immediate_context().CopySubresourceRegion(
+                        &dst,
+                        0,
+                        0,
+                        0,
+                        0,
+                        src_texture,
+                        0,
+                        Some(&src_box),
+                    );
+                }
+            }
+            Some(CapturedFrame {
+                texture: dst,
+                width,
+                height,
+                frame_qpc_100ns,
             })
         }
     }
@@ -1017,7 +1267,18 @@ mod wgc {
 
     pub(super) enum PollOutcome {
         Pending,
-        Ready(Option<[u8; 4]>),
+        Ready {
+            fill_bgra: Option<[u8; 4]>,
+            frame_ns: Option<u64>,
+            captured: Option<CapturedFrame>,
+        },
+    }
+
+    struct PendingConfirmation {
+        first_qpc_100ns: i64,
+        fill_bgra: Option<[u8; 4]>,
+        frame_ns: Option<u64>,
+        captured: Option<CapturedFrame>,
     }
 
     pub(super) struct WgcTargetSession {
@@ -1025,18 +1286,55 @@ mod wgc {
         source: HandleFingerprint,
         listening: Arc<AtomicBool>,
         submitted_100ns: Option<i64>,
-        painted_since_100ns: Option<i64>,
+        last_frame_qpc_100ns: Option<i64>,
+        saw_transient_resize: bool,
+        pending_confirm: Option<PendingConfirmation>,
         pool: Direct3D11CaptureFramePool,
         session: GraphicsCaptureSession,
         frame_arrived_token: Option<i64>,
         pool_size: SizeInt32,
         sample_points: Vec<(u32, u32)>,
+        exposed_count: usize,
+    }
+
+    fn build_sample_plan(target: &ProbeTarget) -> (Vec<(u32, u32)>, usize) {
+        let mut points = newly_exposed_sample_points(
+            target.old_width,
+            target.old_height,
+            target.target_width,
+            target.target_height,
+        );
+        let exposed_count = points.len();
+        // On narrow vertical-only growth (e.g. primary -> portrait transfer where
+        // only the bottom ~144 px footer strip is newly exposed), append 4 interior
+        // anchors so a legitimate dark Electron status bar never false-timeouts.
+        let narrow_vertical_only = target.target_width <= target.old_width
+            && target.target_height > target.old_height
+            && (target.target_height - target.old_height) <= 180
+            && target.target_width > 0
+            && target.target_height > 0;
+        if narrow_vertical_only {
+            let w = target.target_width as u32;
+            let h = target.target_height as u32;
+            for pt in [
+                (w / 4, h / 4),
+                ((w * 3) / 4, h / 4),
+                (w / 4, h / 2),
+                ((w * 3) / 4, h / 2),
+            ] {
+                if points.len() < MAX_SAMPLE_POINTS {
+                    points.push(pt);
+                }
+            }
+        }
+        (points, exposed_count)
     }
 
     impl WgcTargetSession {
         pub(super) fn open(
             ctx: &WgcContext,
             target: &ProbeTarget,
+            submitted: Option<i64>,
             shared: &Arc<ProbeShared>,
         ) -> Option<Self> {
             if target.hwnd == 0 || target.target_width <= 0 || target.target_height <= 0 {
@@ -1116,24 +1414,26 @@ mod wgc {
                 return None;
             }
 
-            let sample_points = newly_exposed_sample_points(
-                target.old_width,
-                target.old_height,
-                target.target_width,
-                target.target_height,
-            );
+            let (sample_points, exposed_count) = build_sample_plan(target);
 
             Some(Self {
                 item,
                 source,
                 listening,
-                submitted_100ns: None,
-                painted_since_100ns: None,
+                submitted_100ns: if target.defer_capture {
+                    submitted
+                } else {
+                    None
+                },
+                last_frame_qpc_100ns: None,
+                saw_transient_resize: false,
+                pending_confirm: None,
                 pool,
                 session,
                 frame_arrived_token,
                 pool_size,
                 sample_points,
+                exposed_count,
             })
         }
 
@@ -1166,14 +1466,13 @@ mod wgc {
                     )
                     .ok()?;
             }
-            self.sample_points = newly_exposed_sample_points(
-                target.old_width,
-                target.old_height,
-                target.target_width,
-                target.target_height,
-            );
+            let (sample_points, exposed_count) = build_sample_plan(target);
+            self.sample_points = sample_points;
+            self.exposed_count = exposed_count;
             self.submitted_100ns = Some(submitted);
-            self.painted_since_100ns = None;
+            self.last_frame_qpc_100ns = None;
+            self.saw_transient_resize = false;
+            self.pending_confirm = None;
             self.listening.store(true, Ordering::Release);
             Some(self)
         }
@@ -1183,6 +1482,7 @@ mod wgc {
             ctx: &WgcContext,
             backend: &Win32Backend,
             target: &ProbeTarget,
+            origin: Instant,
             sample_buf: &mut Vec<[u8; 4]>,
         ) -> PollOutcome {
             let mut latest: Option<FrameGuard> = None;
@@ -1190,27 +1490,43 @@ mod wgc {
                 latest = Some(FrameGuard(frame));
             }
             let Some(frame) = latest else {
+                // Static windows stop emitting WGC frames once painted. Confirm
+                // a pending reversal candidate once real QPC dwell elapses with
+                // no intervening narrow or blank frame.
+                if let Some(pending) = &self.pending_confirm
+                    && let Some(now_qpc) = qpc_100ns()
+                    && now_qpc.saturating_sub(pending.first_qpc_100ns) >= REVERSAL_DWELL_100NS
+                {
+                    let done = self.pending_confirm.take().unwrap();
+                    return PollOutcome::Ready {
+                        fill_bgra: done.fill_bgra,
+                        frame_ns: done.frame_ns,
+                        captured: done.captured,
+                    };
+                }
                 return PollOutcome::Pending;
             };
+
+            let frame_qpc = frame.0.SystemRelativeTime().ok().map(|t| t.duration);
 
             // A reused frame pool can still contain the previous generation's
             // final image, even with identical dimensions after a reversal.
             if let Some(start) = self.submitted_100ns
-                && !frame
-                    .0
-                    .SystemRelativeTime()
-                    .is_ok_and(|time| time.duration > start)
+                && frame_qpc.is_none_or(|time| time <= start)
             {
                 return PollOutcome::Pending;
             }
+            if frame_qpc.is_some() && frame_qpc == self.last_frame_qpc_100ns {
+                return PollOutcome::Pending;
+            }
+            self.last_frame_qpc_100ns = frame_qpc;
 
-            // A narrow frame or a blank edge breaks the run of good frames.
-            // No frame at all leaves the candidate intact until the deadline.
-            let candidate = self.painted_since_100ns.take();
             let Ok(content_size) = frame.0.ContentSize() else {
+                self.pending_confirm = None;
                 return PollOutcome::Pending;
             };
             if content_size.Width <= 0 || content_size.Height <= 0 {
+                self.pending_confirm = None;
                 return PollOutcome::Pending;
             }
 
@@ -1253,6 +1569,10 @@ mod wgc {
                     }))
             };
             if !size_settled {
+                // An intermediate narrower/shorter frame arrived after SetWindowPos:
+                // any queued pre-reversal resize has flushed, so clear any candidate.
+                self.saw_transient_resize = true;
+                self.pending_confirm = None;
                 return PollOutcome::Pending;
             }
 
@@ -1275,76 +1595,116 @@ mod wgc {
                 || (valid_w as i32) < target.target_width - SETTLE_TOLERANCE_PX
                 || (valid_h as i32) < target.target_height - SETTLE_TOLERANCE_PX
             {
+                self.saw_transient_resize = true;
+                self.pending_confirm = None;
                 return PollOutcome::Pending;
             }
 
             sample_buf.clear();
-            let d3d_ctx = ctx.d3d11.immediate_context();
-            let max_x = valid_w - 1;
-            let max_y = valid_h - 1;
-            // Queue the entire row before Map. Each Map synchronizes with the GPU.
             let count = self.sample_points.len();
             if count == 0 || count > MAX_SAMPLE_POINTS {
                 return PollOutcome::Pending;
             }
-            for (index, &(raw_x, raw_y)) in self.sample_points.iter().enumerate() {
-                let x = raw_x.min(max_x);
-                let y = raw_y.min(max_y);
-                let src_box = D3D11_BOX {
-                    left: x,
-                    top: y,
-                    front: 0,
-                    right: x + 1,
-                    bottom: y + 1,
-                    back: 1,
-                };
+            let max_x = valid_w - 1;
+            let max_y = valid_h - 1;
+            // Hold the shared D3D11 context lock across the tiny 1-row staging readback.
+            {
+                let _guard = ctx.d3d11.lock_context();
+                let d3d_ctx = ctx.d3d11.immediate_context();
+                for (index, &(raw_x, raw_y)) in self.sample_points.iter().enumerate() {
+                    let x = raw_x.min(max_x);
+                    let y = raw_y.min(max_y);
+                    let src_box = D3D11_BOX {
+                        left: x,
+                        top: y,
+                        front: 0,
+                        right: x + 1,
+                        bottom: y + 1,
+                        back: 1,
+                    };
+                    unsafe {
+                        d3d_ctx.CopySubresourceRegion(
+                            &ctx.staging,
+                            0,
+                            index as u32,
+                            0,
+                            0,
+                            &texture,
+                            0,
+                            Some(&src_box),
+                        );
+                    }
+                }
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                 unsafe {
-                    d3d_ctx.CopySubresourceRegion(
-                        &ctx.staging,
-                        0,
-                        index as u32,
-                        0,
-                        0,
-                        &texture,
-                        0,
-                        Some(&src_box),
-                    );
+                    if d3d_ctx
+                        .Map(&ctx.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                        .is_err()
+                    {
+                        return PollOutcome::Pending;
+                    }
+                    sample_buf.extend_from_slice(std::slice::from_raw_parts(
+                        mapped.pData.cast::<[u8; 4]>(),
+                        count,
+                    ));
+                    d3d_ctx.Unmap(&ctx.staging, 0);
                 }
-            }
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            unsafe {
-                if d3d_ctx
-                    .Map(&ctx.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                    .is_err()
-                {
-                    return PollOutcome::Pending;
-                }
-                // The first row holds MAX_SAMPLE_POINTS contiguous BGRA8 texels.
-                sample_buf.extend_from_slice(std::slice::from_raw_parts(
-                    mapped.pData.cast::<[u8; 4]>(),
-                    count,
-                ));
-                d3d_ctx.Unmap(&ctx.staging, 0);
             }
 
-            if !samples_cover_exposed_region_bgra(sample_buf) {
+            let covered = if self.exposed_count < sample_buf.len() {
+                samples_cover_with_interior(
+                    &sample_buf[..self.exposed_count],
+                    &sample_buf[self.exposed_count..],
+                )
+            } else {
+                samples_cover_exposed_region_bgra(sample_buf)
+            };
+            if !covered {
+                self.saw_transient_resize = true;
+                self.pending_confirm = None;
                 return PollOutcome::Pending;
             }
-            if target.defer_capture {
-                // A queued narrow repaint can follow an apparently good full
-                // frame on fast reversals. Require a later full frame, using
-                // capture timestamps rather than time spent in the queue.
-                const CONFIRM_100NS: i64 = 150 * 10_000;
-                let Ok(timestamp) = frame.0.SystemRelativeTime() else {
-                    return PollOutcome::Pending;
-                };
-                let first = candidate.unwrap_or(timestamp.duration);
-                if timestamp.duration.saturating_sub(first) < CONFIRM_100NS {
-                    self.painted_since_100ns = Some(first);
-                    return PollOutcome::Pending;
+
+            let fill_bgra =
+                pick_backdrop_bgra(&sample_buf[..self.exposed_count.min(sample_buf.len())]);
+            let qpc = frame_qpc.or_else(qpc_100ns).unwrap_or(0);
+            let frame_ns = frame_qpc.and_then(|t| frame_qpc_to_origin_ns(origin, t));
+            let captured = ctx.copy_gpu_snapshot(&texture, valid_w, valid_h, qpc);
+
+            if target.defer_capture && !self.saw_transient_resize {
+                // On a rapid reversal where no intermediate narrow/blank frame
+                // was observed yet, hold a candidate across a brief QPC dwell
+                // window so a late queued narrow frame resets it, while idle
+                // static windows still confirm cleanly without hanging.
+                if let Some(existing) = &mut self.pending_confirm {
+                    existing.fill_bgra = fill_bgra;
+                    existing.frame_ns = frame_ns;
+                    existing.captured = captured;
+                    if qpc.saturating_sub(existing.first_qpc_100ns) >= REVERSAL_DWELL_100NS {
+                        let done = self.pending_confirm.take().unwrap();
+                        return PollOutcome::Ready {
+                            fill_bgra: done.fill_bgra,
+                            frame_ns: done.frame_ns,
+                            captured: done.captured,
+                        };
+                    }
+                } else {
+                    self.pending_confirm = Some(PendingConfirmation {
+                        first_qpc_100ns: qpc,
+                        fill_bgra,
+                        frame_ns,
+                        captured,
+                    });
                 }
+                return PollOutcome::Pending;
             }
-            PollOutcome::Ready(pick_backdrop_bgra(sample_buf))
+
+            self.pending_confirm = None;
+            PollOutcome::Ready {
+                fill_bgra,
+                frame_ns,
+                captured,
+            }
         }
     }
 
@@ -1359,7 +1719,6 @@ mod wgc {
     }
 
     pub(super) enum TargetTracker {
-        Deferred,
         Wgc(WgcTargetSession),
         Fallback { ticks_remaining: Option<u8> },
     }
@@ -1730,6 +2089,25 @@ mod tests {
         assert!(samples_cover_exposed_region_bgra(
             &[[255, 255, 255, 255]; 6]
         ));
+        // Narrow vertical-only transfer with dark Electron footer passes when interior has UI.
+        assert!(samples_cover_with_interior(
+            &[[32, 24, 23, 255]; 6],
+            &[
+                [61, 44, 51, 255],
+                [68, 49, 61, 255],
+                [32, 24, 23, 255],
+                [52, 34, 41, 255]
+            ],
+        ));
+        // Still rejects transparent/black exposed bottom strip even if interior is painted.
+        assert!(!samples_cover_with_interior(
+            &[[0, 0, 0, 0]; 6],
+            &[[61, 44, 51, 255]; 4],
+        ));
+        assert!(!samples_cover_with_interior(
+            &[[0, 0, 0, 255]; 6],
+            &[[61, 44, 51, 255]; 4],
+        ));
     }
 
     #[test]
@@ -1986,6 +2364,7 @@ mod tests {
 
         let origin = Instant::now();
         let (tx, rx) = mpsc::channel();
+        let tx_gpu = tx.clone();
         let probe = RedrawProbe::spawn(origin, move |ready| {
             let _ = tx.send(ready);
         });
@@ -2095,33 +2474,76 @@ mod tests {
         expect_painted(45, [51, 102, 204, 255]);
         assert_eq!(probe.shared.reuse_count.load(Ordering::Relaxed), 2);
 
-        // A reversed growth must not accept a single good frame from the
-        // previous layout. Keep presenting to exercise the confirmation path.
+        // A reversed growth on a static window (one present, then idle) must
+        // reuse the warm WGC session, wait for the QPC stability dwell without
+        // hanging for a phantom second frame, and export a GPU frame snapshot.
         let start = Instant::now();
         let now_ns = origin.elapsed().as_nanos() as u64;
         probe.track(
             46,
             vec![ProbeTarget {
                 defer_capture: true,
-                not_before_ns: now_ns + 40 * NS_PER_MS,
-                deadline_ns: now_ns + 1_500 * NS_PER_MS,
+                not_before_ns: now_ns + 20 * NS_PER_MS,
+                deadline_ns: now_ns + 600 * NS_PER_MS,
                 ..resize
             }],
         );
+        clear_and_present(&d3d11, &swap_chain, [0.1, 0.6, 0.4, 1.0]);
+        unsafe { dcomp.Commit() }.unwrap();
         let ready = loop {
             pump_messages();
             if let Ok(ready) = rx.try_recv() {
                 break ready;
             }
-            assert!(start.elapsed() < Duration::from_millis(1_500));
-            clear_and_present(&d3d11, &swap_chain, [0.1, 0.6, 0.4, 1.0]);
-            unsafe { dcomp.Commit() }.unwrap();
-            std::thread::sleep(Duration::from_millis(12));
+            assert!(
+                start.elapsed() < Duration::from_millis(400),
+                "static reversed window hung instead of confirming after QPC dwell"
+            );
+            std::thread::sleep(Duration::from_millis(6));
         };
-        assert!(start.elapsed() >= Duration::from_millis(170));
+        assert!(start.elapsed() >= Duration::from_millis(65));
         assert_eq!(ready.generation, 46);
         assert!(ready.fill_bgra.is_some());
-        assert_eq!(probe.shared.reuse_count.load(Ordering::Relaxed), 2);
+        assert!(ready.frame_ns.is_some());
+        assert_eq!(probe.shared.reuse_count.load(Ordering::Relaxed), 3);
+
+        // Verify shared-GPU frame snapshot export works with zero CPU full-frame readback.
+        let gpu_probe = RedrawProbe::spawn_with_gpu(origin, Some(d3d11.clone()), move |r| {
+            let _ = tx_gpu.send(r);
+        });
+        gpu_probe.track(
+            47,
+            vec![ProbeTarget {
+                generation: 47,
+                deadline_ns: origin.elapsed().as_nanos() as u64 + 1_000 * NS_PER_MS,
+                ..resize
+            }],
+        );
+        clear_and_present(&d3d11, &swap_chain, [0.4, 0.2, 0.7, 1.0]);
+        unsafe { dcomp.Commit() }.unwrap();
+        let snap_start = Instant::now();
+        loop {
+            pump_messages();
+            if let Ok(r) = rx.try_recv()
+                && r.generation == 47
+            {
+                break;
+            }
+            assert!(snap_start.elapsed() < Duration::from_millis(400));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let captured = gpu_probe
+            .take_captured_frame(resize.window)
+            .expect("shared-GPU probe must export GPU texture snapshot");
+        assert!(
+            captured.width >= new_w as u32 && captured.height >= new_h as u32,
+            "unexpected GPU snapshot dimensions {}x{} (expected at least {new_w}x{new_h})",
+            captured.width,
+            captured.height
+        );
+        gpu_probe.evict_window(resize.window);
+        drop(gpu_probe);
+
         probe.clear();
         drop(probe);
         // Drop DComp/DXGI objects cleanly before destroying the window.

@@ -1,7 +1,14 @@
 #[cfg(windows)]
-use super::readiness::{ProbeTarget, RedrawReady};
+use super::d3d11::D3d11Context;
 #[cfg(windows)]
-use super::shared_slide::{ResizeScene, ScenePhase, SharedSlide, SlideDevice, Still, TileMotion};
+use super::gpu_cache::GpuSurfaceCache;
+#[cfg(windows)]
+use super::readiness::{CapturedFrame, ProbeTarget, RedrawReady};
+#[cfg(windows)]
+use super::shared_slide::{
+    ResizeScene, ScenePhase, SharedSlide, SlideDevice, Still, TileMotion, monitor_frame_period_ns,
+    window_corner_radius_px,
+};
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -103,6 +110,7 @@ impl WindowPreview {
 #[cfg(windows)]
 struct MonitorOverlay {
     area: Rect,
+    dpi_x: u32,
     refresh_hz: Option<u32>,
     last_submit_ns: u64,
     skipped_dirty: bool,
@@ -189,25 +197,36 @@ impl MonitorOverlay {
 }
 
 /// Live per-monitor animated preview presenter using click-through nonactivating overlays,
-/// stationary Explorer desktop thumbnails, and native-scale cropped live window thumbnails.
+/// stationary Explorer desktop thumbnails, persistent GPU texture caching, and native-scale
+/// cropped live window thumbnails.
 #[cfg(windows)]
 pub struct OverlayPresenter {
     overlays: Vec<MonitorOverlay>,
     frame_buf: Vec<EvaluatedTrack>,
     slide_device: Option<SlideDevice>,
+    gpu_cache: GpuSurfaceCache,
+    gpu_surface_cache_enabled: bool,
+    rounded_corners: bool,
     origin: Instant,
     primary_hz: Option<u32>,
 }
 
 #[cfg(windows)]
 impl OverlayPresenter {
-    pub fn new(displays: &[DisplayInfo], origin: Instant, compositor_slides: bool) -> Self {
+    pub fn new(
+        displays: &[DisplayInfo],
+        origin: Instant,
+        compositor_slides: bool,
+        gpu_surface_cache_enabled: bool,
+        rounded_corners: bool,
+    ) -> Self {
         let mut overlays = Vec::with_capacity(displays.len());
         for display in displays {
             let area = display.work_rect;
             if let Ok(surface) = DisposableSurface::create(area, true) {
                 overlays.push(MonitorOverlay {
                     area,
+                    dpi_x: display.dpi_x,
                     refresh_hz: display.refresh_hz,
                     last_submit_ns: 0,
                     skipped_dirty: false,
@@ -226,6 +245,9 @@ impl OverlayPresenter {
             overlays,
             frame_buf: Vec::with_capacity(32),
             slide_device: None,
+            gpu_cache: GpuSurfaceCache::default(),
+            gpu_surface_cache_enabled,
+            rounded_corners,
             origin,
             primary_hz: displays
                 .iter()
@@ -236,8 +258,24 @@ impl OverlayPresenter {
         presenter
     }
 
+    pub fn gpu_context(&self) -> Option<D3d11Context> {
+        self.slide_device.as_ref().map(SlideDevice::gpu_context)
+    }
+
+    pub fn set_gpu_surface_cache(&mut self, enabled: bool) {
+        if !enabled {
+            self.gpu_cache.clear();
+        }
+        self.gpu_surface_cache_enabled = enabled;
+    }
+
+    pub fn set_rounded_corners(&mut self, rounded_corners: bool) {
+        self.rounded_corners = rounded_corners;
+    }
+
     pub fn set_compositor_slides(&mut self, enabled: bool) {
         if !enabled {
+            self.gpu_cache.clear();
             for overlay in &mut self.overlays {
                 overlay.still_cache.clear();
             }
@@ -283,9 +321,9 @@ impl OverlayPresenter {
                         .as_ref()
                         .is_some_and(|scene| scene.phase.is_animating())
                     {
-                        for preview in overlay.thumbnails.values_mut() {
+                        for (&window, preview) in &mut overlay.thumbnails {
                             if let Some(path) = preview.path {
-                                preview.current = path.at(timeline.window_progress());
+                                preview.current = path.at(timeline.track_progress(window));
                             }
                         }
                     }
@@ -346,12 +384,14 @@ impl OverlayPresenter {
                 for track in timeline.slide_targets() {
                     if let Some(preview) = overlay.thumbnails.get(&track.window) {
                         let end = preview.path.map_or(track.end.rect, |path| path.end);
+                        let tile_timing =
+                            timeline.track_resize_timing(track.window).unwrap_or(timing);
                         device.animate_tile(
                             scene,
                             track.window,
                             preview.current,
                             end,
-                            timing,
+                            tile_timing,
                             begin,
                         )?;
                     }
@@ -419,10 +459,39 @@ impl OverlayPresenter {
         targets
     }
 
-    pub fn on_redraw_ready(&mut self, ready: RedrawReady, now_ns: u64) {
+    pub fn on_redraw_ready(
+        &mut self,
+        ready: RedrawReady,
+        captured: Option<CapturedFrame>,
+        now_ns: u64,
+    ) {
         let Some(device) = &self.slide_device else {
             return;
         };
+        if self.gpu_surface_cache_enabled
+            && let Some(frame) = captured
+        {
+            let target_rect = self
+                .overlays
+                .iter()
+                .find_map(|overlay| {
+                    overlay
+                        .resize
+                        .as_ref()
+                        .and_then(|scene| scene.tile_end_rect(ready.window))
+                })
+                .unwrap_or(Rect::new(0, 0, frame.width as i32, frame.height as i32));
+            let _ = self.gpu_cache.upload_from_texture(
+                &device.gpu_context(),
+                device.dcomp(),
+                ready.window,
+                target_rect,
+                &frame.texture,
+                frame.width,
+                frame.height,
+                frame.frame_qpc_100ns,
+            );
+        }
         let mut dirty = false;
         for overlay in &mut self.overlays {
             let Some(scene) = overlay.resize.as_mut() else {
@@ -477,8 +546,20 @@ impl OverlayPresenter {
     }
 
     /// Rebuilds overlay surfaces after a monitor hotplug or DPI change.
-    pub fn rebuild(&mut self, displays: &[DisplayInfo], compositor_slides: bool) {
-        *self = Self::new(displays, self.origin, compositor_slides);
+    pub fn rebuild(
+        &mut self,
+        displays: &[DisplayInfo],
+        compositor_slides: bool,
+        gpu_surface_cache_enabled: bool,
+        rounded_corners: bool,
+    ) {
+        *self = Self::new(
+            displays,
+            self.origin,
+            compositor_slides,
+            gpu_surface_cache_enabled,
+            rounded_corners,
+        );
     }
 
     /// Prepares stationary desktop thumbnails and window thumbnails BEFORE real window bounds move.
@@ -564,6 +645,8 @@ impl OverlayPresenter {
                         dest,
                         overlay.area,
                         timeline.generation(),
+                        monitor_frame_period_ns(overlay.refresh_hz),
+                        window_corner_radius_px(overlay.dpi_x, self.rounded_corners),
                         overlay.resize.as_ref(),
                         overlay.shared.as_ref(),
                     )
@@ -620,6 +703,8 @@ impl OverlayPresenter {
                         tree,
                         overlay.resize.as_mut(),
                         &mut overlay.still_cache,
+                        self.gpu_surface_cache_enabled
+                            .then_some(&mut self.gpu_cache),
                         source,
                         target.window,
                         start_pose,
@@ -858,6 +943,7 @@ impl OverlayPresenter {
 
     /// Immediately removes a disappeared window's thumbnail without dropping active siblings.
     pub fn remove_source(&mut self, window: WindowId, mut cancel: impl FnMut(Rect)) {
+        self.gpu_cache.remove_window(window);
         for overlay in &mut self.overlays {
             overlay.still_cache.remove(&window);
             if let Some(slide) = &mut overlay.shared {

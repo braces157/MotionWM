@@ -244,6 +244,7 @@ mod win_node {
         pub current_pose: Pose,
         pub end_pose: Pose,
         pub source_frame: Rect,
+        pub source_dpi: u32,
         pub was_uncloaked: bool,
         pub needs_snapshot_sync: bool,
         pub validated_ready_at_ns: Option<u64>,
@@ -275,8 +276,10 @@ mod win_node {
         // Layer 2: Source snapshot layer (immutable GPU surface or cold DWM freeze)
         source_layer: IDCompositionVisual2,
         source_clip: IDCompositionRectangleClip,
+        source_scale: IDCompositionScaleTransform,
         source_gpu_visual: IDCompositionVisual2,
         source_backing: Option<StillSource>,
+        source_content_size: (i32, i32),
         source_covers_end: bool,
 
         // Layer 3: Live DWM shared visual (only attached when safe or during Shrink reveal)
@@ -321,6 +324,7 @@ mod win_node {
 
             let source_layer = unsafe { device.CreateVisual()? };
             let source_clip = unsafe { device.CreateRectangleClip()? };
+            let source_scale = unsafe { device.CreateScaleTransform()? };
             let source_gpu_visual = unsafe { device.CreateVisual()? };
 
             let live_slot = unsafe { device.CreateVisual()? };
@@ -341,6 +345,12 @@ mod win_node {
                 backdrop_visual.SetTransform(&backdrop_scale)?;
                 backdrop_visual.SetBitmapInterpolationMode(
                     DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                )?;
+                source_scale.SetScaleX2(1.0)?;
+                source_scale.SetScaleY2(1.0)?;
+                source_layer.SetTransform(&source_scale)?;
+                source_layer.SetBitmapInterpolationMode(
+                    windows::Win32::Graphics::DirectComposition::DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR,
                 )?;
 
                 // Deterministic back-to-front visual stack inside the clipped group.
@@ -363,6 +373,7 @@ mod win_node {
                 current_pose: Pose::default(),
                 end_pose: Pose::default(),
                 source_frame: Rect::default(),
+                source_dpi: 0,
                 was_uncloaked: false,
                 needs_snapshot_sync: false,
                 validated_ready_at_ns: None,
@@ -383,8 +394,10 @@ mod win_node {
                 dest_surface: None,
                 source_layer,
                 source_clip,
+                source_scale,
                 source_gpu_visual,
                 source_backing: None,
+                source_content_size: (0, 0),
                 source_covers_end: false,
                 live_slot,
                 live_fade: None,
@@ -434,6 +447,8 @@ mod win_node {
             unsafe {
                 let _ = self.source_layer.RemoveAllVisuals();
                 let _ = self.source_layer.SetClip(None);
+                let _ = self.source_scale.SetScaleX2(1.0);
+                let _ = self.source_scale.SetScaleY2(1.0);
                 let _ = self.live_slot.RemoveAllVisuals();
                 let _ = self.live_slot.SetEffect(None);
                 let _ = self.dest_visual.SetContent(None);
@@ -459,12 +474,42 @@ mod win_node {
             self.validated_reason = None;
             self.has_validated_gpu_surface = false;
             self.pending_reshape_surface = None;
+            self.source_content_size = (0, 0);
             self.source_covers_end = false;
+            self.source_dpi = 0;
             self.was_uncloaked = false;
         }
 
         pub fn has_source_backing(&self) -> bool {
             self.source_backing.is_some()
+        }
+
+        /// Returns `true` when this node is growing/reshaping/entering WITHOUT an exact-size
+        /// destination texture, so `source_layer` should scale smoothly on the GPU to fill
+        /// every growing axis instead of exposing a solid dark backdrop bar.
+        pub fn should_scale_source(&self) -> bool {
+            self.source_backing.is_some()
+                && self.dest_surface.is_none()
+                && !self.source_covers_end
+                && self.source_content_size.0 > 0
+                && self.source_content_size.1 > 0
+                && matches!(
+                    self.shape,
+                    TileTransitionShape::Grow { .. }
+                        | TileTransitionShape::Reshape { .. }
+                        | TileTransitionShape::MonitorEnter { .. }
+                )
+        }
+
+        fn source_scale_for_rect(&self, rect: Rect) -> (f32, f32) {
+            if !self.should_scale_source() {
+                return (1.0, 1.0);
+            }
+            let sw = self.source_content_size.0.max(1) as f32;
+            let sh = self.source_content_size.1.max(1) as f32;
+            let sx = (rect.width.max(1) as f32 / sw).max(1.0);
+            let sy = (rect.height.max(1) as f32 / sh).max(1.0);
+            (sx, sy)
         }
 
         /// Fast-path divider repeat retarget: keeps the original crisp pre-burst
@@ -504,9 +549,16 @@ mod win_node {
                 .max(start_pose.rect.height)
                 .max(end_pose.rect.height)
                 .max(1);
-            let grow_x = !self.source_covers_end && max_w > self.source_frame.width + 2;
-            let grow_y = !self.source_covers_end && max_h > self.source_frame.height + 2;
-            if (grow_x || grow_y)
+            let scaling_source = self.should_scale_source();
+            let grow_x =
+                !scaling_source && !self.source_covers_end && max_w > self.source_frame.width + 2;
+            let grow_y =
+                !scaling_source && !self.source_covers_end && max_h > self.source_frame.height + 2;
+            if scaling_source {
+                unsafe {
+                    self.source_layer.SetClip(None)?;
+                }
+            } else if (grow_x || grow_y)
                 && self.source_frame.width > GROW_EDGE_CLIP_INSET_PX * 2
                 && self.source_frame.height > GROW_EDGE_CLIP_INSET_PX * 2
             {
@@ -548,6 +600,7 @@ mod win_node {
             device: &IDCompositionDesktopDevice,
             dest_backing: Option<Rc<IDCompositionSurface>>,
             source_backing: Option<StillSource>,
+            source_content_size: (i32, i32),
             source_covers_end: bool,
             live_visual: Option<LiveThumbVisual>,
             backdrop_bgra: Option<[u8; 4]>,
@@ -576,6 +629,7 @@ mod win_node {
             self.has_validated_gpu_surface = false;
             self.validated_ready_at_ns = None;
             self.validated_reason = None;
+            self.source_content_size = source_content_size;
             self.source_covers_end = source_covers_end;
 
             if let Some(bg) = backdrop_bgra {
@@ -615,8 +669,20 @@ mod win_node {
                         self.source_layer.AddVisual(visual, false, None)?;
                     },
                 }
-                let grow_x = !source_covers_end && max_w > source_frame.width + 2;
-                let grow_y = !source_covers_end && max_h > source_frame.height + 2;
+                let scaling_source = self.dest_surface.is_none()
+                    && !source_covers_end
+                    && source_content_size.0 > 0
+                    && source_content_size.1 > 0
+                    && matches!(
+                        self.shape,
+                        TileTransitionShape::Grow { .. }
+                            | TileTransitionShape::Reshape { .. }
+                            | TileTransitionShape::MonitorEnter { .. }
+                    );
+                let grow_x =
+                    !scaling_source && !source_covers_end && max_w > source_frame.width + 2;
+                let grow_y =
+                    !scaling_source && !source_covers_end && max_h > source_frame.height + 2;
                 if (grow_x || grow_y)
                     && source_frame.width > GROW_EDGE_CLIP_INSET_PX * 2
                     && source_frame.height > GROW_EDGE_CLIP_INSET_PX * 2
@@ -738,6 +804,11 @@ mod win_node {
                     self.group_fade = Some(fx);
                 }
             }
+            let (ssx, ssy) = self.source_scale_for_rect(rect);
+            unsafe {
+                self.source_scale.SetScaleX2(ssx)?;
+                self.source_scale.SetScaleY2(ssy)?;
+            }
             if self.border.visible {
                 self.border
                     .set_static_geometry(rect.width, rect.height, self.border.thickness)?;
@@ -847,6 +918,25 @@ mod win_node {
                     } else {
                         self.clip.SetBottom2(to.rect.height.max(1) as f32)?;
                     }
+                }
+
+                // Smoothly scale cold growing/reshaping/entering source snapshots on the GPU
+                // in exact lockstep with the tile bounds so zero black/dark bars ever appear.
+                let (ssx0, ssy0) = self.source_scale_for_rect(from.rect);
+                let (ssx1, ssy1) = self.source_scale_for_rect(to.rect);
+                if (ssx0 - ssx1).abs() > 1e-4 {
+                    let asx =
+                        win_sched::create_curve_animation(device, x_timing, begin_qpc, ssx0, ssx1)?;
+                    self.source_scale.SetScaleX(&asx)?;
+                } else {
+                    self.source_scale.SetScaleX2(ssx1)?;
+                }
+                if (ssy0 - ssy1).abs() > 1e-4 {
+                    let asy =
+                        win_sched::create_curve_animation(device, y_timing, begin_qpc, ssy0, ssy1)?;
+                    self.source_scale.SetScaleY(&asy)?;
+                } else {
+                    self.source_scale.SetScaleY2(ssy1)?;
                 }
 
                 let a0 = f32::from(from.alpha) / 255.0;

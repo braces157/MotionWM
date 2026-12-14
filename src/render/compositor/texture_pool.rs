@@ -18,8 +18,8 @@ pub const DEFAULT_POOL_MAX_SURFACES: usize = 16;
 pub const DEFAULT_POOL_MAX_BYTES: usize = 160 * 1024 * 1024;
 /// Default maximum size/DPI variants retained per window (full, split-col, split-row, portrait).
 pub const DEFAULT_POOL_MAX_VARIANTS: usize = 4;
-/// Default surface retention TTL.
-pub const DEFAULT_POOL_TTL: Duration = Duration::from_secs(120);
+/// Default surface retention TTL (10 minutes so resting layouts stay warm while working).
+pub const DEFAULT_POOL_TTL: Duration = Duration::from_secs(600);
 /// Dimension matching tolerance in physical pixels.
 pub const POOL_SIZE_TOLERANCE_PX: i32 = 2;
 
@@ -193,6 +193,10 @@ impl<T> TexturePoolCore<T> {
         }
     }
 
+    pub fn min_generation(&self, window: WindowId) -> u64 {
+        self.windows.get(&window).map_or(0, |st| st.min_generation)
+    }
+
     /// Advances the minimum acceptable animation generation for `window` so
     /// delayed callbacks from older generations cannot pollute the pool.
     pub fn advance_generation(&mut self, window: WindowId, generation: u64) {
@@ -293,6 +297,62 @@ impl<T> TexturePoolCore<T> {
         self.stats.hits = self.stats.hits.saturating_add(1);
         let slot = &st.variants[idx];
         Some((&slot.meta, &slot.payload))
+    }
+
+    /// Returns `true` if a valid snapshot matching `(window, width, height, dpi_x)` is
+    /// already cached and fresher than `max_age` without mutating hit/miss telemetry.
+    pub fn has_fresh_snapshot(
+        &self,
+        window: WindowId,
+        width: i32,
+        height: i32,
+        dpi_x: u32,
+        max_age: Duration,
+        now: Instant,
+    ) -> bool {
+        let Some(st) = self.windows.get(&window) else {
+            return false;
+        };
+        st.variants.iter().any(|slot| {
+            slot.meta.validity == TextureValidity::Valid
+                && slot.meta.matches_size_and_dpi(width, height, dpi_x)
+                && now.saturating_duration_since(slot.meta.captured_at) <= max_age
+        })
+    }
+
+    /// Returns the valid cached variant whose aspect ratio best matches `(target_w, target_h)`,
+    /// preferring `preferred_dpi` when available and falling back to any DPI on cold transfers.
+    pub fn best_aspect_match(
+        &self,
+        window: WindowId,
+        target_w: i32,
+        target_h: i32,
+        preferred_dpi: u32,
+        max_age: Duration,
+        now: Instant,
+    ) -> Option<(&GpuTextureMeta, &T)> {
+        if target_w <= 0 || target_h <= 0 {
+            return None;
+        }
+        let st = self.windows.get(&window)?;
+        let target_ar = target_w as f32 / target_h as f32;
+        let score = |meta: &GpuTextureMeta| -> (u8, i32, u64) {
+            let ar = meta.content_width.max(1) as f32 / meta.content_height.max(1) as f32;
+            let ar_ratio = (ar / target_ar).max(target_ar / ar);
+            let dpi_rank = u8::from(meta.dpi_x == preferred_dpi);
+            // Lower ar_ratio is better -> invert to descending i32 score (millis precision).
+            let ar_score = -((ar_ratio * 1000.0) as i32);
+            let area = u64::from(meta.content_width) * u64::from(meta.content_height);
+            (dpi_rank, ar_score, area)
+        };
+        st.variants
+            .iter()
+            .filter(|slot| {
+                slot.meta.validity == TextureValidity::Valid
+                    && now.saturating_duration_since(slot.meta.captured_at) <= max_age
+            })
+            .max_by_key(|slot| score(&slot.meta))
+            .map(|slot| (&slot.meta, &slot.payload))
     }
 
     /// Returns the window's last-known-good validated texture regardless of size
@@ -552,6 +612,10 @@ mod win {
             self.core.set_visible_windows(visible);
         }
 
+        pub fn min_generation(&self, window: WindowId) -> u64 {
+            self.core.min_generation(window)
+        }
+
         pub fn advance_generation(&mut self, window: WindowId, generation: u64) {
             self.core.advance_generation(window, generation);
         }
@@ -595,6 +659,37 @@ mod win {
             let (meta, handle) =
                 self.core
                     .lookup(window, width, height, dpi_x, max_age, Instant::now())?;
+            Some((*meta, Rc::clone(&handle.surface)))
+        }
+
+        pub fn has_fresh_snapshot(
+            &self,
+            window: WindowId,
+            width: i32,
+            height: i32,
+            dpi_x: u32,
+            max_age: Duration,
+        ) -> bool {
+            self.core
+                .has_fresh_snapshot(window, width, height, dpi_x, max_age, Instant::now())
+        }
+
+        pub fn best_aspect_match(
+            &self,
+            window: WindowId,
+            target_w: i32,
+            target_h: i32,
+            preferred_dpi: u32,
+            max_age: Duration,
+        ) -> Option<(GpuTextureMeta, Rc<IDCompositionSurface>)> {
+            let (meta, handle) = self.core.best_aspect_match(
+                window,
+                target_w,
+                target_h,
+                preferred_dpi,
+                max_age,
+                Instant::now(),
+            )?;
             Some((*meta, Rc::clone(&handle.surface)))
         }
 
@@ -844,6 +939,17 @@ mod tests {
             pool.last_known_good(WindowId(1), 168).map(|(_, p)| **p),
             Some("good")
         );
+        assert!(
+            pool.has_fresh_snapshot(WindowId(1), 1354, 1736, 168, Duration::from_secs(30), t0,)
+        );
+        // Add a narrow portrait variant at 120 DPI and verify best_aspect_match prefers the
+        // landscape/primary-DPI variant when entering a wide 2729x1736 landscape display.
+        let portrait = mk_meta(1, 320, 1880, 120, 5, TextureValidity::Valid, t0, 120);
+        assert!(pool.insert_validated(portrait, Rc::new("portrait"), |p| Rc::strong_count(p) == 1));
+        let best = pool
+            .best_aspect_match(WindowId(1), 2729, 1736, 168, Duration::from_secs(60), t0)
+            .map(|(_, p)| **p);
+        assert_eq!(best, Some("good"));
     }
 
     #[test]

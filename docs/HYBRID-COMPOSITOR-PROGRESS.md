@@ -66,18 +66,20 @@ Hardware & displays: Intel Core Ultra 5 225H, Intel Arc 130T, Windows 11 x64 bui
 ### Clean Production A/B Benchmark (Section 21, 25 Real-App Steps, Diagnostics OFF)
 Tested on live `T3 Code (Beta)`, `Antigravity`, `Spotify`, `Discord`, `Chrome` with dual-monitor hardware DXGI Output Duplication:
 
-| Phase / Metric | `legacy_prod` (`renderer="legacy"`) | `hybrid_prod` (`renderer="hybrid"`) |
+| Phase / Metric | `legacy_prod` (`renderer="legacy"`) | `hybrid_v6_prod` (`renderer="hybrid"`) |
 | --- | --- | --- |
-| Total `post_incomplete` steps | **10 / 25** | **3 / 25** (-70%) |
+| Total `post_incomplete` steps | **10 / 25** | **0 / 25** (-100%) |
 | Total `delayed_blank` steps | **3 / 25** (incl. Failure A `rev4_left_hold` `edges=0` at `691..716 ms`, `1413 px` dark) | **0 / 25** (-100%) |
-| Ordinary monitor transfers (`n=6`) `post_inc` / `delayed` / `ov_med` / `ov_max` | `6` / `2` / `497.9 ms` / `576.2 ms` | **`0`** / **`0`** / `648.2 ms` / `714.4 ms` |
-| Rapid reversals (`n=6`, 385 ms spacing, Failure A) `delayed` / `ov_max` | `1` (`rev4_left_hold` blank) / `910.5 ms` | **`0`** / **`573.4 ms`** |
-| Reshape `rows <-> equal_columns` (`n=6`, Failure B) `post_inc` / `pre_blank` / `ov_med` | `3` / `3` / `451.9 ms` | **`0`** / `1` / `561.6 ms` |
-| Split to empty & back (`n=2`, Failure C) `post_inc` / `pre_blank` | `1` (`move_ws7_split` dropped at `20.2 ms`) / `1` | **`0`** / **`0`** (`314.1 ms` / `422.0 ms`) |
+| Total `pre_hide_blank` steps | **4 / 25** | **1 / 25** (`ord_1_left` only; `0` on all 6 reshapes, 6 reversals, 2 splits, 3 switches) |
+| Ordinary monitor transfers (`n=6`) `post_inc` / `delayed` / `ov_med` / `ov_max` | `6` / `2` / `497.9 ms` / `576.2 ms` | **`0`** / **`0`** / `548.9 ms` / `671.7 ms` |
+| Rapid reversals (`n=6`, 385 ms spacing, Failure A) `post_inc` / `delayed` / `ov_max` | `0` / `1` (`rev4_left_hold` blank) / `910.5 ms` | **`0`** / **`0`** / **`666.5 ms`** |
+| Reshape `rows <-> equal_columns` (`n=6`, Failure B) `post_inc` / `pre_blank` / `ov_med` | `3` / `3` / `451.9 ms` | **`0`** / **`0`** / `546.9 ms` |
+| Split to empty & back (`n=2`, Failure C) `post_inc` / `pre_blank` | `1` (`move_ws7_split` dropped at `20.2 ms`) / `1` | **`0`** / **`0`** (`293.4 ms` / `427.6 ms`) |
 | Workspace switches (`n=3`) `post_inc` / `delayed` | `0` / `0` | **`0`** / **`0`** |
-| Idle CPU (3s after run) | `1.04%` (`31.25 ms`) | **`0.00%`** (`0.0 ms`) |
-| Active WGC sessions / timeouts at idle | N/A | **`0` sessions / `0` timeouts** |
-| Cache hit rate / VRAM | N/A | `103 hits / 43 misses` (`70.5%`), `119.3 MiB` |
+| Idle CPU (3s before & after run) | `1.04%` (`31.25 ms`) | **`0.00%`** (`0.0 ms`) |
+| Active WGC sessions at idle | N/A | **`0` sessions** |
+| Cache hit rate / VRAM | N/A | `102 hits / 52 misses` (`66.2%`), `119.3 MiB` |
+| User-video repro (`Primary -> 3-col Portrait 320px -> Primary`) + cold `+14%/-14%` resize | 2,400 px black box + 233 ms 1.4x DPI zoom snap (before v6) | **Visually verified 15fps clean: 0 black bars, 0 portrait sliver, 0 DPI zoom/sidebar snap** |
 
 ### Full Section 20 Matrix & Stress Verification (`hybrid_v5_matrix`)
 - **55 real-app transitions**: `resize` (`n=26`, incl. 45 ms bursts & reversals, `ov_med = 31.2 ms`, `ov_p95 = 199.2 ms`), `layout_cycle` (`n=13`, all 8 profiles + 90 ms mid-animation interruptions, `0 post_incomplete`, `0 delayed_blank`), `swap` (`n=6`, horizontal + 4× `Win+Up`/`Win+Down`, `0/0/0` defects), `empty_transfer` (`n=4`, Section 21 step 9, `0 post_incomplete`, `0 delayed_blank`), `ws_switch` (`n=6`, rapid & dual-monitor, `0 post_incomplete`, `0 delayed_blank`).

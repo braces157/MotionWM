@@ -446,6 +446,12 @@ pub mod live {
         for &id in hwnd_by_win.keys() {
             pending_decorations.schedule(id, startup_ms);
         }
+        warm_visible_cache(
+            controller.model(),
+            &hwnd_by_win,
+            &mut renderer,
+            origin.elapsed().as_nanos() as u64,
+        );
 
         while !shutdown_flag.load(Ordering::Acquire) {
             pump_win32_messages();
@@ -786,6 +792,12 @@ pub mod live {
                 if !renderer.is_visible() {
                     pacer.set_active(false);
                     renderer.finish_capture();
+                    warm_visible_cache(
+                        controller.model(),
+                        &hwnd_by_win,
+                        &mut renderer,
+                        origin.elapsed().as_nanos() as u64,
+                    );
                 }
             }
             if tick_rx.try_recv().is_ok() {
@@ -805,6 +817,12 @@ pub mod live {
                 if !renderer.is_visible() {
                     pacer.set_active(false);
                     renderer.finish_capture();
+                    warm_visible_cache(
+                        controller.model(),
+                        &hwnd_by_win,
+                        &mut renderer,
+                        origin.elapsed().as_nanos() as u64,
+                    );
                 }
             }
 
@@ -885,6 +903,28 @@ pub mod live {
         model.collect_visible_placements(&mut placements);
         let visible_ids: Vec<WindowId> = placements.into_iter().map(|p| p.window).collect();
         renderer.set_visible_windows(&visible_ids);
+    }
+
+    fn warm_visible_cache(
+        model: &WorkspaceModel,
+        hwnd_by_win: &HashMap<WindowId, isize>,
+        renderer: &mut ActiveRenderer,
+        now_ns: u64,
+    ) {
+        if renderer.is_visible() {
+            return;
+        }
+        let mut placements = Vec::with_capacity(16);
+        model.collect_visible_placements(&mut placements);
+        let visible: Vec<(WindowId, isize, Rect)> = placements
+            .into_iter()
+            .filter_map(|p| {
+                hwnd_by_win
+                    .get(&p.window)
+                    .map(|&hwnd| (p.window, hwnd, p.rect))
+            })
+            .collect();
+        renderer.warm_visible_windows(&visible, now_ns);
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -185,17 +185,22 @@ impl HandoffPlan {
             },
             TileTransitionShape::Grow {
                 is_divider: true, ..
-            } => Self {
-                probe_not_before_ns: 0,
-                slide_end_ns,
-                hard_deadline_ns: slide_end_ns.saturating_add(
-                    BASE_REPAINT_LIMIT_NS.min(adaptive_extra_ns.max(BASE_REPAINT_LIMIT_NS)),
-                ),
-                present_grace_ns,
-                handoff_fade_ns: 0,
-                wait_reason: Some(WaitReason::DividerRepaint),
-                is_reversed_growth: false,
-            },
+            } => {
+                let extra = if large_reflow {
+                    adaptive_extra_ns.clamp(BASE_REPAINT_LIMIT_NS, 340 * NS_PER_MS)
+                } else {
+                    BASE_REPAINT_LIMIT_NS
+                };
+                Self {
+                    probe_not_before_ns: 0,
+                    slide_end_ns,
+                    hard_deadline_ns: slide_end_ns.saturating_add(extra),
+                    present_grace_ns,
+                    handoff_fade_ns: 0,
+                    wait_reason: Some(WaitReason::DividerRepaint),
+                    is_reversed_growth: false,
+                }
+            }
             TileTransitionShape::Grow { cached_dest, .. } => {
                 if is_reversed_growth {
                     let extra = adaptive_extra_ns.clamp(220 * NS_PER_MS, REVERSAL_MAX_EXTRA_NS);

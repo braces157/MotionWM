@@ -26,6 +26,7 @@ mod win_scene {
     };
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::WindowsAndMessaging::{
         FindWindowExW, GWL_EXSTYLE, GetShellWindow, GetWindowLongW, GetWindowRect, SWP_NOACTIVATE,
         SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos, WS_EX_TOPMOST,
@@ -379,6 +380,7 @@ mod win_scene {
         last_transfer_at: Option<Instant>,
         last_transition_was_rapid_transfer: bool,
         last_transition_kind: TransitionKind,
+        last_warm_attempt: HashMap<WindowId, Instant>,
     }
 
     impl HybridCompositor {
@@ -410,6 +412,7 @@ mod win_scene {
                 last_transfer_at: None,
                 last_transition_was_rapid_transfer: false,
                 last_transition_kind: TransitionKind::ReflowOrSwap,
+                last_warm_attempt: HashMap::with_capacity(16),
             })
         }
 
@@ -717,9 +720,11 @@ mod win_scene {
                             is_divider: false,
                         };
                     }
+                    let source_dpi = unsafe { GetDpiForWindow(HWND(hwnd as *mut _)) };
                     node.hwnd = hwnd;
                     node.pid = pid;
                     node.shape = shape;
+                    node.source_dpi = source_dpi;
                     node.was_uncloaked = was_uncloaked;
 
                     // Drive explicit state machine
@@ -774,6 +779,7 @@ mod win_scene {
                     // 2. For Shrink/Reshape/Leave/Divider -> check fresh GPU pool hit for `source_frame`,
                     //    otherwise capture cold frozen DWM thumbnail (requires 1 sync before SetWindowPos).
                     let mut source_backing: Option<StillSource> = None;
+                    let mut source_content_size = (source_frame.width, source_frame.height);
                     let mut source_covers_end = false;
                     let mut needs_sync = false;
                     let mut cache_hit = cached_dest.is_some();
@@ -791,45 +797,108 @@ mod win_scene {
                     ) && let Some(ref dest_surf) = cached_dest
                     {
                         source_backing = Some(StillSource::GpuSurface(dest_surf.clone()));
+                        source_content_size = (end_pose.rect.width, end_pose.rect.height);
                         source_covers_end = true;
                     } else if !matches!(
                         shape,
                         TileTransitionShape::ConstantSize | TileTransitionShape::PopIn
                     ) {
-                        // Try very fresh (< 2s) GPU snapshot of source_frame to skip WaitForCommitCompletion.
-                        if self.config.gpu_surface_cache
+                        // On extreme cross-aspect MonitorEnter/Grow (e.g. a narrow 320px portrait
+                        // sliver returning to a 2729px landscape monitor), prefer a cached
+                        // aspect-matched landscape surface over stretching a tiny portrait sliver.
+                        let src_ar =
+                            source_frame.width.max(1) as f32 / source_frame.height.max(1) as f32;
+                        let end_ar =
+                            end_pose.rect.width.max(1) as f32 / end_pose.rect.height.max(1) as f32;
+                        let extreme_aspect = (src_ar / end_ar).max(end_ar / src_ar) >= 2.2;
+                        let aspect_match = if self.config.gpu_surface_cache
                             && !divider
-                            && let Some((_, src_surf)) = self.pool.lookup(
+                            && extreme_aspect
+                            && matches!(
+                                shape,
+                                TileTransitionShape::MonitorEnter { .. }
+                                    | TileTransitionShape::Grow { .. }
+                                    | TileTransitionShape::Reshape { .. }
+                            ) {
+                            self.pool.best_aspect_match(
                                 target.window,
-                                source_frame.width,
-                                source_frame.height,
+                                end_pose.rect.width,
+                                end_pose.rect.height,
                                 stage.dpi_x,
-                                Duration::from_secs(2),
+                                DEFAULT_POOL_TTL,
                             )
-                        {
-                            source_backing = Some(StillSource::GpuSurface(src_surf));
-                            cache_hit = true;
-                        } else if was_uncloaked
-                            && let Ok((vis, thumb)) = self.dev.create_shared_thumbnail(
-                                dest_hwnd,
-                                HWND(hwnd as *mut _),
-                                Rect::new(pad_l, pad_t, source_frame.width, source_frame.height),
-                                source_frame.width,
-                                source_frame.height,
-                                true,
-                            )
-                        {
-                            source_backing = Some(StillSource::DwmFrozen {
-                                visual: vis,
-                                _thumb: thumb,
-                            });
-                            needs_sync = true;
-                        } else if self.config.gpu_surface_cache
-                            && let Some((_, lkg)) =
-                                self.pool.last_known_good(target.window, stage.dpi_x)
-                        {
-                            source_backing = Some(StillSource::GpuSurface(lkg));
-                            cache_hit = true;
+                        } else {
+                            None
+                        };
+                        if let Some((meta, surf)) = aspect_match {
+                            let cand_ar = meta.content_width.max(1) as f32
+                                / meta.content_height.max(1) as f32;
+                            let cand_diff = (cand_ar / end_ar).max(end_ar / cand_ar);
+                            let src_diff = (src_ar / end_ar).max(end_ar / src_ar);
+                            if cand_diff * 1.25 < src_diff {
+                                source_backing = Some(StillSource::GpuSurface(surf));
+                                source_content_size =
+                                    (meta.content_width as i32, meta.content_height as i32);
+                                cache_hit = true;
+                            }
+                        }
+
+                        if source_backing.is_none() {
+                            // Try very fresh (< 2s) GPU snapshot of source_frame to skip WaitForCommitCompletion.
+                            let lookup_dpi = if source_dpi != 0 {
+                                source_dpi
+                            } else {
+                                stage.dpi_x
+                            };
+                            if self.config.gpu_surface_cache
+                                && !divider
+                                && let Some((meta, src_surf)) = self.pool.lookup(
+                                    target.window,
+                                    source_frame.width,
+                                    source_frame.height,
+                                    lookup_dpi,
+                                    Duration::from_secs(2),
+                                )
+                            {
+                                source_backing = Some(StillSource::GpuSurface(src_surf));
+                                source_content_size =
+                                    (meta.content_width as i32, meta.content_height as i32);
+                                cache_hit = true;
+                            } else if was_uncloaked
+                                && let Ok((vis, thumb)) = self.dev.create_shared_thumbnail(
+                                    dest_hwnd,
+                                    HWND(hwnd as *mut _),
+                                    Rect::new(
+                                        pad_l,
+                                        pad_t,
+                                        source_frame.width,
+                                        source_frame.height,
+                                    ),
+                                    source_frame.width,
+                                    source_frame.height,
+                                    true,
+                                )
+                            {
+                                source_backing = Some(StillSource::DwmFrozen {
+                                    visual: vis,
+                                    _thumb: thumb,
+                                });
+                                source_content_size = (source_frame.width, source_frame.height);
+                                needs_sync = true;
+                            } else if self.config.gpu_surface_cache
+                                && let Some((meta, lkg)) = self.pool.best_aspect_match(
+                                    target.window,
+                                    end_pose.rect.width,
+                                    end_pose.rect.height,
+                                    stage.dpi_x,
+                                    DEFAULT_POOL_TTL,
+                                )
+                            {
+                                source_backing = Some(StillSource::GpuSurface(lkg));
+                                source_content_size =
+                                    (meta.content_width as i32, meta.content_height as i32);
+                                cache_hit = true;
+                            }
                         }
                     }
 
@@ -905,6 +974,7 @@ mod win_scene {
                             &self.dev.dcomp,
                             dest_layer_surface,
                             source_backing,
+                            source_content_size,
                             source_covers_end,
                             live_visual,
                             bg_hint,
@@ -1195,10 +1265,18 @@ mod win_scene {
                             } | TileTransitionShape::MonitorEnter { cached_dest: true }
                         );
 
+                    let dpi_changed = node.source_dpi != 0 && node.source_dpi != stage.dpi_x;
+                    let extreme_growth = node.end_pose.rect.width
+                        > node.source_frame.width.saturating_mul(2)
+                        || node.end_pose.rect.height > node.source_frame.height.saturating_mul(2);
                     let base_extra = if is_reversed_growth {
                         480 * 1_000_000
+                    } else if dpi_changed || (is_monitor_transfer && extreme_growth) {
+                        // First-time mixed-DPI or >2x monitor transfer needs headroom for
+                        // WM_DPICHANGED + Chromium re-layout even before EWMA profiling warms up.
+                        520 * 1_000_000
                     } else if is_monitor_transfer {
-                        260 * 1_000_000
+                        320 * 1_000_000
                     } else {
                         180 * 1_000_000
                     };
@@ -1257,6 +1335,10 @@ mod win_scene {
                             adaptive_protection: self.config.adaptive_repaint_protection,
                             was_uncloaked_resize: !node.was_uncloaked
                                 && node.source_frame != node.end_pose.rect,
+                            source_dpi: node.source_dpi,
+                            target_dpi: stage.dpi_x,
+                            monitor_id: stage.monitor_id,
+                            cache_only: false,
                         });
                     }
                 }
@@ -1276,6 +1358,82 @@ mod win_scene {
             }
         }
 
+        /// Builds low-priority background `cache_only` capture targets for currently resting
+        /// visible windows that lack a fresh GPU snapshot at their current size and DPI.
+        /// Ensures moving a resting window away and back (e.g. primary -> portrait -> primary)
+        /// hits the GPU cache immediately with crisp native-DPI content.
+        pub fn build_warm_cache_targets(
+            &mut self,
+            visible: &[(WindowId, isize, Rect)],
+            now_ns: u64,
+        ) -> Vec<CaptureTarget> {
+            if !self.config.gpu_surface_cache || self.is_visible() {
+                return Vec::new();
+            }
+            let backend = Win32Backend::new();
+            let now = Instant::now();
+            let mut targets = Vec::new();
+            for &(window, hwnd, rect) in visible {
+                if hwnd == 0 || !backend.is_uncloaked(hwnd) {
+                    continue;
+                }
+                if self
+                    .last_warm_attempt
+                    .get(&window)
+                    .is_some_and(|t| now.saturating_duration_since(*t) < Duration::from_secs(15))
+                {
+                    continue;
+                }
+                let Some(ext) = backend.extended_frame_bounds(hwnd) else {
+                    continue;
+                };
+                if ext.width <= 0 || ext.height <= 0 {
+                    continue;
+                }
+                let Some(stage) = self
+                    .stages
+                    .iter()
+                    .find(|s| s.area.overlaps(ext) || s.area.overlaps(rect))
+                else {
+                    continue;
+                };
+                if self.pool.has_fresh_snapshot(
+                    window,
+                    ext.width,
+                    ext.height,
+                    stage.dpi_x,
+                    Duration::from_secs(90),
+                ) {
+                    continue;
+                }
+                let Some(pid) = Win32Backend::current_pid(hwnd) else {
+                    continue;
+                };
+                self.last_warm_attempt.insert(window, now);
+                targets.push(CaptureTarget {
+                    generation: 0,
+                    window,
+                    hwnd,
+                    pid,
+                    old_width: ext.width,
+                    old_height: ext.height,
+                    target_width: ext.width,
+                    target_height: ext.height,
+                    not_before_ns: now_ns,
+                    is_reversed_growth: false,
+                    previous_content_hash: None,
+                    deadline_ns: now_ns.saturating_add(1_500 * 1_000_000),
+                    adaptive_protection: false,
+                    was_uncloaked_resize: false,
+                    source_dpi: stage.dpi_x,
+                    target_dpi: stage.dpi_x,
+                    monitor_id: stage.monitor_id,
+                    cache_only: true,
+                });
+            }
+            targets
+        }
+
         /// Processes an asynchronous event from [`HybridCaptureManager`].
         pub fn on_capture_event(
             &mut self,
@@ -1290,6 +1448,56 @@ mod win_scene {
                     reason,
                 } => {
                     self.diag.record_rejection(generation, window, reason);
+                }
+                CaptureEvent::CacheSnapshotReady {
+                    window,
+                    hwnd,
+                    pid,
+                    monitor_id,
+                    dpi_x,
+                    width,
+                    height,
+                    dominant_bg_bgra,
+                    interior_edge_density,
+                    content_hash: _,
+                } => {
+                    if !self.config.gpu_surface_cache || self.is_visible() {
+                        return;
+                    }
+                    let Some(frame) = captured else {
+                        return;
+                    };
+                    let backend = Win32Backend::new();
+                    let Some(ext) = backend.extended_frame_bounds(hwnd) else {
+                        return;
+                    };
+                    if !backend.is_uncloaked(hwnd)
+                        || (ext.width as u32).abs_diff(width) > 2
+                        || (ext.height as u32).abs_diff(height) > 2
+                    {
+                        return;
+                    }
+                    let raw_bounds = Win32Backend::raw_window_rect(hwnd).unwrap_or(ext);
+                    let min_gen = self.pool.min_generation(window);
+                    let _ = self.pool.upload_validated(
+                        &self.dev.gpu,
+                        &self.dev.dcomp,
+                        window,
+                        hwnd,
+                        pid,
+                        monitor_id,
+                        dpi_x,
+                        raw_bounds,
+                        ext,
+                        &frame.texture,
+                        frame.width,
+                        frame.height,
+                        frame.frame_qpc_100ns,
+                        min_gen,
+                        dominant_bg_bgra,
+                        interior_edge_density,
+                    );
+                    self.diag.update_resources(self.pool.stats().total_bytes, 0);
                 }
                 CaptureEvent::FrameReady {
                     generation,
@@ -1387,7 +1595,9 @@ mod win_scene {
                                         WindowCompositorState::Compositing { .. }
                                             | WindowCompositorState::Preparing { .. }
                                     );
-                            let fade = if !defer_fg && node.shape.allows_aligned_crossfade(true) {
+                            let fade = if !defer_fg && node.should_scale_source() {
+                                32_000_000
+                            } else if !defer_fg && node.shape.allows_aligned_crossfade(true) {
                                 16_000_000
                             } else {
                                 0

@@ -276,6 +276,20 @@ mod active {
             }
         }
 
+        pub fn warm_visible_windows(&mut self, visible: &[(WindowId, isize, Rect)], now_ns: u64) {
+            if let Self::Hybrid {
+                compositor,
+                capture,
+                ..
+            } = self
+            {
+                let targets = compositor.build_warm_cache_targets(visible, now_ns);
+                if !targets.is_empty() {
+                    capture.warm_cache(targets);
+                }
+            }
+        }
+
         pub fn sync_composed(
             &mut self,
             area: Option<Rect>,
@@ -405,6 +419,9 @@ mod active {
                             CaptureEvent::FrameReady {
                                 window, generation, ..
                             } => capture.take_validated_frame(window, generation),
+                            CaptureEvent::CacheSnapshotReady { window, .. } => {
+                                capture.take_validated_frame(window, 0)
+                            }
                             CaptureEvent::FrameRejected { .. } => None,
                         };
                         compositor.on_capture_event(

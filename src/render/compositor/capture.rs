@@ -36,6 +36,10 @@ pub struct CaptureTarget {
     pub deadline_ns: u64,
     pub adaptive_protection: bool,
     pub was_uncloaked_resize: bool,
+    pub source_dpi: u32,
+    pub target_dpi: u32,
+    pub monitor_id: u32,
+    pub cache_only: bool,
 }
 
 /// Validated GPU-resident window frame produced on the shared D3D11 device.
@@ -74,6 +78,18 @@ pub enum CaptureEvent {
         saw_transient: bool,
         reason: HandoffReason,
     },
+    CacheSnapshotReady {
+        window: WindowId,
+        hwnd: isize,
+        pid: u32,
+        monitor_id: u32,
+        dpi_x: u32,
+        width: u32,
+        height: u32,
+        dominant_bg_bgra: Option<[u8; 4]>,
+        interior_edge_density: f32,
+        content_hash: u64,
+    },
 }
 
 /// Configuration for adaptive WGC session lifetimes.
@@ -96,6 +112,8 @@ impl Default for CapturePoolConfig {
 struct WorkerCommandState {
     batch_seq: u64,
     targets: Vec<CaptureTarget>,
+    warm_targets: Vec<CaptureTarget>,
+    finish_active: bool,
     #[cfg(windows)]
     submitted_100ns: Option<i64>,
     #[cfg(windows)]
@@ -230,14 +248,41 @@ impl HybridCaptureManager {
     pub fn track(&self, generation: u64, mut targets: Vec<CaptureTarget>) {
         for target in &mut targets {
             target.generation = generation;
+            target.cache_only = false;
         }
         self.submit(targets, false);
+    }
+
+    /// Queues low-priority background resting-window snapshots (`cache_only = true`)
+    /// that run ONLY when no transition validation is active and immediately release
+    /// their WGC sessions upon capture so idle session count stays zero.
+    pub fn warm_cache(&self, targets: Vec<CaptureTarget>) {
+        if targets.is_empty() {
+            return;
+        }
+        let mut guard = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        if !guard.targets.is_empty() {
+            return;
+        }
+        guard.warm_targets = targets;
+        guard.batch_seq = guard.batch_seq.wrapping_add(1);
+        drop(guard);
+        self.shared.wake.notify_one();
     }
 
     /// Marks the active transition complete while allowing warm sessions to stay cached
     /// within the configured adaptive retention window.
     pub fn finish(&self) {
-        self.submit(Vec::new(), false);
+        let mut guard = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.batch_seq = guard.batch_seq.wrapping_add(1);
+        guard.targets.clear();
+        guard.finish_active = true;
+        #[cfg(windows)]
+        {
+            guard.submitted_100ns = None;
+        }
+        drop(guard);
+        self.shared.wake.notify_one();
     }
 
     /// Immediately cancels active probes and closes all cached WGC sessions.
@@ -284,6 +329,8 @@ impl HybridCaptureManager {
         #[cfg(not(windows))]
         let _ = invalidate;
         guard.targets = targets;
+        guard.warm_targets.clear();
+        guard.finish_active = false;
         drop(guard);
         self.shared.wake.notify_one();
     }
@@ -329,6 +376,7 @@ mod win_worker {
     };
     use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
     use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::WindowsAndMessaging::{
         SMTO_ABORTIFHUNG, SMTO_NORMAL, SendMessageTimeoutW, WM_NULL,
     };
@@ -799,7 +847,8 @@ mod win_worker {
             // 3. Submit newest WGC frame (if any) to the GPU compute shader validator.
             if let Some(frame) = newest {
                 let frame_qpc = frame.0.SystemRelativeTime().ok().map(|t| t.duration);
-                if let Some(sub) = self.submitted_100ns
+                if !target.cache_only
+                    && let Some(sub) = self.submitted_100ns
                     && frame_qpc.is_none_or(|t| t <= sub)
                 {
                     return PollResult::Rejected(RejectReason::StaleTimestamp);
@@ -808,6 +857,21 @@ mod win_worker {
                     return PollResult::Pending;
                 }
                 self.last_frame_qpc_100ns = frame_qpc;
+
+                let dpi_changed = !target.cache_only
+                    && target.source_dpi != 0
+                    && target.target_dpi != 0
+                    && target.source_dpi != target.target_dpi;
+                if dpi_changed {
+                    let cur_dpi = unsafe { GetDpiForWindow(HWND(target.hwnd as *mut _)) };
+                    if cur_dpi != 0 && cur_dpi != target.target_dpi {
+                        self.saw_transient_resize = true;
+                        self.pending_reversal = None;
+                        self.pending_quiescence = None;
+                        self.pending_stability = None;
+                        return PollResult::Rejected(RejectReason::DimensionsUnsettled);
+                    }
+                }
 
                 let Ok(sz) = frame.0.ContentSize() else {
                     self.pending_reversal = None;
@@ -955,12 +1019,16 @@ mod win_worker {
                     }
                 }
                 if let Some(st) = &self.pending_stability {
+                    let dpi_changed = target.source_dpi != 0
+                        && target.target_dpi != 0
+                        && target.source_dpi != target.target_dpi;
                     let (dwell_100ns, min_elapsed_100ns) = {
                         let prof = shared.profiler.lock().unwrap_or_else(|p| p.into_inner());
                         prof.stability_window_100ns(
                             target.pid,
                             self.saw_blank_pane,
                             target.was_uncloaked_resize,
+                            dpi_changed,
                             st.saw_reflow_delta,
                         )
                     };
@@ -968,8 +1036,9 @@ mod win_worker {
                     let elapsed_ok = min_elapsed_100ns == 0
                         || origin_qpc
                             .is_none_or(|sub| now_qpc.saturating_sub(sub) >= min_elapsed_100ns);
+                    let max_hold_ms: i64 = if dpi_changed { 460 } else { 280 };
                     let max_hold_done =
-                        now_qpc.saturating_sub(st.started_qpc_100ns) >= 280 * 10_000;
+                        now_qpc.saturating_sub(st.started_qpc_100ns) >= max_hold_ms * 10_000;
                     if elapsed_ok
                         && (max_hold_done
                             || now_qpc.saturating_sub(st.first_stable_qpc_100ns) >= dwell_100ns)
@@ -1169,6 +1238,22 @@ mod win_worker {
                     }
 
                     self.pending_reversal = None;
+                    if target.cache_only {
+                        return PollResult::Ready {
+                            dominant_bg_bgra: analysis.dominant_interior_bgra,
+                            interior_edge_density: analysis.interior_edge_density,
+                            content_hash: analysis.content_hash,
+                            frame_ns: inflight.frame_ns,
+                            capture_startup_us: self.startup_us,
+                            saw_transient: false,
+                            saw_blank_pane: false,
+                            reason: HandoffReason::ValidatedFrame,
+                            captured,
+                        };
+                    }
+                    let dpi_changed = target.source_dpi != 0
+                        && target.target_dpi != 0
+                        && target.source_dpi != target.target_dpi;
                     let large_change = (target.target_width - target.old_width).abs() > 300
                         || (target.target_height - target.old_height).abs() > 300;
                     let is_multi_stage = {
@@ -1176,7 +1261,8 @@ mod win_worker {
                         prof.is_multi_stage_app(target.pid)
                     };
                     let needs_stability = target.adaptive_protection
-                        && (self.saw_blank_pane
+                        && (dpi_changed
+                            || self.saw_blank_pane
                             || (is_multi_stage && (large_change || target.was_uncloaked_resize)));
                     if needs_stability {
                         let now_qpc = qpc_100ns().unwrap_or(inflight.frame_qpc);
@@ -1198,6 +1284,7 @@ mod win_worker {
                                     target.pid,
                                     self.saw_blank_pane,
                                     target.was_uncloaked_resize,
+                                    dpi_changed,
                                     existing.saw_reflow_delta,
                                 )
                             };
@@ -1206,8 +1293,9 @@ mod win_worker {
                                 || origin_qpc.is_none_or(|sub| {
                                     now_qpc.saturating_sub(sub) >= min_elapsed_100ns
                                 });
-                            let max_hold_done =
-                                now_qpc.saturating_sub(existing.started_qpc_100ns) >= 280 * 10_000;
+                            let max_hold_ms: i64 = if dpi_changed { 460 } else { 280 };
+                            let max_hold_done = now_qpc.saturating_sub(existing.started_qpc_100ns)
+                                >= max_hold_ms * 10_000;
                             if elapsed_ok
                                 && (max_hold_done
                                     || (!grew_struct
@@ -1440,6 +1528,8 @@ mod win_worker {
                     active_batch_seq = guard.batch_seq;
                     Some((
                         std::mem::take(&mut guard.targets),
+                        std::mem::take(&mut guard.warm_targets),
+                        std::mem::take(&mut guard.finish_active),
                         guard.submitted_100ns,
                         std::mem::take(&mut guard.invalidate),
                         std::mem::take(&mut guard.evict_windows),
@@ -1450,7 +1540,16 @@ mod win_worker {
                 }
             };
 
-            if let Some((new_targets, submitted, invalidate, evict_wins, cfg)) = next_batch {
+            if let Some((
+                new_targets,
+                warm_targets,
+                finish_active,
+                submitted,
+                invalidate,
+                evict_wins,
+                cfg,
+            )) = next_batch
+            {
                 warm.set_config(cfg);
                 if invalidate {
                     active.clear();
@@ -1458,14 +1557,29 @@ mod win_worker {
                     if let Ok(mut frames) = shared.validated_frames.lock() {
                         frames.clear();
                     }
+                } else if finish_active {
+                    for leftover in std::mem::take(&mut active) {
+                        if !leftover.target.cache_only
+                            && let Tracker::Wgc(s) = leftover.tracker
+                        {
+                            warm.park(leftover.target, *s);
+                        }
+                    }
                 }
                 for w in evict_wins {
                     active.retain(|e| e.target.window != w);
                     warm.remove_window(w);
                 }
-                if !new_targets.is_empty() || invalidate {
+                let effective_targets = if !new_targets.is_empty() || invalidate {
+                    new_targets
+                } else if active.is_empty() && !warm_targets.is_empty() {
+                    warm_targets
+                } else {
+                    Vec::new()
+                };
+                if !effective_targets.is_empty() || invalidate {
                     let mut previous = std::mem::take(&mut active);
-                    for target in new_targets {
+                    for target in effective_targets {
                         if shared.shutdown.load(Ordering::Acquire)
                             || !is_current_batch(&shared, active_batch_seq)
                         {
@@ -1477,9 +1591,13 @@ mod win_worker {
                         let tracker = capture_ctx
                             .as_ref()
                             .and_then(|ctx| {
-                                let reused = submitted.and_then(|t| {
-                                    warm.take(&mut previous, &target)?.retarget(ctx, &target, t)
-                                });
+                                let reused = if target.cache_only {
+                                    None
+                                } else {
+                                    submitted.and_then(|t| {
+                                        warm.take(&mut previous, &target)?.retarget(ctx, &target, t)
+                                    })
+                                };
                                 reused
                                     .or_else(|| WgcSession::open(ctx, &target, submitted, &shared))
                             })
@@ -1496,7 +1614,9 @@ mod win_worker {
                         });
                     }
                     for leftover in previous {
-                        if let Tracker::Wgc(s) = leftover.tracker {
+                        if !leftover.target.cache_only
+                            && let Tracker::Wgc(s) = leftover.tracker
+                        {
                             warm.park(leftover.target, *s);
                         }
                     }
@@ -1523,7 +1643,9 @@ mod win_worker {
                 let now_ns = origin.elapsed().as_nanos() as u64;
                 if now_ns >= active[i].target.deadline_ns {
                     let expired = active.swap_remove(i);
-                    if let Tracker::Wgc(s) = expired.tracker {
+                    if !expired.target.cache_only
+                        && let Tracker::Wgc(s) = expired.tracker
+                    {
                         warm.park(expired.target, *s);
                     }
                     continue;
@@ -1572,7 +1694,8 @@ mod win_worker {
 
                 match result {
                     PollResult::Rejected(reason) => {
-                        if !shared.shutdown.load(Ordering::Acquire)
+                        if !target.cache_only
+                            && !shared.shutdown.load(Ordering::Acquire)
                             && is_current_batch(&shared, active_batch_seq)
                         {
                             on_event(CaptureEvent::FrameRejected {
@@ -1595,7 +1718,7 @@ mod win_worker {
                         captured,
                     } => {
                         let done = active.swap_remove(i);
-                        if target.pid != 0 {
+                        if !target.cache_only && target.pid != 0 {
                             let mut prof =
                                 shared.profiler.lock().unwrap_or_else(|p| p.into_inner());
                             prof.record_settled_frame(
@@ -1606,6 +1729,7 @@ mod win_worker {
                                 saw_blank_pane,
                             );
                         }
+                        let cap_dims = captured.as_ref().map(|f| (f.width, f.height));
                         if let Some(frame) = captured
                             && let Ok(mut frames) = shared.validated_frames.lock()
                         {
@@ -1623,19 +1747,38 @@ mod win_worker {
                         if !shared.shutdown.load(Ordering::Acquire)
                             && is_current_batch(&shared, active_batch_seq)
                         {
-                            on_event(CaptureEvent::FrameReady {
-                                generation: target.generation,
-                                window: target.window,
-                                dominant_bg_bgra,
-                                interior_edge_density,
-                                content_hash,
-                                frame_ns,
-                                capture_startup_us,
-                                saw_transient,
-                                reason,
-                            });
+                            if target.cache_only {
+                                if let Some((width, height)) = cap_dims {
+                                    on_event(CaptureEvent::CacheSnapshotReady {
+                                        window: target.window,
+                                        hwnd: target.hwnd,
+                                        pid: target.pid,
+                                        monitor_id: target.monitor_id,
+                                        dpi_x: target.target_dpi,
+                                        width,
+                                        height,
+                                        dominant_bg_bgra,
+                                        interior_edge_density,
+                                        content_hash,
+                                    });
+                                }
+                            } else {
+                                on_event(CaptureEvent::FrameReady {
+                                    generation: target.generation,
+                                    window: target.window,
+                                    dominant_bg_bgra,
+                                    interior_edge_density,
+                                    content_hash,
+                                    frame_ns,
+                                    capture_startup_us,
+                                    saw_transient,
+                                    reason,
+                                });
+                            }
                         }
-                        if let Tracker::Wgc(s) = done.tracker {
+                        if !target.cache_only
+                            && let Tracker::Wgc(s) = done.tracker
+                        {
                             warm.park(target, *s);
                         }
                     }

@@ -229,10 +229,14 @@ pub fn analyze_tile_grid(
                 }
             }
 
-            let large_growth_w = new_w.saturating_sub(old_w) > 300;
-            let large_growth_h = new_h.saturating_sub(old_h) > 300;
-            let moderate_growth =
-                new_w.saturating_sub(old_w) > 180 || new_h.saturating_sub(old_h) > 180;
+            // Deep 2-cell chrome exclusion + 1-cell seam skip requires >= 33% growth
+            // (at least ~5 grid columns/rows) so medium growths like +380 px divider resizes
+            // never collapse to 0 exposed cells (`EmptyContentSize`).
+            let dw = new_w.saturating_sub(old_w);
+            let dh = new_h.saturating_sub(old_h);
+            let large_growth_w = dw > 300 && dw.saturating_mul(3) >= new_w;
+            let large_growth_h = dh > 300 && dh.saturating_mul(3) >= new_h;
+            let moderate_growth = dw > 180 || dh > 180;
             let in_exposed = if grew_w || grew_h {
                 let cell_w = nw / (GRID_DIM as f32);
                 let cell_h = nh / (GRID_DIM as f32);
@@ -418,6 +422,7 @@ fn is_dark_blank_bgr(bgr: [u8; 3]) -> bool {
 pub struct StructuralPeak {
     pub quadrant_edges: [f32; 4],
     pub exposed_edge_density: f32,
+    pub interior_edge_density: f32,
     pub min_exposed_flat_ratio: f32,
     pub initial_bg: Option<[u8; 4]>,
     pub last_bg: Option<[u8; 4]>,
@@ -429,6 +434,7 @@ impl StructuralPeak {
         Self {
             quadrant_edges: a.quadrant_edges,
             exposed_edge_density: a.exposed_edge_density,
+            interior_edge_density: a.interior_edge_density,
             min_exposed_flat_ratio: a.exposed_flat_ratio,
             initial_bg: a.dominant_interior_bgra,
             last_bg: a.dominant_interior_bgra,
@@ -437,7 +443,8 @@ impl StructuralPeak {
     }
 
     /// Updates monotonic high-water marks from `curr` and returns `true` only when
-    /// `curr` represents genuine new UI painting beyond any previously observed peak.
+    /// `curr` represents genuine new UI painting beyond any previously observed peak
+    /// (including native-DPI text/sidebar sharpening after `WM_DPICHANGED`).
     pub fn observe_growth(&mut self, curr: &FrameAnalysis) -> bool {
         if self.resets >= 4 {
             return false;
@@ -449,6 +456,12 @@ impl StructuralPeak {
         }
         if curr.exposed_edge_density >= self.exposed_edge_density + 0.25 {
             self.exposed_edge_density = curr.exposed_edge_density;
+            grew = true;
+        }
+        if curr.interior_edge_density >= self.interior_edge_density + 0.25
+            && curr.interior_edge_density >= self.interior_edge_density * 1.12
+        {
+            self.interior_edge_density = curr.interior_edge_density;
             grew = true;
         }
         for i in 0..4 {
@@ -696,29 +709,40 @@ impl AppRepaintProfiler {
     }
 
     /// Computes temporal stability dwell (100 ns QPC ticks) and minimum post-submit wait
-    /// after an uncloaked resize so multi-stage Electron/Chromium apps finish painting all
-    /// secondary panes before handoff, while fast native apps pay zero extra wait.
+    /// after an uncloaked resize or mixed-DPI change so multi-stage Electron/Chromium apps
+    /// finish painting all secondary panes and `WM_DPICHANGED` re-layouts before handoff,
+    /// while fast same-DPI native apps pay zero extra wait.
     pub fn stability_window_100ns(
         &self,
         pid: u32,
         saw_blank: bool,
         was_uncloaked_resize: bool,
+        dpi_changed: bool,
         saw_reflow_delta: bool,
     ) -> (i64, i64) {
         let st = self.stats(pid);
         let dwell_ms: i64 = if saw_reflow_delta {
             75
-        } else if saw_blank || (was_uncloaked_resize && self.is_multi_stage_app(pid)) {
+        } else if saw_blank || dpi_changed || (was_uncloaked_resize && self.is_multi_stage_app(pid))
+        {
             115
         } else {
             75
         };
-        let min_elapsed_ms: i64 =
-            if was_uncloaked_resize && !saw_reflow_delta && self.is_multi_stage_app(pid) {
-                (st.ewma_repaint_ms * 0.95).clamp(240.0, 380.0) as i64
+        let min_elapsed_ms: i64 = if dpi_changed && !saw_reflow_delta {
+            // Wait past the 320 ms monitor transfer slide for WM_DPICHANGED to finish
+            // rendering native-DPI UI (instead of accepting the 1.4x DWM-upscaled first frame).
+            let learned = if st.samples > 0 {
+                st.ewma_repaint_ms * 1.1
             } else {
-                0
+                380.0
             };
+            learned.clamp(350.0, 500.0) as i64
+        } else if was_uncloaked_resize && !saw_reflow_delta && self.is_multi_stage_app(pid) {
+            (st.ewma_repaint_ms * 0.95).clamp(240.0, 380.0) as i64
+        } else {
+            0
+        };
         (dwell_ms * 10_000, min_elapsed_ms * 10_000)
     }
 
@@ -1531,6 +1555,16 @@ mod tests {
         assert_eq!(
             evaluate_frame_analysis(&a_outlier, 0.9, false),
             FrameVerdict::Rejected(RejectReason::DarkBlankFill)
+        );
+
+        // Medium divider growth (+381 px, 1358 -> 1739) must still have plenty of exposed cells
+        // and never collapse to `EmptyContentSize`.
+        let divider_painted = make_grid(|_, _| rich_cell([52, 44, 48, 255]));
+        let a_div = analyze_tile_grid(&divider_painted, 1358, 1736, 1739, 1736);
+        assert!(a_div.exposed_cells >= 24, "exposed={}", a_div.exposed_cells);
+        assert_eq!(
+            evaluate_frame_analysis(&a_div, 4.0, false),
+            FrameVerdict::Valid
         );
     }
 

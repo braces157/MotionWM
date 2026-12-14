@@ -36,16 +36,21 @@ pub enum RejectReason {
 pub struct TransitionRecord {
     pub generation: u64,
     pub window: WindowId,
+    pub monitor_id: u32,
     pub transition_kind: TransitionKind,
     pub input_ns: u64,
     pub first_visible_ns: Option<u64>,
     pub native_placed_ns: Option<u64>,
     pub capture_startup_us: Option<u64>,
     pub cache_hit: bool,
+    pub cache_age_ms: Option<u64>,
     pub first_valid_frame_ns: Option<u64>,
     pub rejected_counts: u32,
     pub last_reject_reason: Option<RejectReason>,
     pub confirmed_repaint_ns: Option<u64>,
+    pub exposed_cells: Option<usize>,
+    pub readback_slot: Option<(usize, u64)>,
+    pub upload_ok: Option<bool>,
     pub retired_ns: Option<u64>,
     pub handoff_reason: Option<HandoffReason>,
     pub fallback_reason: Option<&'static str>,
@@ -157,16 +162,21 @@ impl DiagnosticsRecorder {
         self.records.push_back(TransitionRecord {
             generation,
             window,
+            monitor_id: 0,
             transition_kind,
             input_ns,
             first_visible_ns: None,
             native_placed_ns: None,
             capture_startup_us: None,
             cache_hit,
+            cache_age_ms: None,
             first_valid_frame_ns: None,
             rejected_counts: 0,
             last_reject_reason: None,
             confirmed_repaint_ns: None,
+            exposed_cells: None,
+            readback_slot: None,
+            upload_ok: None,
             retired_ns: None,
             handoff_reason: None,
             fallback_reason: None,
@@ -175,6 +185,47 @@ impl DiagnosticsRecorder {
             vram_bytes: self.summary.current_vram_bytes,
             active_capture_sessions: self.summary.active_capture_sessions,
         });
+    }
+
+    pub fn set_transition_context(
+        &mut self,
+        generation: u64,
+        window: WindowId,
+        monitor_id: u32,
+        cache_age_ms: Option<u64>,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        if let Some(rec) = self.find_mut(generation, window) {
+            rec.monitor_id = monitor_id;
+            rec.cache_age_ms = cache_age_ms;
+        }
+    }
+
+    pub fn record_validation_detail(
+        &mut self,
+        generation: u64,
+        window: WindowId,
+        monitor_id: u32,
+        exposed_cells: Option<usize>,
+        readback_slot: Option<(usize, u64)>,
+        upload_ok: Option<bool>,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        if let Some(rec) = self.find_mut_mon(generation, window, monitor_id) {
+            if exposed_cells.is_some() {
+                rec.exposed_cells = exposed_cells;
+            }
+            if readback_slot.is_some() {
+                rec.readback_slot = readback_slot;
+            }
+            if upload_ok.is_some() {
+                rec.upload_ok = upload_ok;
+            }
+        }
     }
 
     pub fn mark_first_visible(&mut self, generation: u64, window: WindowId, now_ns: u64) {
@@ -196,11 +247,25 @@ impl DiagnosticsRecorder {
     }
 
     pub fn record_rejection(&mut self, generation: u64, window: WindowId, reason: RejectReason) {
+        self.record_rejection_on_monitor(generation, window, None, reason);
+    }
+
+    pub fn record_rejection_on_monitor(
+        &mut self,
+        generation: u64,
+        window: WindowId,
+        monitor_id: Option<u32>,
+        reason: RejectReason,
+    ) {
         self.summary.rejected_frames = self.summary.rejected_frames.saturating_add(1);
         if !self.enabled {
             return;
         }
-        if let Some(rec) = self.find_mut(generation, window) {
+        let rec = match monitor_id {
+            Some(mon) => self.find_mut_mon(generation, window, mon),
+            None => self.find_mut(generation, window),
+        };
+        if let Some(rec) = rec {
             rec.rejected_counts = rec.rejected_counts.saturating_add(1);
             rec.last_reject_reason = Some(reason);
         }
@@ -213,10 +278,31 @@ impl DiagnosticsRecorder {
         now_ns: u64,
         capture_startup_us: Option<u64>,
     ) {
+        self.mark_confirmed_repaint_on_monitor(
+            generation,
+            window,
+            None,
+            now_ns,
+            capture_startup_us,
+        );
+    }
+
+    pub fn mark_confirmed_repaint_on_monitor(
+        &mut self,
+        generation: u64,
+        window: WindowId,
+        monitor_id: Option<u32>,
+        now_ns: u64,
+        capture_startup_us: Option<u64>,
+    ) {
         if !self.enabled {
             return;
         }
-        if let Some(rec) = self.find_mut(generation, window) {
+        let rec = match monitor_id {
+            Some(mon) => self.find_mut_mon(generation, window, mon),
+            None => self.find_mut(generation, window),
+        };
+        if let Some(rec) = rec {
             rec.first_valid_frame_ns.get_or_insert(now_ns);
             rec.confirmed_repaint_ns = Some(now_ns);
             if capture_startup_us.is_some() {
@@ -232,9 +318,23 @@ impl DiagnosticsRecorder {
         now_ns: u64,
         reason: HandoffReason,
     ) {
+        self.mark_retired_on_monitor(generation, window, None, now_ns, reason);
+    }
+
+    pub fn mark_retired_on_monitor(
+        &mut self,
+        generation: u64,
+        window: WindowId,
+        monitor_id: Option<u32>,
+        now_ns: u64,
+        reason: HandoffReason,
+    ) {
         match reason {
             HandoffReason::ValidatedFrame | HandoffReason::StaticQuiescence => {
                 self.summary.validated_handoffs = self.summary.validated_handoffs.saturating_add(1);
+            }
+            HandoffReason::BoundsFallback => {
+                self.summary.fallback_count = self.summary.fallback_count.saturating_add(1);
             }
             HandoffReason::BoundedTimeout => {
                 self.summary.timeout_handoffs = self.summary.timeout_handoffs.saturating_add(1);
@@ -246,20 +346,32 @@ impl DiagnosticsRecorder {
         }
         let vram_bytes = self.summary.current_vram_bytes;
         let active_capture_sessions = self.summary.active_capture_sessions;
-        if let Some(rec) = self.find_mut(generation, window) {
+        let rec = match monitor_id {
+            Some(mon) => self.find_mut_mon(generation, window, mon),
+            None => self.find_mut(generation, window),
+        };
+        if let Some(rec) = rec {
             rec.retired_ns = Some(now_ns);
             rec.handoff_reason = Some(reason);
+            if reason == HandoffReason::BoundsFallback {
+                rec.fallback_reason.get_or_insert("bounds_fallback");
+            }
             rec.vram_bytes = vram_bytes;
             rec.active_capture_sessions = active_capture_sessions;
             eprintln!(
-                "[hybrid-diag] gen={} win={} kind={:?} hit={} int={} rej={}({:?}) confirm_ms={:?} retire_ms={:.1} reason={:?} vram_mb={:.1}",
+                "[hybrid-diag] gen={} win={} mon={} kind={:?} hit={} age_ms={:?} int={} rej={}({:?}) exp={:?} slot={:?} upload={:?} confirm_ms={:?} retire_ms={:.1} reason={:?} vram_mb={:.1}",
                 rec.generation,
                 rec.window.0,
+                rec.monitor_id,
                 rec.transition_kind,
                 rec.cache_hit,
+                rec.cache_age_ms,
                 rec.interrupted,
                 rec.rejected_counts,
                 rec.last_reject_reason,
+                rec.exposed_cells,
+                rec.readback_slot,
+                rec.upload_ok,
                 rec.confirmed_repaint_ns
                     .map(|ns| ((ns.saturating_sub(rec.input_ns)) as f64 / 1e5).round() / 10.0),
                 now_ns.saturating_sub(rec.input_ns) as f64 / 1e6,
@@ -293,6 +405,20 @@ impl DiagnosticsRecorder {
             .iter_mut()
             .rev()
             .find(|r| r.generation == generation && r.window == window)
+    }
+
+    fn find_mut_mon(
+        &mut self,
+        generation: u64,
+        window: WindowId,
+        monitor_id: u32,
+    ) -> Option<&mut TransitionRecord> {
+        if let Some(idx) = self.records.iter().rposition(|r| {
+            r.generation == generation && r.window == window && r.monitor_id == monitor_id
+        }) {
+            return self.records.get_mut(idx);
+        }
+        self.find_mut(generation, window)
     }
 }
 
@@ -350,5 +476,17 @@ mod tests {
         );
         assert_eq!(rec.capture_startup_us, Some(420));
         assert_eq!(rec.handoff_reason, Some(HandoffReason::ValidatedFrame));
+
+        diag.begin_transition(
+            8,
+            WindowId(4),
+            TransitionKind::ReflowOrSwap,
+            2_000,
+            false,
+            false,
+        );
+        diag.mark_retired(8, WindowId(4), 2_050_000, HandoffReason::BoundsFallback);
+        assert_eq!(diag.summary().validated_handoffs, 1);
+        assert_eq!(diag.summary().fallback_count, 1);
     }
 }

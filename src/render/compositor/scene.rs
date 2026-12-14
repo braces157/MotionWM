@@ -48,7 +48,8 @@ mod win_scene {
         HandoffReason, NodeAction, NodeEvent, RecoveryReason, WindowCompositorState,
     };
     use crate::render::compositor::texture_pool::{
-        DEFAULT_POOL_TTL, GpuTexturePool, TexturePoolConfig, TexturePoolStats,
+        DESTINATION_CACHE_MAX_AGE, GpuTexturePool, TexturePoolConfig, TexturePoolStats,
+        WARM_CACHE_REFRESH_AGE,
     };
     use crate::render::compositor::window_node::{
         LiveThumbVisual, SharedThumbHandle, StillSource, WindowNode,
@@ -72,6 +73,39 @@ mod win_scene {
 
     const DWM_TNP_FREEZE: u32 = 0x0010_0000;
     const DWM_TNP_ENABLE3D: u32 = 0x0400_0000;
+
+    /// Selects the unique monitor stage that owns a capture event for `(monitor_id, generation)`,
+    /// strictly excluding `MonitorLeave` nodes so cross-monitor transfers never route to the
+    /// departing monitor regardless of display enumeration order.
+    pub(crate) fn select_capture_target_stage(
+        candidates: &[(u32, u64, bool, TileTransitionShape)],
+        monitor_id: u32,
+        generation: u64,
+    ) -> Option<usize> {
+        candidates.iter().position(|&(mon, gen_id, active, shape)| {
+            mon == monitor_id
+                && gen_id == generation
+                && active
+                && !matches!(shape, TileTransitionShape::MonitorLeave)
+        })
+    }
+
+    /// Computes whether a growing/entering transition requires rapid-reversal protection,
+    /// decoupled from destination-cache hit/miss state so cache eviction never weakens protection.
+    pub(crate) fn should_guard_reversed_growth(
+        recent_reversal: bool,
+        shape: TileTransitionShape,
+    ) -> bool {
+        recent_reversal
+            && !matches!(
+                shape,
+                TileTransitionShape::Grow {
+                    is_divider: true,
+                    ..
+                }
+            )
+            && shape.exposes_new_pixels()
+    }
 
     /// Runtime settings for [`HybridCompositor`].
     #[derive(Copy, Clone, Debug)]
@@ -535,6 +569,7 @@ mod win_scene {
                 self.cancel_and_hide();
                 return false;
             }
+            self.pool.expire();
             self.last_transition_kind = kind;
             let generation = timeline.generation();
             let backend = Win32Backend::new();
@@ -683,6 +718,7 @@ mod win_scene {
 
                     // Check GPU texture pool for cached destination texture (for Grow/Reshape/Enter)
                     // AND cached source texture (to avoid cold DWM_TNP_FREEZE stalls!).
+                    let mut cache_age_ms: Option<u64> = None;
                     let cached_dest = if self.config.gpu_surface_cache
                         && !is_leave
                         && !is_popin
@@ -695,9 +731,12 @@ mod win_scene {
                                 end_pose.rect.width,
                                 end_pose.rect.height,
                                 stage.dpi_x,
-                                DEFAULT_POOL_TTL,
+                                DESTINATION_CACHE_MAX_AGE,
                             )
-                            .map(|(_, surf)| surf)
+                            .map(|(meta, surf)| {
+                                cache_age_ms = Some(meta.captured_at.elapsed().as_millis() as u64);
+                                surf
+                            })
                     } else {
                         None
                     };
@@ -769,6 +808,12 @@ mod win_scene {
                             true,
                             true,
                         );
+                        self.diag.set_transition_context(
+                            generation,
+                            target.window,
+                            stage.monitor_id,
+                            cache_age_ms,
+                        );
                         continue;
                     }
 
@@ -825,7 +870,7 @@ mod win_scene {
                                 end_pose.rect.width,
                                 end_pose.rect.height,
                                 stage.dpi_x,
-                                DEFAULT_POOL_TTL,
+                                DESTINATION_CACHE_MAX_AGE,
                             )
                         } else {
                             None
@@ -840,6 +885,7 @@ mod win_scene {
                                 source_content_size =
                                     (meta.content_width as i32, meta.content_height as i32);
                                 cache_hit = true;
+                                cache_age_ms = Some(meta.captured_at.elapsed().as_millis() as u64);
                             }
                         }
 
@@ -864,6 +910,7 @@ mod win_scene {
                                 source_content_size =
                                     (meta.content_width as i32, meta.content_height as i32);
                                 cache_hit = true;
+                                cache_age_ms = Some(meta.captured_at.elapsed().as_millis() as u64);
                             } else if was_uncloaked
                                 && let Ok((vis, thumb)) = self.dev.create_shared_thumbnail(
                                     dest_hwnd,
@@ -891,13 +938,14 @@ mod win_scene {
                                     end_pose.rect.width,
                                     end_pose.rect.height,
                                     stage.dpi_x,
-                                    DEFAULT_POOL_TTL,
+                                    DESTINATION_CACHE_MAX_AGE,
                                 )
                             {
                                 source_backing = Some(StillSource::GpuSurface(lkg));
                                 source_content_size =
                                     (meta.content_width as i32, meta.content_height as i32);
                                 cache_hit = true;
+                                cache_age_ms = Some(meta.captured_at.elapsed().as_millis() as u64);
                             }
                         }
                     }
@@ -1003,6 +1051,12 @@ mod win_scene {
                         now_ns,
                         cache_hit,
                         is_interrupted,
+                    );
+                    self.diag.set_transition_context(
+                        generation,
+                        target.window,
+                        stage.monitor_id,
+                        cache_age_ms,
                     );
                 }
 
@@ -1256,14 +1310,8 @@ mod win_scene {
                         break;
                     }
 
-                    let is_reversed_growth = recent_reversal
-                        && matches!(
-                            node.shape,
-                            TileTransitionShape::Grow {
-                                cached_dest: true,
-                                is_divider: false
-                            } | TileTransitionShape::MonitorEnter { cached_dest: true }
-                        );
+                    let is_reversed_growth =
+                        should_guard_reversed_growth(recent_reversal, node.shape);
 
                     let dpi_changed = node.source_dpi != 0 && node.source_dpi != stage.dpi_x;
                     let extreme_growth = node.end_pose.rect.width
@@ -1370,6 +1418,7 @@ mod win_scene {
             if !self.config.gpu_surface_cache || self.is_visible() {
                 return Vec::new();
             }
+            self.pool.expire();
             let backend = Win32Backend::new();
             let now = Instant::now();
             let mut targets = Vec::new();
@@ -1402,7 +1451,7 @@ mod win_scene {
                     ext.width,
                     ext.height,
                     stage.dpi_x,
-                    Duration::from_secs(90),
+                    WARM_CACHE_REFRESH_AGE,
                 ) {
                     continue;
                 }
@@ -1445,9 +1494,15 @@ mod win_scene {
                 CaptureEvent::FrameRejected {
                     generation,
                     window,
+                    monitor_id,
                     reason,
                 } => {
-                    self.diag.record_rejection(generation, window, reason);
+                    self.diag.record_rejection_on_monitor(
+                        generation,
+                        window,
+                        Some(monitor_id),
+                        reason,
+                    );
                 }
                 CaptureEvent::CacheSnapshotReady {
                     window,
@@ -1502,83 +1557,129 @@ mod win_scene {
                 CaptureEvent::FrameReady {
                     generation,
                     window,
+                    monitor_id,
                     dominant_bg_bgra,
                     interior_edge_density,
                     content_hash,
                     frame_ns,
                     capture_startup_us,
                     saw_transient: _,
+                    exposed_cells,
+                    readback_slot,
                     reason,
                 } => {
-                    self.diag.mark_confirmed_repaint(
-                        generation,
-                        window,
-                        now_ns,
-                        capture_startup_us,
-                    );
-                    self.pool.update_window_appearance(
-                        window,
-                        dominant_bg_bgra,
-                        interior_edge_density,
-                    );
+                    let is_bounds_fallback = reason == HandoffReason::BoundsFallback;
+                    if !is_bounds_fallback {
+                        self.diag.mark_confirmed_repaint_on_monitor(
+                            generation,
+                            window,
+                            Some(monitor_id),
+                            now_ns,
+                            capture_startup_us,
+                        );
+                        self.pool.update_window_appearance(
+                            window,
+                            dominant_bg_bgra,
+                            interior_edge_density,
+                        );
+                    }
+
+                    // Route strictly to the destination monitor stage that owns this capture
+                    // target (never a departing MonitorLeave stage on another display).
+                    let target_stage_idx = {
+                        let candidates: Vec<(u32, u64, bool, TileTransitionShape)> =
+                            self.stages
+                                .iter()
+                                .map(|s| {
+                                    let (active, shape) =
+                                        s.nodes.get(&window).map_or(
+                                            (false, TileTransitionShape::ConstantSize),
+                                            |n| (n.sm.is_active(), n.shape),
+                                        );
+                                    (s.monitor_id, s.active_generation, active, shape)
+                                })
+                                .collect();
+                        select_capture_target_stage(&candidates, monitor_id, generation)
+                    };
 
                     // Upload validated GPU texture directly into immutable GpuTexturePool surface!
                     let mut uploaded_surface = None;
-                    if self.config.gpu_surface_cache
+                    let mut upload_ok: Option<bool> = None;
+                    if !is_bounds_fallback
+                        && self.config.gpu_surface_cache
                         && let Some(frame) = captured
                         && frame.generation == generation
-                        && let Some((mon_id, dpi_x, hwnd, pid, end_rect)) =
-                            self.stages.iter().find_map(|s| {
-                                if s.active_generation != generation {
-                                    return None;
-                                }
-                                let n = s.nodes.get(&window)?;
-                                if !n.sm.is_active() {
-                                    return None;
-                                }
-                                Some((s.monitor_id, s.dpi_x, n.hwnd, n.pid, n.end_pose.rect))
-                            })
+                        && frame.monitor_id == monitor_id
+                        && let Some(stage_idx) = target_stage_idx
                     {
-                        let raw_bounds = Win32Backend::raw_window_rect(hwnd).unwrap_or(end_rect);
-                        if let Ok(surf) = self.pool.upload_validated(
-                            &self.dev.gpu,
-                            &self.dev.dcomp,
-                            window,
-                            hwnd,
-                            pid,
-                            mon_id,
-                            dpi_x,
-                            raw_bounds,
-                            end_rect,
-                            &frame.texture,
-                            frame.width,
-                            frame.height,
-                            frame.frame_qpc_100ns,
-                            generation,
-                            dominant_bg_bgra,
-                            interior_edge_density,
-                        ) {
-                            uploaded_surface = Some(surf);
+                        let s = &self.stages[stage_idx];
+                        if let Some(n) = s.nodes.get(&window) {
+                            let (mon_id, dpi_x, hwnd, pid, end_rect) =
+                                (s.monitor_id, s.dpi_x, n.hwnd, n.pid, n.end_pose.rect);
+                            let raw_bounds =
+                                Win32Backend::raw_window_rect(hwnd).unwrap_or(end_rect);
+                            match self.pool.upload_validated(
+                                &self.dev.gpu,
+                                &self.dev.dcomp,
+                                window,
+                                hwnd,
+                                pid,
+                                mon_id,
+                                dpi_x,
+                                raw_bounds,
+                                end_rect,
+                                &frame.texture,
+                                frame.width,
+                                frame.height,
+                                frame.frame_qpc_100ns,
+                                generation,
+                                dominant_bg_bgra,
+                                interior_edge_density,
+                            ) {
+                                Ok(surf) => {
+                                    uploaded_surface = Some(surf);
+                                    upload_ok = Some(true);
+                                }
+                                Err(err) => {
+                                    upload_ok = Some(false);
+                                    if self.config.diagnostics {
+                                        eprintln!(
+                                            "[hybrid-diag] upload_failed gen={generation} win={} mon={mon_id} dpi={dpi_x} frame={}x{} expected={}x{} err={err}",
+                                            window.0,
+                                            frame.width,
+                                            frame.height,
+                                            end_rect.width,
+                                            end_rect.height,
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
+
+                    self.diag.record_validation_detail(
+                        generation,
+                        window,
+                        monitor_id,
+                        exposed_cells,
+                        readback_slot,
+                        upload_ok,
+                    );
 
                     let mut dirty = false;
                     let backend = Win32Backend::new();
 
-                    for stage in &mut self.stages {
-                        if stage.active_generation != generation {
-                            continue;
-                        }
-                        let Some(node) = stage.nodes.get_mut(&window) else {
-                            continue;
-                        };
-                        if !node.sm.is_active() {
-                            continue;
-                        }
-                        node.last_content_hash = Some(content_hash);
-                        if let Some(bg) = dominant_bg_bgra {
-                            let _ = node.set_backdrop_color(&self.dev.gpu, bg);
-                            dirty = true;
+                    if let Some(stage_idx) = target_stage_idx
+                        && let Some(stage) = self.stages.get_mut(stage_idx)
+                        && let Some(node) = stage.nodes.get_mut(&window)
+                        && node.sm.is_active()
+                    {
+                        if !is_bounds_fallback {
+                            node.last_content_hash = Some(content_hash);
+                            if let Some(bg) = dominant_bg_bgra {
+                                let _ = node.set_backdrop_color(&self.dev.gpu, bg);
+                                dirty = true;
+                            }
                         }
 
                         // Immediately display crisp, validated destination GPU surface!
@@ -1663,10 +1764,16 @@ mod win_scene {
                                         dirty = true;
                                     }
                                     NodeAction::RevealNativeAndIdle { generation, reason } => {
-                                        self.diag.mark_retired(generation, window, now_ns, reason);
+                                        self.diag.mark_retired_on_monitor(
+                                            generation,
+                                            window,
+                                            Some(monitor_id),
+                                            now_ns,
+                                            reason,
+                                        );
                                         if self.config.diagnostics {
                                             eprintln!(
-                                                "[hybrid] retire gen={generation} win={} at_ms={:.1} reason={reason:?}",
+                                                "[hybrid] retire gen={generation} win={} mon={monitor_id} at_ms={:.1} reason={reason:?}",
                                                 window.0,
                                                 now_ns as f64 / 1e6
                                             );
@@ -1824,8 +1931,13 @@ mod win_scene {
                                 dirty = true;
                             }
                             NodeAction::RevealNativeAndIdle { generation, reason } => {
-                                self.diag
-                                    .mark_retired(generation, node.window, now_ns, reason);
+                                self.diag.mark_retired_on_monitor(
+                                    generation,
+                                    node.window,
+                                    Some(stage.monitor_id),
+                                    now_ns,
+                                    reason,
+                                );
                                 if self.config.diagnostics {
                                     eprintln!(
                                         "[hybrid] retire gen={generation} win={} at_ms={:.1} reason={reason:?}",
@@ -1911,8 +2023,13 @@ mod win_scene {
                                     dirty = true;
                                 }
                                 NodeAction::RevealNativeAndIdle { generation, reason } => {
-                                    self.diag
-                                        .mark_retired(generation, node.window, now_ns, reason);
+                                    self.diag.mark_retired_on_monitor(
+                                        generation,
+                                        node.window,
+                                        Some(stage.monitor_id),
+                                        now_ns,
+                                        reason,
+                                    );
                                     if self.config.diagnostics {
                                         eprintln!(
                                             "[hybrid] retire gen={generation} win={} at_ms={:.1} reason={reason:?}",
@@ -1934,8 +2051,13 @@ mod win_scene {
                         timeout_fade_ns: 0,
                     }) {
                         NodeAction::RevealNativeAndIdle { generation, reason } => {
-                            self.diag
-                                .mark_retired(generation, node.window, now_ns, reason);
+                            self.diag.mark_retired_on_monitor(
+                                generation,
+                                node.window,
+                                Some(stage.monitor_id),
+                                now_ns,
+                                reason,
+                            );
                             if self.config.diagnostics {
                                 eprintln!(
                                     "[hybrid] retire gen={generation} win={} at_ms={:.1} reason={reason:?}",
@@ -2112,5 +2234,79 @@ mod tests {
         comp.cancel_and_hide();
         assert!(!comp.is_visible());
         drop(comp);
+    }
+
+    #[test]
+    fn cross_monitor_capture_event_routes_to_entering_stage_in_both_display_orders() {
+        use crate::render::compositor::handoff::TileTransitionShape;
+
+        let enter = TileTransitionShape::MonitorEnter { cached_dest: false };
+        let leave = TileTransitionShape::MonitorLeave;
+
+        // Order A: Portrait (mon 0, MonitorLeave) enumerated BEFORE Primary (mon 1, MonitorEnter).
+        // Previously find_map picked mon 0 and failed upload_validated with E_FAIL!
+        let order_a = [(0, 42, true, leave), (1, 42, true, enter)];
+        assert_eq!(
+            win_scene::select_capture_target_stage(&order_a, 1, 42),
+            Some(1)
+        );
+        // Even if a stale event arrives for the departing monitor, MonitorLeave is excluded.
+        assert_eq!(
+            win_scene::select_capture_target_stage(&order_a, 0, 42),
+            None
+        );
+
+        // Order B: Primary (mon 0, MonitorEnter) enumerated BEFORE Portrait (mon 1, MonitorLeave).
+        let order_b = [(0, 42, true, enter), (1, 42, true, leave)];
+        assert_eq!(
+            win_scene::select_capture_target_stage(&order_b, 0, 42),
+            Some(0)
+        );
+        assert_eq!(
+            win_scene::select_capture_target_stage(&order_b, 1, 42),
+            None
+        );
+        // Stale generation never matches.
+        assert_eq!(
+            win_scene::select_capture_target_stage(&order_b, 0, 41),
+            None
+        );
+    }
+
+    #[test]
+    fn reversal_growth_guard_does_not_depend_on_destination_cache_hit() {
+        use crate::render::compositor::handoff::TileTransitionShape;
+
+        assert!(win_scene::should_guard_reversed_growth(
+            true,
+            TileTransitionShape::Grow {
+                cached_dest: false,
+                is_divider: false,
+            }
+        ));
+        assert!(win_scene::should_guard_reversed_growth(
+            true,
+            TileTransitionShape::MonitorEnter { cached_dest: false }
+        ));
+        assert!(win_scene::should_guard_reversed_growth(
+            true,
+            TileTransitionShape::Reshape { cached_dest: false }
+        ));
+        // Divider nudges and non-growing shapes are unaffected.
+        assert!(!win_scene::should_guard_reversed_growth(
+            true,
+            TileTransitionShape::Grow {
+                cached_dest: true,
+                is_divider: true,
+            }
+        ));
+        assert!(!win_scene::should_guard_reversed_growth(
+            true,
+            TileTransitionShape::Shrink
+        ));
+        assert!(!win_scene::should_guard_reversed_growth(
+            false,
+            TileTransitionShape::MonitorEnter { cached_dest: true }
+        ));
     }
 }

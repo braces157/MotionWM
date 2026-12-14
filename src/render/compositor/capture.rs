@@ -47,6 +47,7 @@ pub struct CaptureTarget {
 pub struct ValidatedGpuFrame {
     pub generation: u64,
     pub window: WindowId,
+    pub monitor_id: u32,
     pub texture: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
     pub width: u32,
     pub height: u32,
@@ -65,17 +66,21 @@ pub enum CaptureEvent {
     FrameRejected {
         generation: u64,
         window: WindowId,
+        monitor_id: u32,
         reason: RejectReason,
     },
     FrameReady {
         generation: u64,
         window: WindowId,
+        monitor_id: u32,
         dominant_bg_bgra: Option<[u8; 4]>,
         interior_edge_density: f32,
         content_hash: u64,
         frame_ns: Option<u64>,
         capture_startup_us: Option<u64>,
         saw_transient: bool,
+        exposed_cells: Option<usize>,
+        readback_slot: Option<(usize, u64)>,
         reason: HandoffReason,
     },
     CacheSnapshotReady {
@@ -90,6 +95,37 @@ pub enum CaptureEvent {
         interior_edge_density: f32,
         content_hash: u64,
     },
+}
+
+/// Returns `true` if a WGC frame's content dimensions represent an unsettled/invalidating
+/// intermediate frame for a transition from `(old_w, old_h)` to `(target_w, target_h)`.
+pub(crate) fn frame_is_invalidating_size(
+    width: i32,
+    height: i32,
+    old_w: i32,
+    old_h: i32,
+    target_w: i32,
+    target_h: i32,
+) -> bool {
+    if width <= 0 || height <= 0 {
+        return true;
+    }
+    let grew = target_w > old_w || target_h > old_h;
+    if grew {
+        width < target_w - SETTLE_TOLERANCE_PX || height < target_h - SETTLE_TOLERANCE_PX
+    } else {
+        width.abs_diff(target_w) > SETTLE_TOLERANCE_PX as u32
+            || height.abs_diff(target_h) > SETTLE_TOLERANCE_PX as u32
+    }
+}
+
+/// Returns `true` when an in-flight GPU readback from `frame_qpc_100ns` has been
+/// superseded by a newer invalidating frame (narrow/empty/DPI-unsettled) and must be discarded.
+pub(crate) fn is_inflight_stale_after_invalidation(
+    frame_qpc_100ns: i64,
+    last_invalidation_qpc_100ns: Option<i64>,
+) -> bool {
+    last_invalidation_qpc_100ns.is_some_and(|inv| frame_qpc_100ns <= inv)
 }
 
 /// Configuration for adaptive WGC session lifetimes.
@@ -226,21 +262,22 @@ impl HybridCaptureManager {
         prof.adaptive_post_slide_extra_ns(pid, base_extra_ns, is_reversed)
     }
 
-    /// Takes the most recently validated GPU frame matching `(window, generation)`.
+    /// Takes the most recently validated GPU frame matching `(window, generation, monitor_id)`.
     #[cfg(windows)]
     pub fn take_validated_frame(
         &self,
         window: WindowId,
         generation: u64,
+        monitor_id: u32,
     ) -> Option<ValidatedGpuFrame> {
         let mut frames = self
             .shared
             .validated_frames
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let idx = frames
-            .iter()
-            .position(|f| f.window == window && f.generation == generation)?;
+        let idx = frames.iter().position(|f| {
+            f.window == window && f.generation == generation && f.monitor_id == monitor_id
+        })?;
         Some(frames.swap_remove(idx))
     }
 
@@ -384,15 +421,16 @@ mod win_worker {
 
     use super::{
         CaptureEvent, CapturePoolConfig, CaptureShared, CaptureTarget, PROBE_ACTIVE_WAIT_MS,
-        SETTLE_TOLERANCE_PX, ValidatedGpuFrame,
+        SETTLE_TOLERANCE_PX, ValidatedGpuFrame, frame_is_invalidating_size,
+        is_inflight_stale_after_invalidation,
     };
     use crate::layout::WindowId;
     use crate::model::HandleFingerprint;
     use crate::render::compositor::diagnostics::RejectReason;
     use crate::render::compositor::state::HandoffReason;
     use crate::render::compositor::validation::{
-        FrameAnalysis, FrameVerdict, GRID_CELLS, GpuGridValidator, PendingGridTicket,
-        StructuralPeak, TileCell, analyze_tile_grid, evaluate_frame_analysis,
+        FrameAnalysis, FrameVerdict, GpuGridValidator, PendingGridTicket, ResizeGridResult,
+        StructuralPeak, analyze_resize_grid, evaluate_frame_analysis,
     };
     use crate::render::d3d11::D3d11Context;
     use crate::win32::{PlatformBackend, Win32Backend};
@@ -487,6 +525,7 @@ mod win_worker {
             &mut self,
             generation: u64,
             window: WindowId,
+            monitor_id: u32,
             src_texture: &ID3D11Texture2D,
             width: u32,
             height: u32,
@@ -556,6 +595,7 @@ mod win_worker {
             Some(ValidatedGpuFrame {
                 generation,
                 window,
+                monitor_id,
                 texture: dst,
                 width,
                 height,
@@ -592,15 +632,20 @@ mod win_worker {
         interior_edge_density: f32,
         content_hash: u64,
         frame_ns: Option<u64>,
+        exposed_cells: Option<usize>,
+        readback_slot: Option<(usize, u64)>,
         captured: Option<ValidatedGpuFrame>,
     }
 
     struct PendingQuiescence {
         first_qpc_100ns: i64,
         content_hash: u64,
+        exposed_hash: u64,
         dominant_bg: Option<[u8; 4]>,
         interior_edge_density: f32,
         frame_ns: Option<u64>,
+        exposed_cells: Option<usize>,
+        readback_slot: Option<(usize, u64)>,
         captured: Option<ValidatedGpuFrame>,
     }
 
@@ -611,6 +656,7 @@ mod win_worker {
         peak: StructuralPeak,
         saw_reflow_delta: bool,
         frame_ns: Option<u64>,
+        readback_slot: Option<(usize, u64)>,
         captured: Option<ValidatedGpuFrame>,
     }
 
@@ -625,6 +671,8 @@ mod win_worker {
             capture_startup_us: Option<u64>,
             saw_transient: bool,
             saw_blank_pane: bool,
+            exposed_cells: Option<usize>,
+            readback_slot: Option<(usize, u64)>,
             reason: HandoffReason,
             captured: Option<ValidatedGpuFrame>,
         },
@@ -637,10 +685,12 @@ mod win_worker {
         submitted_100ns: Option<i64>,
         opened_qpc_100ns: Option<i64>,
         last_frame_qpc_100ns: Option<i64>,
+        last_invalidation_qpc_100ns: Option<i64>,
         startup_us: Option<u64>,
         saw_transient_resize: bool,
         saw_blank_pane: bool,
         in_flight: Option<InFlightReadback>,
+        deferred_frame: Option<FrameGuard>,
         pending_reversal: Option<PendingReversal>,
         pending_quiescence: Option<PendingQuiescence>,
         pending_stability: Option<PendingStability>,
@@ -738,10 +788,12 @@ mod win_worker {
                 },
                 opened_qpc_100ns: submitted.or_else(qpc_100ns),
                 last_frame_qpc_100ns: None,
+                last_invalidation_qpc_100ns: None,
                 startup_us: Some(startup_us),
                 saw_transient_resize: false,
                 saw_blank_pane: false,
                 in_flight: None,
+                deferred_frame: None,
                 pending_reversal: None,
                 pending_quiescence: None,
                 pending_stability: None,
@@ -752,12 +804,42 @@ mod win_worker {
             })
         }
 
+        fn release_in_flight(&mut self, validator: &mut GpuGridValidator) {
+            if let Some(old) = self.in_flight.take() {
+                validator.discard_ticket(old.ticket);
+            }
+        }
+
+        fn record_invalidation(
+            &mut self,
+            validator: &mut GpuGridValidator,
+            invalidation_qpc_100ns: Option<i64>,
+            mark_transient: bool,
+        ) {
+            self.release_in_flight(validator);
+            self.deferred_frame = None;
+            if mark_transient {
+                self.saw_transient_resize = true;
+            }
+            self.pending_reversal = None;
+            self.pending_quiescence = None;
+            self.pending_stability = None;
+            if let Some(qpc) = invalidation_qpc_100ns {
+                self.last_invalidation_qpc_100ns = Some(
+                    self.last_invalidation_qpc_100ns
+                        .map_or(qpc, |prev| prev.max(qpc)),
+                );
+            }
+        }
+
         fn retarget(
             mut self,
-            ctx: &CaptureContext,
+            ctx: &mut CaptureContext,
             target: &CaptureTarget,
             submitted: i64,
         ) -> Option<Self> {
+            self.release_in_flight(&mut ctx.validator);
+            self.deferred_frame = None;
             if !Win32Backend::new().is_window_valid(self.source) {
                 return None;
             }
@@ -784,10 +866,10 @@ mod win_worker {
             self.submitted_100ns = Some(submitted);
             self.opened_qpc_100ns = Some(submitted);
             self.last_frame_qpc_100ns = None;
+            self.last_invalidation_qpc_100ns = None;
             self.startup_us = Some(0); // warm reuse!
             self.saw_transient_resize = false;
             self.saw_blank_pane = false;
-            self.in_flight = None;
             self.pending_reversal = None;
             self.pending_quiescence = None;
             self.pending_stability = None;
@@ -802,50 +884,89 @@ mod win_worker {
             target: &CaptureTarget,
             origin: Instant,
             shared: &CaptureShared,
-            grid_buf: &mut [TileCell; GRID_CELLS],
+            grid_buf: &mut ResizeGridResult,
         ) -> PollResult {
-            // 1. Drain any newly arrived WGC frames first so we notice transient narrow frames
-            //    even if a GPU compute readback from the previous frame is in flight.
+            // 1. Drain any newly arrived WGC frames first so we notice transient narrow,
+            //    empty, or unsettled frames immediately and discard any older in-flight GPU
+            //    readback before it can ever be processed or promote stale readiness.
             let mut newest: Option<FrameGuard> = None;
             while let Ok(frame) = self.pool.TryGetNextFrame() {
-                if let Ok(sz) = frame.ContentSize()
-                    && self.submitted_100ns.is_none_or(|sub| {
-                        frame.SystemRelativeTime().is_ok_and(|t| t.duration > sub)
-                    })
-                    && (sz.Width < target.target_width - SETTLE_TOLERANCE_PX
-                        || sz.Height < target.target_height - SETTLE_TOLERANCE_PX)
-                {
-                    self.saw_transient_resize = true;
-                    self.pending_reversal = None;
-                    self.pending_quiescence = None;
-                    self.pending_stability = None;
+                let f_qpc = frame.SystemRelativeTime().ok().map(|t| t.duration);
+                let is_post_submit = target.cache_only
+                    || self
+                        .submitted_100ns
+                        .is_none_or(|sub| f_qpc.is_some_and(|t| t > sub));
+                if is_post_submit {
+                    let invalidating = match frame.ContentSize() {
+                        Ok(sz) => frame_is_invalidating_size(
+                            sz.Width,
+                            sz.Height,
+                            target.old_width,
+                            target.old_height,
+                            target.target_width,
+                            target.target_height,
+                        ),
+                        Err(_) => true,
+                    };
+                    if invalidating {
+                        self.record_invalidation(
+                            &mut ctx.validator,
+                            f_qpc.or_else(qpc_100ns),
+                            true,
+                        );
+                    }
                 }
                 newest = Some(FrameGuard(frame));
             }
+            if newest.is_some() {
+                self.deferred_frame = None;
+            }
 
-            // 2. If we have an in-flight non-blocking GPU compute readback, check if ready!
-            if let Some(inflight) = self.in_flight.take() {
-                match ctx.validator.try_read_grid(inflight.ticket, true, grid_buf) {
-                    Ok(true) => {
-                        let res =
-                            self.process_completed_grid(ctx, target, shared, grid_buf, &inflight);
-                        if !matches!(res, PollResult::Pending) {
-                            return res;
-                        }
-                    }
-                    Ok(false) => {
-                        // GPU still working — keep waiting without blocking!
-                        self.in_flight = Some(inflight);
-                        if newest.is_none() {
-                            return PollResult::Pending;
-                        }
-                    }
-                    Err(()) => {}
+            let dpi_changed = !target.cache_only
+                && target.source_dpi != 0
+                && target.target_dpi != 0
+                && target.source_dpi != target.target_dpi;
+            if dpi_changed {
+                let cur_dpi = unsafe { GetDpiForWindow(HWND(target.hwnd as *mut _)) };
+                if cur_dpi != 0 && cur_dpi != target.target_dpi {
+                    self.record_invalidation(&mut ctx.validator, qpc_100ns(), true);
+                    return PollResult::Rejected(RejectReason::DimensionsUnsettled);
                 }
             }
 
-            // 3. Submit newest WGC frame (if any) to the GPU compute shader validator.
-            if let Some(frame) = newest {
+            // 2. If we still have a non-invalidated in-flight GPU readback, check if ready.
+            if let Some(inflight) = self.in_flight.take() {
+                if is_inflight_stale_after_invalidation(
+                    inflight.frame_qpc,
+                    self.last_invalidation_qpc_100ns,
+                ) {
+                    ctx.validator.discard_ticket(inflight.ticket);
+                } else {
+                    match ctx
+                        .validator
+                        .try_read_resize_grid(inflight.ticket, true, grid_buf)
+                    {
+                        Ok(true) => {
+                            let res = self
+                                .process_completed_grid(ctx, target, shared, grid_buf, &inflight);
+                            if !matches!(res, PollResult::Pending) {
+                                return res;
+                            }
+                        }
+                        Ok(false) => {
+                            // GPU still working — keep waiting without blocking.
+                            self.in_flight = Some(inflight);
+                            if newest.is_none() && self.deferred_frame.is_none() {
+                                return PollResult::Pending;
+                            }
+                        }
+                        Err(()) => {}
+                    }
+                }
+            }
+
+            // 3. Submit newest WGC frame (or previously slot-deferred frame) to GPU validator.
+            if let Some(frame) = newest.or_else(|| self.deferred_frame.take()) {
                 let frame_qpc = frame.0.SystemRelativeTime().ok().map(|t| t.duration);
                 if !target.cache_only
                     && let Some(sub) = self.submitted_100ns
@@ -856,33 +977,23 @@ mod win_worker {
                 if frame_qpc.is_some() && frame_qpc == self.last_frame_qpc_100ns {
                     return PollResult::Pending;
                 }
+                let prev_frame_qpc = self.last_frame_qpc_100ns;
                 self.last_frame_qpc_100ns = frame_qpc;
 
-                let dpi_changed = !target.cache_only
-                    && target.source_dpi != 0
-                    && target.target_dpi != 0
-                    && target.source_dpi != target.target_dpi;
-                if dpi_changed {
-                    let cur_dpi = unsafe { GetDpiForWindow(HWND(target.hwnd as *mut _)) };
-                    if cur_dpi != 0 && cur_dpi != target.target_dpi {
-                        self.saw_transient_resize = true;
-                        self.pending_reversal = None;
-                        self.pending_quiescence = None;
-                        self.pending_stability = None;
-                        return PollResult::Rejected(RejectReason::DimensionsUnsettled);
-                    }
-                }
-
                 let Ok(sz) = frame.0.ContentSize() else {
-                    self.pending_reversal = None;
-                    self.pending_quiescence = None;
-                    self.pending_stability = None;
+                    self.record_invalidation(
+                        &mut ctx.validator,
+                        frame_qpc.or_else(qpc_100ns),
+                        false,
+                    );
                     return PollResult::Rejected(RejectReason::EmptyContentSize);
                 };
                 if sz.Width <= 0 || sz.Height <= 0 {
-                    self.pending_reversal = None;
-                    self.pending_quiescence = None;
-                    self.pending_stability = None;
+                    self.record_invalidation(
+                        &mut ctx.validator,
+                        frame_qpc.or_else(qpc_100ns),
+                        false,
+                    );
                     return PollResult::Rejected(RejectReason::EmptyContentSize);
                 }
                 if sz.Width > self.pool_size.Width || sz.Height > self.pool_size.Height {
@@ -904,28 +1015,19 @@ mod win_worker {
                     }
                 }
 
-                let grew = target.target_width > target.old_width
-                    || target.target_height > target.old_height;
-                let size_covers = sz.Width >= target.target_width - SETTLE_TOLERANCE_PX
-                    && sz.Height >= target.target_height - SETTLE_TOLERANCE_PX;
-                let size_settled = if grew {
-                    size_covers
-                } else {
-                    // For shrinking/uncloaked transitions (e.g. MoveAndFollow back to a split
-                    // workspace), WGC ContentSize MUST shrink to the target dimensions so we
-                    // never accept a stale pre-shrink full-width frame as validated!
-                    bounds_settled(
-                        sz.Width,
-                        sz.Height,
-                        target.target_width,
-                        target.target_height,
-                    )
-                };
-                if !size_settled {
-                    self.saw_transient_resize = true;
-                    self.pending_reversal = None;
-                    self.pending_quiescence = None;
-                    self.pending_stability = None;
+                if frame_is_invalidating_size(
+                    sz.Width,
+                    sz.Height,
+                    target.old_width,
+                    target.old_height,
+                    target.target_width,
+                    target.target_height,
+                ) {
+                    self.record_invalidation(
+                        &mut ctx.validator,
+                        frame_qpc.or_else(qpc_100ns),
+                        true,
+                    );
                     return PollResult::Rejected(RejectReason::DimensionsUnsettled);
                 }
 
@@ -947,14 +1049,23 @@ mod win_worker {
                     || (valid_w as i32) < target.target_width - SETTLE_TOLERANCE_PX
                     || (valid_h as i32) < target.target_height - SETTLE_TOLERANCE_PX
                 {
-                    self.saw_transient_resize = true;
-                    self.pending_reversal = None;
-                    self.pending_quiescence = None;
-                    self.pending_stability = None;
+                    self.record_invalidation(
+                        &mut ctx.validator,
+                        frame_qpc.or_else(qpc_100ns),
+                        true,
+                    );
                     return PollResult::Rejected(RejectReason::DimensionsUnsettled);
                 }
 
-                if let Some(ticket) = ctx.validator.dispatch(&texture, valid_w, valid_h) {
+                // Release any older still-busy in-flight readback for this session before
+                // reserving a slot for the newer frame so each session owns at most one slot.
+                self.release_in_flight(&mut ctx.validator);
+                let old_w = target.old_width.max(0) as u32;
+                let old_h = target.old_height.max(0) as u32;
+                if let Some(ticket) = ctx
+                    .validator
+                    .dispatch_for_resize(&texture, old_w, old_h, valid_w, valid_h)
+                {
                     let qpc = frame_qpc.or_else(qpc_100ns).unwrap_or(0);
                     let frame_ns = frame_qpc.and_then(|t| frame_qpc_to_origin_ns(origin, t));
                     let inflight = InFlightReadback {
@@ -968,7 +1079,10 @@ mod win_worker {
                     };
                     // Attempt immediate non-blocking readback; if GPU is still executing,
                     // store in `self.in_flight` and finish on the very next 3 ms poll.
-                    match ctx.validator.try_read_grid(inflight.ticket, true, grid_buf) {
+                    match ctx
+                        .validator
+                        .try_read_resize_grid(inflight.ticket, true, grid_buf)
+                    {
                         Ok(true) => {
                             return self
                                 .process_completed_grid(ctx, target, shared, grid_buf, &inflight);
@@ -979,6 +1093,12 @@ mod win_worker {
                         }
                         Err(()) => return PollResult::Pending,
                     }
+                } else {
+                    // All readback slots are currently reserved by other concurrent windows;
+                    // defer this frame cleanly to the next poll instead of dropping it.
+                    self.last_frame_qpc_100ns = prev_frame_qpc;
+                    self.deferred_frame = Some(frame);
+                    return PollResult::Pending;
                 }
             }
 
@@ -1013,6 +1133,8 @@ mod win_worker {
                             capture_startup_us: self.startup_us,
                             saw_transient: done.after_transient,
                             saw_blank_pane: self.saw_blank_pane,
+                            exposed_cells: done.exposed_cells,
+                            readback_slot: done.readback_slot,
                             reason: HandoffReason::ValidatedFrame,
                             captured: done.captured,
                         };
@@ -1022,11 +1144,14 @@ mod win_worker {
                     let dpi_changed = target.source_dpi != 0
                         && target.target_dpi != 0
                         && target.source_dpi != target.target_dpi;
+                    let large_change = (target.target_width - target.old_width).abs() > 300
+                        || (target.target_height - target.old_height).abs() > 300;
                     let (dwell_100ns, min_elapsed_100ns) = {
                         let prof = shared.profiler.lock().unwrap_or_else(|p| p.into_inner());
                         prof.stability_window_100ns(
                             target.pid,
                             self.saw_blank_pane,
+                            large_change,
                             target.was_uncloaked_resize,
                             dpi_changed,
                             st.saw_reflow_delta,
@@ -1036,7 +1161,7 @@ mod win_worker {
                     let elapsed_ok = min_elapsed_100ns == 0
                         || origin_qpc
                             .is_none_or(|sub| now_qpc.saturating_sub(sub) >= min_elapsed_100ns);
-                    let max_hold_ms: i64 = if dpi_changed { 460 } else { 280 };
+                    let max_hold_ms: i64 = if dpi_changed { 460 } else { 200 };
                     let max_hold_done =
                         now_qpc.saturating_sub(st.started_qpc_100ns) >= max_hold_ms * 10_000;
                     if elapsed_ok
@@ -1052,6 +1177,8 @@ mod win_worker {
                             capture_startup_us: self.startup_us,
                             saw_transient: self.saw_transient_resize,
                             saw_blank_pane: self.saw_blank_pane,
+                            exposed_cells: Some(done.last_analysis.exposed_cells),
+                            readback_slot: done.readback_slot,
                             reason: HandoffReason::ValidatedFrame,
                             captured: done.captured,
                         };
@@ -1072,6 +1199,8 @@ mod win_worker {
                             capture_startup_us: self.startup_us,
                             saw_transient: self.saw_transient_resize,
                             saw_blank_pane: self.saw_blank_pane,
+                            exposed_cells: done.exposed_cells,
+                            readback_slot: done.readback_slot,
                             reason: HandoffReason::StaticQuiescence,
                             captured: done.captured,
                         };
@@ -1087,16 +1216,17 @@ mod win_worker {
             ctx: &mut CaptureContext,
             target: &CaptureTarget,
             shared: &CaptureShared,
-            grid_buf: &[TileCell; GRID_CELLS],
+            grid_buf: &ResizeGridResult,
             inflight: &InFlightReadback,
         ) -> PollResult {
-            let analysis = analyze_tile_grid(
+            let analysis = analyze_resize_grid(
                 grid_buf,
                 target.old_width,
                 target.old_height,
                 target.target_width,
                 target.target_height,
             );
+            let slot_info = Some((inflight.ticket.slot, inflight.ticket.version));
             let (baseline_edges, is_transparent) = {
                 let prof = shared.profiler.lock().unwrap_or_else(|p| p.into_inner());
                 let st = prof.stats(target.pid);
@@ -1127,6 +1257,7 @@ mod win_worker {
                         ctx.copy_validated_snapshot(
                             target.generation,
                             target.window,
+                            target.monitor_id,
                             &inflight.texture,
                             inflight.valid_w,
                             inflight.valid_h,
@@ -1139,8 +1270,11 @@ mod win_worker {
                         None
                     };
                     match &mut self.pending_quiescence {
-                        Some(q) if q.content_hash == analysis.content_hash => {
+                        Some(q) if q.exposed_hash == analysis.exposed_hash => {
+                            q.content_hash = analysis.content_hash;
                             q.frame_ns = inflight.frame_ns;
+                            q.exposed_cells = Some(analysis.exposed_cells);
+                            q.readback_slot = slot_info;
                             if captured.is_some() {
                                 q.captured = captured;
                             }
@@ -1149,9 +1283,12 @@ mod win_worker {
                             self.pending_quiescence = Some(PendingQuiescence {
                                 first_qpc_100ns: inflight.frame_qpc,
                                 content_hash: analysis.content_hash,
+                                exposed_hash: analysis.exposed_hash,
                                 dominant_bg: analysis.dominant_interior_bgra,
                                 interior_edge_density: analysis.interior_edge_density,
                                 frame_ns: inflight.frame_ns,
+                                exposed_cells: Some(analysis.exposed_cells),
+                                readback_slot: slot_info,
                                 captured,
                             });
                         }
@@ -1164,6 +1301,7 @@ mod win_worker {
                         ctx.copy_validated_snapshot(
                             target.generation,
                             target.window,
+                            target.monitor_id,
                             &inflight.texture,
                             inflight.valid_w,
                             inflight.valid_h,
@@ -1200,6 +1338,8 @@ mod win_worker {
                             existing.interior_edge_density = analysis.interior_edge_density;
                             existing.content_hash = analysis.content_hash;
                             existing.frame_ns = inflight.frame_ns;
+                            existing.exposed_cells = Some(analysis.exposed_cells);
+                            existing.readback_slot = slot_info;
                             existing.after_transient |= self.saw_transient_resize;
                             existing.content_changed |= content_changed;
                             if captured.is_some() {
@@ -1218,6 +1358,8 @@ mod win_worker {
                                     capture_startup_us: self.startup_us,
                                     saw_transient: done.after_transient,
                                     saw_blank_pane: self.saw_blank_pane,
+                                    exposed_cells: done.exposed_cells,
+                                    readback_slot: done.readback_slot,
                                     reason: HandoffReason::ValidatedFrame,
                                     captured: done.captured,
                                 };
@@ -1231,6 +1373,8 @@ mod win_worker {
                                 interior_edge_density: analysis.interior_edge_density,
                                 content_hash: analysis.content_hash,
                                 frame_ns: inflight.frame_ns,
+                                exposed_cells: Some(analysis.exposed_cells),
+                                readback_slot: slot_info,
                                 captured,
                             });
                         }
@@ -1247,6 +1391,8 @@ mod win_worker {
                             capture_startup_us: self.startup_us,
                             saw_transient: false,
                             saw_blank_pane: false,
+                            exposed_cells: Some(analysis.exposed_cells),
+                            readback_slot: slot_info,
                             reason: HandoffReason::ValidatedFrame,
                             captured,
                         };
@@ -1262,8 +1408,8 @@ mod win_worker {
                     };
                     let needs_stability = target.adaptive_protection
                         && (dpi_changed
-                            || self.saw_blank_pane
-                            || (is_multi_stage && (large_change || target.was_uncloaked_resize)));
+                            || ((large_change || target.was_uncloaked_resize)
+                                && (self.saw_blank_pane || is_multi_stage)));
                     if needs_stability {
                         let now_qpc = qpc_100ns().unwrap_or(inflight.frame_qpc);
                         if let Some(existing) = &mut self.pending_stability {
@@ -1274,6 +1420,7 @@ mod win_worker {
                             }
                             existing.last_analysis = analysis;
                             existing.frame_ns = inflight.frame_ns;
+                            existing.readback_slot = slot_info;
                             if captured.is_some() {
                                 existing.captured = captured;
                             }
@@ -1283,6 +1430,7 @@ mod win_worker {
                                 prof.stability_window_100ns(
                                     target.pid,
                                     self.saw_blank_pane,
+                                    large_change,
                                     target.was_uncloaked_resize,
                                     dpi_changed,
                                     existing.saw_reflow_delta,
@@ -1293,7 +1441,7 @@ mod win_worker {
                                 || origin_qpc.is_none_or(|sub| {
                                     now_qpc.saturating_sub(sub) >= min_elapsed_100ns
                                 });
-                            let max_hold_ms: i64 = if dpi_changed { 460 } else { 280 };
+                            let max_hold_ms: i64 = if dpi_changed { 460 } else { 200 };
                             let max_hold_done = now_qpc.saturating_sub(existing.started_qpc_100ns)
                                 >= max_hold_ms * 10_000;
                             if elapsed_ok
@@ -1311,6 +1459,8 @@ mod win_worker {
                                     capture_startup_us: self.startup_us,
                                     saw_transient: self.saw_transient_resize,
                                     saw_blank_pane: self.saw_blank_pane,
+                                    exposed_cells: Some(done.last_analysis.exposed_cells),
+                                    readback_slot: done.readback_slot,
                                     reason: HandoffReason::ValidatedFrame,
                                     captured: done.captured,
                                 };
@@ -1323,6 +1473,7 @@ mod win_worker {
                                 last_analysis: analysis,
                                 saw_reflow_delta: false,
                                 frame_ns: inflight.frame_ns,
+                                readback_slot: slot_info,
                                 captured,
                             });
                         }
@@ -1337,6 +1488,8 @@ mod win_worker {
                         capture_startup_us: self.startup_us,
                         saw_transient: self.saw_transient_resize,
                         saw_blank_pane: self.saw_blank_pane,
+                        exposed_cells: Some(analysis.exposed_cells),
+                        readback_slot: slot_info,
                         reason: HandoffReason::ValidatedFrame,
                         captured,
                     }
@@ -1348,6 +1501,7 @@ mod win_worker {
     impl Drop for WgcSession {
         fn drop(&mut self) {
             self.in_flight = None;
+            self.deferred_frame = None;
             let _ = self.session.Close();
             if let Some(tok) = self.frame_arrived_token.take() {
                 let _ = self.pool.RemoveFrameArrived(tok);
@@ -1390,7 +1544,16 @@ mod win_worker {
             }
         }
 
-        fn park(&mut self, target: CaptureTarget, session: WgcSession) {
+        fn park(
+            &mut self,
+            target: CaptureTarget,
+            mut session: WgcSession,
+            validator: Option<&mut GpuGridValidator>,
+        ) {
+            if let Some(v) = validator {
+                session.release_in_flight(v);
+            }
+            session.deferred_frame = None;
             session.listening.store(false, Ordering::Release);
             if self.config.warm_retention_ms == 0 || self.config.max_warm_sessions == 0 {
                 return;
@@ -1498,7 +1661,13 @@ mod win_worker {
         let mut active_batch_seq = 0u64;
         let mut active: Vec<ActiveEntry> = Vec::new();
         let mut warm = WarmPool::new(init_cfg);
-        let mut grid_buf = [TileCell::default(); GRID_CELLS];
+        let mut grid_buf = ResizeGridResult::default();
+        let release_entry = |entry: &mut ActiveEntry, ctx: &mut Option<CaptureContext>| {
+            if let (Tracker::Wgc(s), Some(c)) = (&mut entry.tracker, ctx.as_mut()) {
+                s.release_in_flight(&mut c.validator);
+                s.deferred_frame = None;
+            }
+        };
 
         loop {
             warm.expire(Instant::now());
@@ -1552,6 +1721,9 @@ mod win_worker {
             {
                 warm.set_config(cfg);
                 if invalidate {
+                    for entry in &mut active {
+                        release_entry(entry, &mut capture_ctx);
+                    }
                     active.clear();
                     warm = WarmPool::new(cfg);
                     if let Ok(mut frames) = shared.validated_frames.lock() {
@@ -1562,11 +1734,24 @@ mod win_worker {
                         if !leftover.target.cache_only
                             && let Tracker::Wgc(s) = leftover.tracker
                         {
-                            warm.park(leftover.target, *s);
+                            warm.park(
+                                leftover.target,
+                                *s,
+                                capture_ctx.as_mut().map(|c| &mut c.validator),
+                            );
+                        } else if let Tracker::Wgc(mut s) = leftover.tracker
+                            && let Some(c) = capture_ctx.as_mut()
+                        {
+                            s.release_in_flight(&mut c.validator);
                         }
                     }
                 }
                 for w in evict_wins {
+                    for entry in &mut active {
+                        if entry.target.window == w {
+                            release_entry(entry, &mut capture_ctx);
+                        }
+                    }
                     active.retain(|e| e.target.window != w);
                     warm.remove_window(w);
                 }
@@ -1589,7 +1774,7 @@ mod win_worker {
                             continue;
                         }
                         let tracker = capture_ctx
-                            .as_ref()
+                            .as_mut()
                             .and_then(|ctx| {
                                 let reused = if target.cache_only {
                                     None
@@ -1617,7 +1802,15 @@ mod win_worker {
                         if !leftover.target.cache_only
                             && let Tracker::Wgc(s) = leftover.tracker
                         {
-                            warm.park(leftover.target, *s);
+                            warm.park(
+                                leftover.target,
+                                *s,
+                                capture_ctx.as_mut().map(|c| &mut c.validator),
+                            );
+                        } else if let Tracker::Wgc(mut s) = leftover.tracker
+                            && let Some(c) = capture_ctx.as_mut()
+                        {
+                            s.release_in_flight(&mut c.validator);
                         }
                     }
                 }
@@ -1646,7 +1839,15 @@ mod win_worker {
                     if !expired.target.cache_only
                         && let Tracker::Wgc(s) = expired.tracker
                     {
-                        warm.park(expired.target, *s);
+                        warm.park(
+                            expired.target,
+                            *s,
+                            capture_ctx.as_mut().map(|c| &mut c.validator),
+                        );
+                    } else if let Tracker::Wgc(mut s) = expired.tracker
+                        && let Some(c) = capture_ctx.as_mut()
+                    {
+                        s.release_in_flight(&mut c.validator);
                     }
                     continue;
                 }
@@ -1676,7 +1877,9 @@ mod win_worker {
                                     capture_startup_us: None,
                                     saw_transient: false,
                                     saw_blank_pane: false,
-                                    reason: HandoffReason::ValidatedFrame,
+                                    exposed_cells: None,
+                                    readback_slot: None,
+                                    reason: HandoffReason::BoundsFallback,
                                     captured: None,
                                 }
                             } else {
@@ -1701,6 +1904,7 @@ mod win_worker {
                             on_event(CaptureEvent::FrameRejected {
                                 generation: target.generation,
                                 window: target.window,
+                                monitor_id: target.monitor_id,
                                 reason,
                             });
                         }
@@ -1714,11 +1918,25 @@ mod win_worker {
                         capture_startup_us,
                         saw_transient,
                         saw_blank_pane,
+                        exposed_cells,
+                        readback_slot,
                         reason,
                         captured,
                     } => {
                         let done = active.swap_remove(i);
-                        if !target.cache_only && target.pid != 0 {
+                        // Only feed genuine pixel-exposing or DPI-changing repaints into
+                        // AppRepaintProfiler — never bounds-only fallbacks or fast pure shrinks
+                        // (which only populate the GPU cache and would artificially depress EWMA).
+                        let measured_repaint = target.target_width > target.old_width
+                            || target.target_height > target.old_height
+                            || (target.source_dpi != 0
+                                && target.target_dpi != 0
+                                && target.source_dpi != target.target_dpi);
+                        if !target.cache_only
+                            && target.pid != 0
+                            && reason != HandoffReason::BoundsFallback
+                            && measured_repaint
+                        {
                             let mut prof =
                                 shared.profiler.lock().unwrap_or_else(|p| p.into_inner());
                             prof.record_settled_frame(
@@ -1733,9 +1951,9 @@ mod win_worker {
                         if let Some(frame) = captured
                             && let Ok(mut frames) = shared.validated_frames.lock()
                         {
-                            if let Some(slot) =
-                                frames.iter_mut().find(|f| f.window == target.window)
-                            {
+                            if let Some(slot) = frames.iter_mut().find(|f| {
+                                f.window == target.window && f.monitor_id == target.monitor_id
+                            }) {
                                 *slot = frame;
                             } else {
                                 if frames.len() >= 8 {
@@ -1766,12 +1984,15 @@ mod win_worker {
                                 on_event(CaptureEvent::FrameReady {
                                     generation: target.generation,
                                     window: target.window,
+                                    monitor_id: target.monitor_id,
                                     dominant_bg_bgra,
                                     interior_edge_density,
                                     content_hash,
                                     frame_ns,
                                     capture_startup_us,
                                     saw_transient,
+                                    exposed_cells,
+                                    readback_slot,
                                     reason,
                                 });
                             }
@@ -1779,7 +2000,11 @@ mod win_worker {
                         if !target.cache_only
                             && let Tracker::Wgc(s) = done.tracker
                         {
-                            warm.park(target, *s);
+                            warm.park(target, *s, capture_ctx.as_mut().map(|c| &mut c.validator));
+                        } else if let Tracker::Wgc(mut s) = done.tracker
+                            && let Some(c) = capture_ctx.as_mut()
+                        {
+                            s.release_in_flight(&mut c.validator);
                         }
                     }
                     PollResult::Pending => {
@@ -1804,6 +2029,9 @@ mod win_worker {
             }
         }
 
+        for entry in &mut active {
+            release_entry(entry, &mut capture_ctx);
+        }
         active.clear();
         shared.active_sessions.store(0, Ordering::Relaxed);
     }
@@ -1815,6 +2043,33 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn stale_inflight_readback_is_invalidated_by_newer_narrow_or_unsettled_frame() {
+        // Growth 1354 -> 2729: frame at 1354x1736 is invalidating, frame at 2729x1736 is settled.
+        assert!(frame_is_invalidating_size(
+            1354, 1736, 1354, 1736, 2729, 1736
+        ));
+        assert!(!frame_is_invalidating_size(
+            2729, 1736, 1354, 1736, 2729, 1736
+        ));
+        // Shrink 2729 -> 1354: stale oversized 2729x1736 frame is invalidating!
+        assert!(frame_is_invalidating_size(
+            2729, 1736, 2729, 1736, 1354, 1736
+        ));
+        assert!(!frame_is_invalidating_size(
+            1354, 1736, 2729, 1736, 1354, 1736
+        ));
+        // Empty size is always invalidating.
+        assert!(frame_is_invalidating_size(0, 1736, 1354, 1736, 2729, 1736));
+
+        // Frame A dispatched at qpc=1000, then narrow frame B arrives at qpc=1050:
+        // A's readback MUST be rejected as stale, while a later frame C at qpc=1100 survives.
+        assert!(!is_inflight_stale_after_invalidation(1000, None));
+        assert!(is_inflight_stale_after_invalidation(1000, Some(1050)));
+        assert!(is_inflight_stale_after_invalidation(1050, Some(1050)));
+        assert!(!is_inflight_stale_after_invalidation(1100, Some(1050)));
+    }
 
     #[cfg(windows)]
     #[test]

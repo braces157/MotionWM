@@ -28,6 +28,8 @@ pub enum HandoffReason {
     MotionCompleted,
     /// Static application produced no further frames after a valid painted candidate.
     StaticQuiescence,
+    /// WGC capture was unavailable; native bounds + WM_NULL settled without pixel validation.
+    BoundsFallback,
     /// Bounded safety ceiling expired (hung, DRM-protected, or unsupported capture).
     BoundedTimeout,
 }
@@ -56,7 +58,7 @@ pub enum WindowCompositorState {
         generation: u64,
         started_ns: u64,
         deadline_ns: u64,
-        validated_ready: bool,
+        validated_reason: Option<HandoffReason>,
     },
     /// Motion reached its deadline; holding complete visual coverage until native paint settles.
     WaitingForNativeFrame {
@@ -265,7 +267,7 @@ impl WindowStateMachine {
                         generation,
                         started_ns,
                         deadline_ns,
-                        validated_ready: false,
+                        validated_reason: None,
                     };
                     NodeAction::StartCompositing { generation }
                 }
@@ -287,7 +289,7 @@ impl WindowStateMachine {
                         generation,
                         started_ns,
                         deadline_ns,
-                        validated_ready: true,
+                        validated_reason: Some(reason),
                     };
                     NodeAction::None
                 }
@@ -305,16 +307,11 @@ impl WindowStateMachine {
                 WindowCompositorState::Compositing {
                     generation: cur,
                     deadline_ns,
-                    validated_ready,
+                    validated_reason,
                     ..
                 } if cur == generation => {
-                    if validated_ready {
-                        self.enter_handoff(
-                            generation,
-                            now_ns,
-                            handoff_fade_ns,
-                            HandoffReason::ValidatedFrame,
-                        )
+                    if let Some(reason) = validated_reason {
+                        self.enter_handoff(generation, now_ns, handoff_fade_ns, reason)
                     } else if let Some((hard_deadline_ns, reason)) = wait_if_unready {
                         if now_ns >= hard_deadline_ns {
                             self.enter_handoff(
@@ -617,5 +614,40 @@ mod tests {
             NodeAction::RecoveredToIdle
         );
         assert_eq!(sm.state(), WindowCompositorState::Idle);
+    }
+
+    #[test]
+    fn early_bounds_fallback_preserves_reason_at_motion_deadline() {
+        let mut sm = WindowStateMachine::new();
+        sm.apply(NodeEvent::BeginPrepare {
+            generation: 7,
+            now_ns: 0,
+        });
+        sm.apply(NodeEvent::CommitMotion {
+            generation: 7,
+            started_ns: 0,
+            deadline_ns: 95_000_000,
+        });
+        assert_eq!(
+            sm.apply(NodeEvent::FrameValidated {
+                generation: 7,
+                now_ns: 40_000_000,
+                fade_ns: 0,
+                reason: HandoffReason::BoundsFallback,
+            }),
+            NodeAction::None
+        );
+        assert_eq!(
+            sm.apply(NodeEvent::MotionDeadlineReached {
+                generation: 7,
+                now_ns: 95_000_000,
+                wait_if_unready: Some((215_000_000, WaitReason::DividerRepaint)),
+                handoff_fade_ns: 0,
+            }),
+            NodeAction::RevealNativeAndIdle {
+                generation: 7,
+                reason: HandoffReason::BoundsFallback,
+            }
+        );
     }
 }

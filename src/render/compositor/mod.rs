@@ -417,11 +417,14 @@ mod active {
                         got = true;
                         let captured = match event {
                             CaptureEvent::FrameReady {
-                                window, generation, ..
-                            } => capture.take_validated_frame(window, generation),
-                            CaptureEvent::CacheSnapshotReady { window, .. } => {
-                                capture.take_validated_frame(window, 0)
-                            }
+                                window,
+                                generation,
+                                monitor_id,
+                                ..
+                            } => capture.take_validated_frame(window, generation, monitor_id),
+                            CaptureEvent::CacheSnapshotReady {
+                                window, monitor_id, ..
+                            } => capture.take_validated_frame(window, 0, monitor_id),
                             CaptureEvent::FrameRejected { .. } => None,
                         };
                         compositor.on_capture_event(
@@ -553,13 +556,14 @@ mod active {
                     let pool = compositor.pool_stats();
                     let diag = compositor.diagnostics_summary();
                     format!(
-                        "renderer=hybrid, vram_mib={:.1}, cached={}, cache_hits={}, cache_misses={}, sessions={}, timeouts={}",
+                        "renderer=hybrid, vram_mib={:.1}, cached={}, cache_hits={}, cache_misses={}, sessions={}, timeouts={}, fallbacks={}",
                         pool.total_bytes as f64 / (1024.0 * 1024.0),
                         pool.active_entries,
                         pool.hits,
                         pool.misses,
                         capture.active_session_count(),
                         diag.timeout_handoffs,
+                        diag.fallback_count,
                     )
                 }
             }

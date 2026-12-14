@@ -1366,7 +1366,12 @@ pub mod live {
                 }
             }
             // The hook wakes the message loop. Focus is sampled before dispatch.
-            SystemEvent::ForegroundChanged { .. } => {}
+            // Refresh stale (>30 s) resting snapshots opportunistically while idle.
+            SystemEvent::ForegroundChanged { .. } => {
+                if !renderer.is_visible() {
+                    warm_visible_cache(controller.model(), hwnd_by_win, renderer, now_ns);
+                }
+            }
             SystemEvent::MoveSizeStart { hwnd } => {
                 if let Some(meta) = by_hwnd.get_mut(&hwnd)
                     && !controller.model().is_paused()

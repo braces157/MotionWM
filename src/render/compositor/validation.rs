@@ -19,9 +19,33 @@ use crate::render::compositor::diagnostics::RejectReason;
 
 pub const GRID_DIM: usize = 16;
 pub const GRID_CELLS: usize = GRID_DIM * GRID_DIM;
+pub const STRIP_CELLS: usize = GRID_DIM;
+pub const RESIZE_GRID_CELLS: usize = GRID_CELLS + STRIP_CELLS * 2;
 const SUBGRID_SAMPLES_PER_CELL: u32 = 36; // 6x6 samples per tile
 const FLAT_SPREAD_MAX: u32 = 4;
 const NS_PER_MS: u64 = 1_000_000;
+
+/// Full 16x16 grid plus optional GPU-sampled newly exposed right/bottom resize strips.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct ResizeGridResult {
+    pub full: [TileCell; GRID_CELLS],
+    pub right_strip: [TileCell; STRIP_CELLS],
+    pub bottom_strip: [TileCell; STRIP_CELLS],
+    pub has_right_strip: bool,
+    pub has_bottom_strip: bool,
+}
+
+impl Default for ResizeGridResult {
+    fn default() -> Self {
+        Self {
+            full: [TileCell::default(); GRID_CELLS],
+            right_strip: [TileCell::default(); STRIP_CELLS],
+            bottom_strip: [TileCell::default(); STRIP_CELLS],
+            has_right_strip: false,
+            has_bottom_strip: false,
+        }
+    }
+}
 
 /// Per-cell summary written by the D3D11 compute shader (or CPU fallback).
 /// Layout matches `struct TileCell { uint w0; uint w1; uint w2; uint w3; };` (16 bytes).
@@ -114,7 +138,9 @@ pub struct FrameAnalysis {
     pub quadrant_edges: [f32; 4], // TL, TR, BL, BR
     pub dominant_interior_bgra: Option<[u8; 4]>,
     pub content_hash: u64,
+    pub exposed_hash: u64,
     pub narrow_vertical_only: bool,
+    pub narrow_marginal_strip: bool,
     pub large_horizontal_growth: bool,
     pub large_vertical_growth: bool,
 }
@@ -138,6 +164,189 @@ pub fn analyze_tile_grid(
     new_w: i32,
     new_h: i32,
 ) -> FrameAnalysis {
+    analyze_grid_impl(cells, None, None, old_w, old_h, new_w, new_h)
+}
+
+/// Pure-Rust analyzer over the 16x16 GPU grid plus dedicated newly-exposed resize strips.
+pub fn analyze_resize_grid(
+    grid: &ResizeGridResult,
+    old_w: i32,
+    old_h: i32,
+    new_w: i32,
+    new_h: i32,
+) -> FrameAnalysis {
+    analyze_grid_impl(
+        &grid.full,
+        grid.has_right_strip.then_some(&grid.right_strip),
+        grid.has_bottom_strip.then_some(&grid.bottom_strip),
+        old_w,
+        old_h,
+        new_w,
+        new_h,
+    )
+}
+
+#[derive(Default)]
+struct ExposedAccumulator {
+    cells: usize,
+    opaque_sum: u64,
+    non_black_sum: u64,
+    samples_total: u64,
+    flat_count: usize,
+    dark_flat_count: usize,
+    edge_sum: u64,
+    flat_bins: [([u8; 3], usize); 16],
+    flat_bin_len: usize,
+    min_bgr: [u8; 3],
+    max_bgr: [u8; 3],
+    color_sum: [u64; 3],
+    opaque_cells: usize,
+    hash: u64,
+}
+
+impl ExposedAccumulator {
+    fn new() -> Self {
+        Self {
+            min_bgr: [255; 3],
+            hash: 0xcbf2_9ce4_8422_2325,
+            ..Self::default()
+        }
+    }
+
+    fn push(&mut self, cell: TileCell) {
+        self.hash = fold_cell_hash(self.hash, cell);
+        let bgra = cell.avg_bgra();
+        let op = cell.opaque_count();
+        let nb = cell.non_black_count();
+        let edges = cell.edge_count();
+
+        self.cells += 1;
+        self.samples_total += u64::from(SUBGRID_SAMPLES_PER_CELL);
+        self.opaque_sum += u64::from(op);
+        self.non_black_sum += u64::from(nb);
+        self.edge_sum += u64::from(edges);
+        if cell.is_flat() {
+            self.flat_count += 1;
+            if op > 0 {
+                if is_dark_blank_bgr([bgra[0], bgra[1], bgra[2]]) {
+                    self.dark_flat_count += 1;
+                }
+                let key = [bgra[0] >> 3, bgra[1] >> 3, bgra[2] >> 3];
+                if let Some(bin) = self.flat_bins[..self.flat_bin_len]
+                    .iter_mut()
+                    .find(|b| b.0 == key)
+                {
+                    bin.1 += 1;
+                } else if self.flat_bin_len < self.flat_bins.len() {
+                    self.flat_bins[self.flat_bin_len] = (key, 1);
+                    self.flat_bin_len += 1;
+                }
+            }
+        }
+        if op > 0 {
+            self.opaque_cells += 1;
+            for (ch, &val) in bgra.iter().enumerate().take(3) {
+                self.min_bgr[ch] = self.min_bgr[ch].min(val);
+                self.max_bgr[ch] = self.max_bgr[ch].max(val);
+                self.color_sum[ch] += u64::from(val);
+            }
+        }
+    }
+}
+
+fn select_strict_2d_axis_mask(old_dim: i32, new_dim: i32) -> (u16, bool) {
+    let d = new_dim.saturating_sub(old_dim);
+    let new_f = new_dim.max(1) as f32;
+    let old_f = old_dim.max(0) as f32;
+    let cell = new_f / (GRID_DIM as f32);
+    let large = d > 300 && d.saturating_mul(3) >= new_dim;
+
+    if large {
+        let mut mask = 0u16;
+        for idx in 2..GRID_DIM - 2 {
+            let lo = (idx as f32) * cell;
+            if lo >= old_f + cell {
+                mask |= 1u16 << idx;
+            }
+        }
+        if mask.count_ones() >= 2 {
+            return (mask, true);
+        }
+    }
+    if d > 300 {
+        let mut mask = 0u16;
+        for idx in 1..GRID_DIM - 1 {
+            let lo = (idx as f32) * cell;
+            if lo >= old_f {
+                mask |= 1u16 << idx;
+            }
+        }
+        if mask.count_ones() >= 2 {
+            return (mask, false);
+        }
+    }
+    (0, false)
+}
+
+fn select_fallback_axis_mask(old_dim: i32, new_dim: i32) -> u16 {
+    let new_f = new_dim.max(1) as f32;
+    let old_f = old_dim.max(0) as f32;
+    let cell = new_f / (GRID_DIM as f32);
+
+    // Tier 2: strictly inside exposed area, excluding outermost border cell.
+    let mut mask = 0u16;
+    for idx in 1..GRID_DIM - 1 {
+        let lo = (idx as f32) * cell;
+        if lo >= old_f {
+            mask |= 1u16 << idx;
+        }
+    }
+    if mask != 0 {
+        return mask;
+    }
+    // Tier 3: include outermost cell when growth falls in the last column/row.
+    for idx in 0..GRID_DIM {
+        let lo = (idx as f32) * cell;
+        let mid = ((idx as f32) + 0.5) * cell;
+        if lo >= old_f || mid >= old_f {
+            mask |= 1u16 << idx;
+        }
+    }
+    if mask != 0 {
+        return mask;
+    }
+    // Tier 4: narrow increments (< cell / 2) — select cell(s) overlapping [old_dim, new_dim).
+    for idx in 0..GRID_DIM {
+        let hi = ((idx + 1) as f32) * cell;
+        if hi > old_f {
+            mask |= 1u16 << idx;
+        }
+    }
+    mask
+}
+
+fn fold_cell_hash(mut hash: u64, cell: TileCell) -> u64 {
+    let bgra = cell.avg_bgra();
+    let op = cell.opaque_count();
+    let edges = cell.edge_count();
+    let q = u64::from(bgra[0] >> 3)
+        | (u64::from(bgra[1] >> 3) << 5)
+        | (u64::from(bgra[2] >> 3) << 10)
+        | (u64::from(u8::from(edges > 0)) << 15)
+        | (u64::from(u8::from(op >= SUBGRID_SAMPLES_PER_CELL / 2)) << 16);
+    hash ^= q;
+    hash.wrapping_mul(0x0000_0100_0000_01b3)
+}
+
+fn analyze_grid_impl(
+    cells: &[TileCell; GRID_CELLS],
+    right_strip: Option<&[TileCell; STRIP_CELLS]>,
+    bottom_strip: Option<&[TileCell; STRIP_CELLS]>,
+    old_w: i32,
+    old_h: i32,
+    new_w: i32,
+    new_h: i32,
+) -> FrameAnalysis {
     let nw = new_w.max(1) as f32;
     let nh = new_h.max(1) as f32;
     let ow = old_w.max(0) as f32;
@@ -146,23 +355,11 @@ pub fn analyze_tile_grid(
     let grew_h = new_h > old_h + 2;
     let narrow_vertical_only = !grew_w && grew_h && (new_h - old_h) <= 180;
 
-    let mut exposed_cells = 0usize;
-    let mut exposed_opaque_sum = 0u64;
-    let mut exposed_non_black_sum = 0u64;
-    let mut exposed_samples_total = 0u64;
-    let mut exposed_flat_count = 0usize;
-    let mut exposed_dark_flat_count = 0usize;
-    let mut exposed_edge_sum = 0u64;
-    let mut exp_flat_bins: [([u8; 3], usize); 16] = [([0; 3], 0); 16];
-    let mut exp_flat_bin_len = 0usize;
-
-    let mut exp_min_bgr = [255u8; 3];
-    let mut exp_max_bgr = [0u8; 3];
-    let mut exp_color_sum = [0u64; 3];
-    let mut exp_opaque_cells = 0usize;
-
+    let mut exposed = ExposedAccumulator::new();
     let mut unexposed_cells = 0usize;
     let mut unexposed_edge_sum = 0u64;
+    let mut unexposed_fallback_cells = 0usize;
+    let mut unexposed_fallback_edge_sum = 0u64;
 
     let mut interior_cells = 0usize;
     let mut interior_edge_sum = 0u64;
@@ -176,25 +373,17 @@ pub fn analyze_tile_grid(
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
 
     for ty in 0..GRID_DIM {
-        let cell_y_lo = (ty as f32) * nh / (GRID_DIM as f32);
         let cell_y_mid = ((ty as f32) + 0.5) * nh / (GRID_DIM as f32);
+        let cell_y_hi = ((ty + 1) as f32) * nh / (GRID_DIM as f32);
         for tx in 0..GRID_DIM {
-            let cell_x_lo = (tx as f32) * nw / (GRID_DIM as f32);
             let cell_x_mid = ((tx as f32) + 0.5) * nw / (GRID_DIM as f32);
+            let cell_x_hi = ((tx + 1) as f32) * nw / (GRID_DIM as f32);
             let cell = cells[ty * GRID_DIM + tx];
             let bgra = cell.avg_bgra();
             let op = cell.opaque_count();
-            let nb = cell.non_black_count();
             let edges = cell.edge_count();
 
-            // FNV-1a structural fingerprint across all 256 cells
-            let q = u64::from(bgra[0] >> 3)
-                | (u64::from(bgra[1] >> 3) << 5)
-                | (u64::from(bgra[2] >> 3) << 10)
-                | (u64::from(u8::from(edges > 0)) << 15)
-                | (u64::from(u8::from(op >= SUBGRID_SAMPLES_PER_CELL / 2)) << 16);
-            hash ^= q;
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            hash = fold_cell_hash(hash, cell);
 
             let in_client_interior =
                 (1..GRID_DIM - 1).contains(&tx) && (1..GRID_DIM - 1).contains(&ty);
@@ -229,102 +418,146 @@ pub fn analyze_tile_grid(
                 }
             }
 
-            // Deep 2-cell chrome exclusion + 1-cell seam skip requires >= 33% growth
-            // (at least ~5 grid columns/rows) so medium growths like +380 px divider resizes
-            // never collapse to 0 exposed cells (`EmptyContentSize`).
-            let dw = new_w.saturating_sub(old_w);
-            let dh = new_h.saturating_sub(old_h);
-            let large_growth_w = dw > 300 && dw.saturating_mul(3) >= new_w;
-            let large_growth_h = dh > 300 && dh.saturating_mul(3) >= new_h;
-            let moderate_growth = dw > 180 || dh > 180;
-            let in_exposed = if grew_w || grew_h {
-                let cell_w = nw / (GRID_DIM as f32);
-                let cell_h = nh / (GRID_DIM as f32);
-                // On large growths (> 300 px), exclude the 2-cell top/bottom/side chrome ring
-                // (titlebar + VS Code tab bar + status bar) and the 1-cell resize seam so
-                // chrome-first Electron/Chromium repaints cannot mask an empty client pane.
-                let exp_w = if large_growth_w {
-                    cell_x_lo >= ow + cell_w
-                } else {
-                    grew_w && (cell_x_mid >= ow || cell_x_lo >= ow)
-                };
-                let exp_h = if large_growth_h {
-                    cell_y_lo >= oh + cell_h
-                } else {
-                    grew_h && (cell_y_mid >= oh || cell_y_lo >= oh)
-                };
-                let raw_exp = exp_w || exp_h;
-                if large_growth_w || large_growth_h {
-                    raw_exp && is_interior
-                } else if moderate_growth {
-                    raw_exp && in_client_interior
-                } else {
-                    raw_exp
+            if (grew_w || grew_h) && in_client_interior {
+                let strictly_unexposed =
+                    (!grew_w || cell_x_hi <= ow + 0.5) && (!grew_h || cell_y_hi <= oh + 0.5);
+                if strictly_unexposed {
+                    unexposed_cells += 1;
+                    unexposed_edge_sum += u64::from(edges);
+                } else if (!grew_w || cell_x_mid < ow) && (!grew_h || cell_y_mid < oh) {
+                    unexposed_fallback_cells += 1;
+                    unexposed_fallback_edge_sum += u64::from(edges);
                 }
-            } else {
-                is_interior
-            };
-
-            if in_exposed {
-                exposed_cells += 1;
-                exposed_samples_total += u64::from(SUBGRID_SAMPLES_PER_CELL);
-                exposed_opaque_sum += u64::from(op);
-                exposed_non_black_sum += u64::from(nb);
-                exposed_edge_sum += u64::from(edges);
-                if cell.is_flat() {
-                    exposed_flat_count += 1;
-                    if op > 0 {
-                        if is_dark_blank_bgr([bgra[0], bgra[1], bgra[2]]) {
-                            exposed_dark_flat_count += 1;
-                        }
-                        let key = [bgra[0] >> 3, bgra[1] >> 3, bgra[2] >> 3];
-                        if let Some(bin) = exp_flat_bins[..exp_flat_bin_len]
-                            .iter_mut()
-                            .find(|b| b.0 == key)
-                        {
-                            bin.1 += 1;
-                        } else if exp_flat_bin_len < exp_flat_bins.len() {
-                            exp_flat_bins[exp_flat_bin_len] = (key, 1);
-                            exp_flat_bin_len += 1;
-                        }
-                    }
-                }
-                if op > 0 {
-                    exp_opaque_cells += 1;
-                    for ch in 0..3 {
-                        exp_min_bgr[ch] = exp_min_bgr[ch].min(bgra[ch]);
-                        exp_max_bgr[ch] = exp_max_bgr[ch].max(bgra[ch]);
-                        exp_color_sum[ch] += u64::from(bgra[ch]);
-                    }
-                }
-            } else if (1..GRID_DIM - 1).contains(&tx) && (1..GRID_DIM - 1).contains(&ty) {
-                unexposed_cells += 1;
-                unexposed_edge_sum += u64::from(edges);
             }
         }
     }
 
-    let exposed_opaque_ratio = if exposed_samples_total > 0 {
-        exposed_opaque_sum as f32 / exposed_samples_total as f32
+    if let Some(strip) = right_strip {
+        for &c in strip {
+            hash = fold_cell_hash(hash, c);
+        }
+    }
+    if let Some(strip) = bottom_strip {
+        for &c in strip {
+            hash = fold_cell_hash(hash, c);
+        }
+    }
+
+    if !grew_w && !grew_h {
+        for ty in 2..GRID_DIM - 2 {
+            for tx in 2..GRID_DIM - 2 {
+                exposed.push(cells[ty * GRID_DIM + tx]);
+            }
+        }
+    } else {
+        let mut visited = [false; GRID_CELLS];
+
+        if grew_w {
+            let (strict_x, deep_x) = select_strict_2d_axis_mask(old_w, new_w);
+            if strict_x != 0 {
+                let y_range = if deep_x {
+                    2..GRID_DIM - 2
+                } else {
+                    1..GRID_DIM - 1
+                };
+                for ty in y_range {
+                    for tx in 0..GRID_DIM {
+                        if (strict_x & (1u16 << tx)) != 0 {
+                            let idx = ty * GRID_DIM + tx;
+                            if !visited[idx] {
+                                visited[idx] = true;
+                                exposed.push(cells[idx]);
+                            }
+                        }
+                    }
+                }
+            } else if let Some(strip) = right_strip {
+                for &cell in strip {
+                    exposed.push(cell);
+                }
+            } else {
+                let x_mask = select_fallback_axis_mask(old_w, new_w);
+                for ty in 1..GRID_DIM - 1 {
+                    for tx in 0..GRID_DIM {
+                        if (x_mask & (1u16 << tx)) != 0 {
+                            let idx = ty * GRID_DIM + tx;
+                            if !visited[idx] {
+                                visited[idx] = true;
+                                exposed.push(cells[idx]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if grew_h {
+            let (strict_y, deep_y) = select_strict_2d_axis_mask(old_h, new_h);
+            if strict_y != 0 {
+                let x_range = if deep_y {
+                    2..GRID_DIM - 2
+                } else {
+                    1..GRID_DIM - 1
+                };
+                for ty in 0..GRID_DIM {
+                    if (strict_y & (1u16 << ty)) != 0 {
+                        for tx in x_range.clone() {
+                            let idx = ty * GRID_DIM + tx;
+                            if !visited[idx] {
+                                visited[idx] = true;
+                                exposed.push(cells[idx]);
+                            }
+                        }
+                    }
+                }
+            } else if let Some(strip) = bottom_strip {
+                for &cell in strip {
+                    exposed.push(cell);
+                }
+            } else {
+                let y_mask = select_fallback_axis_mask(old_h, new_h);
+                for ty in 0..GRID_DIM {
+                    if (y_mask & (1u16 << ty)) != 0 {
+                        for tx in 1..GRID_DIM - 1 {
+                            let idx = ty * GRID_DIM + tx;
+                            if !visited[idx] {
+                                visited[idx] = true;
+                                exposed.push(cells[idx]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if unexposed_cells == 0 {
+        unexposed_cells = unexposed_fallback_cells;
+        unexposed_edge_sum = unexposed_fallback_edge_sum;
+    }
+
+    let exposed_cells = exposed.cells;
+    let exposed_opaque_ratio = if exposed.samples_total > 0 {
+        exposed.opaque_sum as f32 / exposed.samples_total as f32
     } else {
         0.0
     };
-    let exposed_non_black_ratio = if exposed_samples_total > 0 {
-        exposed_non_black_sum as f32 / exposed_samples_total as f32
+    let exposed_non_black_ratio = if exposed.samples_total > 0 {
+        exposed.non_black_sum as f32 / exposed.samples_total as f32
     } else {
         0.0
     };
     let exposed_flat_ratio = if exposed_cells > 0 {
-        exposed_flat_count as f32 / exposed_cells as f32
+        exposed.flat_count as f32 / exposed_cells as f32
     } else {
         0.0
     };
     let exposed_dark_flat_ratio = if exposed_cells > 0 {
-        exposed_dark_flat_count as f32 / exposed_cells as f32
+        exposed.dark_flat_count as f32 / exposed_cells as f32
     } else {
         0.0
     };
-    let exposed_dominant_flat_count = exp_flat_bins[..exp_flat_bin_len]
+    let exposed_dominant_flat_count = exposed.flat_bins[..exposed.flat_bin_len]
         .iter()
         .map(|b| b.1)
         .max()
@@ -335,7 +568,7 @@ pub fn analyze_tile_grid(
         0.0
     };
     let exposed_edge_density = if exposed_cells > 0 {
-        exposed_edge_sum as f32 / exposed_cells as f32
+        exposed.edge_sum as f32 / exposed_cells as f32
     } else {
         0.0
     };
@@ -350,19 +583,19 @@ pub fn analyze_tile_grid(
         0.0
     };
 
-    let exp_color_spread = if exp_opaque_cells > 0 {
-        (exp_max_bgr[0] - exp_min_bgr[0])
-            .max(exp_max_bgr[1] - exp_min_bgr[1])
-            .max(exp_max_bgr[2] - exp_min_bgr[2])
+    let exp_color_spread = if exposed.opaque_cells > 0 {
+        (exposed.max_bgr[0] - exposed.min_bgr[0])
+            .max(exposed.max_bgr[1] - exposed.min_bgr[1])
+            .max(exposed.max_bgr[2] - exposed.min_bgr[2])
     } else {
         0
     };
-    let exposed_all_same_color = exp_opaque_cells > 0 && exp_color_spread <= 6;
-    let exposed_color_bgr = if exp_opaque_cells > 0 {
+    let exposed_all_same_color = exposed.opaque_cells > 0 && exp_color_spread <= 6;
+    let exposed_color_bgr = if exposed.opaque_cells > 0 {
         [
-            (exp_color_sum[0] / exp_opaque_cells as u64) as u8,
-            (exp_color_sum[1] / exp_opaque_cells as u64) as u8,
-            (exp_color_sum[2] / exp_opaque_cells as u64) as u8,
+            (exposed.color_sum[0] / exposed.opaque_cells as u64) as u8,
+            (exposed.color_sum[1] / exposed.opaque_cells as u64) as u8,
+            (exposed.color_sum[2] / exposed.opaque_cells as u64) as u8,
         ]
     } else {
         [0, 0, 0]
@@ -389,6 +622,14 @@ pub fn analyze_tile_grid(
         }
     }
 
+    let dw = new_w.saturating_sub(old_w);
+    let dh = new_h.saturating_sub(old_h);
+    let narrow_marginal_strip = (grew_w || grew_h)
+        && dw <= 300
+        && dh <= 300
+        && dw.saturating_mul(3) < new_w
+        && dh.saturating_mul(3) < new_h;
+
     FrameAnalysis {
         exposed_cells,
         exposed_opaque_ratio,
@@ -404,9 +645,11 @@ pub fn analyze_tile_grid(
         quadrant_edges,
         dominant_interior_bgra,
         content_hash: hash,
+        exposed_hash: exposed.hash,
         narrow_vertical_only,
-        large_horizontal_growth: new_w.saturating_sub(old_w) > 300,
-        large_vertical_growth: new_h.saturating_sub(old_h) > 300,
+        narrow_marginal_strip,
+        large_horizontal_growth: dw > 300,
+        large_vertical_growth: dh > 300,
     }
 }
 
@@ -517,10 +760,16 @@ pub fn evaluate_frame_analysis(
         && analysis.exposed_flat_ratio >= 0.85
         && is_dark_blank_bgr(analysis.exposed_color_bgr);
     let dark_blank_dominant =
-        analysis.exposed_cells >= 16 && analysis.exposed_dark_flat_ratio >= 0.85;
+        analysis.exposed_cells >= 12 && analysis.exposed_dark_flat_ratio >= 0.85;
     if dark_blank_uniform || dark_blank_dominant {
-        if analysis.narrow_vertical_only && analysis.interior_edge_density >= 0.5 {
-            return FrameVerdict::Valid;
+        if (analysis.narrow_vertical_only || analysis.narrow_marginal_strip)
+            && analysis.interior_edge_density >= 0.5
+        {
+            // A narrow/marginal non-black dark strip (<=300 px and <33% of window) on a
+            // dark-themed editor/IDE may be either a delayed unpainted gutter or legitimate
+            // empty dark background margin — hold via quiescence so unpainted gutters still
+            // wait for repaint while static dark editor margins confirm instead of timing out.
+            return FrameVerdict::SuspectFlat(RejectReason::DarkBlankFill);
         }
         return FrameVerdict::Rejected(RejectReason::DarkBlankFill);
     }
@@ -530,7 +779,7 @@ pub fn evaluate_frame_analysis(
     //    unpainted canvas while either the unexposed half or learned app baseline has structure.
     let ref_edge_density = baseline_edge_density.max(analysis.unexposed_edge_density);
     let app_is_structurally_rich = ref_edge_density >= 0.6;
-    if analysis.exposed_cells >= 24
+    if analysis.exposed_cells >= 16
         && (analysis.exposed_dominant_flat_ratio >= 0.85
             || (analysis.exposed_all_same_color
                 && analysis.exposed_flat_ratio >= 0.85
@@ -542,7 +791,7 @@ pub fn evaluate_frame_analysis(
 
     // 5. Partial-pane blank detection: e.g. outer chrome or middle panel painted while
     //    most of the deep exposed band remains flat/sparse relative to the painted half.
-    if analysis.exposed_cells >= 24
+    if analysis.exposed_cells >= 16
         && analysis.exposed_flat_ratio >= 0.78
         && analysis.exposed_edge_density <= 0.30
         && ref_edge_density >= 0.8
@@ -716,12 +965,18 @@ impl AppRepaintProfiler {
         &self,
         pid: u32,
         saw_blank: bool,
+        large_change: bool,
         was_uncloaked_resize: bool,
         dpi_changed: bool,
         saw_reflow_delta: bool,
     ) -> (i64, i64) {
         let st = self.stats(pid);
-        let dwell_ms: i64 = if saw_reflow_delta {
+        let dwell_ms: i64 = if !large_change && !dpi_changed && !was_uncloaked_resize {
+            // Small single-strip divider adjustment already passed exposed-strip pixel
+            // validation; a short 32 ms confirmation avoids colliding with SmallAdjustment's
+            // 215 ms ceiling while still catching immediate blank reversions.
+            32
+        } else if saw_reflow_delta {
             75
         } else if saw_blank || dpi_changed || (was_uncloaked_resize && self.is_multi_stage_app(pid))
         {
@@ -739,7 +994,7 @@ impl AppRepaintProfiler {
             };
             learned.clamp(350.0, 500.0) as i64
         } else if was_uncloaked_resize && !saw_reflow_delta && self.is_multi_stage_app(pid) {
-            (st.ewma_repaint_ms * 0.95).clamp(240.0, 380.0) as i64
+            (st.ewma_repaint_ms * 0.80).clamp(180.0, 280.0) as i64
         } else {
             0
         };
@@ -802,8 +1057,15 @@ mod gpu_compute {
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     use windows::core::{HRESULT, PCSTR, w};
 
-    use super::{GRID_CELLS, GRID_DIM, TileCell};
+    use super::{GRID_CELLS, GRID_DIM, RESIZE_GRID_CELLS, ResizeGridResult, STRIP_CELLS, TileCell};
     use crate::render::d3d11::D3d11Context;
+
+    const INITIAL_COMPUTE_SLOTS: usize = 4;
+    const INITIAL_FALLBACK_SLOTS: usize = 2;
+    const MAX_READBACK_SLOTS: usize = 16;
+    const FLAG_RIGHT_STRIP: u32 = 1;
+    const FLAG_BOTTOM_STRIP: u32 = 2;
+    const DEFAULT_MARGIN_PX: u32 = 4;
 
     const HLSL_GRID_SHADER: &str = r#"
 Texture2D<float4> SrcTex : register(t0);
@@ -820,24 +1082,24 @@ RWStructuredBuffer<TileCell> OutCells : register(u0);
 cbuffer Params : register(b0) {
     uint ValidW;
     uint ValidH;
+    uint OldW;
+    uint OldH;
     uint MarginPx;
-    uint Pad;
+    uint Flags;
+    uint Pad0;
+    uint Pad1;
 };
 
-[numthreads(16, 16, 1)]
-void CSMain(uint3 tid : SV_DispatchThreadID) {
-    uint tx = tid.x;
-    uint ty = tid.y;
-    if (tx >= 16 || ty >= 16) return;
-
-    uint x0 = (tx * ValidW) / 16;
-    uint x1 = ((tx + 1) * ValidW) / 16;
-    uint y0 = (ty * ValidH) / 16;
-    uint y1 = ((ty + 1) * ValidH) / 16;
-
-    uint maxX = (ValidW > 0) ? (ValidW - 1) : 0;
-    uint maxY = (ValidH > 0) ? (ValidH - 1) : 0;
-
+TileCell SampleRect(
+    uint x0,
+    uint x1,
+    uint y0,
+    uint y1,
+    uint clampMinX,
+    uint clampMaxX,
+    uint clampMinY,
+    uint clampMaxY
+) {
     uint opaqueCount = 0;
     uint nonBlackCount = 0;
     uint edgeCount = 0;
@@ -853,12 +1115,12 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
     [unroll]
     for (uint sy = 0; sy < 6; ++sy) {
         uint py = y0 + ((y1 > y0) ? ((sy * 2 + 1) * (y1 - y0)) / 12 : 0);
-        py = clamp(py, min(MarginPx, maxY), (maxY > MarginPx) ? (maxY - MarginPx) : maxY);
+        py = clamp(py, clampMinY, clampMaxY);
         uint prevR = 0, prevG = 0, prevB = 0;
         [unroll]
         for (uint sx = 0; sx < 6; ++sx) {
             uint px = x0 + ((x1 > x0) ? ((sx * 2 + 1) * (x1 - x0)) / 12 : 0);
-            px = clamp(px, min(MarginPx, maxX), (maxX > MarginPx) ? (maxX - MarginPx) : maxX);
+            px = clamp(px, clampMinX, clampMaxX);
 
             float4 c = SrcTex.Load(int3(px, py, 0));
             uint r = (uint)round(saturate(c.r) * 255.0);
@@ -911,7 +1173,79 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
     res.w1 = (edgeCount & 0xFFFF) | ((spread & 0xFFFF) << 16);
     res.w2 = (avgB & 0xFF) | ((avgG & 0xFF) << 8) | ((avgR & 0xFF) << 16) | ((avgA & 0xFF) << 24);
     res.w3 = (minLuma & 0xFF) | ((maxLuma & 0xFF) << 8) | ((chroma & 0xFF) << 16);
-    OutCells[ty * 16 + tx] = res;
+    return res;
+}
+
+[numthreads(16, 18, 1)]
+void CSMain(uint3 tid : SV_DispatchThreadID) {
+    uint tx = tid.x;
+    uint ty = tid.y;
+    if (tx >= 16 || ty >= 18) return;
+
+    uint maxX = (ValidW > 0) ? (ValidW - 1) : 0;
+    uint maxY = (ValidH > 0) ? (ValidH - 1) : 0;
+    uint x0 = 0, x1 = 0, y0 = 0, y1 = 0;
+    uint clampMinX = 0, clampMaxX = 0, clampMinY = 0, clampMaxY = 0;
+    uint outIdx = ty * 16 + tx;
+
+    if (ty < 16) {
+        x0 = (tx * ValidW) / 16;
+        x1 = ((tx + 1) * ValidW) / 16;
+        y0 = (ty * ValidH) / 16;
+        y1 = ((ty + 1) * ValidH) / 16;
+        clampMinX = min(MarginPx, maxX);
+        clampMaxX = (maxX > MarginPx) ? (maxX - MarginPx) : maxX;
+        clampMinY = min(MarginPx, maxY);
+        clampMaxY = (maxY > MarginPx) ? (maxY - MarginPx) : maxY;
+    } else if (ty == 16) {
+        outIdx = 256u + tx;
+        if ((Flags & 1u) == 0u || ValidW <= OldW) {
+            TileCell zeroCell = { 0, 0, 0, 0 };
+            OutCells[outIdx] = zeroCell;
+            return;
+        }
+        uint dw = ValidW - OldW;
+        uint leftInset = (dw > 300u && dw * 3u >= ValidW) ? min(dw / 8u, 24u) : 0u;
+        uint rightInset = (dw > 180u) ? min(max(MarginPx, dw / 16u), 24u) : min(MarginPx, dw / 4u);
+        x0 = min(OldW + leftInset, maxX);
+        x1 = (ValidW > rightInset) ? max(x0 + 1u, ValidW - rightInset) : (x0 + 1u);
+        x1 = min(x1, ValidW);
+        clampMinX = x0;
+        clampMaxX = (x1 > 0u) ? (x1 - 1u) : x0;
+
+        uint yPad = (ValidH >= 64u) ? (ValidH / 16u) : min(MarginPx, ValidH / 4u);
+        uint ySpan = (ValidH > yPad * 2u) ? (ValidH - yPad * 2u) : ValidH;
+        y0 = yPad + (tx * ySpan) / 16u;
+        y1 = yPad + ((tx + 1u) * ySpan) / 16u;
+        y1 = max(y1, min(y0 + 1u, ValidH));
+        clampMinY = min(yPad, maxY);
+        clampMaxY = (maxY > yPad) ? (maxY - yPad) : maxY;
+    } else {
+        outIdx = 272u + tx;
+        if ((Flags & 2u) == 0u || ValidH <= OldH) {
+            TileCell zeroCell = { 0, 0, 0, 0 };
+            OutCells[outIdx] = zeroCell;
+            return;
+        }
+        uint dh = ValidH - OldH;
+        uint topInset = (dh > 300u && dh * 3u >= ValidH) ? min(dh / 8u, 24u) : 0u;
+        uint botInset = (dh > 180u) ? min(max(MarginPx, dh / 16u), 24u) : min(MarginPx, dh / 4u);
+        y0 = min(OldH + topInset, maxY);
+        y1 = (ValidH > botInset) ? max(y0 + 1u, ValidH - botInset) : (y0 + 1u);
+        y1 = min(y1, ValidH);
+        clampMinY = y0;
+        clampMaxY = (y1 > 0u) ? (y1 - 1u) : y0;
+
+        uint xPad = (ValidW >= 64u) ? (ValidW / 16u) : min(MarginPx, ValidW / 4u);
+        uint xSpan = (ValidW > xPad * 2u) ? (ValidW - xPad * 2u) : ValidW;
+        x0 = xPad + (tx * xSpan) / 16u;
+        x1 = xPad + ((tx + 1u) * xSpan) / 16u;
+        x1 = max(x1, min(x0 + 1u, ValidW));
+        clampMinX = min(xPad, maxX);
+        clampMaxX = (maxX > xPad) ? (maxX - xPad) : maxX;
+    }
+
+    OutCells[outIdx] = SampleRect(x0, x1, y0, y1, clampMinX, clampMaxX, clampMinY, clampMaxY);
 }
 "#;
 
@@ -920,8 +1254,12 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
     struct GridParams {
         valid_w: u32,
         valid_h: u32,
+        old_w: u32,
+        old_h: u32,
         margin_px: u32,
-        pad: u32,
+        flags: u32,
+        pad0: u32,
+        pad1: u32,
     }
 
     type D3dCompileFn = unsafe extern "system" fn(
@@ -985,26 +1323,47 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
             .as_deref()
     }
 
-    /// Double-buffered asynchronous D3D11 compute-shader grid analyzer.
+    struct ComputeReadbackSlot {
+        buffer: ID3D11Buffer,
+        in_use: bool,
+        version: u64,
+        has_right_strip: bool,
+        has_bottom_strip: bool,
+    }
+
+    struct FallbackReadbackSlot {
+        texture: ID3D11Texture2D,
+        in_use: bool,
+        version: u64,
+        has_right_strip: bool,
+        has_bottom_strip: bool,
+    }
+
+    /// Exclusively-owned, versioned asynchronous D3D11 compute-shader grid analyzer.
     ///
-    /// Falls back cleanly to a compact batched staging readback if the system lacks
-    /// `d3dcompiler_47.dll` or if an incoming WGC texture lacks `D3D11_BIND_SHADER_RESOURCE`.
+    /// Each pending request reserves its own staging readback slot until it is
+    /// either read back or explicitly discarded via [`Self::discard_ticket`],
+    /// guaranteeing concurrent windows can never overwrite each other's results.
+    ///
+    /// Falls back cleanly to per-slot batched staging readback textures if the
+    /// system lacks `d3dcompiler_47.dll` or an incoming WGC texture lacks SRV bind.
     pub struct GpuGridValidator {
         d3d11: D3d11Context,
         shader: Option<ID3D11ComputeShader>,
         cbuffer: Option<ID3D11Buffer>,
         uav_buf: Option<ID3D11Buffer>,
         uav: Option<ID3D11UnorderedAccessView>,
-        staging_ring: Vec<ID3D11Buffer>,
-        /// Fallback 16x16 staging texture when a texture cannot be bound as SRV.
-        fallback_staging: Option<ID3D11Texture2D>,
-        ring_cursor: usize,
+        compute_slots: Vec<ComputeReadbackSlot>,
+        fallback_slots: Vec<FallbackReadbackSlot>,
+        next_version: u64,
     }
 
-    /// Pending non-blocking readback ticket from [`GpuGridValidator::dispatch`].
-    #[derive(Copy, Clone, Debug)]
+    /// Pending non-blocking readback ticket from [`GpuGridValidator::dispatch`]
+    /// or [`GpuGridValidator::dispatch_for_resize`].
+    #[derive(Copy, Clone, Eq, PartialEq, Debug)]
     pub struct PendingGridTicket {
         pub slot: usize,
+        pub version: u64,
         pub is_compute: bool,
     }
 
@@ -1016,9 +1375,9 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
                 cbuffer: None,
                 uav_buf: None,
                 uav: None,
-                staging_ring: Vec::with_capacity(2),
-                fallback_staging: None,
-                ring_cursor: 0,
+                compute_slots: Vec::with_capacity(INITIAL_COMPUTE_SLOTS),
+                fallback_slots: Vec::with_capacity(INITIAL_FALLBACK_SLOTS),
+                next_version: 1,
             };
             validator.init_compute();
             validator.init_fallback_staging();
@@ -1027,6 +1386,69 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
 
         pub fn uses_compute_shader(&self) -> bool {
             self.shader.is_some()
+        }
+
+        pub fn in_use_count(&self) -> usize {
+            self.compute_slots.iter().filter(|s| s.in_use).count()
+                + self.fallback_slots.iter().filter(|s| s.in_use).count()
+        }
+
+        #[cfg(test)]
+        pub(crate) fn disable_compute_for_test(&mut self) {
+            self.shader = None;
+        }
+
+        fn next_ticket_version(&mut self) -> u64 {
+            let v = self.next_version;
+            self.next_version = self.next_version.wrapping_add(1).max(1);
+            v
+        }
+
+        fn create_compute_staging_buffer(&self) -> Option<ID3D11Buffer> {
+            let total_bytes = (std::mem::size_of::<TileCell>() * RESIZE_GRID_CELLS) as u32;
+            let stg_desc = D3D11_BUFFER_DESC {
+                ByteWidth: total_bytes,
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+                StructureByteStride: 0,
+            };
+            let mut buf = None;
+            unsafe {
+                self.d3d11
+                    .device()
+                    .CreateBuffer(&stg_desc, None, Some(&mut buf))
+                    .ok()?;
+            }
+            buf
+        }
+
+        fn create_fallback_staging_texture(&self) -> Option<ID3D11Texture2D> {
+            // 32x32 full grid (2x2 per 16x16 cell) + 32x2 right strip + 32x2 bottom strip.
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: (GRID_DIM * 2) as u32,
+                Height: (GRID_DIM * 2 + 4) as u32,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut tex = None;
+            unsafe {
+                self.d3d11
+                    .device()
+                    .CreateTexture2D(&desc, None, Some(&mut tex))
+                    .ok()?;
+            }
+            tex
         }
 
         fn init_compute(&mut self) {
@@ -1056,7 +1478,7 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
             }
 
             let stride = std::mem::size_of::<TileCell>() as u32;
-            let total_bytes = stride * GRID_CELLS as u32;
+            let total_bytes = stride * RESIZE_GRID_CELLS as u32;
             let uav_desc = D3D11_BUFFER_DESC {
                 ByteWidth: total_bytes,
                 Usage: D3D11_USAGE_DEFAULT,
@@ -1079,7 +1501,7 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
                 Anonymous: D3D11_UNORDERED_ACCESS_VIEW_DESC_0 {
                     Buffer: D3D11_BUFFER_UAV {
                         FirstElement: 0,
-                        NumElements: GRID_CELLS as u32,
+                        NumElements: RESIZE_GRID_CELLS as u32,
                         Flags: 0,
                     },
                 },
@@ -1091,68 +1513,138 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
                 return;
             }
 
-            let stg_desc = D3D11_BUFFER_DESC {
-                ByteWidth: total_bytes,
-                Usage: D3D11_USAGE_STAGING,
-                BindFlags: 0,
-                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                MiscFlags: 0,
-                StructureByteStride: 0,
-            };
-            let mut ring = Vec::with_capacity(2);
-            for _ in 0..2 {
-                let mut buf = None;
-                if unsafe { dev.CreateBuffer(&stg_desc, None, Some(&mut buf)) }.is_err() {
+            let mut slots = Vec::with_capacity(INITIAL_COMPUTE_SLOTS);
+            for _ in 0..INITIAL_COMPUTE_SLOTS {
+                let Some(buffer) = self.create_compute_staging_buffer() else {
                     return;
-                }
-                if let Some(b) = buf {
-                    ring.push(b);
-                }
-            }
-            if ring.len() != 2 {
-                return;
+                };
+                slots.push(ComputeReadbackSlot {
+                    buffer,
+                    in_use: false,
+                    version: 0,
+                    has_right_strip: false,
+                    has_bottom_strip: false,
+                });
             }
 
             self.shader = Some(cs);
             self.cbuffer = cb;
             self.uav_buf = Some(uav_buf);
             self.uav = uav;
-            self.staging_ring = ring;
+            self.compute_slots = slots;
         }
 
         fn init_fallback_staging(&mut self) {
-            let desc = D3D11_TEXTURE2D_DESC {
-                Width: (GRID_DIM * 2) as u32,
-                Height: (GRID_DIM * 2) as u32,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_STAGING,
-                BindFlags: 0,
-                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                MiscFlags: 0,
-            };
-            let mut tex = None;
-            if unsafe {
-                self.d3d11
-                    .device()
-                    .CreateTexture2D(&desc, None, Some(&mut tex))
-            }
-            .is_ok()
-            {
-                self.fallback_staging = tex;
+            for _ in 0..INITIAL_FALLBACK_SLOTS {
+                if let Some(texture) = self.create_fallback_staging_texture() {
+                    self.fallback_slots.push(FallbackReadbackSlot {
+                        texture,
+                        in_use: false,
+                        version: 0,
+                        has_right_strip: false,
+                        has_bottom_strip: false,
+                    });
+                }
             }
         }
 
-        /// Submits GPU compute analysis (non-blocking) for `texture` and returns a ticket
-        /// whose result can be polled with [`Self::try_read_grid`].
+        fn acquire_compute_slot(
+            &mut self,
+            has_right_strip: bool,
+            has_bottom_strip: bool,
+        ) -> Option<(usize, u64)> {
+            let idx = if let Some(free) = self.compute_slots.iter().position(|s| !s.in_use) {
+                free
+            } else if self.compute_slots.len() < MAX_READBACK_SLOTS {
+                let buffer = self.create_compute_staging_buffer()?;
+                let idx = self.compute_slots.len();
+                self.compute_slots.push(ComputeReadbackSlot {
+                    buffer,
+                    in_use: false,
+                    version: 0,
+                    has_right_strip: false,
+                    has_bottom_strip: false,
+                });
+                idx
+            } else {
+                return None;
+            };
+            let version = self.next_ticket_version();
+            let slot = &mut self.compute_slots[idx];
+            slot.in_use = true;
+            slot.version = version;
+            slot.has_right_strip = has_right_strip;
+            slot.has_bottom_strip = has_bottom_strip;
+            Some((idx, version))
+        }
+
+        fn acquire_fallback_slot(
+            &mut self,
+            has_right_strip: bool,
+            has_bottom_strip: bool,
+        ) -> Option<(usize, u64)> {
+            let idx = if let Some(free) = self.fallback_slots.iter().position(|s| !s.in_use) {
+                free
+            } else if self.fallback_slots.len() < MAX_READBACK_SLOTS {
+                let texture = self.create_fallback_staging_texture()?;
+                let idx = self.fallback_slots.len();
+                self.fallback_slots.push(FallbackReadbackSlot {
+                    texture,
+                    in_use: false,
+                    version: 0,
+                    has_right_strip: false,
+                    has_bottom_strip: false,
+                });
+                idx
+            } else {
+                return None;
+            };
+            let version = self.next_ticket_version();
+            let slot = &mut self.fallback_slots[idx];
+            slot.in_use = true;
+            slot.version = version;
+            slot.has_right_strip = has_right_strip;
+            slot.has_bottom_strip = has_bottom_strip;
+            Some((idx, version))
+        }
+
+        /// Releases a previously issued ticket when its owner cancels, retargets,
+        /// or observes a newer invalidating frame before readback completes.
+        pub fn discard_ticket(&mut self, ticket: PendingGridTicket) {
+            if ticket.is_compute {
+                if let Some(slot) = self.compute_slots.get_mut(ticket.slot)
+                    && slot.in_use
+                    && slot.version == ticket.version
+                {
+                    slot.in_use = false;
+                }
+            } else if let Some(slot) = self.fallback_slots.get_mut(ticket.slot)
+                && slot.in_use
+                && slot.version == ticket.version
+            {
+                slot.in_use = false;
+            }
+        }
+
+        /// Submits GPU compute analysis (non-blocking) for `texture` and returns an
+        /// exclusively-owned ticket whose result can be polled with [`Self::try_read_grid`].
         pub fn dispatch(
             &mut self,
             texture: &ID3D11Texture2D,
+            valid_w: u32,
+            valid_h: u32,
+        ) -> Option<PendingGridTicket> {
+            self.dispatch_for_resize(texture, valid_w, valid_h, valid_w, valid_h)
+        }
+
+        /// Submits GPU analysis (non-blocking) for a resize from `(old_w, old_h)` to
+        /// `(valid_w, valid_h)`, sampling both the 16x16 grid and any newly exposed
+        /// right/bottom strips in a single GPU dispatch.
+        pub fn dispatch_for_resize(
+            &mut self,
+            texture: &ID3D11Texture2D,
+            old_w: u32,
+            old_h: u32,
             valid_w: u32,
             valid_h: u32,
         ) -> Option<PendingGridTicket> {
@@ -1161,11 +1653,24 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
             }
             let mut tex_desc = D3D11_TEXTURE2D_DESC::default();
             unsafe { texture.GetDesc(&mut tex_desc) };
+            let vw = valid_w.min(tex_desc.Width);
+            let vh = valid_h.min(tex_desc.Height);
+            if vw == 0 || vh == 0 {
+                return None;
+            }
+            let ow = old_w.min(vw);
+            let oh = old_h.min(vh);
+            let has_right_strip = vw > ow.saturating_add(2);
+            let has_bottom_strip = vh > oh.saturating_add(2);
+            let flags = (u32::from(has_right_strip) * FLAG_RIGHT_STRIP)
+                | (u32::from(has_bottom_strip) * FLAG_BOTTOM_STRIP);
             let can_bind_srv = (tex_desc.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32) != 0;
 
             if can_bind_srv
-                && let (Some(cs), Some(cb), Some(uav_buf), Some(uav)) =
-                    (&self.shader, &self.cbuffer, &self.uav_buf, &self.uav)
+                && self.shader.is_some()
+                && self.cbuffer.is_some()
+                && self.uav_buf.is_some()
+                && self.uav.is_some()
             {
                 let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
                     Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -1188,98 +1693,220 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
                 .is_ok()
                     && let Some(srv) = srv
                 {
-                    let slot = self.ring_cursor % self.staging_ring.len();
-                    self.ring_cursor = self.ring_cursor.wrapping_add(1);
+                    let (slot_idx, version) =
+                        self.acquire_compute_slot(has_right_strip, has_bottom_strip)?;
                     let params = GridParams {
-                        valid_w: valid_w.min(tex_desc.Width),
-                        valid_h: valid_h.min(tex_desc.Height),
-                        margin_px: 4,
-                        pad: 0,
+                        valid_w: vw,
+                        valid_h: vh,
+                        old_w: ow,
+                        old_h: oh,
+                        margin_px: DEFAULT_MARGIN_PX,
+                        flags,
+                        pad0: 0,
+                        pad1: 0,
                     };
-                    let _guard = self.d3d11.lock_context();
-                    let ctx = self.d3d11.immediate_context();
-                    unsafe {
-                        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                        if ctx
-                            .Map(cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
-                            .is_ok()
-                        {
-                            std::ptr::copy_nonoverlapping(
-                                &params as *const GridParams,
-                                mapped.pData.cast::<GridParams>(),
-                                1,
-                            );
-                            ctx.Unmap(cb, 0);
+                    let cs = self.shader.as_ref().unwrap();
+                    let cb = self.cbuffer.as_ref().unwrap();
+                    let uav_buf = self.uav_buf.as_ref().unwrap();
+                    let uav = self.uav.as_ref().unwrap();
+                    let staging_buf = &self.compute_slots[slot_idx].buffer;
+                    let mapped_ok = {
+                        let _guard = self.d3d11.lock_context();
+                        let ctx = self.d3d11.immediate_context();
+                        unsafe {
+                            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                            if ctx
+                                .Map(cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+                                .is_ok()
+                            {
+                                std::ptr::copy_nonoverlapping(
+                                    &params as *const GridParams,
+                                    mapped.pData.cast::<GridParams>(),
+                                    1,
+                                );
+                                ctx.Unmap(cb, 0);
+                                ctx.CSSetShader(cs, None);
+                                ctx.CSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
+                                ctx.CSSetShaderResources(0, Some(&[Some(srv)]));
+                                ctx.CSSetUnorderedAccessViews(0, 1, Some(&Some(uav.clone())), None);
+                                ctx.Dispatch(1, 1, 1);
+                                // Unbind immediately so WGC / DComp never sees lingering SRV hazard.
+                                ctx.CSSetShaderResources(0, Some(&[None]));
+                                ctx.CSSetUnorderedAccessViews(0, 1, Some(&None), None);
+                                ctx.CopyResource(staging_buf, uav_buf);
+                                true
+                            } else {
+                                false
+                            }
                         }
-                        ctx.CSSetShader(cs, None);
-                        ctx.CSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
-                        ctx.CSSetShaderResources(0, Some(&[Some(srv)]));
-                        ctx.CSSetUnorderedAccessViews(0, 1, Some(&Some(uav.clone())), None);
-                        ctx.Dispatch(1, 1, 1);
-                        // Unbind immediately so WGC / DComp never sees lingering SRV hazard.
-                        ctx.CSSetShaderResources(0, Some(&[None]));
-                        ctx.CSSetUnorderedAccessViews(0, 1, Some(&None), None);
-                        ctx.CopyResource(&self.staging_ring[slot], uav_buf);
+                    };
+                    if mapped_ok {
+                        return Some(PendingGridTicket {
+                            slot: slot_idx,
+                            version,
+                            is_compute: true,
+                        });
                     }
-                    return Some(PendingGridTicket {
-                        slot,
-                        is_compute: true,
-                    });
+                    self.compute_slots[slot_idx].in_use = false;
+                    return None;
                 }
             }
 
-            // Fallback: copy a 32x32 subsampled grid (2x2 samples per 16x16 cell).
-            let staging = self.fallback_staging.as_ref()?;
-            let vw = valid_w.min(tex_desc.Width);
-            let vh = valid_h.min(tex_desc.Height);
+            // Fallback: copy 32x32 subsampled full grid + optional 32x2 right/bottom strips
+            // into an exclusively reserved staging texture.
+            let (slot_idx, version) =
+                self.acquire_fallback_slot(has_right_strip, has_bottom_strip)?;
+            let staging = &self.fallback_slots[slot_idx].texture;
             let max_x = vw.saturating_sub(1);
             let max_y = vh.saturating_sub(1);
             let _guard = self.d3d11.lock_context();
             let ctx = self.d3d11.immediate_context();
+            let copy_px = |dst_x: u32, dst_y: u32, src_x: u32, src_y: u32| {
+                let src_box = D3D11_BOX {
+                    left: src_x,
+                    top: src_y,
+                    front: 0,
+                    right: src_x + 1,
+                    bottom: src_y + 1,
+                    back: 1,
+                };
+                unsafe {
+                    ctx.CopySubresourceRegion(
+                        staging,
+                        0,
+                        dst_x,
+                        dst_y,
+                        0,
+                        texture,
+                        0,
+                        Some(&src_box),
+                    );
+                }
+            };
             for sy in 0..(GRID_DIM * 2) {
                 let y = (((sy as u64) * 2 + 1) * u64::from(vh) / (GRID_DIM as u64 * 4)) as u32;
                 let y = y.min(max_y);
                 for sx in 0..(GRID_DIM * 2) {
                     let x = (((sx as u64) * 2 + 1) * u64::from(vw) / (GRID_DIM as u64 * 4)) as u32;
                     let x = x.min(max_x);
-                    let src_box = D3D11_BOX {
-                        left: x,
-                        top: y,
-                        front: 0,
-                        right: x + 1,
-                        bottom: y + 1,
-                        back: 1,
-                    };
-                    unsafe {
-                        ctx.CopySubresourceRegion(
-                            staging,
-                            0,
-                            sx as u32,
-                            sy as u32,
-                            0,
-                            texture,
-                            0,
-                            Some(&src_box),
-                        );
+                    copy_px(sx as u32, sy as u32, x, y);
+                }
+            }
+            if has_right_strip {
+                let dw = vw - ow;
+                let left_inset = if dw > 300 && dw.saturating_mul(3) >= vw {
+                    (dw / 8).min(24)
+                } else {
+                    0
+                };
+                let right_inset = if dw > 180 {
+                    DEFAULT_MARGIN_PX.max(dw / 16).min(24)
+                } else {
+                    DEFAULT_MARGIN_PX.min(dw / 4)
+                };
+                let sx0 = (ow + left_inset).min(max_x);
+                let sx1 = vw.saturating_sub(right_inset).max(sx0 + 1).min(vw);
+                let clamp_rx1 = sx1.saturating_sub(1).max(sx0);
+                let y_pad = if vh >= 64 {
+                    vh / 16
+                } else {
+                    DEFAULT_MARGIN_PX.min(vh / 4)
+                };
+                let y_span = vh.saturating_sub(y_pad * 2).max(1);
+                let c_min_y = y_pad.min(max_y);
+                let c_max_y = max_y.saturating_sub(y_pad).max(c_min_y);
+                for cell in 0..STRIP_CELLS {
+                    let sy0 = y_pad + ((cell as u32) * y_span) / STRIP_CELLS as u32;
+                    let sy1 = (y_pad + (((cell + 1) as u32) * y_span) / STRIP_CELLS as u32)
+                        .max((sy0 + 1).min(vh));
+                    for dy in 0..2u32 {
+                        let py = (sy0 + ((dy * 2 + 1) * sy1.saturating_sub(sy0)) / 4)
+                            .clamp(c_min_y, c_max_y);
+                        for dx in 0..2u32 {
+                            let px = (sx0 + ((dx * 2 + 1) * sx1.saturating_sub(sx0)) / 4)
+                                .clamp(sx0, clamp_rx1);
+                            copy_px((cell as u32) * 2 + dx, (GRID_DIM * 2) as u32 + dy, px, py);
+                        }
+                    }
+                }
+            }
+            if has_bottom_strip {
+                let dh = vh - oh;
+                let top_inset = if dh > 300 && dh.saturating_mul(3) >= vh {
+                    (dh / 8).min(24)
+                } else {
+                    0
+                };
+                let bot_inset = if dh > 180 {
+                    DEFAULT_MARGIN_PX.max(dh / 16).min(24)
+                } else {
+                    DEFAULT_MARGIN_PX.min(dh / 4)
+                };
+                let sy0 = (oh + top_inset).min(max_y);
+                let sy1 = vh.saturating_sub(bot_inset).max(sy0 + 1).min(vh);
+                let clamp_by1 = sy1.saturating_sub(1).max(sy0);
+                let x_pad = if vw >= 64 {
+                    vw / 16
+                } else {
+                    DEFAULT_MARGIN_PX.min(vw / 4)
+                };
+                let x_span = vw.saturating_sub(x_pad * 2).max(1);
+                let c_min_x = x_pad.min(max_x);
+                let c_max_x = max_x.saturating_sub(x_pad).max(c_min_x);
+                for cell in 0..STRIP_CELLS {
+                    let sx0 = x_pad + ((cell as u32) * x_span) / STRIP_CELLS as u32;
+                    let sx1 = (x_pad + (((cell + 1) as u32) * x_span) / STRIP_CELLS as u32)
+                        .max((sx0 + 1).min(vw));
+                    for dy in 0..2u32 {
+                        let py = (sy0 + ((dy * 2 + 1) * sy1.saturating_sub(sy0)) / 4)
+                            .clamp(sy0, clamp_by1);
+                        for dx in 0..2u32 {
+                            let px = (sx0 + ((dx * 2 + 1) * sx1.saturating_sub(sx0)) / 4)
+                                .clamp(c_min_x, c_max_x);
+                            copy_px(
+                                (cell as u32) * 2 + dx,
+                                (GRID_DIM * 2 + 2) as u32 + dy,
+                                px,
+                                py,
+                            );
+                        }
                     }
                 }
             }
             Some(PendingGridTicket {
-                slot: 0,
+                slot: slot_idx,
+                version,
                 is_compute: false,
             })
         }
 
-        /// Attempts to read back the 16x16 grid for `ticket`.
+        /// Attempts to read back the 16x16 grid for `ticket`, releasing its slot on completion.
         ///
         /// When `non_blocking` is true, uses `D3D11_MAP_FLAG_DO_NOT_WAIT` so the GPU
-        /// pipeline is never stalled; returns `Ok(None)` if the GPU is still busy.
+        /// pipeline is never stalled; returns `Ok(false)` while GPU work is pending.
         #[allow(clippy::result_unit_err)]
         pub fn try_read_grid(
-            &self,
+            &mut self,
             ticket: PendingGridTicket,
             non_blocking: bool,
             out: &mut [TileCell; GRID_CELLS],
+        ) -> Result<bool, ()> {
+            let mut full_res = ResizeGridResult::default();
+            let ready = self.try_read_resize_grid(ticket, non_blocking, &mut full_res)?;
+            if ready {
+                out.copy_from_slice(&full_res.full);
+            }
+            Ok(ready)
+        }
+
+        /// Attempts to read back both the 16x16 grid and any newly-exposed resize strips
+        /// for `ticket`, verifying exclusive slot ownership and releasing the slot on finish.
+        #[allow(clippy::result_unit_err)]
+        pub fn try_read_resize_grid(
+            &mut self,
+            ticket: PendingGridTicket,
+            non_blocking: bool,
+            out: &mut ResizeGridResult,
         ) -> Result<bool, ()> {
             let flags = if non_blocking {
                 D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32
@@ -1289,47 +1916,90 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
             let _guard = self.d3d11.lock_context();
             let ctx = self.d3d11.immediate_context();
             if ticket.is_compute {
-                let buf = self.staging_ring.get(ticket.slot).ok_or(())?;
+                let slot = self.compute_slots.get_mut(ticket.slot).ok_or(())?;
+                if !slot.in_use || slot.version != ticket.version {
+                    return Err(());
+                }
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                match unsafe { ctx.Map(buf, 0, D3D11_MAP_READ, flags, Some(&mut mapped)) } {
+                match unsafe { ctx.Map(&slot.buffer, 0, D3D11_MAP_READ, flags, Some(&mut mapped)) }
+                {
                     Ok(()) => {
                         let slice = unsafe {
-                            std::slice::from_raw_parts(mapped.pData.cast::<TileCell>(), GRID_CELLS)
+                            std::slice::from_raw_parts(
+                                mapped.pData.cast::<TileCell>(),
+                                RESIZE_GRID_CELLS,
+                            )
                         };
-                        out.copy_from_slice(slice);
-                        unsafe { ctx.Unmap(buf, 0) };
+                        out.full.copy_from_slice(&slice[..GRID_CELLS]);
+                        out.right_strip
+                            .copy_from_slice(&slice[GRID_CELLS..GRID_CELLS + STRIP_CELLS]);
+                        out.bottom_strip
+                            .copy_from_slice(&slice[GRID_CELLS + STRIP_CELLS..RESIZE_GRID_CELLS]);
+                        out.has_right_strip = slot.has_right_strip;
+                        out.has_bottom_strip = slot.has_bottom_strip;
+                        unsafe { ctx.Unmap(&slot.buffer, 0) };
+                        slot.in_use = false;
                         Ok(true)
                     }
                     Err(e) if e.code() == DXGI_ERROR_WAS_STILL_DRAWING => Ok(false),
-                    Err(_) => Err(()),
+                    Err(_) => {
+                        slot.in_use = false;
+                        Err(())
+                    }
                 }
             } else {
-                let staging = self.fallback_staging.as_ref().ok_or(())?;
+                let slot = self.fallback_slots.get_mut(ticket.slot).ok_or(())?;
+                if !slot.in_use || slot.version != ticket.version {
+                    return Err(());
+                }
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                match unsafe { ctx.Map(staging, 0, D3D11_MAP_READ, flags, Some(&mut mapped)) } {
+                match unsafe { ctx.Map(&slot.texture, 0, D3D11_MAP_READ, flags, Some(&mut mapped)) }
+                {
                     Ok(()) => {
                         let base = mapped.pData.cast::<u8>();
                         let pitch = mapped.RowPitch as usize;
+                        let read_2x2 = |cell_x: usize, row_start: usize| -> TileCell {
+                            let mut px = [[0u8; 4]; 4];
+                            for dy in 0..2 {
+                                let row = unsafe { base.add((row_start + dy) * pitch) };
+                                for dx in 0..2 {
+                                    let ptr = unsafe { row.add((cell_x * 2 + dx) * 4) };
+                                    px[dy * 2 + dx] =
+                                        unsafe { [*ptr, *ptr.add(1), *ptr.add(2), *ptr.add(3)] };
+                                }
+                            }
+                            summarize_2x2_to_cell(px)
+                        };
                         for ty in 0..GRID_DIM {
                             for tx in 0..GRID_DIM {
-                                let mut px = [[0u8; 4]; 4];
-                                for dy in 0..2 {
-                                    let row = unsafe { base.add((ty * 2 + dy) * pitch) };
-                                    for dx in 0..2 {
-                                        let ptr = unsafe { row.add((tx * 2 + dx) * 4) };
-                                        px[dy * 2 + dx] = unsafe {
-                                            [*ptr, *ptr.add(1), *ptr.add(2), *ptr.add(3)]
-                                        };
-                                    }
-                                }
-                                out[ty * GRID_DIM + tx] = summarize_2x2_to_cell(px);
+                                out.full[ty * GRID_DIM + tx] = read_2x2(tx, ty * 2);
                             }
                         }
-                        unsafe { ctx.Unmap(staging, 0) };
+                        if slot.has_right_strip {
+                            for cell in 0..STRIP_CELLS {
+                                out.right_strip[cell] = read_2x2(cell, GRID_DIM * 2);
+                            }
+                        } else {
+                            out.right_strip = [TileCell::default(); STRIP_CELLS];
+                        }
+                        if slot.has_bottom_strip {
+                            for cell in 0..STRIP_CELLS {
+                                out.bottom_strip[cell] = read_2x2(cell, GRID_DIM * 2 + 2);
+                            }
+                        } else {
+                            out.bottom_strip = [TileCell::default(); STRIP_CELLS];
+                        }
+                        out.has_right_strip = slot.has_right_strip;
+                        out.has_bottom_strip = slot.has_bottom_strip;
+                        unsafe { ctx.Unmap(&slot.texture, 0) };
+                        slot.in_use = false;
                         Ok(true)
                     }
                     Err(e) if e.code() == DXGI_ERROR_WAS_STILL_DRAWING => Ok(false),
-                    Err(_) => Err(()),
+                    Err(_) => {
+                        slot.in_use = false;
+                        Err(())
+                    }
                 }
             }
         }
@@ -1659,5 +2329,362 @@ mod tests {
             evaluate_frame_analysis(&analysis, 4.0, false),
             FrameVerdict::SuspectFlat(RejectReason::FlatUnpaintedPane)
         );
+        assert_eq!(validator.in_use_count(), 0);
+    }
+
+    #[cfg(windows)]
+    fn create_test_bgra_texture(
+        d3d: &crate::render::d3d11::D3d11Context,
+        w: u32,
+        h: u32,
+        bind_srv: bool,
+        pixel_fn: impl Fn(u32, u32) -> [u8; 4],
+    ) -> windows::Win32::Graphics::Direct3D11::ID3D11Texture2D {
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_BIND_SHADER_RESOURCE, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC,
+            D3D11_USAGE_DEFAULT,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+        };
+
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) * 4) as usize;
+                pixels[idx..idx + 4].copy_from_slice(&pixel_fn(x, y));
+            }
+        }
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: if bind_srv {
+                D3D11_BIND_SHADER_RESOURCE.0 as u32
+            } else {
+                0
+            },
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let init = D3D11_SUBRESOURCE_DATA {
+            pSysMem: pixels.as_ptr().cast(),
+            SysMemPitch: w * 4,
+            SysMemSlicePitch: 0,
+        };
+        let mut tex = None;
+        unsafe {
+            d3d.device()
+                .CreateTexture2D(&desc, Some(&init), Some(&mut tex))
+                .expect("create test texture");
+        }
+        tex.unwrap()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn concurrent_gpu_readbacks_never_alias_in_compute_or_fallback_and_enforce_slot_lifecycle() {
+        let d3d = crate::render::d3d11::D3d11Context::new().expect("D3D11 context");
+        let w = 256u32;
+        let h = 256u32;
+
+        // 6 distinct textures: index 0 has a dark blank right half, indices 1..6 are distinct painted UIs.
+        let mut srv_textures = Vec::new();
+        let mut no_srv_textures = Vec::new();
+        for id in 0u8..6 {
+            let mk = |x: u32, y: u32| -> [u8; 4] {
+                if id == 0 && x >= w / 2 {
+                    [28, 24, 24, 255]
+                } else {
+                    let b = if ((x / 4) + (y / 4)).is_multiple_of(2) {
+                        35u8
+                    } else {
+                        180u8
+                    };
+                    [b, b.saturating_add(11 * id), b, 255]
+                }
+            };
+            srv_textures.push(create_test_bgra_texture(&d3d, w, h, true, mk));
+            no_srv_textures.push(create_test_bgra_texture(&d3d, w, h, false, mk));
+        }
+
+        for (label, disable_compute, textures) in [
+            ("compute", false, &srv_textures),
+            ("fallback", true, &no_srv_textures),
+        ] {
+            let mut validator = GpuGridValidator::new(d3d.clone());
+            if disable_compute {
+                validator.disable_compute_for_test();
+            }
+
+            // Capture ground-truth single-request reference grids.
+            let mut refs = Vec::new();
+            for tex in textures {
+                let ticket = validator.dispatch(tex, w, h).expect("ref dispatch");
+                assert_eq!(ticket.is_compute, !disable_compute);
+                let mut g = [TileCell::default(); GRID_CELLS];
+                assert!(validator.try_read_grid(ticket, false, &mut g).unwrap());
+                // Double read of a consumed ticket must fail cleanly.
+                assert!(validator.try_read_grid(ticket, false, &mut g).is_err());
+                refs.push(g);
+            }
+            assert_eq!(validator.in_use_count(), 0, "{label}: leaked ref slot");
+
+            // Overlap 1, 2, 3, and 6 simultaneous pending readbacks across repeated trials.
+            for batch in [1usize, 2, 3, 6] {
+                for _trial in 0..20 {
+                    let mut pending = Vec::new();
+                    for i in 0..batch {
+                        let ticket = validator
+                            .dispatch(&textures[i], w, h)
+                            .expect("concurrent dispatch");
+                        let mut g = [TileCell::default(); GRID_CELLS];
+                        if validator.try_read_grid(ticket, true, &mut g).unwrap() {
+                            assert_eq!(g, refs[i], "{label} batch={batch} immediate mismatch");
+                        } else {
+                            pending.push((i, ticket));
+                        }
+                    }
+                    unsafe { d3d.immediate_context().Flush() };
+                    for (i, ticket) in pending {
+                        let mut g = [TileCell::default(); GRID_CELLS];
+                        assert!(validator.try_read_grid(ticket, false, &mut g).unwrap());
+                        assert_eq!(g, refs[i], "{label} batch={batch} async mismatch idx={i}");
+                        if i == 0 {
+                            let a = analyze_tile_grid(&g, 128, 256, 256, 256);
+                            assert_eq!(
+                                evaluate_frame_analysis(&a, 4.0, false),
+                                FrameVerdict::Rejected(RejectReason::DarkBlankFill),
+                                "{label} batch={batch}: blank frame approved!"
+                            );
+                        }
+                    }
+                    assert_eq!(validator.in_use_count(), 0, "{label} batch={batch} leak");
+                }
+            }
+
+            // Verify slot cap saturation (>16 overlapping dispatches never overwrite an active slot),
+            // discard_ticket frees slots cleanly, and discarded tickets are rejected.
+            let mut saturated = Vec::new();
+            for i in 0..16 {
+                let ticket = validator
+                    .dispatch(&textures[i % textures.len()], w, h)
+                    .expect("within MAX_READBACK_SLOTS");
+                saturated.push((i % textures.len(), ticket));
+            }
+            assert_eq!(validator.in_use_count(), 16, "{label}: expected 16 in use");
+            assert!(
+                validator.dispatch(&textures[1], w, h).is_none(),
+                "{label}: 17th overlapping dispatch must return None instead of overwriting"
+            );
+
+            // Discard slot 0, verify its old ticket fails and a fresh dispatch succeeds.
+            let discarded = saturated.remove(0).1;
+            validator.discard_ticket(discarded);
+            assert_eq!(validator.in_use_count(), 15);
+            let mut tmp = [TileCell::default(); GRID_CELLS];
+            assert!(validator.try_read_grid(discarded, false, &mut tmp).is_err());
+
+            let replacement = validator
+                .dispatch(&textures[2], w, h)
+                .expect("dispatch after discard");
+            assert_eq!(replacement.slot, discarded.slot);
+            assert_ne!(replacement.version, discarded.version);
+            // Old stale ticket pointing to the reused slot must still be rejected!
+            assert!(validator.try_read_grid(discarded, false, &mut tmp).is_err());
+            assert!(
+                validator
+                    .try_read_grid(replacement, false, &mut tmp)
+                    .unwrap()
+            );
+            assert_eq!(tmp, refs[2], "{label}: replacement data mismatch");
+
+            for (idx, ticket) in saturated {
+                let mut g = [TileCell::default(); GRID_CELLS];
+                assert!(validator.try_read_grid(ticket, false, &mut g).unwrap());
+                assert_eq!(g, refs[idx], "{label}: saturated slot mismatch idx={idx}");
+            }
+            assert_eq!(
+                validator.in_use_count(),
+                0,
+                "{label}: leak after saturation"
+            );
+        }
+    }
+
+    #[test]
+    fn analyze_tile_grid_never_misses_narrow_or_moderate_resize_increments() {
+        let painted = [rich_cell([145, 120, 100, 255]); GRID_CELLS];
+        for (ow, oh, w, h) in [
+            (1354, 1736, 1408, 1736),
+            (1740, 1736, 1794, 1736),
+            (2729, 857, 2729, 891),
+            (2729, 1080, 2729, 1114),
+            (2729, 1100, 2729, 1134),
+            (2729, 1400, 2729, 1434),
+            (2529, 1736, 2729, 1736),
+            (1740, 1736, 1920, 1736), // +180
+            (1740, 1736, 1921, 1736), // +181
+            (1740, 1736, 2040, 1736), // +300
+            (1740, 1736, 2041, 1736), // +301
+            (1354, 1736, 2729, 1736),
+            (1354, 858, 1408, 892), // dual-axis narrow growth
+        ] {
+            let a = analyze_tile_grid(&painted, ow, oh, w, h);
+            assert!(
+                a.exposed_cells > 0,
+                "{ow}x{oh} -> {w}x{h} yielded 0 exposed cells!"
+            );
+            assert_eq!(
+                evaluate_frame_analysis(&a, 0.0, false),
+                FrameVerdict::Valid,
+                "{ow}x{oh} -> {w}x{h} failed on painted grid"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn gpu_resize_strip_sampling_distinguishes_painted_vs_blank_narrow_and_threshold_strips() {
+        let d3d = crate::render::d3d11::D3d11Context::new().expect("D3D11 context");
+        let mut validator = GpuGridValidator::new(d3d.clone());
+        assert!(validator.uses_compute_shader());
+
+        // Test horizontal narrow (+54 at 1354 & 1740), threshold (+180, +181, +200, +300, +301),
+        // and vertical narrow (+34 at 857, 1080, 1400) on REAL GPU textures!
+        // Use compact scaled heights/widths that exercise the exact pixel boundaries fast.
+        let cases: &[(u32, u32, u32, u32, bool)] = &[
+            // (old_w, old_h, new_w, new_h, vertical_only)
+            (1354, 512, 1408, 512, false), // +54 px narrow horizontal
+            (1740, 512, 1794, 512, false), // +54 px narrow horizontal (failed before!)
+            (1740, 512, 1920, 512, false), // +180 px boundary
+            (1740, 512, 1921, 512, false), // +181 px boundary
+            (2529, 512, 2729, 512, false), // +200 px moderate (failed before!)
+            (1740, 512, 2040, 512, false), // +300 px boundary
+            (1740, 512, 2041, 512, false), // +301 px boundary
+            (512, 857, 512, 891, true),    // +34 px narrow vertical
+            (512, 1080, 512, 1114, true),  // +34 px narrow vertical (failed before!)
+            (512, 1400, 512, 1434, true),  // +34 px narrow vertical (failed before!)
+            (512, 857, 566, 891, false),   // dual-axis narrow (+54 x +34)
+        ];
+
+        for &(ow, oh, nw, nh, vertical_only) in cases {
+            let painted_tex = create_test_bgra_texture(&d3d, nw, nh, true, |x, y| {
+                let v = if ((x / 4) + (y / 4)).is_multiple_of(2) {
+                    205u8
+                } else {
+                    42u8
+                };
+                [v, v, v, 255]
+            });
+            let blank_tex = create_test_bgra_texture(&d3d, nw, nh, true, |x, y| {
+                if x >= ow || y >= oh {
+                    // Unpainted dark Electron gutter strictly in the newly exposed strip
+                    [28, 24, 24, 255]
+                } else {
+                    let v = if ((x / 4) + (y / 4)) % 2 == 0 {
+                        205u8
+                    } else {
+                        42u8
+                    };
+                    [v, v, v, 255]
+                }
+            });
+
+            // 1. Fully painted frame MUST pass Valid with exposed_cells >= 16.
+            let t_ok = validator
+                .dispatch_for_resize(&painted_tex, ow, oh, nw, nh)
+                .expect("dispatch painted");
+            let mut g_ok = ResizeGridResult::default();
+            assert!(
+                validator
+                    .try_read_resize_grid(t_ok, false, &mut g_ok)
+                    .unwrap()
+            );
+            let a_ok = analyze_resize_grid(&g_ok, ow as i32, oh as i32, nw as i32, nh as i32);
+            assert!(
+                a_ok.exposed_cells >= 16,
+                "{ow}x{oh}->{nw}x{nh} painted exposed_cells={}",
+                a_ok.exposed_cells
+            );
+            assert_eq!(
+                evaluate_frame_analysis(&a_ok, 4.0, false),
+                FrameVerdict::Valid,
+                "{ow}x{oh}->{nw}x{nh} painted should be Valid"
+            );
+
+            // 2. Painted old area + blank newly exposed strip MUST NOT pass Valid!
+            let t_bad = validator
+                .dispatch_for_resize(&blank_tex, ow, oh, nw, nh)
+                .expect("dispatch blank");
+            let mut g_bad = ResizeGridResult::default();
+            assert!(
+                validator
+                    .try_read_resize_grid(t_bad, false, &mut g_bad)
+                    .unwrap()
+            );
+            let a_bad = analyze_resize_grid(&g_bad, ow as i32, oh as i32, nw as i32, nh as i32);
+            assert!(
+                a_bad.unexposed_edge_density >= 2.0,
+                "{ow}x{oh}->{nw}x{nh} unexposed control lost: {}",
+                a_bad.unexposed_edge_density
+            );
+            let verdict = evaluate_frame_analysis(&a_bad, 4.0, false);
+            let is_marginal =
+                (nw - ow) <= 300 && (nh - oh) <= 300 && (nw - ow) * 3 < nw && (nh - oh) * 3 < nh;
+            if vertical_only || is_marginal {
+                assert_eq!(
+                    verdict,
+                    FrameVerdict::SuspectFlat(RejectReason::DarkBlankFill),
+                    "{ow}x{oh}->{nw}x{nh} blank marginal strip must be SuspectFlat(DarkBlankFill)"
+                );
+            } else {
+                assert_eq!(
+                    verdict,
+                    FrameVerdict::Rejected(RejectReason::DarkBlankFill),
+                    "{ow}x{oh}->{nw}x{nh} blank large strip must be Rejected(DarkBlankFill)"
+                );
+            }
+            // Pure black (#000000) unpainted strip MUST ALWAYS be hard Rejected regardless of size.
+            let pure_black_tex = create_test_bgra_texture(&d3d, nw, nh, true, |x, y| {
+                if x >= ow || y >= oh {
+                    [0, 0, 0, 255]
+                } else {
+                    let v = if ((x / 4) + (y / 4)).is_multiple_of(2) {
+                        205u8
+                    } else {
+                        42u8
+                    };
+                    [v, v, v, 255]
+                }
+            });
+            let t_blk = validator
+                .dispatch_for_resize(&pure_black_tex, ow, oh, nw, nh)
+                .expect("dispatch pure black");
+            let mut g_blk = ResizeGridResult::default();
+            assert!(
+                validator
+                    .try_read_resize_grid(t_blk, false, &mut g_blk)
+                    .unwrap()
+            );
+            let a_blk = analyze_resize_grid(&g_blk, ow as i32, oh as i32, nw as i32, nh as i32);
+            assert_eq!(
+                evaluate_frame_analysis(&a_blk, 4.0, false),
+                FrameVerdict::Rejected(RejectReason::DarkBlankFill),
+                "{ow}x{oh}->{nw}x{nh} pure black strip must always be hard Rejected"
+            );
+            assert_ne!(
+                a_ok.content_hash, a_bad.content_hash,
+                "{ow}x{oh}->{nw}x{nh} strip hash must distinguish painted vs blank"
+            );
+        }
+        assert_eq!(validator.in_use_count(), 0);
     }
 }

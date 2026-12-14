@@ -86,6 +86,33 @@ Tested on live `T3 Code (Beta)`, `Antigravity`, `Spotify`, `Discord`, `Chrome` w
 - **Disposable 1..4 window & lifecycle checks**: 4 windows tiled, cycled, reordered, floated, fullscreened, minimized, and terminated mid-animation (`disposable_cleanup_remaining = 0`, `overlay_stuck_after_lifecycle = false`).
 - **50-command mixed rapid stress test + 9.5s retention decay** (206 total generations): `overlay_stuck_after_stress = false`, `restore_mismatches = []`, `threads: 30 -> 30`, `handles: 373 -> 366`, `ws_mb: 81.26 -> 101.45 MiB`, `vram_mib: 35.3 MiB`, `sessions = 0`.
 
+## Audit `15ed207` Correctness Fixes (14 Dec 2026)
+
+Addressed all 2 hardware-reproduced GPU validation defects and 4 correctness risks identified in the audit of commit `15ed207`, plus 3 additional timeout/profiler issues exposed by live diagnostic tracing — without increasing animation durations or timeouts:
+
+1. **P0 — Exclusive versioned GPU readback slots (`validation.rs`, `capture.rs`)**: Replaced the unreserved 2-slot compute ring and single fallback staging texture with exclusively-owned versioned slot pools (init 4 compute / 2 fallback, dynamic growth up to 16 slots, explicit `discard_ticket` on cancel/retarget/evict/invalidation/drop, never overwriting an `in_use` slot).
+2. **P1 — Direct GPU exposed-strip sampling & consistent narrow/moderate resize analysis (`validation.rs`, `capture.rs`)**: Extended the single-pass `cs_5_0` compute shader to `[numthreads(16, 18, 1)]` (288 cells = 16×16 full grid + 16 right exposed-strip cells + 16 bottom exposed-strip cells in one dispatch, with matching `32×36` fallback staging) and fixed `analyze_tile_grid` tier fallback so narrow/moderate increments never collapse to `0` cells (`EmptyContentSize`). Scoped `PendingQuiescence` hashing to `exposed_hash`, kept pure black `#000000` / `alpha == 0` / large dark blanks hard-rejected while allowing narrow marginal non-black dark theme edges (`<=300 px` and `<33%`) to confirm via quiescence, and removed unnecessary multi-stage stability dwell on single-strip `SmallAdjustment` resizes.
+3. **Risk #1 — Stale in-flight GPU readbacks (`capture.rs`)**: Draining any invalidating frame (narrow, oversized on shrink, empty, or unsettled DPI) immediately discards `in_flight` and records `last_invalidation_qpc_100ns` so older GPU readbacks cannot survive and emit `Ready`.
+4. **Risk #2 — Cross-monitor destination routing (`capture.rs`, `scene.rs`, `mod.rs`, `diagnostics.rs`)**: Threaded `monitor_id` through `ValidatedGpuFrame`, `CaptureEvent::FrameReady`, `CaptureEvent::FrameRejected`, and `DiagnosticsRecorder`; excluded `MonitorLeave` nodes in `on_capture_event` so both monitor directions upload cleanly to the entering display.
+5. **Risk #3 — Cache freshness & reversal decoupling (`texture_pool.rs`, `scene.rs`, `runtime.rs`)**: Tightened `DEFAULT_POOL_TTL` (`600 s -> 120 s`), added `DESTINATION_CACHE_MAX_AGE` (`60 s`) and `WARM_CACHE_REFRESH_AGE` (`30 s`), enabled periodic `pool.expire()` + idle focus-change warming, and decoupled `should_guard_reversed_growth` from `cached_dest`.
+6. **Risk #4 — Honest fallback & profiler isolation (`state.rs`, `capture.rs`, `scene.rs`, `diagnostics.rs`, `mod.rs`)**: Added `HandoffReason::BoundsFallback` preserved across `Compositing -> MotionDeadlineReached`, excluded `BoundsFallback` and cache-only pure shrinks from `AppRepaintProfiler`, and exposed `fallbacks=` in `motionwm status`.
+
+### Audit Fix Verification (SHA-256 `DFCCE8AF2FA95319F6BB80EF78A0BEB2EEF7F677DE19D4AFB58ED6D84F91A98F`)
+- `artifacts/snap/audit-15ed207/run.ps1` (Hardware D3D11 + CS_5_0):
+  - `batch=1`: `submitted=50 wrong=0 first_got_third=0 blank_approved=0`
+  - `batch=2`: `submitted=100 wrong=0 first_got_third=0 blank_approved=0`
+  - `batch=3`: `submitted=150 wrong=0 first_got_third=0 blank_approved=0` (was `wrong=50 first_got_third=50 blank_approved=50`)
+  - All 8 tested resize pairs (`1354->1408`, `1740->1794`, `857->891`, `1080->1114`, `1100->1134`, `1400->1434`, `2529->2729`, `1354->2729`): **8/8 `Valid`** (`14..60` exposed cells; was 5/8 `0 Rejected(EmptyContentSize)`).
+- `cargo fmt --check`: PASS (exit 0)
+- `cargo clippy --all-targets -- -D warnings`: PASS (exit 0)
+- `cargo test`: PASS (exit 0, **219 passed, 0 failed** — 97 lib + 122 integration tests, including compute & fallback concurrency/slot-saturation GPU tests, narrow/threshold strip GPU tests, stale-readback unit test, both-order cross-monitor routing test, reversal decoupling test, and `BoundsFallback` state-machine test)
+- `cargo bench --bench layout`: PASS (exit 0, `p50 = 0.100 us`, `p95 = 0.200 us`, `errors = 0`)
+- Live 64-generation multi-app diagnostic + DXGI trace (`T3 Code`, `Antigravity`, `Chrome`, `Spotify`):
+  - `upload_ok=true: 80` (`mon=0: 9`, `mon=1: 71`), `upload_ok=false: 0`, `upload_failed_logs: 0`
+  - `EmptyContentSize rejections: 0`, `exposed_cells min/max: 16 / 144`
+  - `BoundsFallback: 0`, `BoundedTimeout` across 64-gen stress dropped `23 -> 3` (`5` incl. restore)
+  - `rapid_reversal` (6/6), `reshape` (4/4), `split_to_empty` (1/1): `0 post_incomplete`, `0 delayed_blank`, `0 pre_hide_blank`
+
 ## Remaining Limitations & Known Windows Constraints
 1. **Electron/Chromium multi-stage repaint floor**: Real Electron apps (`Antigravity`, `T3 Code`) take ~350–650 ms after large cross-monitor or aspect-ratio resizes to finish their asynchronous DOM/React layout passes. Visual protection trades longer overlay hold (~560–650 ms on large Electron growths) to keep incomplete frames off screen, while fast native apps and small divider resizes finish in ~95–200 ms.
 2. **Rapid 385 ms reversal tail edge case**: When a rapid reversal triggers `saw_transient` on `DimensionsUnsettled` right before an Electron app's final React pane fade-in, `rev4_left_hold` / `rev6_left_hold` can still show 1 transitional frame right at handoff (`0` delayed blanks, vs `legacy` exposing multi-frame blank bars up to 716 ms / 910 ms holds).

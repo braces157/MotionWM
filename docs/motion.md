@@ -4,6 +4,14 @@ Edit the existing `[motion]` section in the [configuration](../config.example.to
 
 | Setting | Default | Applies to |
 | --- | --- | --- |
+| `renderer` | `"hybrid"` (or `"legacy"` when `compositor_slides = true` in older configs) | `"hybrid"` (persistent GPU compositor), `"legacy"` (previous overlay presenter), or `"native"` (instant placement) |
+| `gpu_surface_cache` | `true` | Caches validated WGC textures in bounded DirectComposition GPU surfaces across transitions |
+| `gpu_memory_budget_mb` | `160` | Maximum VRAM budget (MiB, `16..=2048`) for cached GPU window surfaces |
+| `max_cached_surfaces` | `16` | Maximum cached GPU surfaces (`1..=128`) before priority LRU eviction |
+| `max_variants_per_window` | `4` | Maximum cached size/DPI variants per window (`1..=16`) |
+| `capture_retention_ms` | `8000` | Warm WGC session retention after a transition before decaying to zero idle sessions (`0..=60000`) |
+| `adaptive_repaint_protection` | `true` | Enables per-process adaptive repaint profiling, reversal stale-frame guards, and multi-stage stability confirmation |
+| `diagnostics` | `false` | Optional transition telemetry ring buffer and stderr logging (also toggleable via `MOTIONWM_DIAGNOSTICS=1`) |
 | `workspace_switch_ms` | 500 | Workspace shortcuts, bar switches, and Alt + Tab to an app on another workspace |
 | `move_and_follow_ms` | 220 | Moving an app to another workspace on the same display |
 | `monitor_transfer_ms` | 240 | Moving an app to another display |
@@ -11,7 +19,16 @@ Edit the existing `[motion]` section in the [configuration](../config.example.to
 | `small_adjustment_ms` | 105 | Keyboard resize and return after dragging a tiled app |
 | `reflow_or_swap_ms` | 310 | Rearranging tiles, changing profiles, and expanding the remaining tiles after a close |
 
-Durations accept whole milliseconds from 0 through 2000. Set an individual duration to `0` for instant placement, or use `enabled = false` to disable every preview.
+Durations accept whole milliseconds from 0 through 2000. Set an individual duration to `0` for instant placement, or use `enabled = false` (or `renderer = "native"`) to disable every preview.
+
+## Hybrid GPU compositor
+
+`renderer = "hybrid"` uses a persistent multi-monitor DirectComposition scene graph (`src/render/compositor/`) backed by a shared Direct3D 11 device, a bounded LRU `GpuTexturePool`, an off-UI-thread Windows Graphics Capture manager, and a Direct3D 11 `cs_5_0` compute shader frame validator.
+
+- **Persistent visual nodes and rounded borders**: Each participating window reuses its DirectComposition visual hierarchy across commands, maintaining consistent rounded-corner clipping and native-thickness focused/unfocused border frames during grows, shrinks, reshapes, and cross-monitor transfers while staying below shell overlays such as Caelestia Shell.
+- **Multi-stage frame validation**: Captured WGC textures are analyzed on the GPU in a 16×16 tile grid (9,216 pixels/frame) with non-blocking double-buffered `D3D11_MAP_FLAG_DO_NOT_WAIT` readback. The validator rejects `alpha == 0` edges, dark/tinted blank resize gutters (outlier-proof against scrollbars and chrome rings), flat unpainted panes, and quadrant-level partial paints, while applying adaptive per-process stability confirmation for multi-stage Chromium/Electron apps and fast release for responsive native windows.
+- **Synchronized multi-monitor handoff**: All monitor stages commit in a single `IDCompositionDevice::Commit()`. Completed tiles remain covered while siblings finish repainting so stationary stage backgrounds never flash between neighboring tiles.
+- **Hot reload and rollback**: Change `renderer` to `"legacy"` or `"native"` in your config and press **Alt + Shift + O** (or run `motionwm reload`) to switch renderers live without restarting. If Direct3D 11, DirectComposition, or shared thumbnails fail to initialize, MotionWM falls back automatically to `"legacy"`. Existing configuration files without `renderer` remain backward compatible.
 
 `workspace_easing` controls workspace slides. `window_easing` controls the other transitions. The example configuration uses `"balanced"` for both and sets monitor transfers to 520 ms to allow for a redraw at the new DPI. If omitted, the easing settings default to `"ease_out"` and transfers take 240 ms. You can also select `"smooth"` for a cubic curve or `"linear"` for constant speed.
 

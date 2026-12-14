@@ -329,9 +329,9 @@ pub(crate) fn compute_confirmation_requirements(
     let max_hold_ms: i64 = if dpi_changed || (is_reversed_growth && is_multi_stage) {
         460
     } else if large_change && is_multi_stage {
-        340
+        210
     } else {
-        220
+        180
     };
     ConfirmationRequirements {
         needs_reversal_guard: is_reversed_growth,

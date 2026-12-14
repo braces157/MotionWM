@@ -54,7 +54,8 @@ mod win_scene {
     };
     use crate::render::compositor::validation::{ClientEngineHint, TransitionCategory};
     use crate::render::compositor::window_node::{
-        LiveThumbVisual, SharedThumbHandle, StillSource, WindowNode,
+        AuthoritativeContent, LiveThumbVisual, SharedThumbHandle, StillSource, WindowNode,
+        compute_source_content_scale, plan_atomic_destination_replacement,
     };
     use crate::render::d3d11::D3d11Context;
     use crate::timeline::{
@@ -930,16 +931,22 @@ mod win_scene {
                     let (bg_hint, edge_bands_hint, _) =
                         self.pool.window_appearance_hint(target.window);
 
-                    // Unified native-scale source & layered destination selection:
-                    // 1. NEVER replace a currently visible same-DPI window on Layer 2 with an
-                    //    older cached destination texture (keeps live Tab B / scroll state on
-                    //    screen and makes cold & warm paths behave identically!).
-                    // 2. Attach `cached_dest` on Layer 1 BEHIND Layer 2 for Grow/Reshape/Enter
-                    //    so newly exposed regions show crisp 1:1 UI while `[0..src_w, 0..src_h]`
-                    //    preserves the current live source at strict 1.0x1.0 scale.
-                    // 3. Only use `cached_dest` directly as Layer 2 when the window was cloaked
-                    //    (`!was_uncloaked`) or returning from an extreme narrow portrait sliver
-                    //    across mixed DPI where a fresh non-stale target-DPI snapshot exists.
+                    // Single-authoritative-content selection:
+                    // At any visible instant, a WindowNode displays AT MOST ONE application
+                    // layout texture — NEVER pasting a narrow source layout on top of a wider
+                    // destination layout (eliminates duplicated controls, double buttons, and
+                    // internal seams on both same-monitor and mixed-DPI transitions!).
+                    //
+                    // 1. Warm cache (`cached_dest = Some`, fresh, matching title_hash & content_epoch):
+                    //    For Grow, Reshape, and MonitorEnter, use `cached_dest` as the SOLE
+                    //    authoritative texture (`AuthoritativeContent::CachedDestination`,
+                    //    strict 1.00x1.00 scale) inside the animated rounded clip.
+                    // 2. Pure Shrink: retain the complete wider `SourceSnapshot` (`1.00x1.00`)
+                    //    clipping smoothly until landed, then atomically cut to destination.
+                    // 3. Cold/stale cache (`cached_dest = None`): keep `SourceSnapshot` at
+                    //    strict 1.00x1.00 (or uniform DPI scale on mixed-DPI) over Layer 0
+                    //    `SafeEdgeBands`, then atomically replace it as a single complete unit
+                    //    the instant the first valid provisional or confirmed destination frame arrives.
                     let mut source_backing: Option<StillSource> = None;
                     let mut source_backing_kind: &'static str = "None";
                     let mut source_content_size = (source_frame.width, source_frame.height);
@@ -949,6 +956,7 @@ mod win_scene {
                         stage.dpi_x
                     };
                     let mut source_covers_end = false;
+                    let mut authoritative_content = AuthoritativeContent::None;
                     let mut needs_sync = false;
                     let mut cache_hit = cached_dest.is_some();
 
@@ -962,15 +970,22 @@ mod win_scene {
                     let extreme_aspect = (src_ar / end_ar).max(end_ar / src_ar) >= 2.2;
                     let dpi_differs = source_dpi != 0 && source_dpi != stage.dpi_x;
 
-                    let use_cached_dest_as_source = cached_dest.is_some()
-                        && (!was_uncloaked || (is_enter && dpi_differs && extreme_aspect));
+                    let use_cached_dest_as_authoritative = cached_dest.is_some()
+                        && (!was_uncloaked
+                            || matches!(
+                                shape,
+                                TileTransitionShape::Grow { .. }
+                                    | TileTransitionShape::Reshape { .. }
+                                    | TileTransitionShape::MonitorEnter { .. }
+                            ));
 
-                    if use_cached_dest_as_source && let Some(ref dest_surf) = cached_dest {
+                    if use_cached_dest_as_authoritative && let Some(ref dest_surf) = cached_dest {
                         source_backing = Some(StillSource::GpuSurface(dest_surf.clone()));
                         source_backing_kind = "CachedDest";
                         source_content_size = (end_pose.rect.width, end_pose.rect.height);
                         source_backing_dpi = stage.dpi_x;
                         source_covers_end = true;
+                        authoritative_content = AuthoritativeContent::CachedDestination;
                     } else if !matches!(
                         shape,
                         TileTransitionShape::ConstantSize | TileTransitionShape::PopIn
@@ -1002,12 +1017,30 @@ mod win_scene {
                             let title_ok = current_title_hash == 0
                                 || meta.title_hash == 0
                                 || meta.title_hash == current_title_hash;
-                            if title_ok && cand_diff * 1.25 < src_diff {
+                            let same_target_dpi = meta.dpi_x == stage.dpi_x;
+                            let (src_sx, src_sy) =
+                                compute_source_content_scale(source_dpi, stage.dpi_x);
+                            let src_eff_w = ((source_frame.width.max(1) as f32) * src_sx)
+                                .min(end_pose.rect.width.max(1) as f32);
+                            let src_eff_h = ((source_frame.height.max(1) as f32) * src_sy)
+                                .min(end_pose.rect.height.max(1) as f32);
+                            let cand_eff_w = (meta.content_width.max(1) as f32)
+                                .min(end_pose.rect.width.max(1) as f32);
+                            let cand_eff_h = (meta.content_height.max(1) as f32)
+                                .min(end_pose.rect.height.max(1) as f32);
+                            let covers_more = cand_eff_w * cand_eff_h > src_eff_w * src_eff_h
+                                && cand_eff_w + 4.0 >= src_eff_w;
+                            if title_ok
+                                && same_target_dpi
+                                && covers_more
+                                && cand_diff * 1.25 < src_diff
+                            {
                                 source_backing = Some(StillSource::GpuSurface(surf));
                                 source_backing_kind = "AspectCache";
                                 source_content_size =
                                     (meta.content_width as i32, meta.content_height as i32);
                                 source_backing_dpi = meta.dpi_x;
+                                authoritative_content = AuthoritativeContent::SourceSnapshot;
                                 cache_hit = true;
                                 cache_age_ms = Some(meta.captured_at.elapsed().as_millis() as u64);
                             }
@@ -1037,6 +1070,7 @@ mod win_scene {
                                 source_content_size =
                                     (meta.content_width as i32, meta.content_height as i32);
                                 source_backing_dpi = meta.dpi_x;
+                                authoritative_content = AuthoritativeContent::SourceSnapshot;
                                 cache_hit = true;
                                 cache_age_ms = Some(meta.captured_at.elapsed().as_millis() as u64);
                             } else if was_uncloaked
@@ -1061,6 +1095,7 @@ mod win_scene {
                                 source_backing_kind = "DwmFrozen";
                                 source_content_size = (source_frame.width, source_frame.height);
                                 source_backing_dpi = lookup_dpi;
+                                authoritative_content = AuthoritativeContent::SourceSnapshot;
                                 needs_sync = true;
                             } else if self.config.gpu_surface_cache
                                 && let Some((meta, lkg)) = self.pool.best_aspect_match(
@@ -1076,6 +1111,7 @@ mod win_scene {
                                 source_content_size =
                                     (meta.content_width as i32, meta.content_height as i32);
                                 source_backing_dpi = meta.dpi_x;
+                                authoritative_content = AuthoritativeContent::SourceSnapshot;
                                 cache_hit = true;
                                 cache_age_ms = Some(meta.captured_at.elapsed().as_millis() as u64);
                             }
@@ -1131,24 +1167,11 @@ mod win_scene {
                             | TileTransitionShape::MonitorEnter { .. }
                     );
 
-                    // Attach non-stale `cached_dest` on Layer 1 behind native-scale Layer 2 for
-                    // Grow, Reshape, and MonitorEnter so newly exposed axes reveal crisp 1:1 UI!
-                    let dest_layer_surface = if !source_covers_end
-                        && matches!(
-                            shape,
-                            TileTransitionShape::Reshape { cached_dest: true }
-                                | TileTransitionShape::Grow {
-                                    cached_dest: true,
-                                    ..
-                                }
-                                | TileTransitionShape::MonitorEnter { cached_dest: true }
-                        ) {
-                        cached_dest
-                    } else {
-                        None
-                    };
-                    let dest_backing_kind: &'static str = if dest_layer_surface.is_some() {
-                        "CachedDest"
+                    // Single-authoritative-content invariant: never paste a second destination
+                    // layout behind `source_layer`. Layer 0 shows seam-matched SafeEdgeBands
+                    // only for cold/shrinking gutters.
+                    let dest_backing_kind: &'static str = if source_covers_end {
+                        "AuthoritativeDest"
                     } else if shape.exposes_new_pixels() {
                         if edge_bands_hint.is_some() {
                             "SafeBands"
@@ -1166,7 +1189,7 @@ mod win_scene {
                         .configure_layers(
                             &self.dev.gpu,
                             &self.dev.dcomp,
-                            dest_layer_surface,
+                            authoritative_content,
                             source_backing,
                             source_content_size,
                             source_backing_dpi,
@@ -1198,11 +1221,11 @@ mod win_scene {
                         | TileTransitionShape::Reshape { .. }
                         | TileTransitionShape::MonitorEnter { .. } => {
                             if (applied_scale.0 - 1.0).abs() > 1e-3 {
-                                "UniformDpiLayered"
-                            } else if node.has_dest_layer() || source_covers_end {
-                                "LayeredCachedDest"
+                                "UniformDpiSource"
+                            } else if node.is_showing_cached_destination() {
+                                "SingleAuthDestClip"
                             } else {
-                                "NativeSourceBandFill"
+                                "SingleAuthSourceBands"
                             }
                         }
                     };
@@ -1237,6 +1260,12 @@ mod win_scene {
                         source_content_size,
                         dest_tex_size,
                         applied_scale,
+                    );
+                    self.diag.set_authoritative_layer(
+                        generation,
+                        target.window,
+                        stage.monitor_id,
+                        node.authoritative.as_str(),
                     );
                 }
 
@@ -1601,7 +1630,7 @@ mod win_scene {
                             previous_content_hash: node.last_content_hash,
                             deadline_ns: plan.hard_deadline_ns,
                             adaptive_protection: self.config.adaptive_repaint_protection,
-                            was_uncloaked_resize: needs_reflow_guard,
+                            was_uncloaked_resize,
                             source_dpi: node.source_dpi,
                             target_dpi: stage.dpi_x,
                             monitor_id: stage.monitor_id,
@@ -1764,18 +1793,33 @@ mod win_scene {
                                 .collect();
                         select_capture_target_stage(&candidates, monitor_id, generation)
                     };
-                    // Materialize a standalone transient provisional surface whenever the node
-                    // lacks a validated Layer 4 surface and does not already have a cached Layer 1
-                    // destination — NEVER pollutes `GpuTexturePool` with unconfirmed frames!
+                    // Materialize a standalone transient provisional destination texture so a
+                    // cold SourceSnapshot (or slightly older CachedDestination once landed) is
+                    // atomically replaced with fresh real destination UI WITHOUT polluting
+                    // `GpuTexturePool` with unconfirmed frames!
                     let wants_provisional_surface = target_stage_idx
                         .and_then(|idx| self.stages.get(idx))
                         .and_then(|s| s.nodes.get(&window))
                         .is_some_and(|n| {
-                            n.sm.is_active()
-                                && (n.shape.exposes_new_pixels()
-                                    || n.plan.is_some_and(|p| p.wait_reason.is_some()))
-                                && !n.has_validated_gpu_surface
-                                && !n.has_dest_layer()
+                            if !n.sm.is_active() {
+                                return false;
+                            }
+                            let in_wait = matches!(
+                                n.sm.state(),
+                                WindowCompositorState::WaitingForNativeFrame { .. }
+                            );
+                            if plan_atomic_destination_replacement(n.shape, in_wait).is_none() {
+                                return false;
+                            }
+                            let needs_dest = n.shape.exposes_new_pixels()
+                                || n.plan.is_some_and(|p| p.wait_reason.is_some());
+                            if !needs_dest {
+                                return false;
+                            }
+                            // Replace cold SourceSnapshot immediately (even while sliding!) or
+                            // refresh live destination once already displaying Validated/Cached.
+                            !n.has_validated_gpu_surface
+                                || n.last_content_hash != Some(content_hash)
                         });
                     let mut uploaded_surface = None;
                     let mut prov_tex_size = (0i32, 0i32);
@@ -1813,12 +1857,12 @@ mod win_scene {
                         readback_slot,
                         upload_ok,
                     );
-                    // Progressive native-scale destination reveal:
-                    // - While sliding (`Compositing | Preparing`), bind provisional 1:1 surface
-                    //   onto Layer 1 BEHIND Layer 2 so newly exposed areas populate immediately!
-                    // - Once landed (`WaitingForNativeFrame`), smoothly fade 24 ms onto Layer 4
-                    //   at matching 1:1 internal UI scale (ZERO zoom snap!), WITHOUT authorizing
-                    //   final native handoff yet!
+                    // Single-authoritative atomic replacement:
+                    // The instant a genuine destination-resolution frame passes GPU validation,
+                    // replace the entire visual atomically (`0 ms` cut, detaching `source_layer`
+                    // in the exact same `dcomp.Commit()`). Never paste two layouts together and
+                    // never crossfade incompatible layouts; final native handoff remains gated
+                    // on `FrameReady`!
                     let mut dirty = false;
                     if let Some(stage_idx) = target_stage_idx
                         && let Some(stage) = self.stages.get_mut(stage_idx)
@@ -1842,51 +1886,25 @@ mod win_scene {
                                 node.sm.state(),
                                 WindowCompositorState::WaitingForNativeFrame { .. }
                             );
-                            if !in_wait {
-                                if node.attach_provisional_dest_layer(surf.clone()).is_ok() {
-                                    self.diag.mark_dest_replaced(
-                                        generation,
-                                        window,
-                                        monitor_id,
-                                        now_ns,
-                                        prov_tex_size,
-                                    );
-                                    dirty = true;
-                                }
-                            } else {
-                                let fade = 24_000_000u64;
-                                if node
-                                    .present_validated_gpu_surface(
-                                        &self.dev.dcomp,
-                                        self.origin,
-                                        surf.clone(),
-                                        now_ns,
-                                        fade,
-                                        false,
-                                    )
+                            if plan_atomic_destination_replacement(node.shape, in_wait).is_some()
+                                && node
+                                    .present_validated_gpu_surface(surf.clone(), prov_tex_size)
                                     .is_ok()
-                                {
-                                    node.blend_committed_ns = Some(now_ns);
-                                    self.diag.record_visual_blend(
-                                        generation, window, monitor_id, now_ns, fade,
-                                    );
-                                    self.diag.mark_dest_replaced(
-                                        generation,
-                                        window,
-                                        monitor_id,
-                                        now_ns,
-                                        prov_tex_size,
-                                    );
-                                    let grace =
-                                        node.plan.map_or(16_000_000, |p| p.present_grace_ns);
-                                    node.sm.apply(NodeEvent::ExtendWaitDeadline {
-                                        generation,
-                                        min_deadline_ns: now_ns
-                                            .saturating_add(fade)
-                                            .saturating_add(grace),
-                                    });
-                                    dirty = true;
-                                }
+                            {
+                                self.diag.mark_dest_replaced(
+                                    generation,
+                                    window,
+                                    monitor_id,
+                                    now_ns,
+                                    prov_tex_size,
+                                );
+                                self.diag.set_authoritative_layer(
+                                    generation,
+                                    window,
+                                    monitor_id,
+                                    node.authoritative.as_str(),
+                                );
+                                dirty = true;
                             }
                         }
                     }
@@ -1971,8 +1989,9 @@ mod win_scene {
                         frame.width,
                         frame.height,
                         dpi_x,
-                        content_hash,
                         title_hash,
+                        dominant_bg_bgra,
+                        interior_edge_density,
                     );
                     let raw_bounds = Win32Backend::raw_window_rect(hwnd).unwrap_or(ext);
                     let min_gen = self.pool.min_generation(window);
@@ -2060,12 +2079,15 @@ mod win_scene {
                         select_capture_target_stage(&candidates, monitor_id, generation)
                     };
 
-                    // Upload validated GPU texture directly into immutable GpuTexturePool surface!
+                    // Upload strictly validated GPU textures into the immutable GpuTexturePool!
+                    // NEVER insert a `StaticQuiescence` (SuspectFlat) or `BoundsFallback` frame
+                    // into the persistent destination cache — a delayed mixed-DPI Chromium partial
+                    // paint must never poison subsequent warm transitions.
                     let mut uploaded_surface = None;
                     let mut uploaded_tex_size = (0i32, 0i32);
                     let mut upload_ok: Option<bool> = None;
                     let evictions_before = self.pool.stats().evictions;
-                    if !is_bounds_fallback
+                    if reason == HandoffReason::ValidatedFrame
                         && self.config.gpu_surface_cache
                         && let Some(frame) = captured
                         && frame.generation == generation
@@ -2161,88 +2183,44 @@ mod win_scene {
                             }
                         }
 
-                        // Issue E + Section 9: Both Layer 2 and Layer 4 are at native 1:1 scale
-                        // (or uniform DPI scale on mixed-DPI). Avoid redundant crossfades when
-                        // Layer 4 already shows a fresh 1:1 destination, and whenever a 24 ms
-                        // crossfade IS committed, guarantee it completes before stage hide!
+                        // Single-authoritative atomic replacement: commit the freshly validated
+                        // destination GPU texture with a 0 ms synchronized cut (clearing prior
+                        // source/cached visual in the exact same commit — zero duplicate controls,
+                        // zero crossfade ghosting, zero extra blend delay!).
                         let in_wait = matches!(
                             node.sm.state(),
                             WindowCompositorState::WaitingForNativeFrame { .. }
                         );
-                        let already_pixel_aligned = node.has_validated_gpu_surface;
-                        let mut applied_fade_ns = 0u64;
 
                         if let Some(ref surf) = uploaded_surface
                             && (node.shape.exposes_new_pixels()
                                 || node.plan.is_some_and(|p| p.wait_reason.is_some()))
-                        {
-                            // While still sliding (`Compositing | Preparing`), bind onto Layer 1
-                            // behind native-scale Layer 2 so newly exposed axes populate cleanly
-                            // without popping Layer 2 mid-motion, then promote at MotionDeadline!
-                            let defer_fg = matches!(
-                                node.sm.state(),
-                                WindowCompositorState::Compositing { .. }
-                                    | WindowCompositorState::Preparing { .. }
-                            );
-                            let fade = if defer_fg {
-                                0
-                            } else if in_wait && already_pixel_aligned {
-                                // Already displaying a 1:1 aligned destination texture on Layer 4:
-                                // use a direct 0 ms atomic cut (no redundant crossfade!).
-                                0
-                            } else if in_wait {
-                                // Smooth 24 ms crossfade from native-scale Layer 2 + Layer 0/1
-                                // into identical-scale Layer 4 destination.
-                                24_000_000
-                            } else {
-                                16_000_000
-                            };
-                            if node
-                                .present_validated_gpu_surface(
-                                    &self.dev.dcomp,
-                                    self.origin,
-                                    surf.clone(),
-                                    now_ns,
-                                    fade,
-                                    defer_fg,
-                                )
+                            && plan_atomic_destination_replacement(node.shape, in_wait).is_some()
+                            && node
+                                .present_validated_gpu_surface(surf.clone(), uploaded_tex_size)
                                 .is_ok()
-                            {
-                                applied_fade_ns = fade;
-                                self.diag.mark_dest_replaced(
-                                    generation,
-                                    window,
-                                    monitor_id,
-                                    now_ns,
-                                    uploaded_tex_size,
-                                );
-                                if fade > 0 {
-                                    node.blend_committed_ns = Some(now_ns);
-                                    self.diag.record_visual_blend(
-                                        generation, window, monitor_id, now_ns, fade,
-                                    );
-                                }
-                                dirty = true;
-                            }
+                        {
+                            self.diag.mark_dest_replaced(
+                                generation,
+                                window,
+                                monitor_id,
+                                now_ns,
+                                uploaded_tex_size,
+                            );
+                            self.diag.set_authoritative_layer(
+                                generation,
+                                window,
+                                monitor_id,
+                                node.authoritative.as_str(),
+                            );
+                            dirty = true;
                         }
 
-                        // Respect any already-running provisional Layer 4 blend too so we never
-                        // retire mid-blend on a closely-spaced provisional -> ready sequence!
-                        let existing_blend_rem_ns = node
-                            .blend_committed_ns
-                            .map_or(0, |b| b.saturating_add(24_000_000).saturating_sub(now_ns));
-                        let effective_blend_ns = applied_fade_ns.max(existing_blend_rem_ns);
                         let release_at = node.plan.map_or(now_ns, |p| {
-                            p.release_time_with_visual_commit(now_ns, frame_ns, effective_blend_ns)
+                            p.release_time_with_visual_commit(now_ns, frame_ns, 0)
                         });
                         node.validated_ready_at_ns = Some(release_at);
                         node.validated_reason = Some(reason);
-                        if in_wait && effective_blend_ns > 0 {
-                            node.sm.apply(NodeEvent::ExtendWaitDeadline {
-                                generation,
-                                min_deadline_ns: release_at,
-                            });
-                        }
 
                         // If already in WaitingForNativeFrame and alignment + release_at satisfied
                         // (only true on direct aligned cuts; never when a visual blend was just started),
@@ -2376,9 +2354,6 @@ mod win_scene {
                         }
                         // Ensure current pose reflects arrived endpoint for any subsequent reversal.
                         node.current_pose = node.end_pose;
-                        if node.promote_pending_reshape_validated().unwrap_or(false) {
-                            dirty = true;
-                        }
                         let mut validated_and_aligned = false;
                         let wait_opt = node.plan.and_then(|p| {
                             let reason = p.wait_reason?;

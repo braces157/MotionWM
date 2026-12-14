@@ -1159,20 +1159,22 @@ impl StructuralPeak {
     /// `curr` represents genuine new UI painting beyond any previously observed peak
     /// (including native-DPI text/sidebar sharpening after `WM_DPICHANGED`).
     pub fn observe_growth(&mut self, curr: &FrameAnalysis) -> bool {
-        if self.resets >= 3 {
+        if self.resets >= 2 {
             return false;
         }
         let mut grew = false;
-        if curr.exposed_flat_ratio <= self.min_exposed_flat_ratio - 0.05 {
+        if curr.exposed_flat_ratio <= self.min_exposed_flat_ratio - 0.08 {
             self.min_exposed_flat_ratio = curr.exposed_flat_ratio;
             grew = true;
         }
-        if curr.exposed_edge_density >= self.exposed_edge_density + 0.25 {
+        if curr.exposed_edge_density >= self.exposed_edge_density + 0.55
+            && curr.exposed_edge_density >= self.exposed_edge_density * 1.18
+        {
             self.exposed_edge_density = curr.exposed_edge_density;
             grew = true;
         }
-        if curr.interior_edge_density >= self.interior_edge_density + 0.25
-            && curr.interior_edge_density >= self.interior_edge_density * 1.12
+        if curr.interior_edge_density >= self.interior_edge_density + 0.50
+            && curr.interior_edge_density >= self.interior_edge_density * 1.18
         {
             self.interior_edge_density = curr.interior_edge_density;
             grew = true;
@@ -1180,13 +1182,13 @@ impl StructuralPeak {
         for i in 0..4 {
             let p = self.quadrant_edges[i];
             let c = curr.quadrant_edges[i];
-            if c >= p + 0.25 && c >= p * 1.12 {
+            if c >= p + 0.60 && c >= p * 1.20 {
                 self.quadrant_edges[i] = c;
                 grew = true;
             }
         }
         let differs = |a: [u8; 4], b: [u8; 4]| {
-            a[0].abs_diff(b[0]) >= 10 || a[1].abs_diff(b[1]) >= 10 || a[2].abs_diff(b[2]) >= 10
+            a[0].abs_diff(b[0]) >= 12 || a[1].abs_diff(b[1]) >= 12 || a[2].abs_diff(b[2]) >= 12
         };
         if let (Some(pb), Some(cb)) = (self.last_bg, curr.dominant_interior_bgra)
             && differs(pb, cb)
@@ -1686,12 +1688,14 @@ impl AppRepaintProfiler {
         };
         let dwell_ms: i64 = if !large_change && !dpi_changed && !was_uncloaked_resize {
             if saw_blank && multi_stage { 65 } else { 32 }
+        } else if dpi_changed {
+            if saw_reflow_delta { 75 } else { 115 }
         } else if saw_reflow_delta {
-            75
-        } else if saw_blank || dpi_changed || (was_uncloaked_resize && multi_stage) {
-            115
+            60
+        } else if saw_blank || (was_uncloaked_resize && multi_stage) {
+            80
         } else {
-            75
+            65
         };
         let min_elapsed_ms: i64 = if dpi_changed && !saw_reflow_delta {
             if !multi_stage && st.samples >= 2 && eff_dpi_ms <= 90.0 {
@@ -1714,7 +1718,7 @@ impl AppRepaintProfiler {
             } else {
                 st.ewma_repaint_ms
             };
-            (base * 0.85).clamp(240.0, 320.0) as i64
+            (base * 0.60).clamp(150.0, 220.0) as i64
         } else {
             0
         };
@@ -1733,23 +1737,31 @@ impl AppRepaintProfiler {
     }
 
     /// Category-aware quiescence window: small divider adjustments (`+35..54 px`) on
-    /// dark-themed editors confirm cleanly in `75 ms` (well inside their 215 ms budget,
-    /// while pure black `#000000` and transparent `alpha == 0` remain hard-rejected),
-    /// whereas large expansions and reshapes keep full multi-stage protection (`160 ms`).
+    /// dark-themed editors confirm cleanly in `75..110 ms`, same-DPI expansions use
+    /// `95..160 ms`, while mixed-DPI and rapid-reversal Chromium/Electron transitions
+    /// require `520 ms` so a transient half-gray DWM placeholder during GPU DPI re-rasterization
+    /// is never accepted prematurely as a static dark pane.
     pub fn flat_pane_quiescence_for_category_100ns(
         &self,
         pid: u32,
         category: TransitionCategory,
     ) -> i64 {
-        if category == TransitionCategory::SmallAdjustment {
-            let st = self.stats(pid);
-            if st.engine_hint == ClientEngineHint::ChromiumElectron {
-                110 * 10_000
-            } else {
-                75 * 10_000
+        let st = self.stats(pid);
+        match category {
+            TransitionCategory::SmallAdjustment => {
+                if st.engine_hint == ClientEngineHint::ChromiumElectron {
+                    110 * 10_000
+                } else {
+                    75 * 10_000
+                }
             }
-        } else {
-            self.flat_pane_quiescence_100ns(pid)
+            TransitionCategory::MonitorDpiTransfer | TransitionCategory::RapidReversal
+                if st.engine_hint == ClientEngineHint::ChromiumElectron
+                    || self.is_multi_stage_app(pid) =>
+            {
+                520 * 10_000
+            }
+            _ => self.flat_pane_quiescence_100ns(pid),
         }
     }
 
@@ -4070,5 +4082,27 @@ mod tests {
             dark_bands.right_bands[6], oled_dark,
             "dark seam-adjacent background must match `#0b0a0f` without bright accent seam"
         );
+    }
+
+    #[test]
+    fn mixed_dpi_electron_quiescence_waits_past_gpu_rerasterization() {
+        let mut prof = AppRepaintProfiler::default();
+        prof.set_client_engine_hint(777, ClientEngineHint::ChromiumElectron);
+        let small =
+            prof.flat_pane_quiescence_for_category_100ns(777, TransitionCategory::SmallAdjustment);
+        let split =
+            prof.flat_pane_quiescence_for_category_100ns(777, TransitionCategory::SplitToFull);
+        let mixed_dpi = prof
+            .flat_pane_quiescence_for_category_100ns(777, TransitionCategory::MonitorDpiTransfer);
+        let reversal =
+            prof.flat_pane_quiescence_for_category_100ns(777, TransitionCategory::RapidReversal);
+        assert_eq!(small, 110 * 10_000);
+        assert_eq!(split, 160 * 10_000);
+        assert!(
+            mixed_dpi >= 500 * 10_000,
+            "mixed-DPI Electron quiescence must wait >=500ms to avoid accepting transient half-gray DPI frames; got {}ms",
+            mixed_dpi / 10_000
+        );
+        assert!(reversal >= 500 * 10_000);
     }
 }

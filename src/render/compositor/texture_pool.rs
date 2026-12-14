@@ -14,11 +14,11 @@ use crate::layout::{Rect, WindowId};
 use crate::render::compositor::validation::SafeEdgeBands;
 
 /// Default maximum cached GPU surfaces retained simultaneously across all windows.
-pub const DEFAULT_POOL_MAX_SURFACES: usize = 16;
+pub const DEFAULT_POOL_MAX_SURFACES: usize = 20;
 /// Default VRAM budget across cached GPU surfaces (160 MiB).
 pub const DEFAULT_POOL_MAX_BYTES: usize = 160 * 1024 * 1024;
 /// Default maximum size/DPI variants retained per window (full, split-col, split-row, portrait).
-pub const DEFAULT_POOL_MAX_VARIANTS: usize = 4;
+pub const DEFAULT_POOL_MAX_VARIANTS: usize = 6;
 /// Default surface retention TTL (2 minutes to avoid serving stale snapshots).
 pub const DEFAULT_POOL_TTL: Duration = Duration::from_secs(120);
 /// Maximum age for reusing a cached destination surface during Grow/Reshape/Enter.
@@ -286,33 +286,50 @@ impl<T> TexturePoolCore<T> {
         self.last_evict_reason = Some(CacheEvictReason::StaleContent);
     }
 
-    /// Checks whether a newly captured resting snapshot at `(w, h, dpi)` drifted in
-    /// `content_hash` or `title_hash` relative to the previous snapshot at the same size;
-    /// if so, bumps `content_epoch` so older size variants are rejected as stale content.
+    /// Checks whether a newly captured resting snapshot at `(w, h, dpi)` experienced a
+    /// macroscopic content change (`title_hash` change, theme/background shift >= 24 L1, or
+    /// large structural edge-density delta >= 2.5) relative to the previous snapshot; if so,
+    /// bumps `content_epoch` so older size variants are rejected as stale content.
+    ///
+    /// Ignores microscopic 1-cell `content_hash` ticks (blinking text carets, sidebar minute
+    /// counters, subtle spinners) so resting windows do not spuriously wipe valid destination
+    /// variants for other layouts.
+    #[allow(clippy::too_many_arguments)]
     pub fn check_content_drift_and_bump_epoch(
         &mut self,
         window: WindowId,
         width: u32,
         height: u32,
         dpi_x: u32,
-        new_content_hash: u64,
         new_title_hash: u64,
+        new_bg_bgra: Option<[u8; 4]>,
+        new_edge_density: f32,
     ) -> bool {
         let Some(st) = self.windows.get_mut(&window) else {
             return false;
         };
-        let drifted = st.variants.iter().any(|slot| {
+        let bg_drifted = match (st.dominant_bg_bgra, new_bg_bgra) {
+            (Some(old), Some(new)) => {
+                let l1 = u32::from(old[0].abs_diff(new[0]))
+                    + u32::from(old[1].abs_diff(new[1]))
+                    + u32::from(old[2].abs_diff(new[2]));
+                l1 >= 24
+            }
+            _ => false,
+        };
+        let density_drifted = st.baseline_edge_density > 0.1
+            && new_edge_density > 0.1
+            && (st.baseline_edge_density - new_edge_density).abs() >= 2.5;
+        let title_drifted = st.variants.iter().any(|slot| {
             slot.meta.validity == TextureValidity::Valid
                 && slot
                     .meta
                     .matches_size_and_dpi(width as i32, height as i32, dpi_x)
-                && ((new_content_hash != 0
-                    && slot.meta.content_hash != 0
-                    && slot.meta.content_hash != new_content_hash)
-                    || (new_title_hash != 0
-                        && slot.meta.title_hash != 0
-                        && slot.meta.title_hash != new_title_hash))
+                && new_title_hash != 0
+                && slot.meta.title_hash != 0
+                && slot.meta.title_hash != new_title_hash
         });
+        let drifted = title_drifted || bg_drifted || density_drifted;
         if drifted {
             st.content_epoch = st.content_epoch.saturating_add(1);
             self.last_evict_reason = Some(CacheEvictReason::StaleContent);
@@ -829,22 +846,25 @@ mod win {
             self.core.invalidate_user_content(window);
         }
 
+        #[allow(clippy::too_many_arguments)]
         pub fn check_content_drift_and_bump_epoch(
             &mut self,
             window: WindowId,
             width: u32,
             height: u32,
             dpi_x: u32,
-            new_content_hash: u64,
             new_title_hash: u64,
+            new_bg_bgra: Option<[u8; 4]>,
+            new_edge_density: f32,
         ) -> bool {
             self.core.check_content_drift_and_bump_epoch(
                 window,
                 width,
                 height,
                 dpi_x,
-                new_content_hash,
                 new_title_hash,
+                new_bg_bgra,
+                new_edge_density,
             )
         }
 
@@ -1430,5 +1450,98 @@ mod tests {
         );
         // Safe backdrop appearance hint is still preserved after stale-content invalidation!
         assert!(pool.window_appearance_hint(WindowId(1)).0.is_some());
+    }
+
+    #[test]
+    fn caret_blink_preserves_other_layout_variants_while_title_or_theme_shift_invalidates() {
+        let mut pool = TexturePoolCore::new(TexturePoolConfig {
+            max_surfaces: DEFAULT_POOL_MAX_SURFACES,
+            max_bytes: DEFAULT_POOL_MAX_BYTES,
+            max_variants_per_window: DEFAULT_POOL_MAX_VARIANTS,
+            ttl: DEFAULT_POOL_TTL,
+        });
+        let t0 = Instant::now();
+        let dark_bg = [15, 12, 18, 255];
+
+        // Populate 6 distinct dual-monitor variants (col, full, row, portrait-full, portrait-split, 3-col)
+        let variants = [
+            (1354, 1736, 168, "col"),
+            (2729, 1736, 168, "full"),
+            (2729, 858, 168, "row"),
+            (992, 1880, 120, "port_full"),
+            (489, 1880, 120, "port_split"),
+            (321, 1880, 120, "port_3col"),
+        ];
+        for (idx, &(w, h, dpi, tag)) in variants.iter().enumerate() {
+            let mut m = mk_meta(
+                7,
+                w,
+                h,
+                dpi,
+                (idx + 1) as u64,
+                TextureValidity::Valid,
+                t0,
+                (idx + 1) as i64,
+            );
+            m.title_hash = 0xCAFE;
+            m.dominant_bg_bgra = Some(dark_bg);
+            m.baseline_edge_density = 3.2;
+            m.content_hash = 0x1000 + idx as u64;
+            assert!(pool.insert_validated(m, Rc::new(tag), |p| Rc::strong_count(p) == 1));
+        }
+        assert_eq!(pool.stats().active_entries, 6);
+
+        // Resting snapshot with same title/theme/density (e.g. blinking caret or "32m -> 33m" tick)
+        // must NOT bump content_epoch or wipe the 2729x1736 full-width variant!
+        let drifted = pool.check_content_drift_and_bump_epoch(
+            WindowId(7),
+            1354,
+            1736,
+            168,
+            0xCAFE,
+            Some([17, 13, 19, 255]),
+            3.6,
+        );
+        assert!(
+            !drifted,
+            "minor caret/timer tick must not wipe cached variants"
+        );
+        assert!(
+            pool.lookup_detailed(
+                WindowId(7),
+                2729,
+                1736,
+                168,
+                Duration::from_secs(60),
+                0xCAFE,
+                t0
+            )
+            .is_ok()
+        );
+
+        // Real theme/background jump (dark -> light page, L1 >= 24) DOES invalidate other variants!
+        let theme_drifted = pool.check_content_drift_and_bump_epoch(
+            WindowId(7),
+            1354,
+            1736,
+            168,
+            0xCAFE,
+            Some([245, 245, 248, 255]),
+            3.2,
+        );
+        assert!(theme_drifted);
+        assert_eq!(
+            pool.lookup_detailed(
+                WindowId(7),
+                2729,
+                1736,
+                168,
+                Duration::from_secs(60),
+                0xCAFE,
+                t0
+            )
+            .err(),
+            Some(CacheMissReason::StaleUserContent)
+        );
     }
 }

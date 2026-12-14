@@ -652,6 +652,7 @@ pub mod live {
 
             // Bar commands and keyboard shortcuts use the same transition path.
             while let Ok(action) = compat_rx.try_recv() {
+                last_wm_activity_tick_ms = unsafe { GetTickCount64() };
                 let model = controller.model();
                 let monitor = model.focused_monitor();
                 let workspace = model.active_workspace(monitor).expect("focused monitor");

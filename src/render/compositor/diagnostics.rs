@@ -48,6 +48,7 @@ pub struct TransitionRecord {
     pub source_tex_size: (i32, i32),
     pub dest_tex_size: (i32, i32),
     pub render_strategy: Option<&'static str>,
+    pub authoritative_layer: Option<&'static str>,
     pub source_backing_kind: Option<&'static str>,
     pub dest_backing_kind: Option<&'static str>,
     pub cache_lookup: Option<&'static str>,
@@ -198,6 +199,7 @@ impl DiagnosticsRecorder {
             source_tex_size: (0, 0),
             dest_tex_size: (0, 0),
             render_strategy: None,
+            authoritative_layer: None,
             source_backing_kind: None,
             dest_backing_kind: None,
             cache_lookup: None,
@@ -290,6 +292,21 @@ impl DiagnosticsRecorder {
             let sy = applied_scale.1.max(0.01);
             let non_uniform = (sx / sy).max(sy / sx);
             rec.max_non_uniform_scale = rec.max_non_uniform_scale.max(non_uniform);
+        }
+    }
+
+    pub fn set_authoritative_layer(
+        &mut self,
+        generation: u64,
+        window: WindowId,
+        monitor_id: u32,
+        layer: &'static str,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        if let Some(rec) = self.find_mut_mon(generation, window, monitor_id) {
+            rec.authoritative_layer = Some(layer);
         }
     }
 
@@ -574,7 +591,7 @@ impl DiagnosticsRecorder {
             rec.vram_bytes = vram_bytes;
             rec.active_capture_sessions = active_capture_sessions;
             eprintln!(
-                "[hybrid-diag] gen={} win={} mon={} kind={:?} cat={:?} eng={:?} dpi={}->{} sz={}x{}->{}x{} tex={}x{}->{}x{} strat={} src={} dst={} lookup={} evict={:?} scale={:.2}x{:.2} nu={:.2} hit={} age_ms={:?} int={} rej={}({:?}) rev={} seq={}/{} paint_ms={:?} prov_ms={:?} repl_ms={:?} blend_ms={:?} exp={:?} slot={:?} upload={:?} confirm_ms={:?} retire_ms={:.1} reason={:?} vram_mb={:.1}",
+                "[hybrid-diag] gen={} win={} mon={} kind={:?} cat={:?} eng={:?} dpi={}->{} sz={}x{}->{}x{} tex={}x{}->{}x{} strat={} auth={} src={} dst={} lookup={} evict={:?} scale={:.2}x{:.2} nu={:.2} hit={} age_ms={:?} int={} rej={}({:?}) rev={} seq={}/{} paint_ms={:?} prov_ms={:?} repl_ms={:?} blend_ms={:?} exp={:?} slot={:?} upload={:?} confirm_ms={:?} retire_ms={:.1} reason={:?} vram_mb={:.1}",
                 rec.generation,
                 rec.window.0,
                 rec.monitor_id,
@@ -592,6 +609,7 @@ impl DiagnosticsRecorder {
                 rec.dest_tex_size.0,
                 rec.dest_tex_size.1,
                 rec.render_strategy.unwrap_or("-"),
+                rec.authoritative_layer.unwrap_or("-"),
                 rec.source_backing_kind.unwrap_or("-"),
                 rec.dest_backing_kind.unwrap_or("-"),
                 rec.cache_lookup.unwrap_or("-"),

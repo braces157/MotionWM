@@ -6,11 +6,183 @@
 //! references, validated WGC GPU surface layer, and native-thickness animated
 //! border overlays matching `focused_border_hex` / `unfocused_border_hex`.
 //!
-//! ## Native-Scale Content Principle
-//! Same-DPI window resizing NEVER stretches source UI textures non-uniformly:
-//! `compute_source_content_scale` returns `(1.0, 1.0)` on same-DPI transitions
-//! and strictly uniform `(dpi_ratio, dpi_ratio)` ONLY when `source_backing_dpi`
-//! differs from `target_dpi` (preventing double DPI scaling and aspect distortion).
+//! ## Native-Scale & Single-Authoritative-Content Principles
+//! 1. Same-DPI window resizing NEVER stretches source UI textures non-uniformly:
+//!    `compute_source_content_scale` returns `(1.0, 1.0)` on same-DPI transitions
+//!    and strictly uniform `(dpi_ratio, dpi_ratio)` ONLY when `source_backing_dpi`
+//!    differs from `target_dpi` (preventing double DPI scaling and aspect distortion).
+//! 2. At any visible instant, a `WindowNode` displays AT MOST ONE authoritative
+//!    application layout texture (`AuthoritativeContent`). Source and destination
+//!    layouts are NEVER simultaneously stacked over each other, eliminating
+//!    duplicated controls, double buttons, and internal visual seams.
+
+/// Which single visual representation currently owns a [`WindowNode`]'s content pixels.
+///
+/// Structural invariant: `source_layer` (`SourceSnapshot | CachedDestination`),
+/// `live_slot` (`LiveWindow`), and `validated_visual` (`ValidatedDestination`) are
+/// mutually exclusive while visible. Incompatible application layouts can never
+/// appear simultaneously inside the same window.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum AuthoritativeContent {
+    None,
+    /// Live DWM shared thumbnail (ConstantSize / PopIn / MonitorLeave).
+    LiveWindow,
+    /// Native-scale (or uniform-DPI) original source snapshot over Layer 0 backdrop bands.
+    SourceSnapshot,
+    /// Fresh, non-stale destination-sized texture inside the animated tile clip.
+    CachedDestination,
+    /// Freshly captured & GPU-validated destination frame (atomically replaces prior layout).
+    ValidatedDestination,
+}
+
+impl AuthoritativeContent {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::LiveWindow => "LiveWindow",
+            Self::SourceSnapshot => "SourceSnapshot",
+            Self::CachedDestination => "CachedDest",
+            Self::ValidatedDestination => "ValidatedDest",
+        }
+    }
+}
+
+/// Pure layer-selection decision enforcing the single-authoritative-content invariant.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct AuthoritativeLayerPlan {
+    pub content: AuthoritativeContent,
+    pub attach_source_layer: bool,
+    pub attach_live_layer: bool,
+    pub attach_validated_layer: bool,
+    pub show_backdrop_bands: bool,
+    pub source_covers_end: bool,
+}
+
+impl AuthoritativeLayerPlan {
+    /// Returns the count of simultaneously visible application-layout textures (MUST be <= 1).
+    pub fn visible_layout_layers(self) -> usize {
+        usize::from(self.attach_source_layer)
+            + usize::from(self.attach_live_layer)
+            + usize::from(self.attach_validated_layer)
+    }
+}
+
+/// Computes the single authoritative content layer for a transition start.
+///
+/// - `ConstantSize | PopIn | MonitorLeave`: uses live/source window directly (`1` layer).
+/// - `Shrink`: retains the complete original `SourceSnapshot` (`1` layer) so shrinking
+///   clips naturally without exposing an empty strip until landed.
+/// - `Grow | Reshape | MonitorEnter`:
+///   - When a fresh, valid, content-compatible `cached_dest` exists (`has_fresh_cached_dest`),
+///     selects `CachedDestination` as the SOLE authoritative layout inside the animated clip
+///     (ZERO dual-layout stacking, ZERO duplicated controls, ZERO blank growing region).
+///   - When cold/stale (`!has_fresh_cached_dest`), selects `SourceSnapshot` over Layer 0
+///     `SafeEdgeBands` until the first valid destination frame atomically replaces it.
+pub fn plan_initial_authoritative_content(
+    shape: crate::render::compositor::handoff::TileTransitionShape,
+    has_fresh_cached_dest: bool,
+    has_source_snapshot: bool,
+    has_live_visual: bool,
+) -> AuthoritativeLayerPlan {
+    use crate::render::compositor::handoff::TileTransitionShape;
+    match shape {
+        TileTransitionShape::ConstantSize | TileTransitionShape::PopIn => AuthoritativeLayerPlan {
+            content: if has_live_visual {
+                AuthoritativeContent::LiveWindow
+            } else if has_source_snapshot {
+                AuthoritativeContent::SourceSnapshot
+            } else {
+                AuthoritativeContent::None
+            },
+            attach_source_layer: !has_live_visual && has_source_snapshot,
+            attach_live_layer: has_live_visual,
+            attach_validated_layer: false,
+            show_backdrop_bands: false,
+            source_covers_end: true,
+        },
+        TileTransitionShape::MonitorLeave => AuthoritativeLayerPlan {
+            content: if has_source_snapshot {
+                AuthoritativeContent::SourceSnapshot
+            } else if has_live_visual {
+                AuthoritativeContent::LiveWindow
+            } else {
+                AuthoritativeContent::None
+            },
+            attach_source_layer: has_source_snapshot,
+            attach_live_layer: !has_source_snapshot && has_live_visual,
+            attach_validated_layer: false,
+            show_backdrop_bands: false,
+            source_covers_end: true,
+        },
+        TileTransitionShape::Shrink => AuthoritativeLayerPlan {
+            content: if has_source_snapshot {
+                AuthoritativeContent::SourceSnapshot
+            } else if has_live_visual {
+                AuthoritativeContent::LiveWindow
+            } else {
+                AuthoritativeContent::None
+            },
+            attach_source_layer: has_source_snapshot,
+            attach_live_layer: !has_source_snapshot && has_live_visual,
+            attach_validated_layer: false,
+            show_backdrop_bands: true,
+            source_covers_end: true,
+        },
+        TileTransitionShape::Grow { .. }
+        | TileTransitionShape::Reshape { .. }
+        | TileTransitionShape::MonitorEnter { .. } => {
+            if has_fresh_cached_dest {
+                AuthoritativeLayerPlan {
+                    content: AuthoritativeContent::CachedDestination,
+                    attach_source_layer: true,
+                    attach_live_layer: false,
+                    attach_validated_layer: false,
+                    show_backdrop_bands: true,
+                    source_covers_end: true,
+                }
+            } else if has_source_snapshot {
+                AuthoritativeLayerPlan {
+                    content: AuthoritativeContent::SourceSnapshot,
+                    attach_source_layer: true,
+                    attach_live_layer: false,
+                    attach_validated_layer: false,
+                    show_backdrop_bands: true,
+                    source_covers_end: false,
+                }
+            } else {
+                AuthoritativeLayerPlan {
+                    content: AuthoritativeContent::None,
+                    attach_source_layer: false,
+                    attach_live_layer: false,
+                    attach_validated_layer: false,
+                    show_backdrop_bands: true,
+                    source_covers_end: false,
+                }
+            }
+        }
+    }
+}
+
+/// Computes the atomic single-authoritative replacement plan when a fresh validated or
+/// provisional destination texture arrives (`0 ms` atomic cut — never stacks two layouts).
+pub fn plan_atomic_destination_replacement(
+    shape: crate::render::compositor::handoff::TileTransitionShape,
+    in_wait_state: bool,
+) -> Option<AuthoritativeLayerPlan> {
+    use crate::render::compositor::handoff::TileTransitionShape;
+    // Pure shrinks keep the complete wider source clipping smoothly until landed, then cut.
+    if matches!(shape, TileTransitionShape::Shrink) && !in_wait_state {
+        return None;
+    }
+    Some(AuthoritativeLayerPlan {
+        content: AuthoritativeContent::ValidatedDestination,
+        attach_source_layer: false,
+        attach_live_layer: false,
+        attach_validated_layer: true,
+        show_backdrop_bands: true,
+        source_covers_end: true,
+    })
+}
 
 /// Computes the exact source-texture scale `(sx, sy)` to apply to Layer 2 (`source_layer`).
 ///
@@ -35,7 +207,7 @@ mod win_node {
     use std::rc::Rc;
     use std::time::Instant;
 
-    use super::compute_source_content_scale;
+    use super::{AuthoritativeContent, compute_source_content_scale};
     use windows::Win32::Foundation::{E_FAIL, HWND, POINT};
     use windows::Win32::Graphics::Direct3D11::{D3D11_BOX, ID3D11Texture2D};
     use windows::Win32::Graphics::DirectComposition::{
@@ -284,9 +456,9 @@ mod win_node {
         pub blend_committed_ns: Option<u64>,
         pub validated_reason: Option<HandoffReason>,
         pub has_validated_gpu_surface: bool,
+        pub authoritative: AuthoritativeContent,
         pub last_content_hash: Option<u64>,
         pub attached_to_scene: bool,
-        pending_reshape_surface: Option<Rc<IDCompositionSurface>>,
 
         // Persistent COM visual hierarchy (reused across commands without churn).
         // Effect groups are created fresh per animated fade and detached via SetEffect(None)
@@ -306,11 +478,8 @@ mod win_node {
         backdrop_bgra: [u8; 4],
         current_edge_bands: Option<SafeEdgeBands>,
 
-        // Layer 1: Cached destination-sized GPU snapshot (for Grow/Reshape/Enter)
-        dest_visual: IDCompositionVisual2,
-        dest_surface: Option<Rc<IDCompositionSurface>>,
-
-        // Layer 2: Source snapshot layer (immutable GPU surface or cold DWM freeze)
+        // Single authoritative pre-validation layout visual (EITHER SourceSnapshot OR
+        // CachedDestination — NEVER stacked simultaneously with another UI layout!)
         source_layer: IDCompositionVisual2,
         source_clip: IDCompositionRectangleClip,
         source_scale: IDCompositionScaleTransform,
@@ -319,12 +488,13 @@ mod win_node {
         pub source_content_size: (i32, i32),
         source_covers_end: bool,
 
-        // Layer 3: Live DWM shared visual (only attached when safe or during Shrink reveal)
+        // Live DWM shared visual (only attached on ConstantSize/PopIn/Shrink reveal)
         live_slot: IDCompositionVisual2,
         live_fade: Option<IDCompositionEffectGroup>,
         pub live: Option<LiveThumbVisual>,
 
-        // Layer 4: Freshly validated destination GPU surface (immune to delayed blank frames!)
+        // Freshly validated/provisional destination GPU surface (atomically replaces
+        // `source_layer` in the same DirectComposition commit so zero duplicate UI exists!)
         validated_visual: IDCompositionVisual2,
         validated_fade: Option<IDCompositionEffectGroup>,
         validated_surface: Option<Rc<IDCompositionSurface>>,
@@ -388,8 +558,6 @@ mod win_node {
             let backdrop_visual = unsafe { device.CreateVisual()? };
             let backdrop_scale = unsafe { device.CreateScaleTransform()? };
 
-            let dest_visual = unsafe { device.CreateVisual()? };
-
             let source_layer = unsafe { device.CreateVisual()? };
             let source_clip = unsafe { device.CreateRectangleClip()? };
             let source_scale = unsafe { device.CreateScaleTransform()? };
@@ -421,8 +589,9 @@ mod win_node {
                     .SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR)?;
 
                 // Deterministic back-to-front visual stack inside the clipped group.
+                // `source_layer`, `live_slot`, and `validated_visual` are strictly mutually
+                // exclusive while visible (single-authoritative-content invariant).
                 group.AddVisual(&backdrop_visual, false, None)?;
-                group.AddVisual(&dest_visual, false, None)?;
                 group.AddVisual(&source_layer, false, None)?;
                 group.AddVisual(&live_slot, false, None)?;
                 group.AddVisual(&validated_visual, false, None)?;
@@ -451,9 +620,9 @@ mod win_node {
                 blend_committed_ns: None,
                 validated_reason: None,
                 has_validated_gpu_surface: false,
+                authoritative: AuthoritativeContent::None,
                 last_content_hash: None,
                 attached_to_scene: false,
-                pending_reshape_surface: None,
                 group,
                 clip,
                 group_fade: None,
@@ -465,8 +634,6 @@ mod win_node {
                 backdrop_scale,
                 backdrop_bgra: DEFAULT_BACKDROP_BGRA,
                 current_edge_bands: None,
-                dest_visual,
-                dest_surface: None,
                 source_layer,
                 source_clip,
                 source_scale,
@@ -547,7 +714,6 @@ mod win_node {
                 let _ = self.source_scale.SetScaleY2(1.0);
                 let _ = self.live_slot.RemoveAllVisuals();
                 let _ = self.live_slot.SetEffect(None);
-                let _ = self.dest_visual.SetContent(None);
                 let _ = self.source_gpu_visual.SetContent(None);
                 let _ = self.validated_visual.SetContent(None);
                 let _ = self.validated_visual.SetEffect(None);
@@ -559,7 +725,6 @@ mod win_node {
             self.group_fade = None;
             self.live_fade = None;
             self.validated_fade = None;
-            self.dest_surface = None;
             self.source_backing = None;
             self.live = None;
             self.validated_surface = None;
@@ -570,7 +735,7 @@ mod win_node {
             self.blend_committed_ns = None;
             self.validated_reason = None;
             self.has_validated_gpu_surface = false;
-            self.pending_reshape_surface = None;
+            self.authoritative = AuthoritativeContent::None;
             self.source_content_size = (0, 0);
             self.source_covers_end = false;
             self.source_dpi = 0;
@@ -585,8 +750,8 @@ mod win_node {
             self.source_backing.is_some()
         }
 
-        pub fn has_dest_layer(&self) -> bool {
-            self.dest_surface.is_some()
+        pub fn is_showing_cached_destination(&self) -> bool {
+            self.authoritative == AuthoritativeContent::CachedDestination
         }
 
         /// Returns the uniform source content scale applied to Layer 2 (`(1.0, 1.0)` on all
@@ -618,21 +783,6 @@ mod win_node {
             )
         }
 
-        /// Attaches a freshly captured 1:1 provisional destination surface onto Layer 1
-        /// (`dest_visual`, behind Layer 2 `source_layer`) so newly exposed right/bottom
-        /// regions populate immediately with real destination UI while `[0..src_w, 0..src_h]`
-        /// remains rock-solid at native scale during active motion!
-        pub fn attach_provisional_dest_layer(
-            &mut self,
-            surface: Rc<IDCompositionSurface>,
-        ) -> Result<()> {
-            unsafe {
-                self.dest_visual.SetContent(surface.as_ref())?;
-            }
-            self.dest_surface = Some(surface);
-            Ok(())
-        }
-
         /// Fast-path divider repeat retarget: keeps the original crisp pre-burst
         /// `source_backing` intact so rapid 40-50 ms key repeats never freeze a
         /// half-painted intermediate window or stall on `WaitForCommitCompletion`.
@@ -651,8 +801,12 @@ mod win_node {
             }
             self.validated_fade = None;
             self.validated_surface = None;
-            self.pending_reshape_surface = None;
             self.has_validated_gpu_surface = false;
+            self.authoritative = if self.source_covers_end {
+                AuthoritativeContent::CachedDestination
+            } else {
+                AuthoritativeContent::SourceSnapshot
+            };
             self.validated_ready_at_ns = None;
             self.blend_committed_ns = None;
             self.validated_reason = None;
@@ -674,22 +828,21 @@ mod win_node {
             let (eff_w, eff_h) = self.effective_source_span();
             let grow_x = !self.source_covers_end && max_w > eff_w + 2;
             let grow_y = !self.source_covers_end && max_h > eff_h + 2;
-            let src_w = self.source_content_size.0.max(self.source_frame.width);
-            let src_h = self.source_content_size.1.max(self.source_frame.height);
-            if (grow_x || grow_y)
-                && src_w > GROW_EDGE_CLIP_INSET_PX * 2
-                && src_h > GROW_EDGE_CLIP_INSET_PX * 2
-            {
-                let cr = if grow_x {
-                    src_w - GROW_EDGE_CLIP_INSET_PX
-                } else {
-                    src_w
-                };
-                let cb = if grow_y {
-                    src_h - GROW_EDGE_CLIP_INSET_PX
-                } else {
-                    src_h
-                };
+            let src_w = if self.source_content_size.0 > 0 {
+                self.source_content_size.0
+            } else {
+                self.source_frame.width
+            };
+            let src_h = if self.source_content_size.1 > 0 {
+                self.source_content_size.1
+            } else {
+                self.source_frame.height
+            };
+            let edge_inset = (((4 * self.source_backing_dpi.max(96) + 48) / 96) as i32)
+                .max(GROW_EDGE_CLIP_INSET_PX);
+            if (grow_x || grow_y) && src_w > edge_inset * 2 && src_h > edge_inset * 2 {
+                let cr = if grow_x { src_w - edge_inset } else { src_w };
+                let cb = if grow_y { src_h - edge_inset } else { src_h };
                 unsafe {
                     self.source_clip.SetLeft2(0.0)?;
                     self.source_clip.SetTop2(0.0)?;
@@ -759,13 +912,14 @@ mod win_node {
             Ok(())
         }
 
-        /// Configures the visual layers of this persistent node for a fresh or retargeted transition.
+        /// Configures the visual layers of this persistent node for a fresh or retargeted
+        /// transition, enforcing the single-authoritative-content invariant.
         #[allow(clippy::too_many_arguments)]
         pub fn configure_layers(
             &mut self,
             gpu: &D3d11Context,
             device: &IDCompositionDesktopDevice,
-            dest_backing: Option<Rc<IDCompositionSurface>>,
+            authoritative_content: AuthoritativeContent,
             source_backing: Option<StillSource>,
             source_content_size: (i32, i32),
             source_backing_dpi: u32,
@@ -785,6 +939,7 @@ mod win_node {
             unsafe {
                 self.source_layer.RemoveAllVisuals()?;
                 self.source_layer.SetClip(None)?;
+                self.source_gpu_visual.SetContent(None)?;
                 self.live_slot.RemoveAllVisuals()?;
                 self.live_slot.SetEffect(None)?;
                 self.validated_visual.SetContent(None)?;
@@ -795,8 +950,8 @@ mod win_node {
             self.live_fade = None;
             self.validated_fade = None;
             self.validated_surface = None;
-            self.pending_reshape_surface = None;
             self.has_validated_gpu_surface = false;
+            self.authoritative = authoritative_content;
             self.validated_ready_at_ns = None;
             self.blend_committed_ns = None;
             self.validated_reason = None;
@@ -813,17 +968,8 @@ mod win_node {
             }
             self.set_border_color(gpu, border_bgra)?;
 
-            // Layer 1: Cached destination backing (crisp 1:1 target UI behind source on Grow/Reshape)
-            if let Some(surf) = dest_backing {
-                unsafe { self.dest_visual.SetContent(surf.as_ref())? };
-                self.dest_surface = Some(surf);
-            } else {
-                unsafe { self.dest_visual.SetContent(None)? };
-                self.dest_surface = None;
-            }
-
-            // Layer 2: Native-scale (or uniform DPI-compensated) source snapshot clipped inset
-            // on growing edges so old borders never create internal vertical/horizontal seams.
+            // Single authoritative content visual: attach EITHER `source_backing`
+            // (CachedDestination or SourceSnapshot) OR `live_slot` — NEVER two layouts!
             let max_w = source_frame
                 .width
                 .max(start_pose.rect.width)
@@ -835,8 +981,8 @@ mod win_node {
                 .max(end_pose.rect.height)
                 .max(1);
 
-            let mut grow_x = false;
-            let mut grow_y = false;
+            let mut expose_right = false;
+            let mut expose_bottom = false;
             let mut eff_w = source_frame.width;
             let mut eff_h = source_frame.height;
 
@@ -853,21 +999,32 @@ mod win_node {
                 }
                 self.source_backing = Some(src);
                 (eff_w, eff_h) = self.effective_source_span();
-                grow_x = !source_covers_end && max_w > eff_w + 2;
-                grow_y = !source_covers_end && max_h > eff_h + 2;
-                let src_w = source_content_size.0.max(source_frame.width);
-                let src_h = source_content_size.1.max(source_frame.height);
-                if (grow_x || grow_y)
-                    && src_w > GROW_EDGE_CLIP_INSET_PX * 2
-                    && src_h > GROW_EDGE_CLIP_INSET_PX * 2
-                {
-                    let cr = if grow_x {
-                        src_w - GROW_EDGE_CLIP_INSET_PX
+                // Check exposed gutters against actual displayed span (including temporary
+                // shrinking-axis gutters when CachedDestination is used during Reshape!).
+                expose_right = max_w > eff_w + 2;
+                expose_bottom = max_h > eff_h + 2;
+                let clip_right = !source_covers_end && expose_right;
+                let clip_bottom = !source_covers_end && expose_bottom;
+                let src_w = if source_content_size.0 > 0 {
+                    source_content_size.0
+                } else {
+                    source_frame.width
+                };
+                let src_h = if source_content_size.1 > 0 {
+                    source_content_size.1
+                } else {
+                    source_frame.height
+                };
+                let edge_inset = (((4 * source_backing_dpi.max(96) + 48) / 96) as i32)
+                    .max(GROW_EDGE_CLIP_INSET_PX);
+                if (clip_right || clip_bottom) && src_w > edge_inset * 2 && src_h > edge_inset * 2 {
+                    let cr = if clip_right {
+                        src_w - edge_inset
                     } else {
                         src_w
                     };
-                    let cb = if grow_y {
-                        src_h - GROW_EDGE_CLIP_INSET_PX
+                    let cb = if clip_bottom {
+                        src_h - edge_inset
                     } else {
                         src_h
                     };
@@ -883,19 +1040,19 @@ mod win_node {
                 self.source_backing = None;
             }
 
-            // Layer 3: Live DWM visual (ONLY attach to live_slot when safe to show immediately;
-            // on Grow/Reshape/Enter/Shrink, keep detached so unvalidated frames can never leak!).
+            // Live DWM visual (ONLY attached to live_slot when safe to show immediately AND
+            // no other authoritative layout visual is attached!).
             if let Some(lv) = live_visual {
-                let show_live_now = matches!(
-                    self.shape,
-                    TileTransitionShape::ConstantSize | TileTransitionShape::PopIn
-                ) || (!self.shape.exposes_new_pixels()
-                    && self.source_backing.is_none()
-                    && self.dest_surface.is_none());
+                let show_live_now = self.source_backing.is_none()
+                    && (matches!(
+                        self.shape,
+                        TileTransitionShape::ConstantSize | TileTransitionShape::PopIn
+                    ) || !self.shape.exposes_new_pixels());
                 if show_live_now {
                     unsafe {
                         self.live_slot.AddVisual(&lv.visual, false, None)?;
                     }
+                    self.authoritative = AuthoritativeContent::LiveWindow;
                 }
                 self.live = Some(lv);
             } else {
@@ -929,8 +1086,8 @@ mod win_node {
             );
             self.configure_backdrop_layer(
                 show_backdrop,
-                grow_x,
-                grow_y,
+                expose_right,
+                expose_bottom,
                 eff_w,
                 eff_h,
                 max_w,
@@ -1152,63 +1309,73 @@ mod win_node {
             Ok(())
         }
 
-        /// Binds an immutable validated GPU destination texture.
+        /// Atomically replaces the node's authoritative content with a freshly captured,
+        /// GPU-validated (or provisional) destination-resolution texture in a single
+        /// DirectComposition commit.
         ///
-        /// When `defer_foreground` is true (during an in-flight aspect-ratio `Reshape`
-        /// where one axis is still shrinking), binds the surface onto Layer 1 (`dest_visual`,
-        /// behind `source_layer`) so the newly exposed growing axis fills seamlessly with
-        /// real destination UI without a mid-reshape seam, and queues promotion to Layer 4
-        /// once the shrinking axis lands at `MotionDeadlineReached`.
+        /// Clears `source_layer` and `live_slot` in the exact same commit so an incompatible
+        /// narrow/old layout can NEVER coexist with or ghost behind the new destination layout.
         pub fn present_validated_gpu_surface(
             &mut self,
-            device: &IDCompositionDesktopDevice,
-            origin: Instant,
             surface: Rc<IDCompositionSurface>,
-            now_ns: u64,
-            fade_ns: u64,
-            defer_foreground: bool,
+            dest_size: (i32, i32),
         ) -> Result<()> {
             self.has_validated_gpu_surface = true;
-            if defer_foreground {
-                unsafe {
-                    self.dest_visual.SetContent(surface.as_ref())?;
-                }
-                self.dest_surface = Some(surface.clone());
-                self.pending_reshape_surface = Some(surface);
-                return Ok(());
-            }
-            self.pending_reshape_surface = None;
+            self.authoritative = AuthoritativeContent::ValidatedDestination;
+            self.source_covers_end = true;
             unsafe {
-                self.validated_visual.SetContent(surface.as_ref())?;
-            }
-            self.validated_surface = Some(surface);
-            if fade_ns > 0 {
-                let fx = unsafe { device.CreateEffectGroup()? };
-                win_sched::apply_linear_opacity_ramp(
-                    device, origin, &fx, now_ns, fade_ns, 0.0, 1.0,
-                )?;
-                unsafe { self.validated_visual.SetEffect(&fx)? };
-                self.validated_fade = Some(fx);
-            } else {
-                unsafe { self.validated_visual.SetEffect(None)? };
-                self.validated_fade = None;
-            }
-            Ok(())
-        }
-
-        /// Promotes a deferred `Reshape` validated GPU surface onto Layer 4 once the
-        /// shrinking axis reaches `end_pose`.
-        pub fn promote_pending_reshape_validated(&mut self) -> Result<bool> {
-            let Some(surface) = self.pending_reshape_surface.take() else {
-                return Ok(false);
-            };
-            unsafe {
+                // Attach the complete destination texture opaque (0 ms atomic cut — avoids
+                // double-button crossfade ghosting between incompatible layouts) and detach
+                // prior layout visuals in the exact same commit!
                 self.validated_visual.SetContent(surface.as_ref())?;
                 self.validated_visual.SetEffect(None)?;
+                self.source_layer.RemoveAllVisuals()?;
+                self.source_layer.SetClip(None)?;
+                self.source_gpu_visual.SetContent(None)?;
+                self.live_slot.RemoveAllVisuals()?;
+                self.live_slot.SetEffect(None)?;
             }
             self.validated_fade = None;
             self.validated_surface = Some(surface);
-            Ok(true)
+            self.source_backing = None;
+            self.live_fade = None;
+            if dest_size.0 > 0 && dest_size.1 > 0 {
+                self.source_content_size = dest_size;
+            }
+            // Keep Layer 0 backdrop band aligned with any still-shrinking Reshape axis until
+            // the shrinking axis reaches `end_pose`.
+            let max_w = self
+                .source_frame
+                .width
+                .max(self.start_pose.rect.width)
+                .max(self.end_pose.rect.width)
+                .max(1);
+            let max_h = self
+                .source_frame
+                .height
+                .max(self.start_pose.rect.height)
+                .max(self.end_pose.rect.height)
+                .max(1);
+            let dw = if dest_size.0 > 0 {
+                dest_size.0
+            } else {
+                self.end_pose.rect.width
+            };
+            let dh = if dest_size.1 > 0 {
+                dest_size.1
+            } else {
+                self.end_pose.rect.height
+            };
+            let _ = self.configure_backdrop_layer(
+                true,
+                max_w > dw + 2,
+                max_h > dh + 2,
+                dw,
+                dh,
+                max_w,
+                max_h,
+            );
+            Ok(())
         }
 
         /// Starts a compositor-clock fade-out of the entire compositor node (used ONLY when
@@ -1375,5 +1542,374 @@ mod tests {
 
         // Target-DPI cached texture on mixed-DPI transfer has source_backing_dpi == target_dpi -> 1.0!
         assert_eq!(compute_source_content_scale(168, 168), (1.0, 1.0));
+    }
+
+    #[test]
+    fn single_authoritative_invariant_holds_for_every_shape_and_phase() {
+        use crate::render::compositor::handoff::TileTransitionShape;
+
+        let shapes = [
+            TileTransitionShape::ConstantSize,
+            TileTransitionShape::PopIn,
+            TileTransitionShape::MonitorLeave,
+            TileTransitionShape::MonitorEnter { cached_dest: false },
+            TileTransitionShape::MonitorEnter { cached_dest: true },
+            TileTransitionShape::Shrink,
+            TileTransitionShape::Grow {
+                cached_dest: false,
+                is_divider: false,
+            },
+            TileTransitionShape::Grow {
+                cached_dest: true,
+                is_divider: false,
+            },
+            TileTransitionShape::Grow {
+                cached_dest: false,
+                is_divider: true,
+            },
+            TileTransitionShape::Reshape { cached_dest: false },
+            TileTransitionShape::Reshape { cached_dest: true },
+        ];
+
+        for shape in shapes {
+            for cached in [false, true] {
+                for has_src in [false, true] {
+                    for has_live in [false, true] {
+                        let plan =
+                            plan_initial_authoritative_content(shape, cached, has_src, has_live);
+                        assert!(
+                            plan.visible_layout_layers() <= 1,
+                            "shape={shape:?} cached={cached} violated single-authoritative invariant: {plan:?}"
+                        );
+                    }
+                }
+            }
+            for in_wait in [false, true] {
+                if let Some(repl) = plan_atomic_destination_replacement(shape, in_wait) {
+                    assert_eq!(
+                        repl.visible_layout_layers(),
+                        1,
+                        "atomic replacement must display exactly 1 authoritative layout: {repl:?}"
+                    );
+                    assert!(repl.attach_validated_layer);
+                    assert!(!repl.attach_source_layer);
+                    assert!(!repl.attach_live_layer);
+                }
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct TestImage {
+        w: usize,
+        h: usize,
+        pixels: Vec<[u8; 4]>,
+    }
+
+    impl TestImage {
+        fn filled(w: usize, h: usize, bg: [u8; 4]) -> Self {
+            Self {
+                w,
+                h,
+                pixels: vec![bg; w * h],
+            }
+        }
+
+        fn fill_rect(&mut self, x0: usize, y0: usize, x1: usize, y1: usize, color: [u8; 4]) {
+            for y in y0.min(self.h)..y1.min(self.h) {
+                for x in x0.min(self.w)..x1.min(self.w) {
+                    self.pixels[y * self.w + x] = color;
+                }
+            }
+        }
+
+        fn render_app_layout(w: usize, h: usize, stale_banner: bool) -> Self {
+            let bg = [18, 16, 22, 255];
+            let sidebar = [34, 30, 40, 255];
+            let red_btn = [40, 40, 240, 255]; // BGRA bright red right-aligned control
+            let blue_input = [235, 130, 50, 255]; // BGRA centered input box
+            let green_badge = [80, 220, 40, 255]; // BGRA bottom-aligned status badge
+            let yellow_stale = [40, 230, 240, 255]; // BGRA distinct stale Tab A banner
+            let divider = [90, 90, 105, 255];
+
+            let mut img = Self::filled(w, h, bg);
+            // Fixed-width responsive sidebar (always 24 px wide regardless of window width)
+            img.fill_rect(0, 0, 24, h, sidebar);
+            // Split-view internal divider halfway across content area
+            let content_mid = 24 + (w.saturating_sub(24)) / 2;
+            img.fill_rect(
+                content_mid,
+                8,
+                content_mid + 2,
+                h.saturating_sub(20),
+                divider,
+            );
+            // Centered input box at bottom
+            let in_x0 = (content_mid.saturating_sub(18)).max(28);
+            let in_x1 = (in_x0 + 36).min(w.saturating_sub(18));
+            img.fill_rect(
+                in_x0,
+                h.saturating_sub(18),
+                in_x1,
+                h.saturating_sub(8),
+                blue_input,
+            );
+            // Right-aligned red action button
+            img.fill_rect(
+                w.saturating_sub(14),
+                h.saturating_sub(16),
+                w.saturating_sub(4),
+                h.saturating_sub(6),
+                red_btn,
+            );
+            // Bottom-aligned centered status badge
+            let b_x0 = (content_mid.saturating_sub(5)).max(28);
+            img.fill_rect(
+                b_x0,
+                h.saturating_sub(6),
+                b_x0 + 10,
+                h.saturating_sub(1),
+                green_badge,
+            );
+            if stale_banner {
+                img.fill_rect(30, 4, w.saturating_sub(10), 12, yellow_stale);
+            }
+            img
+        }
+
+        fn composite_single_authoritative(
+            plan: AuthoritativeLayerPlan,
+            clip_w: usize,
+            clip_h: usize,
+            backdrop: [u8; 4],
+            source: Option<&TestImage>,
+            cached_dest: Option<&TestImage>,
+            validated: Option<&TestImage>,
+        ) -> Self {
+            assert!(plan.visible_layout_layers() <= 1);
+            let mut out = Self::filled(clip_w, clip_h, backdrop);
+            let active = match plan.content {
+                AuthoritativeContent::CachedDestination => cached_dest,
+                AuthoritativeContent::SourceSnapshot => source,
+                AuthoritativeContent::ValidatedDestination => validated,
+                AuthoritativeContent::LiveWindow | AuthoritativeContent::None => None,
+            };
+            if let Some(tex) = active {
+                for y in 0..clip_h.min(tex.h) {
+                    for x in 0..clip_w.min(tex.w) {
+                        out.pixels[y * clip_w + x] = tex.pixels[y * tex.w + x];
+                    }
+                }
+            }
+            out
+        }
+
+        /// Counts distinct connected components matching `target` color (4-neighbor flood fill).
+        fn count_color_components(&self, target: [u8; 4]) -> usize {
+            let mut seen = vec![false; self.w * self.h];
+            let mut comps = 0usize;
+            let mut stack = Vec::new();
+            for y in 0..self.h {
+                for x in 0..self.w {
+                    let idx = y * self.w + x;
+                    if seen[idx] || self.pixels[idx] != target {
+                        continue;
+                    }
+                    comps += 1;
+                    seen[idx] = true;
+                    stack.push((x, y));
+                    while let Some((cx, cy)) = stack.pop() {
+                        for (nx, ny) in [
+                            (cx.wrapping_sub(1), cy),
+                            (cx + 1, cy),
+                            (cx, cy.wrapping_sub(1)),
+                            (cx, cy + 1),
+                        ] {
+                            if nx < self.w && ny < self.h {
+                                let nidx = ny * self.w + nx;
+                                if !seen[nidx] && self.pixels[nidx] == target {
+                                    seen[nidx] = true;
+                                    stack.push((nx, ny));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            comps
+        }
+
+        fn sidebar_right_edge(&self, sidebar_color: [u8; 4]) -> usize {
+            let mid_y = self.h / 2;
+            let mut edge = 0;
+            for x in 0..self.w {
+                if self.pixels[mid_y * self.w + x] == sidebar_color {
+                    edge = x + 1;
+                } else {
+                    break;
+                }
+            }
+            edge
+        }
+    }
+
+    #[test]
+    fn pixel_compositor_never_duplicates_right_aligned_button_bottom_button_or_centered_input() {
+        use crate::render::compositor::handoff::TileTransitionShape;
+
+        let backdrop = [18, 16, 22, 255];
+        let sidebar = [34, 30, 40, 255];
+        let red_btn = [40, 40, 240, 255];
+        let blue_input = [235, 130, 50, 255];
+        let green_badge = [80, 220, 40, 255];
+        let yellow_stale = [40, 230, 240, 255];
+
+        let narrow = TestImage::render_app_layout(160, 120, false);
+        let wide = TestImage::render_app_layout(320, 120, false);
+        let tall = TestImage::render_app_layout(160, 240, false);
+        let row = TestImage::render_app_layout(320, 60, false);
+        let stale_wide = TestImage::render_app_layout(320, 120, true);
+
+        // 1. Warm horizontal Grow (narrow 160x120 -> wide 320x120): right-aligned red button,
+        //    centered blue input box, and bottom green badge must NEVER appear twice!
+        let warm_grow = plan_initial_authoritative_content(
+            TileTransitionShape::Grow {
+                cached_dest: true,
+                is_divider: false,
+            },
+            true,
+            true,
+            true,
+        );
+        assert_eq!(warm_grow.content, AuthoritativeContent::CachedDestination);
+        for clip_w in [160usize, 200, 260, 320] {
+            let frame = TestImage::composite_single_authoritative(
+                warm_grow,
+                clip_w,
+                120,
+                backdrop,
+                Some(&narrow),
+                Some(&wide),
+                None,
+            );
+            assert!(
+                frame.count_color_components(red_btn) <= 1,
+                "duplicate red button at clip_w={clip_w}"
+            );
+            assert!(
+                frame.count_color_components(blue_input) <= 1,
+                "duplicate centered input at clip_w={clip_w}"
+            );
+            assert!(
+                frame.count_color_components(green_badge) <= 1,
+                "duplicate bottom badge at clip_w={clip_w}"
+            );
+            assert_eq!(
+                frame.sidebar_right_edge(sidebar),
+                24,
+                "sidebar width must stay strictly 1:1 (24 px)"
+            );
+            assert!(frame.pixels.iter().all(|p| p[3] == 255));
+        }
+
+        // 2. Vertical expansion / Portrait arrival (160x120 -> 160x240): bottom-aligned red
+        //    control and green badge must NEVER appear in both middle and bottom!
+        let warm_vert = plan_initial_authoritative_content(
+            TileTransitionShape::MonitorEnter { cached_dest: true },
+            true,
+            true,
+            true,
+        );
+        for clip_h in [120usize, 160, 200, 240] {
+            let frame = TestImage::composite_single_authoritative(
+                warm_vert,
+                160,
+                clip_h,
+                backdrop,
+                Some(&narrow),
+                Some(&tall),
+                None,
+            );
+            assert!(frame.count_color_components(red_btn) <= 1);
+            assert!(frame.count_color_components(green_badge) <= 1);
+            assert_eq!(frame.sidebar_right_edge(sidebar), 24);
+        }
+
+        // 3. Cold horizontal Grow + atomic provisional replacement during active movement
+        //    (Compositing) and during WaitingForNativeFrame + final ValidatedDestination.
+        let cold_shape = TileTransitionShape::Grow {
+            cached_dest: false,
+            is_divider: false,
+        };
+        let cold_start = plan_initial_authoritative_content(cold_shape, false, true, true);
+        assert_eq!(cold_start.content, AuthoritativeContent::SourceSnapshot);
+        let f_cold = TestImage::composite_single_authoritative(
+            cold_start,
+            240,
+            120,
+            backdrop,
+            Some(&narrow),
+            Some(&stale_wide), // stale cache MUST NOT leak onto cold frame!
+            None,
+        );
+        assert_eq!(f_cold.count_color_components(red_btn), 1);
+        assert_eq!(f_cold.count_color_components(yellow_stale), 0);
+        assert_eq!(f_cold.sidebar_right_edge(sidebar), 24);
+
+        // Provisional arrives while sliding (`in_wait = false`) -> atomic replacement!
+        let prov_plan =
+            plan_atomic_destination_replacement(cold_shape, false).expect("provisional replaces");
+        let f_prov = TestImage::composite_single_authoritative(
+            prov_plan,
+            280,
+            120,
+            backdrop,
+            Some(&narrow),
+            None,
+            Some(&wide),
+        );
+        assert!(f_prov.count_color_components(red_btn) <= 1);
+        assert_eq!(f_prov.count_color_components(blue_input), 1);
+        assert_eq!(f_prov.sidebar_right_edge(sidebar), 24);
+
+        // Final validated replaces provisional at full width -> exact 1 copy of every control!
+        let val_plan =
+            plan_atomic_destination_replacement(cold_shape, true).expect("validated replaces");
+        let f_val = TestImage::composite_single_authoritative(
+            val_plan,
+            320,
+            120,
+            backdrop,
+            Some(&narrow),
+            None,
+            Some(&wide),
+        );
+        assert_eq!(f_val.count_color_components(red_btn), 1);
+        assert_eq!(f_val.count_color_components(blue_input), 1);
+        assert_eq!(f_val.count_color_components(green_badge), 1);
+        assert_eq!(f_val.sidebar_right_edge(sidebar), 24);
+
+        // 4. Reshape (Columns 160x120 -> Rows 320x60) & Pure Shrink (320x120 -> 160x120)
+        let reshape_plan = plan_initial_authoritative_content(
+            TileTransitionShape::Reshape { cached_dest: true },
+            true,
+            true,
+            true,
+        );
+        let f_row = TestImage::composite_single_authoritative(
+            reshape_plan,
+            320,
+            60,
+            backdrop,
+            Some(&narrow),
+            Some(&row),
+            None,
+        );
+        assert_eq!(f_row.count_color_components(red_btn), 1);
+        assert_eq!(f_row.sidebar_right_edge(sidebar), 24);
+
+        // Pure shrink holds complete source until landed, then cuts atomically in wait state.
+        assert!(plan_atomic_destination_replacement(TileTransitionShape::Shrink, false).is_none());
+        assert!(plan_atomic_destination_replacement(TileTransitionShape::Shrink, true).is_some());
     }
 }

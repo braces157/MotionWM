@@ -1,0 +1,554 @@
+//! MotionWM Hybrid GPU Compositor.
+//!
+//! Coordinates persistent DirectComposition visual nodes, immutable-while-displayed
+//! D3D11/WGC GPU texture snapshots, GPU compute-shader frame validation, adaptive
+//! per-application repaint protection, continuous retargeting, and synchronized
+//! native handoff.
+
+pub mod capture;
+pub mod diagnostics;
+pub mod handoff;
+pub mod scene;
+pub mod scheduler;
+pub mod state;
+pub mod texture_pool;
+pub mod validation;
+pub mod window_node;
+
+#[cfg(windows)]
+mod active {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::sync::mpsc::{self, Receiver};
+    use std::time::Instant;
+
+    use crate::config::{MotionConfig, RendererMode};
+    use crate::displays::DisplayInfo;
+    use crate::layout::{Rect, WindowId};
+    use crate::render::compositor::capture::{
+        CaptureEvent, CapturePoolConfig, HybridCaptureManager,
+    };
+    use crate::render::compositor::scene::{
+        HybridCompositor, HybridCompositorConfig, parse_hex_bgra,
+    };
+    use crate::render::compositor::texture_pool::TexturePoolConfig;
+    use crate::render::overlay::OverlayPresenter;
+    use crate::render::readiness::{RedrawProbe, RedrawReady};
+    use crate::timeline::{MotionTimeline, TrackTarget, TransitionKind};
+
+    fn diagnostics_enabled(config: &MotionConfig) -> bool {
+        config.motion.diagnostics
+            || std::env::var_os("MOTIONWM_DIAGNOSTICS").is_some_and(|v| v != "0" && !v.is_empty())
+    }
+
+    fn hybrid_compositor_config(config: &MotionConfig) -> HybridCompositorConfig {
+        let defaults = HybridCompositorConfig::default();
+        HybridCompositorConfig {
+            gpu_surface_cache: config.motion.gpu_surface_cache,
+            rounded_corners: config.appearance.rounded_corners,
+            focused_border_bgra: parse_hex_bgra(
+                &config.appearance.focused_border_hex,
+                defaults.focused_border_bgra,
+            ),
+            unfocused_border_bgra: parse_hex_bgra(
+                &config.appearance.unfocused_border_hex,
+                defaults.unfocused_border_bgra,
+            ),
+            adaptive_repaint_protection: config.motion.adaptive_repaint_protection,
+            pool: TexturePoolConfig {
+                max_surfaces: config.motion.max_cached_surfaces,
+                max_bytes: usize::from(
+                    u16::try_from(config.motion.gpu_memory_budget_mb).unwrap_or(160),
+                ) * 1024
+                    * 1024,
+                max_variants_per_window: config.motion.max_variants_per_window,
+                ..TexturePoolConfig::default()
+            },
+            diagnostics: diagnostics_enabled(config),
+        }
+    }
+
+    fn capture_pool_config(config: &MotionConfig) -> CapturePoolConfig {
+        CapturePoolConfig {
+            max_warm_sessions: 6,
+            warm_retention_ms: config.motion.capture_retention_ms,
+        }
+    }
+
+    /// Unified presenter abstracting `hybrid`, `legacy`, and `native` renderer modes
+    /// with live hot-reload switching and safe automatic fallback.
+    pub enum ActiveRenderer {
+        Native {
+            origin: Instant,
+            wake: Arc<dyn Fn() + Send + Sync>,
+        },
+        Legacy {
+            origin: Instant,
+            wake: Arc<dyn Fn() + Send + Sync>,
+            overlays: Box<OverlayPresenter>,
+            redraw_probe: RedrawProbe,
+            ready_rx: Receiver<RedrawReady>,
+        },
+        Hybrid {
+            origin: Instant,
+            wake: Arc<dyn Fn() + Send + Sync>,
+            compositor: Box<HybridCompositor>,
+            capture: HybridCaptureManager,
+            event_rx: Receiver<CaptureEvent>,
+        },
+    }
+
+    impl ActiveRenderer {
+        pub fn new(
+            displays: &[DisplayInfo],
+            origin: Instant,
+            config: &MotionConfig,
+            wake: Arc<dyn Fn() + Send + Sync>,
+        ) -> Self {
+            match config.motion.effective_renderer() {
+                RendererMode::Native => Self::Native { origin, wake },
+                RendererMode::Legacy => Self::build_legacy(displays, origin, config, wake),
+                RendererMode::Hybrid => {
+                    match Self::try_build_hybrid(displays, origin, config, Arc::clone(&wake)) {
+                        Ok(renderer) => renderer,
+                        Err(err) => {
+                            eprintln!(
+                                "MotionWM hybrid compositor unavailable ({err}); falling back to legacy renderer"
+                            );
+                            Self::build_legacy(displays, origin, config, wake)
+                        }
+                    }
+                }
+            }
+        }
+
+        fn build_legacy(
+            displays: &[DisplayInfo],
+            origin: Instant,
+            config: &MotionConfig,
+            wake: Arc<dyn Fn() + Send + Sync>,
+        ) -> Self {
+            let overlays = OverlayPresenter::new(
+                displays,
+                origin,
+                config.motion.uses_compositor_slides(),
+                config.motion.gpu_surface_cache,
+                config.appearance.rounded_corners,
+            );
+            let (ready_tx, ready_rx) = mpsc::channel::<RedrawReady>();
+            let wake_cb = Arc::clone(&wake);
+            let redraw_probe =
+                RedrawProbe::spawn_with_gpu(origin, overlays.gpu_context(), move |ready| {
+                    let _ = ready_tx.send(ready);
+                    wake_cb();
+                });
+            Self::Legacy {
+                origin,
+                wake,
+                overlays: Box::new(overlays),
+                redraw_probe,
+                ready_rx,
+            }
+        }
+
+        fn try_build_hybrid(
+            displays: &[DisplayInfo],
+            origin: Instant,
+            config: &MotionConfig,
+            wake: Arc<dyn Fn() + Send + Sync>,
+        ) -> windows::core::Result<Self> {
+            let comp_cfg = hybrid_compositor_config(config);
+            let compositor = HybridCompositor::new(displays, origin, comp_cfg)?;
+            let (event_tx, event_rx) = mpsc::channel::<CaptureEvent>();
+            let wake_cb = Arc::clone(&wake);
+            let capture = HybridCaptureManager::spawn(
+                origin,
+                Some(compositor.gpu_context()),
+                capture_pool_config(config),
+                move |event| {
+                    let _ = event_tx.send(event);
+                    wake_cb();
+                },
+            );
+            Ok(Self::Hybrid {
+                origin,
+                wake,
+                compositor: Box::new(compositor),
+                capture,
+                event_rx,
+            })
+        }
+
+        pub fn mode(&self) -> RendererMode {
+            match self {
+                Self::Native { .. } => RendererMode::Native,
+                Self::Legacy { .. } => RendererMode::Legacy,
+                Self::Hybrid { .. } => RendererMode::Hybrid,
+            }
+        }
+
+        /// Reconfigures in place or switches renderer backend cleanly on config reload.
+        pub fn reconfigure_or_switch(&mut self, displays: &[DisplayInfo], config: &MotionConfig) {
+            let desired = config.motion.effective_renderer();
+            if self.mode() != desired {
+                self.cancel_and_hide();
+                self.clear_capture();
+                let (origin, wake) = match self {
+                    Self::Native { origin, wake }
+                    | Self::Legacy { origin, wake, .. }
+                    | Self::Hybrid { origin, wake, .. } => (*origin, Arc::clone(wake)),
+                };
+                *self = Self::new(displays, origin, config, wake);
+                return;
+            }
+            match self {
+                Self::Native { .. } => {}
+                Self::Legacy { overlays, .. } => {
+                    overlays.set_compositor_slides(config.motion.uses_compositor_slides());
+                    overlays.set_gpu_surface_cache(config.motion.gpu_surface_cache);
+                    overlays.set_rounded_corners(config.appearance.rounded_corners);
+                }
+                Self::Hybrid {
+                    compositor,
+                    capture,
+                    ..
+                } => {
+                    compositor.reconfigure(hybrid_compositor_config(config));
+                    capture.reconfigure(capture_pool_config(config));
+                }
+            }
+        }
+
+        pub fn rebuild(&mut self, displays: &[DisplayInfo], config: &MotionConfig) {
+            match self {
+                Self::Native { .. } => {}
+                Self::Legacy {
+                    overlays,
+                    redraw_probe,
+                    ..
+                } => {
+                    redraw_probe.clear();
+                    overlays.rebuild(
+                        displays,
+                        config.motion.uses_compositor_slides(),
+                        config.motion.gpu_surface_cache,
+                        config.appearance.rounded_corners,
+                    );
+                }
+                Self::Hybrid {
+                    origin,
+                    wake,
+                    compositor,
+                    capture,
+                    ..
+                } => {
+                    capture.clear();
+                    if let Err(err) = compositor.rebuild(displays) {
+                        eprintln!(
+                            "MotionWM hybrid rebuild failed ({err}); falling back to legacy renderer"
+                        );
+                        let (orig, wk) = (*origin, Arc::clone(wake));
+                        *self = Self::build_legacy(displays, orig, config, wk);
+                    }
+                }
+            }
+        }
+
+        pub fn is_visible(&self) -> bool {
+            match self {
+                Self::Native { .. } => false,
+                Self::Legacy { overlays, .. } => overlays.is_visible(),
+                Self::Hybrid { compositor, .. } => compositor.is_visible(),
+            }
+        }
+
+        pub fn has_post_slide_hold(&self) -> bool {
+            match self {
+                Self::Native { .. } => false,
+                Self::Legacy { overlays, .. } => overlays.has_post_slide_hold(),
+                Self::Hybrid { compositor, .. } => compositor.has_post_slide_hold(),
+            }
+        }
+
+        pub fn set_visible_windows(&mut self, visible: &[WindowId]) {
+            if let Self::Hybrid { compositor, .. } = self {
+                compositor.set_visible_windows(visible);
+            }
+        }
+
+        pub fn sync_composed(
+            &mut self,
+            area: Option<Rect>,
+            timeline: &mut MotionTimeline,
+            now_ns: u64,
+        ) {
+            match self {
+                Self::Native { .. } => {}
+                Self::Legacy { overlays, .. } => overlays.sync_composed(area, timeline, now_ns),
+                Self::Hybrid { compositor, .. } => compositor.sync_composed(area, timeline, now_ns),
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn prepare_transition(
+            &mut self,
+            timeline: &mut MotionTimeline,
+            now_ns: u64,
+            workspace_area: Option<Rect>,
+            targets: &[TrackTarget],
+            hwnd_by_window: &HashMap<WindowId, isize>,
+            focused_window: Option<WindowId>,
+            kind: TransitionKind,
+            divider: bool,
+        ) -> bool {
+            match self {
+                Self::Native { .. } => false,
+                Self::Legacy { overlays, .. } => overlays.prepare_transition(
+                    timeline,
+                    now_ns,
+                    workspace_area,
+                    targets,
+                    hwnd_by_window,
+                    divider,
+                ),
+                Self::Hybrid { compositor, .. } => compositor.prepare_transition(
+                    timeline,
+                    now_ns,
+                    workspace_area,
+                    targets,
+                    hwnd_by_window,
+                    focused_window,
+                    kind,
+                    divider,
+                ),
+            }
+        }
+
+        pub fn after_placement(
+            &mut self,
+            generation: u64,
+            timeline: &mut MotionTimeline,
+            hwnd_by_window: &HashMap<WindowId, isize>,
+            hidden_windows: &[WindowId],
+        ) {
+            match self {
+                Self::Native { .. } => {}
+                Self::Legacy {
+                    overlays,
+                    redraw_probe,
+                    ..
+                } => {
+                    let mut probe_targets = overlays.after_placement(timeline, hwnd_by_window);
+                    probe_targets.retain(|t| !hidden_windows.contains(&t.window));
+                    if !probe_targets.is_empty() {
+                        redraw_probe.track(generation, probe_targets);
+                    } else {
+                        redraw_probe.finish();
+                    }
+                }
+                Self::Hybrid {
+                    compositor,
+                    capture,
+                    ..
+                } => {
+                    let mut capture_targets =
+                        compositor.after_placement(timeline, hwnd_by_window, |pid, base, rev| {
+                            capture.adaptive_post_slide_extra_ns(pid, base, rev)
+                        });
+                    capture_targets.retain(|t| !hidden_windows.contains(&t.window));
+                    if !capture_targets.is_empty() {
+                        capture.track(generation, capture_targets);
+                    } else {
+                        capture.finish();
+                    }
+                    compositor.update_capture_session_count(capture.active_session_count());
+                }
+            }
+        }
+
+        /// Drains asynchronous frame-readiness events from the background capture worker.
+        /// Returns `true` if at least one event was processed.
+        pub fn drain_capture_events(&mut self) -> bool {
+            match self {
+                Self::Native { .. } => false,
+                Self::Legacy {
+                    origin,
+                    overlays,
+                    redraw_probe,
+                    ready_rx,
+                    ..
+                } => {
+                    let mut got = false;
+                    while let Ok(ready) = ready_rx.try_recv() {
+                        got = true;
+                        let captured =
+                            redraw_probe.take_captured_frame(ready.window, ready.generation);
+                        overlays.on_redraw_ready(
+                            ready,
+                            captured,
+                            origin.elapsed().as_nanos() as u64,
+                        );
+                    }
+                    got
+                }
+                Self::Hybrid {
+                    origin,
+                    compositor,
+                    capture,
+                    event_rx,
+                    ..
+                } => {
+                    let mut got = false;
+                    while let Ok(event) = event_rx.try_recv() {
+                        got = true;
+                        let captured = match event {
+                            CaptureEvent::FrameReady {
+                                window, generation, ..
+                            } => capture.take_validated_frame(window, generation),
+                            CaptureEvent::FrameRejected { .. } => None,
+                        };
+                        compositor.on_capture_event(
+                            event,
+                            captured,
+                            origin.elapsed().as_nanos() as u64,
+                        );
+                    }
+                    if got {
+                        compositor.update_capture_session_count(capture.active_session_count());
+                    }
+                    got
+                }
+            }
+        }
+
+        pub fn present_frame(
+            &mut self,
+            timeline: &mut MotionTimeline,
+            now_ns: u64,
+            workspace_area: Option<Rect>,
+        ) {
+            match self {
+                Self::Native { .. } => {}
+                Self::Legacy { overlays, .. } => {
+                    overlays.present_frame(timeline, now_ns, workspace_area)
+                }
+                Self::Hybrid { compositor, .. } => {
+                    compositor.present_frame(timeline, now_ns, workspace_area)
+                }
+            }
+        }
+
+        pub fn tick_post_slide_hold(&mut self, now_ns: u64) {
+            match self {
+                Self::Native { .. } => {}
+                Self::Legacy { overlays, .. } => overlays.tick_post_slide_hold(now_ns),
+                Self::Hybrid { compositor, .. } => compositor.tick_post_slide_hold(now_ns),
+            }
+        }
+
+        pub fn remove_source(&mut self, window: WindowId, cancel: impl FnMut(Rect)) {
+            match self {
+                Self::Native { .. } => {}
+                Self::Legacy {
+                    overlays,
+                    redraw_probe,
+                    ..
+                } => {
+                    overlays.remove_source(window, cancel);
+                    redraw_probe.evict_window(window);
+                }
+                Self::Hybrid {
+                    compositor,
+                    capture,
+                    ..
+                } => {
+                    compositor.remove_source(window, cancel);
+                    capture.evict_windows(&[window]);
+                }
+            }
+        }
+
+        pub fn evict_hidden_windows(&mut self, windows: &[WindowId]) {
+            if windows.is_empty() {
+                return;
+            }
+            match self {
+                Self::Native { .. } => {}
+                Self::Legacy { redraw_probe, .. } => {
+                    for &w in windows {
+                        redraw_probe.evict_window(w);
+                    }
+                }
+                Self::Hybrid { capture, .. } => {
+                    capture.evict_windows(windows);
+                }
+            }
+        }
+
+        pub fn hide_preview(&mut self, workspace_area: Option<Rect>) {
+            match self {
+                Self::Native { .. } => {}
+                Self::Legacy { overlays, .. } => overlays.hide_preview(workspace_area),
+                Self::Hybrid { compositor, .. } => compositor.hide_preview(workspace_area),
+            }
+        }
+
+        pub fn cancel_and_hide(&mut self) {
+            match self {
+                Self::Native { .. } => {}
+                Self::Legacy { overlays, .. } => overlays.cancel_and_hide(),
+                Self::Hybrid { compositor, .. } => compositor.cancel_and_hide(),
+            }
+        }
+
+        pub fn clear_capture(&mut self) {
+            match self {
+                Self::Native { .. } => {}
+                Self::Legacy { redraw_probe, .. } => redraw_probe.clear(),
+                Self::Hybrid { capture, .. } => capture.clear(),
+            }
+        }
+
+        pub fn finish_capture(&mut self) {
+            match self {
+                Self::Native { .. } => {}
+                Self::Legacy { redraw_probe, .. } => redraw_probe.finish(),
+                Self::Hybrid {
+                    compositor,
+                    capture,
+                    ..
+                } => {
+                    capture.finish();
+                    compositor.update_capture_session_count(capture.active_session_count());
+                }
+            }
+        }
+
+        pub fn status_detail(&self) -> String {
+            match self {
+                Self::Native { .. } => "renderer=native".to_owned(),
+                Self::Legacy { .. } => "renderer=legacy".to_owned(),
+                Self::Hybrid {
+                    compositor,
+                    capture,
+                    ..
+                } => {
+                    let pool = compositor.pool_stats();
+                    let diag = compositor.diagnostics_summary();
+                    format!(
+                        "renderer=hybrid, vram_mib={:.1}, cached={}, cache_hits={}, cache_misses={}, sessions={}, timeouts={}",
+                        pool.total_bytes as f64 / (1024.0 * 1024.0),
+                        pool.active_entries,
+                        pool.hits,
+                        pool.misses,
+                        capture.active_session_count(),
+                        diag.timeout_handoffs,
+                    )
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+pub use active::ActiveRenderer;

@@ -1,0 +1,900 @@
+//! Persistent per-window GPU texture pool and resource lifetime manager.
+//!
+//! Enforces strict GPU texture ownership invariants:
+//! - Immutable while displayed (`Rc::strong_count == 1` required before in-place reuse).
+//! - Last-known-good snapshots are never overwritten by incomplete/rejected frames.
+//! - Stale captures from obsolete animation generations are rejected.
+//! - Priority-aware LRU eviction protects currently displayed and visible windows
+//!   within a configurable VRAM budget and per-window variant cap.
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use crate::layout::{Rect, WindowId};
+
+/// Default maximum cached GPU surfaces retained simultaneously across all windows.
+pub const DEFAULT_POOL_MAX_SURFACES: usize = 16;
+/// Default VRAM budget across cached GPU surfaces (160 MiB).
+pub const DEFAULT_POOL_MAX_BYTES: usize = 160 * 1024 * 1024;
+/// Default maximum size/DPI variants retained per window (full, split-col, split-row, portrait).
+pub const DEFAULT_POOL_MAX_VARIANTS: usize = 4;
+/// Default surface retention TTL.
+pub const DEFAULT_POOL_TTL: Duration = Duration::from_secs(120);
+/// Dimension matching tolerance in physical pixels.
+pub const POOL_SIZE_TOLERANCE_PX: i32 = 2;
+
+/// Validation classification of a captured GPU texture.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum TextureValidity {
+    /// Passed full GPU coverage & structural checks.
+    Valid,
+    /// Captured before resize settle or flagged suspect; never replaces `last_known_good`.
+    Incomplete,
+    /// Belongs to a superseded animation generation.
+    StaleGeneration,
+}
+
+/// Complete metadata tracked for every GPU snapshot in the pool.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpuTextureMeta {
+    pub window: WindowId,
+    pub hwnd: isize,
+    pub pid: u32,
+    pub monitor_id: u32,
+    pub dpi_x: u32,
+    pub native_bounds: Rect,
+    pub extended_frame_bounds: Rect,
+    pub content_width: u32,
+    pub content_height: u32,
+    pub byte_size: usize,
+    pub captured_at: Instant,
+    pub captured_qpc_100ns: i64,
+    pub generation: u64,
+    pub validity: TextureValidity,
+    pub dominant_bg_bgra: Option<[u8; 4]>,
+    pub baseline_edge_density: f32,
+    pub last_used: Instant,
+}
+
+impl GpuTextureMeta {
+    pub fn matches_size_and_dpi(&self, width: i32, height: i32, dpi_x: u32) -> bool {
+        if width <= 0 || height <= 0 || self.dpi_x != dpi_x {
+            return false;
+        }
+        (self.content_width as i32).abs_diff(width) <= POOL_SIZE_TOLERANCE_PX as u32
+            && (self.content_height as i32).abs_diff(height) <= POOL_SIZE_TOLERANCE_PX as u32
+    }
+
+    pub fn matches_exact_surface(&self, width: u32, height: u32, dpi_x: u32) -> bool {
+        self.content_width == width && self.content_height == height && self.dpi_x == dpi_x
+    }
+}
+
+/// Pool configuration (populated from `[motion]` TOML settings).
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct TexturePoolConfig {
+    pub max_surfaces: usize,
+    pub max_bytes: usize,
+    pub max_variants_per_window: usize,
+    pub ttl: Duration,
+}
+
+impl Default for TexturePoolConfig {
+    fn default() -> Self {
+        Self {
+            max_surfaces: DEFAULT_POOL_MAX_SURFACES,
+            max_bytes: DEFAULT_POOL_MAX_BYTES,
+            max_variants_per_window: DEFAULT_POOL_MAX_VARIANTS,
+            ttl: DEFAULT_POOL_TTL,
+        }
+    }
+}
+
+/// Runtime telemetry counters for [`TexturePoolCore`].
+#[derive(Copy, Clone, Default, Eq, PartialEq, Debug)]
+pub struct TexturePoolStats {
+    pub active_entries: usize,
+    pub total_bytes: usize,
+    pub hits: u64,
+    pub misses: u64,
+    pub uploads: u64,
+    pub surface_reuses: u64,
+    pub fresh_allocs: u64,
+    pub rejected_incomplete: u64,
+    pub rejected_stale_gen: u64,
+    pub evictions: u64,
+}
+
+struct WindowSlot<T> {
+    meta: GpuTextureMeta,
+    payload: T,
+}
+
+struct WindowPoolState<T> {
+    min_generation: u64,
+    pinned_visible: bool,
+    interaction_rank: u64,
+    last_known_good_idx: Option<usize>,
+    dominant_bg_bgra: Option<[u8; 4]>,
+    baseline_edge_density: f32,
+    variants: Vec<WindowSlot<T>>,
+}
+
+impl<T> Default for WindowPoolState<T> {
+    fn default() -> Self {
+        Self {
+            min_generation: 0,
+            pinned_visible: false,
+            interaction_rank: 0,
+            last_known_good_idx: None,
+            dominant_bg_bgra: None,
+            baseline_edge_density: 0.0,
+            variants: Vec::new(),
+        }
+    }
+}
+
+/// Platform-independent per-window GPU texture pool core (deterministically unit-tested).
+pub struct TexturePoolCore<T> {
+    config: TexturePoolConfig,
+    windows: HashMap<WindowId, WindowPoolState<T>>,
+    total_entries: usize,
+    total_bytes: usize,
+    rank_clock: u64,
+    stats: TexturePoolStats,
+}
+
+impl<T> Default for TexturePoolCore<T> {
+    fn default() -> Self {
+        Self::new(TexturePoolConfig::default())
+    }
+}
+
+impl<T> TexturePoolCore<T> {
+    pub fn new(config: TexturePoolConfig) -> Self {
+        Self {
+            config: TexturePoolConfig {
+                max_surfaces: config.max_surfaces.max(2),
+                max_bytes: config.max_bytes.max(1024 * 1024),
+                max_variants_per_window: config.max_variants_per_window.max(1),
+                ttl: config.ttl,
+            },
+            windows: HashMap::with_capacity(16),
+            total_entries: 0,
+            total_bytes: 0,
+            rank_clock: 0,
+            stats: TexturePoolStats::default(),
+        }
+    }
+
+    pub fn reconfigure(&mut self, config: TexturePoolConfig, can_evict: impl Fn(&T) -> bool) {
+        self.config = TexturePoolConfig {
+            max_surfaces: config.max_surfaces.max(2),
+            max_bytes: config.max_bytes.max(1024 * 1024),
+            max_variants_per_window: config.max_variants_per_window.max(1),
+            ttl: config.ttl,
+        };
+        self.evict_to_budget(0, &can_evict);
+    }
+
+    pub fn stats(&self) -> TexturePoolStats {
+        TexturePoolStats {
+            active_entries: self.total_entries,
+            total_bytes: self.total_bytes,
+            ..self.stats
+        }
+    }
+
+    /// Marks which windows are currently visible on active workspaces so LRU
+    /// eviction always sacrifices hidden-workspace entries first.
+    pub fn set_visible_windows(&mut self, visible: &[WindowId]) {
+        for (&id, st) in &mut self.windows {
+            st.pinned_visible = visible.contains(&id);
+        }
+    }
+
+    /// Advances the minimum acceptable animation generation for `window` so
+    /// delayed callbacks from older generations cannot pollute the pool.
+    pub fn advance_generation(&mut self, window: WindowId, generation: u64) {
+        let entry = self.windows.entry(window).or_default();
+        if generation > entry.min_generation {
+            entry.min_generation = generation;
+        }
+        self.rank_clock = self.rank_clock.wrapping_add(1);
+        entry.interaction_rank = self.rank_clock;
+    }
+
+    /// Returns the last-known-good interior backdrop color and baseline structural
+    /// density for `window`, even if the exact destination size isn't cached yet.
+    pub fn window_appearance_hint(&self, window: WindowId) -> (Option<[u8; 4]>, f32) {
+        self.windows.get(&window).map_or((None, 0.0), |st| {
+            (st.dominant_bg_bgra, st.baseline_edge_density)
+        })
+    }
+
+    /// Releases all GPU resources (e.g. on D3D11 device loss or display hotplug).
+    pub fn clear(&mut self) {
+        self.windows.clear();
+        self.total_entries = 0;
+        self.total_bytes = 0;
+    }
+
+    /// Removes all cached GPU textures belonging to a closed or minimized window.
+    pub fn remove_window(&mut self, window: WindowId) -> usize {
+        let Some(removed) = self.windows.remove(&window) else {
+            return 0;
+        };
+        let count = removed.variants.len();
+        for slot in removed.variants {
+            self.total_bytes = self.total_bytes.saturating_sub(slot.meta.byte_size);
+        }
+        self.total_entries = self.total_entries.saturating_sub(count);
+        count
+    }
+
+    /// Purges expired entries older than `config.ttl` that are not currently displayed.
+    pub fn expire(&mut self, now: Instant, can_evict: impl Fn(&T) -> bool) -> usize {
+        let ttl = self.config.ttl;
+        let mut removed_total = 0usize;
+        for st in self.windows.values_mut() {
+            let before = st.variants.len();
+            st.variants.retain(|slot| {
+                let expired = now.saturating_duration_since(slot.meta.captured_at) > ttl;
+                if expired && can_evict(&slot.payload) {
+                    self.total_bytes = self.total_bytes.saturating_sub(slot.meta.byte_size);
+                    self.total_entries = self.total_entries.saturating_sub(1);
+                    self.stats.evictions = self.stats.evictions.saturating_add(1);
+                    false
+                } else {
+                    true
+                }
+            });
+            if st.variants.len() != before {
+                removed_total += before - st.variants.len();
+                st.last_known_good_idx = newest_valid_index(&st.variants);
+            }
+        }
+        self.windows
+            .retain(|_, st| !st.variants.is_empty() || st.dominant_bg_bgra.is_some());
+        removed_total
+    }
+
+    /// Looks up the freshest validated texture matching `(window, width, height, dpi_x)`.
+    pub fn lookup(
+        &mut self,
+        window: WindowId,
+        width: i32,
+        height: i32,
+        dpi_x: u32,
+        max_age: Duration,
+        now: Instant,
+    ) -> Option<(&GpuTextureMeta, &T)> {
+        let st = self.windows.get_mut(&window)?;
+        let idx = st
+            .variants
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| {
+                slot.meta.validity == TextureValidity::Valid
+                    && slot.meta.matches_size_and_dpi(width, height, dpi_x)
+                    && now.saturating_duration_since(slot.meta.captured_at) <= max_age
+            })
+            .max_by_key(|(_, slot)| (slot.meta.captured_qpc_100ns, slot.meta.captured_at))
+            .map(|(i, _)| i);
+
+        let Some(idx) = idx else {
+            self.stats.misses = self.stats.misses.saturating_add(1);
+            return None;
+        };
+
+        self.rank_clock = self.rank_clock.wrapping_add(1);
+        st.interaction_rank = self.rank_clock;
+        st.variants[idx].meta.last_used = now;
+        self.stats.hits = self.stats.hits.saturating_add(1);
+        let slot = &st.variants[idx];
+        Some((&slot.meta, &slot.payload))
+    }
+
+    /// Returns the window's last-known-good validated texture regardless of size
+    /// (useful as a fallback source when a window's exact size hasn't been captured).
+    pub fn last_known_good(&self, window: WindowId, dpi_x: u32) -> Option<(&GpuTextureMeta, &T)> {
+        let st = self.windows.get(&window)?;
+        let idx = st.last_known_good_idx?;
+        let slot = st.variants.get(idx)?;
+        if slot.meta.validity == TextureValidity::Valid && slot.meta.dpi_x == dpi_x {
+            Some((&slot.meta, &slot.payload))
+        } else {
+            None
+        }
+    }
+
+    /// Finds an exact-size existing buffer for `(window, width, height, dpi_x)` that is NOT
+    /// actively referenced (`can_overwrite == true`), allowing zero-allocation GPU reuse.
+    pub fn find_reusable_mut(
+        &mut self,
+        window: WindowId,
+        width: u32,
+        height: u32,
+        dpi_x: u32,
+        generation: u64,
+        can_overwrite: impl Fn(&T) -> bool,
+    ) -> Option<(&mut GpuTextureMeta, &mut T)> {
+        let st = self.windows.get_mut(&window)?;
+        if generation < st.min_generation {
+            self.stats.rejected_stale_gen = self.stats.rejected_stale_gen.saturating_add(1);
+            return None;
+        }
+        let idx = st.variants.iter().position(|slot| {
+            slot.meta.matches_exact_surface(width, height, dpi_x) && can_overwrite(&slot.payload)
+        })?;
+        self.stats.surface_reuses = self.stats.surface_reuses.saturating_add(1);
+        self.stats.uploads = self.stats.uploads.saturating_add(1);
+        let slot = &mut st.variants[idx];
+        Some((&mut slot.meta, &mut slot.payload))
+    }
+
+    /// Commits a newly allocated validated texture into the pool, enforcing:
+    /// - Rejects `TextureValidity != Valid` (never overwrites complete with incomplete)
+    /// - Rejects `meta.generation < window.min_generation` (never accepts stale generation)
+    /// - Replaces only matching size/DPI buckets that are evictable (`can_evict`)
+    /// - Enforces per-window variant cap, global surface cap, and VRAM byte budget
+    pub fn insert_validated(
+        &mut self,
+        meta: GpuTextureMeta,
+        payload: T,
+        can_evict: impl Fn(&T) -> bool,
+    ) -> bool {
+        if meta.validity != TextureValidity::Valid {
+            self.stats.rejected_incomplete = self.stats.rejected_incomplete.saturating_add(1);
+            return false;
+        }
+
+        let min_gen = self
+            .windows
+            .get(&meta.window)
+            .map_or(0, |st| st.min_generation);
+        if meta.generation < min_gen {
+            self.stats.rejected_stale_gen = self.stats.rejected_stale_gen.saturating_add(1);
+            return false;
+        }
+
+        // First drop any evictable duplicate bucket for the same window/size/DPI.
+        if let Some(st) = self.windows.get_mut(&meta.window)
+            && let Some(idx) = st.variants.iter().position(|slot| {
+                slot.meta.matches_size_and_dpi(
+                    meta.content_width as i32,
+                    meta.content_height as i32,
+                    meta.dpi_x,
+                ) && can_evict(&slot.payload)
+            })
+        {
+            let removed = st.variants.remove(idx);
+            self.total_bytes = self.total_bytes.saturating_sub(removed.meta.byte_size);
+            self.total_entries = self.total_entries.saturating_sub(1);
+        }
+
+        // Enforce per-window variant cap (evict oldest evictable variant of this window).
+        if let Some(st) = self.windows.get_mut(&meta.window) {
+            while st.variants.len() >= self.config.max_variants_per_window {
+                let victim = st
+                    .variants
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| can_evict(&s.payload))
+                    .min_by_key(|(_, s)| s.meta.last_used)
+                    .map(|(i, _)| i);
+                let Some(idx) = victim else {
+                    break;
+                };
+                let removed = st.variants.remove(idx);
+                self.total_bytes = self.total_bytes.saturating_sub(removed.meta.byte_size);
+                self.total_entries = self.total_entries.saturating_sub(1);
+                self.stats.evictions = self.stats.evictions.saturating_add(1);
+            }
+        }
+
+        // Enforce global entry & VRAM byte budget via priority-aware LRU eviction.
+        self.evict_to_budget(meta.byte_size, &can_evict);
+
+        self.rank_clock = self.rank_clock.wrapping_add(1);
+        let st = self.windows.entry(meta.window).or_default();
+        st.interaction_rank = self.rank_clock;
+        if meta.dominant_bg_bgra.is_some() {
+            st.dominant_bg_bgra = meta.dominant_bg_bgra;
+        }
+        if meta.baseline_edge_density > 0.0 {
+            st.baseline_edge_density = if st.baseline_edge_density == 0.0 {
+                meta.baseline_edge_density
+            } else {
+                st.baseline_edge_density * 0.7 + meta.baseline_edge_density * 0.3
+            };
+        }
+        let byte_size = meta.byte_size;
+        st.variants.push(WindowSlot { meta, payload });
+        st.last_known_good_idx = newest_valid_index(&st.variants);
+        self.total_bytes = self.total_bytes.saturating_add(byte_size);
+        self.total_entries = self.total_entries.saturating_add(1);
+        self.stats.fresh_allocs = self.stats.fresh_allocs.saturating_add(1);
+        self.stats.uploads = self.stats.uploads.saturating_add(1);
+        true
+    }
+
+    pub fn update_window_appearance(
+        &mut self,
+        window: WindowId,
+        dominant_bg: Option<[u8; 4]>,
+        edge_density: f32,
+    ) {
+        let st = self.windows.entry(window).or_default();
+        if dominant_bg.is_some() {
+            st.dominant_bg_bgra = dominant_bg;
+        }
+        if edge_density > 0.0 {
+            st.baseline_edge_density = if st.baseline_edge_density == 0.0 {
+                edge_density
+            } else {
+                st.baseline_edge_density * 0.7 + edge_density * 0.3
+            };
+        }
+    }
+
+    fn evict_to_budget(&mut self, incoming_bytes: usize, can_evict: &impl Fn(&T) -> bool) {
+        while self.total_entries > 0
+            && (self.total_entries >= self.config.max_surfaces
+                || self.total_bytes.saturating_add(incoming_bytes) > self.config.max_bytes)
+        {
+            // Priority order for eviction: unpinned (hidden workspace) first, then lowest
+            // interaction rank / oldest `last_used`. Never evict actively displayed textures.
+            let mut best: Option<(WindowId, usize, (bool, Instant, u64))> = None;
+            for (&win_id, st) in &self.windows {
+                for (idx, slot) in st.variants.iter().enumerate() {
+                    if !can_evict(&slot.payload) {
+                        continue;
+                    }
+                    let key = (st.pinned_visible, slot.meta.last_used, st.interaction_rank);
+                    if best.as_ref().is_none_or(|(_, _, bkey)| key < *bkey) {
+                        best = Some((win_id, idx, key));
+                    }
+                }
+            }
+            let Some((victim_win, victim_idx, _)) = best else {
+                break;
+            };
+            if let Some(st) = self.windows.get_mut(&victim_win) {
+                let removed = st.variants.remove(victim_idx);
+                self.total_bytes = self.total_bytes.saturating_sub(removed.meta.byte_size);
+                self.total_entries = self.total_entries.saturating_sub(1);
+                self.stats.evictions = self.stats.evictions.saturating_add(1);
+                st.last_known_good_idx = newest_valid_index(&st.variants);
+            }
+        }
+    }
+}
+
+fn newest_valid_index<T>(variants: &[WindowSlot<T>]) -> Option<usize> {
+    variants
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.meta.validity == TextureValidity::Valid)
+        .max_by_key(|(_, s)| (s.meta.captured_qpc_100ns, s.meta.captured_at))
+        .map(|(i, _)| i)
+}
+
+#[cfg(windows)]
+mod win {
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+
+    use windows::Win32::Foundation::{E_FAIL, POINT};
+    use windows::Win32::Graphics::Direct3D11::{D3D11_BOX, D3D11_TEXTURE2D_DESC, ID3D11Texture2D};
+    use windows::Win32::Graphics::DirectComposition::{
+        IDCompositionDesktopDevice, IDCompositionSurface,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
+    };
+    use windows::core::Result;
+
+    use super::{
+        GpuTextureMeta, POOL_SIZE_TOLERANCE_PX, TexturePoolConfig, TexturePoolCore,
+        TexturePoolStats, TextureValidity,
+    };
+    use crate::layout::{Rect, WindowId};
+    use crate::render::d3d11::D3d11Context;
+
+    /// Immutable-while-displayed DirectComposition GPU surface handle.
+    ///
+    /// Reference-counted on the UI compositor thread (`Rc`): a surface can ONLY
+    /// be overwritten in-place when `Rc::strong_count == 1`, guaranteeing zero
+    /// mid-frame tearing or overwriting of active/retiring visuals.
+    #[derive(Clone)]
+    pub struct GpuSnapshotHandle {
+        pub surface: Rc<IDCompositionSurface>,
+    }
+
+    impl GpuSnapshotHandle {
+        pub fn is_exclusively_owned(&self) -> bool {
+            Rc::strong_count(&self.surface) == 1
+        }
+    }
+
+    /// Windows D3D11 + DirectComposition GPU texture manager.
+    pub struct GpuTexturePool {
+        core: TexturePoolCore<GpuSnapshotHandle>,
+        /// Free surface recycling pool keyed by `(width, height)` to cut COM/VRAM churn.
+        free_surfaces: Vec<(u32, u32, Rc<IDCompositionSurface>)>,
+    }
+
+    impl Default for GpuTexturePool {
+        fn default() -> Self {
+            Self::new(TexturePoolConfig::default())
+        }
+    }
+
+    impl GpuTexturePool {
+        pub fn new(config: TexturePoolConfig) -> Self {
+            Self {
+                core: TexturePoolCore::new(config),
+                free_surfaces: Vec::with_capacity(8),
+            }
+        }
+
+        pub fn reconfigure(&mut self, config: TexturePoolConfig) {
+            self.core
+                .reconfigure(config, GpuSnapshotHandle::is_exclusively_owned);
+        }
+
+        pub fn stats(&self) -> TexturePoolStats {
+            self.core.stats()
+        }
+
+        pub fn set_visible_windows(&mut self, visible: &[WindowId]) {
+            self.core.set_visible_windows(visible);
+        }
+
+        pub fn advance_generation(&mut self, window: WindowId, generation: u64) {
+            self.core.advance_generation(window, generation);
+        }
+
+        pub fn window_appearance_hint(&self, window: WindowId) -> (Option<[u8; 4]>, f32) {
+            self.core.window_appearance_hint(window)
+        }
+
+        pub fn update_window_appearance(
+            &mut self,
+            window: WindowId,
+            dominant_bg: Option<[u8; 4]>,
+            edge_density: f32,
+        ) {
+            self.core
+                .update_window_appearance(window, dominant_bg, edge_density);
+        }
+
+        pub fn clear(&mut self) {
+            self.core.clear();
+            self.free_surfaces.clear();
+        }
+
+        pub fn remove_window(&mut self, window: WindowId) -> usize {
+            self.core.remove_window(window)
+        }
+
+        pub fn expire(&mut self) -> usize {
+            self.core
+                .expire(Instant::now(), GpuSnapshotHandle::is_exclusively_owned)
+        }
+
+        pub fn lookup(
+            &mut self,
+            window: WindowId,
+            width: i32,
+            height: i32,
+            dpi_x: u32,
+            max_age: Duration,
+        ) -> Option<(GpuTextureMeta, Rc<IDCompositionSurface>)> {
+            let (meta, handle) =
+                self.core
+                    .lookup(window, width, height, dpi_x, max_age, Instant::now())?;
+            Some((*meta, Rc::clone(&handle.surface)))
+        }
+
+        pub fn last_known_good(
+            &self,
+            window: WindowId,
+            dpi_x: u32,
+        ) -> Option<(GpuTextureMeta, Rc<IDCompositionSurface>)> {
+            let (meta, handle) = self.core.last_known_good(window, dpi_x)?;
+            Some((*meta, Rc::clone(&handle.surface)))
+        }
+
+        /// Uploads a validated WGC `ID3D11Texture2D` directly into an immutable-while-displayed
+        /// `IDCompositionSurface` using a GPU-to-GPU `CopySubresourceRegion`.
+        #[allow(clippy::too_many_arguments)]
+        pub fn upload_validated(
+            &mut self,
+            gpu: &D3d11Context,
+            dcomp: &IDCompositionDesktopDevice,
+            window: WindowId,
+            hwnd: isize,
+            pid: u32,
+            monitor_id: u32,
+            dpi_x: u32,
+            native_bounds: Rect,
+            extended_frame_bounds: Rect,
+            src_texture: &ID3D11Texture2D,
+            valid_w: u32,
+            valid_h: u32,
+            captured_qpc_100ns: i64,
+            generation: u64,
+            dominant_bg_bgra: Option<[u8; 4]>,
+            baseline_edge_density: f32,
+        ) -> Result<Rc<IDCompositionSurface>> {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { src_texture.GetDesc(&mut desc) };
+            let copy_w = valid_w.min(desc.Width);
+            let copy_h = valid_h.min(desc.Height);
+            if copy_w == 0
+                || copy_h == 0
+                || dpi_x == 0
+                || (copy_w as i32).abs_diff(extended_frame_bounds.width)
+                    > POOL_SIZE_TOLERANCE_PX as u32
+                || (copy_h as i32).abs_diff(extended_frame_bounds.height)
+                    > POOL_SIZE_TOLERANCE_PX as u32
+            {
+                return Err(E_FAIL.into());
+            }
+
+            let now = Instant::now();
+            if let Some((meta, handle)) = self.core.find_reusable_mut(
+                window,
+                copy_w,
+                copy_h,
+                dpi_x,
+                generation,
+                GpuSnapshotHandle::is_exclusively_owned,
+            ) {
+                blit_gpu_texture_to_dcomp(gpu, &handle.surface, src_texture, copy_w, copy_h)?;
+                meta.hwnd = hwnd;
+                meta.pid = pid;
+                meta.monitor_id = monitor_id;
+                meta.native_bounds = native_bounds;
+                meta.extended_frame_bounds = extended_frame_bounds;
+                meta.captured_at = now;
+                meta.captured_qpc_100ns = captured_qpc_100ns;
+                meta.generation = generation;
+                meta.validity = TextureValidity::Valid;
+                if dominant_bg_bgra.is_some() {
+                    meta.dominant_bg_bgra = dominant_bg_bgra;
+                }
+                if baseline_edge_density > 0.0 {
+                    meta.baseline_edge_density = baseline_edge_density;
+                }
+                meta.last_used = now;
+                let surface = Rc::clone(&handle.surface);
+                self.core
+                    .update_window_appearance(window, dominant_bg_bgra, baseline_edge_density);
+                return Ok(surface);
+            }
+
+            // Try to recycle an unused surface of identical dimensions before calling CreateSurface.
+            let surface = if let Some(idx) = self
+                .free_surfaces
+                .iter()
+                .position(|(w, h, s)| *w == copy_w && *h == copy_h && Rc::strong_count(s) == 1)
+            {
+                self.free_surfaces.swap_remove(idx).2
+            } else {
+                Rc::new(unsafe {
+                    dcomp.CreateSurface(
+                        copy_w,
+                        copy_h,
+                        DXGI_FORMAT_B8G8R8A8_UNORM,
+                        DXGI_ALPHA_MODE_PREMULTIPLIED,
+                    )?
+                })
+            };
+
+            blit_gpu_texture_to_dcomp(gpu, &surface, src_texture, copy_w, copy_h)?;
+
+            let meta = GpuTextureMeta {
+                window,
+                hwnd,
+                pid,
+                monitor_id,
+                dpi_x,
+                native_bounds,
+                extended_frame_bounds,
+                content_width: copy_w,
+                content_height: copy_h,
+                byte_size: (copy_w as usize)
+                    .saturating_mul(copy_h as usize)
+                    .saturating_mul(4),
+                captured_at: now,
+                captured_qpc_100ns,
+                generation,
+                validity: TextureValidity::Valid,
+                dominant_bg_bgra,
+                baseline_edge_density,
+                last_used: now,
+            };
+            let result = Rc::clone(&surface);
+            let inserted = self.core.insert_validated(
+                meta,
+                GpuSnapshotHandle { surface },
+                GpuSnapshotHandle::is_exclusively_owned,
+            );
+            if !inserted {
+                if self.free_surfaces.len() < 8 {
+                    self.free_surfaces.push((copy_w, copy_h, result.clone()));
+                }
+                return Err(E_FAIL.into());
+            }
+            Ok(result)
+        }
+    }
+
+    pub(crate) fn blit_gpu_texture_to_dcomp(
+        gpu: &D3d11Context,
+        surface: &IDCompositionSurface,
+        src_texture: &ID3D11Texture2D,
+        width: u32,
+        height: u32,
+    ) -> Result<()> {
+        let _guard = gpu.lock_context();
+        let mut offset = POINT::default();
+        let dst_texture: ID3D11Texture2D = unsafe { surface.BeginDraw(None, &mut offset)? };
+        let (Ok(dst_x), Ok(dst_y)) = (u32::try_from(offset.x), u32::try_from(offset.y)) else {
+            let _ = unsafe { surface.EndDraw() };
+            return Err(E_FAIL.into());
+        };
+        let src_box = D3D11_BOX {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: width,
+            bottom: height,
+            back: 1,
+        };
+        unsafe {
+            gpu.immediate_context().CopySubresourceRegion(
+                &dst_texture,
+                0,
+                dst_x,
+                dst_y,
+                0,
+                src_texture,
+                0,
+                Some(&src_box),
+            );
+            surface.EndDraw()?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+pub use win::{GpuSnapshotHandle, GpuTexturePool};
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use super::*;
+
+    #[allow(clippy::too_many_arguments)]
+    fn mk_meta(
+        window: u32,
+        w: u32,
+        h: u32,
+        dpi: u32,
+        generation: u64,
+        validity: TextureValidity,
+        at: Instant,
+        qpc: i64,
+    ) -> GpuTextureMeta {
+        GpuTextureMeta {
+            window: WindowId(window),
+            hwnd: window as isize,
+            pid: 1000 + window,
+            monitor_id: 1,
+            dpi_x: dpi,
+            native_bounds: Rect::new(0, 0, w as i32, h as i32),
+            extended_frame_bounds: Rect::new(0, 0, w as i32, h as i32),
+            content_width: w,
+            content_height: h,
+            byte_size: (w as usize) * (h as usize) * 4,
+            captured_at: at,
+            captured_qpc_100ns: qpc,
+            generation,
+            validity,
+            dominant_bg_bgra: Some([30, 28, 34, 255]),
+            baseline_edge_density: 0.25,
+            last_used: at,
+        }
+    }
+
+    #[test]
+    fn rejects_incomplete_and_stale_generation_without_corrupting_last_known_good() {
+        let mut pool: TexturePoolCore<Rc<&'static str>> = TexturePoolCore::default();
+        let t0 = Instant::now();
+        pool.advance_generation(WindowId(1), 5);
+
+        // Incomplete frame rejected
+        assert!(!pool.insert_validated(
+            mk_meta(1, 1354, 1736, 168, 5, TextureValidity::Incomplete, t0, 100),
+            Rc::new("bad"),
+            |p| Rc::strong_count(p) == 1,
+        ));
+        // Stale generation 4 rejected
+        assert!(!pool.insert_validated(
+            mk_meta(1, 1354, 1736, 168, 4, TextureValidity::Valid, t0, 90),
+            Rc::new("stale"),
+            |p| Rc::strong_count(p) == 1,
+        ));
+        assert_eq!(pool.stats().rejected_incomplete, 1);
+        assert_eq!(pool.stats().rejected_stale_gen, 1);
+
+        // Valid generation 5 accepted
+        assert!(pool.insert_validated(
+            mk_meta(1, 1354, 1736, 168, 5, TextureValidity::Valid, t0, 110),
+            Rc::new("good"),
+            |p| Rc::strong_count(p) == 1,
+        ));
+        assert_eq!(
+            pool.last_known_good(WindowId(1), 168).map(|(_, p)| **p),
+            Some("good")
+        );
+    }
+
+    #[test]
+    fn never_evicts_actively_displayed_textures_and_prioritizes_visible_windows() {
+        let mut pool: TexturePoolCore<Rc<&'static str>> = TexturePoolCore::new(TexturePoolConfig {
+            max_surfaces: 2,
+            max_bytes: 64 * 1024 * 1024,
+            max_variants_per_window: 2,
+            ttl: Duration::from_secs(60),
+        });
+        let t0 = Instant::now();
+        let displayed = Rc::new("visible-displayed");
+        assert!(pool.insert_validated(
+            mk_meta(1, 1000, 1000, 168, 1, TextureValidity::Valid, t0, 10),
+            Rc::clone(&displayed),
+            |p| Rc::strong_count(p) == 1,
+        ));
+        assert!(pool.insert_validated(
+            mk_meta(2, 1000, 1000, 168, 1, TextureValidity::Valid, t0, 20),
+            Rc::new("hidden-lru"),
+            |p| Rc::strong_count(p) == 1,
+        ));
+        pool.set_visible_windows(&[WindowId(1)]);
+
+        // Inserting window 3 must evict unpinned hidden window 2, NEVER displayed window 1!
+        assert!(pool.insert_validated(
+            mk_meta(3, 1000, 1000, 168, 1, TextureValidity::Valid, t0, 30),
+            Rc::new("new-visible"),
+            |p| Rc::strong_count(p) == 1,
+        ));
+        assert!(
+            pool.lookup(WindowId(1), 1000, 1000, 168, Duration::from_secs(60), t0)
+                .is_some()
+        );
+        assert!(
+            pool.lookup(WindowId(2), 1000, 1000, 168, Duration::from_secs(60), t0)
+                .is_none()
+        );
+        // Active displayed ref prevents in-place overwrite
+        assert!(
+            pool.find_reusable_mut(WindowId(1), 1000, 1000, 168, 1, |p| {
+                Rc::strong_count(p) == 1
+            })
+            .is_none()
+        );
+        drop(displayed);
+        assert!(
+            pool.find_reusable_mut(WindowId(1), 1000, 1000, 168, 1, |p| {
+                Rc::strong_count(p) == 1
+            })
+            .is_some()
+        );
+    }
+}

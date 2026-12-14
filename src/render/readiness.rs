@@ -233,6 +233,7 @@ pub struct ProbeTarget {
     pub old_height: i32,
     pub target_width: i32,
     pub target_height: i32,
+    pub not_before_ns: u64,
     pub deadline_ns: u64,
 }
 
@@ -691,6 +692,10 @@ where
             let now_ns = origin.elapsed().as_nanos() as u64;
             if now_ns >= active[i].target.deadline_ns {
                 active.swap_remove(i);
+                continue;
+            }
+            if now_ns < active[i].target.not_before_ns {
+                i += 1;
                 continue;
             }
 
@@ -1555,6 +1560,7 @@ mod tests {
                 old_height: 300,
                 target_width: 800,
                 target_height: 600,
+                not_before_ns: 0,
                 deadline_ns: origin.elapsed().as_nanos() as u64 + 20 * NS_PER_MS,
             }],
         );
@@ -1764,6 +1770,7 @@ mod tests {
                 old_height: old_h,
                 target_width: new_w,
                 target_height: new_h,
+                not_before_ns: 0,
                 deadline_ns: origin.elapsed().as_nanos() as u64 + 1_500 * NS_PER_MS,
             }],
         );

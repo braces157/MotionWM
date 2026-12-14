@@ -739,7 +739,11 @@ pub mod live {
             );
 
             let layout_changed = previous_modes != config.layout.modes();
-            if layout_changed || (overlays.is_visible() && !controller.has_active_previews()) {
+            if layout_changed
+                || (overlays.is_visible()
+                    && !controller.has_active_previews()
+                    && !overlays.has_post_slide_hold())
+            {
                 overlays.cancel_and_hide();
                 controller.cancel_previews();
                 pacer.set_active(false);
@@ -766,6 +770,13 @@ pub mod live {
                 controller.for_each_preview(|area, timeline| {
                     overlays.present_frame(timeline, frame_ns, area);
                 });
+                if !controller.has_active_previews() && overlays.has_post_slide_hold() {
+                    if mouse_pressed() {
+                        overlays.cancel_and_hide();
+                    } else {
+                        overlays.tick_post_slide_hold(frame_ns);
+                    }
+                }
                 pacer.complete_pending_frame();
                 if !overlays.is_visible() {
                     pacer.set_active(false);
@@ -783,14 +794,26 @@ pub mod live {
                     }
                 }
             }
-            let settle_interval_ms = if controller.has_pending_settle() {
-                12
-            } else {
-                25
-            };
+            let settle_interval_ms =
+                if controller.has_pending_settle() || overlays.has_post_slide_hold() {
+                    12
+                } else {
+                    25
+                };
             if last_settle_poll.elapsed() >= Duration::from_millis(settle_interval_ms) {
                 last_settle_poll = Instant::now();
                 let _ = controller.poll_settle_checks(now_ms);
+                if !controller.has_active_previews() && overlays.has_post_slide_hold() {
+                    if mouse_pressed() {
+                        overlays.cancel_and_hide();
+                    } else {
+                        overlays.tick_post_slide_hold(origin.elapsed().as_nanos() as u64);
+                    }
+                    if !overlays.is_visible() {
+                        pacer.set_active(false);
+                        redraw_probe.clear();
+                    }
+                }
                 if overlays.is_visible() {
                     controller.poll_watchdogs(now_ms, |area| overlays.hide_preview(area));
                     if !overlays.is_visible() {
@@ -804,7 +827,7 @@ pub mod live {
             if shutdown_flag.load(Ordering::Acquire) {
                 break;
             }
-            let wait_ms = if controller.has_pending_settle() {
+            let wait_ms = if controller.has_pending_settle() || overlays.has_post_slide_hold() {
                 12
             } else if overlays.is_visible() || pending_focus.is_some() {
                 25

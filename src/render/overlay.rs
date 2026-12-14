@@ -294,6 +294,32 @@ impl OverlayPresenter {
         })
     }
 
+    pub fn has_post_slide_hold(&self) -> bool {
+        self.overlays.iter().any(|overlay| {
+            overlay
+                .resize
+                .as_ref()
+                .is_some_and(ResizeScene::has_post_slide_hold)
+        })
+    }
+
+    pub fn tick_post_slide_hold(&mut self, now_ns: u64) {
+        self.poll_handoffs(now_ns);
+        self.hide_completed_previews();
+    }
+
+    fn hide_completed_previews(&mut self) {
+        for overlay in &mut self.overlays {
+            if !overlay
+                .resize
+                .as_ref()
+                .is_some_and(ResizeScene::has_post_slide_hold)
+            {
+                overlay.hide();
+            }
+        }
+    }
+
     fn commit_resize_scenes(&mut self, timeline: &mut MotionTimeline) -> Option<u64> {
         let (Some(device), Some(timing)) = (&self.slide_device, timeline.resize_timing()) else {
             for overlay in &mut self.overlays {
@@ -684,7 +710,12 @@ impl OverlayPresenter {
             }
         }
         if !matches!(status, FrameStatus::Active { .. }) {
-            self.hide_preview(workspace_area);
+            self.poll_handoffs(now_ns);
+            if workspace_area.is_some() {
+                self.hide_preview(workspace_area);
+            } else {
+                self.hide_completed_previews();
+            }
         }
     }
 

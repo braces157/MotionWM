@@ -134,6 +134,7 @@ struct ResizeTile {
     still_covers_end: bool,
     fade: Option<IDCompositionEffectGroup>,
     handoff: Option<HandoffState>,
+    post_slide_hold: Option<PostSlideHold>,
     kind: ResizeKind,
     motion: TileMotion,
     start_alpha: u8,
@@ -316,23 +317,11 @@ fn reshape_edge_restore_ramp(
 /// opacity ramp: `1.0` across `0..0.86*dur`, then linear `1.0 -> 0.0` across
 /// `0.86*dur..1.0*dur`.
 fn shrink_opacity_ramp(duration_ns: u64) -> Option<(f64, f64, f32)> {
-    still_opacity_ramp(duration_ns, 0.86)
-}
-
-/// Returns `(hold_s, dur_s, slope)` for a cached cross-monitor `Enter` still:
-/// holds `1.0` across `0..0.95*dur` on DWM's clock so early pre-`WM_DPICHANGED`
-/// WGC frames can never drop the full-resolution still mid-slide, then fades
-/// linearly `1.0 -> 0.0` across the final `5%`.
-fn enter_cached_opacity_ramp(duration_ns: u64) -> Option<(f64, f64, f32)> {
-    still_opacity_ramp(duration_ns, 0.95)
-}
-
-fn still_opacity_ramp(duration_ns: u64, hold_fraction: f64) -> Option<(f64, f64, f32)> {
     if duration_ns == 0 {
         return None;
     }
     let dur_s = duration_ns as f64 / 1e9;
-    let hold_s = dur_s * hold_fraction;
+    let hold_s = dur_s * 0.86;
     let fade_s = dur_s - hold_s;
     if hold_s <= 0.0 || fade_s <= 0.0 {
         return None;
@@ -341,6 +330,96 @@ fn still_opacity_ramp(duration_ns: u64, hold_fraction: f64) -> Option<(f64, f64,
 }
 
 const COLD_ENTER_MIN_HOLD_NS: u64 = 120 * 1_000_000;
+const ENTER_PROBE_DELAY_NS: u64 = 180 * 1_000_000;
+const ENTER_SIDEBAR_GRACE_NS: u64 = 130 * 1_000_000;
+const ENTER_SETTLE_MAX_EXTRA_NS: u64 = 280 * 1_000_000;
+const ENTER_HANDOFF_FADE_NS: u64 = 32 * 1_000_000;
+
+/// Keeps a cached full-resolution cross-monitor `Enter` still parked cleanly at
+/// its final resting position after the slide ends until WGC confirms Electron
+/// finished painting the full layout + responsive sidebar, then crossfades out.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+enum PostSlideHold {
+    WaitingForLive {
+        slide_end_ns: u64,
+        max_release_ns: u64,
+        not_before_ns: u64,
+    },
+    SettlingLayout {
+        release_at_ns: u64,
+    },
+    FadingOut {
+        done_at_ns: u64,
+    },
+    Done,
+}
+
+impl PostSlideHold {
+    fn new(start_ns: u64, duration_ns: u64) -> Self {
+        let slide_end_ns = start_ns.saturating_add(duration_ns);
+        let max_release_ns = slide_end_ns.saturating_add(ENTER_SETTLE_MAX_EXTRA_NS);
+        let not_before_ns = start_ns
+            .saturating_add(ENTER_PROBE_DELAY_NS)
+            .min(slide_end_ns);
+        Self::WaitingForLive {
+            slide_end_ns,
+            max_release_ns,
+            not_before_ns,
+        }
+    }
+
+    fn mark_ready(&mut self, now_ns: u64) {
+        if let Self::WaitingForLive {
+            slide_end_ns,
+            max_release_ns,
+            ..
+        } = *self
+        {
+            let release_at_ns = now_ns
+                .saturating_add(ENTER_SIDEBAR_GRACE_NS)
+                .max(slide_end_ns)
+                .min(max_release_ns);
+            *self = Self::SettlingLayout { release_at_ns };
+        }
+    }
+
+    fn poll(&mut self, now_ns: u64) -> Option<(u64, u64)> {
+        match *self {
+            Self::WaitingForLive { max_release_ns, .. } if now_ns >= max_release_ns => {
+                *self = Self::FadingOut {
+                    done_at_ns: now_ns.saturating_add(ENTER_HANDOFF_FADE_NS),
+                };
+                Some((now_ns, ENTER_HANDOFF_FADE_NS))
+            }
+            Self::SettlingLayout { release_at_ns } if now_ns >= release_at_ns => {
+                *self = Self::FadingOut {
+                    done_at_ns: now_ns.saturating_add(ENTER_HANDOFF_FADE_NS),
+                };
+                Some((now_ns, ENTER_HANDOFF_FADE_NS))
+            }
+            Self::FadingOut { done_at_ns } if now_ns >= done_at_ns => {
+                *self = Self::Done;
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        !matches!(self, Self::Done)
+    }
+
+    fn probe_window(&self) -> Option<(u64, u64)> {
+        match *self {
+            Self::WaitingForLive {
+                not_before_ns,
+                max_release_ns,
+                ..
+            } => Some((not_before_ns, max_release_ns)),
+            _ => None,
+        }
+    }
+}
 
 struct ReshapeBackdrop {
     surface: IDCompositionSurface,
@@ -500,6 +579,14 @@ impl ResizeScene {
         }
     }
 
+    pub(super) fn has_post_slide_hold(&self) -> bool {
+        self.tiles.values().any(|tile| {
+            tile.post_slide_hold
+                .as_ref()
+                .is_some_and(PostSlideHold::is_active)
+        })
+    }
+
     pub(super) fn probe_targets(
         &self,
         hwnd_by_window: &HashMap<WindowId, isize>,
@@ -512,21 +599,29 @@ impl ResizeScene {
             .iter()
             .filter_map(|(&window, tile)| {
                 let _saved = tile.still.as_ref()?;
-                if tile.handoff_policy() == HandoffPolicy::Shrink
-                    || (tile.motion == TileMotion::Enter && tile.still_covers_end)
-                {
+                if tile.handoff_policy() == HandoffPolicy::Shrink {
                     return None;
                 }
+                let post_slide_probe = tile
+                    .post_slide_hold
+                    .as_ref()
+                    .and_then(PostSlideHold::probe_window);
                 let needs_handoff = tile.handoff.as_ref().is_some_and(HandoffState::is_waiting);
                 let needs_live_reveal = tile
                     .live_handoff
                     .as_ref()
                     .is_some_and(HandoffState::is_waiting);
                 let needs_backdrop_color = tile.backdrop.as_ref().is_some_and(|b| !b.colored);
-                if !needs_handoff && !needs_live_reveal && !needs_backdrop_color {
+                if post_slide_probe.is_none()
+                    && !needs_handoff
+                    && !needs_live_reveal
+                    && !needs_backdrop_color
+                {
                     return None;
                 }
                 let &hwnd = hwnd_by_window.get(&window)?;
+                let (not_before_ns, target_deadline_ns) =
+                    post_slide_probe.unwrap_or((0, deadline_ns));
                 Some(ProbeTarget {
                     generation: self.generation,
                     window,
@@ -535,7 +630,8 @@ impl ResizeScene {
                     old_height: tile.source_frame.height,
                     target_width: tile.end_rect.width,
                     target_height: tile.end_rect.height,
-                    deadline_ns,
+                    not_before_ns,
+                    deadline_ns: target_deadline_ns,
                 })
             })
             .collect()
@@ -930,6 +1026,7 @@ impl SlideDevice {
                 still_covers_end,
                 fade,
                 handoff: None,
+                post_slide_hold: None,
                 kind,
                 motion,
                 start_alpha: start.alpha,
@@ -1226,6 +1323,9 @@ impl SlideDevice {
             }
             dirty = true;
         }
+        if let Some(hold) = &mut tile.post_slide_hold {
+            hold.mark_ready(now_ns);
+        }
         if let (Some(handoff), Some(effect)) = (&mut tile.handoff, &tile.fade)
             && let Some((start_ns, fade_ns)) = handoff.mark_ready(now_ns)
         {
@@ -1247,6 +1347,12 @@ impl SlideDevice {
                 {
                     unsafe { still_fade.SetOpacity2(0.0)? };
                 }
+                dirty = true;
+            }
+            if let (Some(hold), Some(effect)) = (&mut tile.post_slide_hold, &tile.fade)
+                && let Some((start_ns, fade_ns)) = hold.poll(now_ns)
+            {
+                self.apply_fade(effect, start_ns, fade_ns)?;
                 dirty = true;
             }
             let (Some(handoff), Some(effect)) = (&mut tile.handoff, &tile.fade) else {
@@ -1434,15 +1540,16 @@ impl SlideDevice {
                 }
                 tile.handoff = None;
             } else if let Some(effect) = &tile.fade {
-                let ramp = if tile.motion == TileMotion::Enter && tile.still_covers_end {
-                    Some(enter_cached_opacity_ramp(timing.duration_ns))
+                if tile.motion == TileMotion::Enter && tile.still_covers_end {
+                    // Hold the cached full-resolution still at opacity 1.0 across
+                    // the entire slide, then wait post-slide until WGC confirms
+                    // Electron finished painting + sidebar layout before fading out.
+                    effect.SetOpacity2(1.0)?;
+                    tile.handoff = None;
+                    tile.post_slide_hold =
+                        Some(PostSlideHold::new(timing.start_ns, timing.duration_ns));
                 } else if matches!(policy, HandoffPolicy::Shrink | HandoffPolicy::Reshape) {
-                    Some(shrink_opacity_ramp(timing.duration_ns))
-                } else {
-                    None
-                };
-                if let Some(ramp) = ramp {
-                    if let Some((hold_s, dur_s, slope)) = ramp {
+                    if let Some((hold_s, dur_s, slope)) = shrink_opacity_ramp(timing.duration_ns) {
                         let opacity = self.device.CreateAnimation()?;
                         opacity.SetAbsoluteBeginTime(begin)?;
                         opacity.AddCubic(0.0, 1.0, 0.0, 0.0, 0.0)?;
@@ -1453,6 +1560,7 @@ impl SlideDevice {
                         effect.SetOpacity2(0.0)?;
                     }
                     tile.handoff = None;
+                    tile.post_slide_hold = None;
                 } else {
                     effect.SetOpacity2(1.0)?;
                     tile.handoff = Some(HandoffState::new(
@@ -1460,6 +1568,7 @@ impl SlideDevice {
                         timing.duration_ns,
                         policy,
                     ));
+                    tile.post_slide_hold = None;
                 }
             }
         }
@@ -2572,24 +2681,64 @@ mod tests {
     }
 
     #[test]
-    fn enter_cached_ramp_holds_95_percent_and_cold_enter_enforces_min_hold() {
-        let dur_ns = 520 * 1_000_000;
-        let (hold_s, dur_s, slope) =
-            enter_cached_opacity_ramp(dur_ns).expect("non-zero cached Enter ramp");
-        assert!((hold_s - 0.494).abs() < 1e-6);
-        assert!((dur_s - 0.520).abs() < 1e-6);
-        assert!((1.0 + slope * (dur_s - hold_s) as f32).abs() < 1e-5);
+    fn post_slide_hold_and_cold_enter_min_hold_cover_electron_dpi_settle() {
+        let start = 1_000 * 1_000_000;
+        let dur = 520 * 1_000_000;
+        let slide_end = start + dur;
 
         let mut cold =
-            HandoffState::new(0, dur_ns, HandoffPolicy::Grow).with_min_hold(COLD_ENTER_MIN_HOLD_NS);
+            HandoffState::new(0, dur, HandoffPolicy::Grow).with_min_hold(COLD_ENTER_MIN_HOLD_NS);
         // Stale pre-WM_DPICHANGED readiness at 18 ms must not reveal live early.
         assert_eq!(cold.mark_ready(18 * 1_000_000), None);
         assert!(cold.is_waiting());
-        // Once min_hold (120 ms) elapses, queued readiness cuts cleanly.
         assert_eq!(
             cold.poll_transition(COLD_ENTER_MIN_HOLD_NS),
             Some((COLD_ENTER_MIN_HOLD_NS, 0))
         );
         assert!(!cold.is_waiting());
+
+        // Slow Electron transfer: paints at 570 ms, sidebar reopens by 700 ms, fades 700..732 ms.
+        let mut slow = PostSlideHold::new(start, dur);
+        assert!(slow.is_active());
+        assert_eq!(
+            slow.probe_window(),
+            Some((
+                start + ENTER_PROBE_DELAY_NS,
+                slide_end + ENTER_SETTLE_MAX_EXTRA_NS
+            ))
+        );
+        assert_eq!(slow.poll(slide_end), None);
+        assert!(slow.is_active());
+        slow.mark_ready(start + 570 * 1_000_000);
+        assert_eq!(slow.probe_window(), None);
+        assert_eq!(slow.poll(start + 699 * 1_000_000), None);
+        assert_eq!(
+            slow.poll(start + 700 * 1_000_000),
+            Some((start + 700 * 1_000_000, ENTER_HANDOFF_FADE_NS))
+        );
+        assert!(slow.is_active());
+        assert_eq!(slow.poll(start + 731 * 1_000_000), None);
+        assert!(slow.is_active());
+        assert_eq!(slow.poll(start + 732 * 1_000_000), None);
+        assert!(!slow.is_active());
+
+        // Fast Chrome transfer: ready at 190 ms -> fades immediately when slide arrives at 520 ms.
+        let mut fast = PostSlideHold::new(start, dur);
+        fast.mark_ready(start + 190 * 1_000_000);
+        assert_eq!(fast.poll(slide_end - 1), None);
+        assert_eq!(
+            fast.poll(slide_end),
+            Some((slide_end, ENTER_HANDOFF_FADE_NS))
+        );
+        assert_eq!(fast.poll(slide_end + ENTER_HANDOFF_FADE_NS), None);
+        assert!(!fast.is_active());
+
+        // Hung app: bounded cap releases at slide_end + ENTER_SETTLE_MAX_EXTRA_NS.
+        let mut hung = PostSlideHold::new(start, dur);
+        let cap = slide_end + ENTER_SETTLE_MAX_EXTRA_NS;
+        assert_eq!(hung.poll(cap - 1), None);
+        assert_eq!(hung.poll(cap), Some((cap, ENTER_HANDOFF_FADE_NS)));
+        assert_eq!(hung.poll(cap + ENTER_HANDOFF_FADE_NS), None);
+        assert!(!hung.is_active());
     }
 }

@@ -17,7 +17,8 @@ use windows::Win32::Graphics::DirectComposition::{
 };
 use windows::Win32::Graphics::Dwm::{
     DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_RECTSOURCE,
-    DWM_TNP_VISIBLE, DwmUnregisterThumbnail,
+    DWM_TNP_VISIBLE, DWMWA_VISIBLE_FRAME_BORDER_THICKNESS, DwmGetWindowAttribute,
+    DwmUnregisterThumbnail,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -29,8 +30,10 @@ use windows::core::{HRESULT, IUnknown, Interface, PCSTR, Result, w};
 
 use super::d3d11::D3d11Context;
 use super::readiness::{HandoffPolicy, HandoffState, ProbeTarget, RedrawReady};
-use crate::layout::{Rect, WindowId};
-use crate::timeline::{MotionTimeline, Pose, SlideTiming, compute_desktop_background_crop};
+use crate::layout::{Rect, ResizeAxis, WindowId};
+use crate::timeline::{
+    MotionTimeline, Pose, SlideTiming, TrackTarget, compute_desktop_background_crop,
+};
 use crate::win32::{PlatformBackend, Win32Backend};
 
 // Private DWM ABI. See TFMain/{DwmThumbnailAPI.hpp,FlyoutAnimation.cpp,DXHelper.cpp} at
@@ -71,7 +74,9 @@ impl ResizeKind {
         if !leaving && self == Self::Live {
             return saved.width == end.width && saved.height == end.height;
         }
-        saved.max_boundary_delta(frame) <= 2 || (!leaving && saved.max_boundary_delta(end) <= 2)
+        // A destination-sized image cannot cover the wide or tall first frame
+        // of a shrink. Reuse only an image of the current source in that case.
+        saved.max_boundary_delta(frame) <= 2
     }
 
     fn handoff_policy(self) -> HandoffPolicy {
@@ -108,6 +113,8 @@ impl ScenePhase {
 
 pub(super) struct ResizeScene {
     pub(super) generation: u64,
+    monitor_transfer: bool,
+    interrupted_repaint: bool,
     pub(super) waiting_for_pixels: bool,
     pub(super) phase: ScenePhase,
     target: Rc<CompositionTarget>,
@@ -124,10 +131,11 @@ struct ResizeTile {
     backdrop: Option<ReshapeBackdrop>,
     still_parent: IDCompositionVisual2,
     edge_fills: Vec<EdgeFillVisual>,
+    divider_border: Option<DividerBorder>,
     live_clip: Option<IDCompositionRectangleClip>,
     live_fade: Option<IDCompositionEffectGroup>,
     live_handoff: Option<HandoffState>,
-    _live: Option<Thumbnail>,
+    live: Option<LiveImage>,
     still: Option<Still>,
     cacheable_still: bool,
     fresh_still: bool,
@@ -145,15 +153,70 @@ struct ResizeTile {
     popin_scale: Option<IDCompositionScaleTransform>,
 }
 
+struct LiveImage {
+    hwnd: isize,
+    visual: IDCompositionVisual2,
+    _image: Thumbnail,
+    origin: (i32, i32),
+}
+
 impl ResizeTile {
     fn handoff_policy(&self) -> HandoffPolicy {
         tile_handoff_policy(self.kind, self.still_covers_end)
+    }
+
+    // rcSource is relative to the raw HWND. After WM_DPICHANGED the invisible
+    // resize border can be a different width than when we made the thumbnail.
+    fn refresh_enter_crop(&mut self, device: &SlideDevice, destination: HWND) -> Result<bool> {
+        if self.motion == TileMotion::Enter
+            && let Some(live) = &mut self.live
+            && let Some(raw) = Win32Backend::raw_window_rect(live.hwnd)
+            && let Some(frame) = Win32Backend::new().extended_frame_bounds(live.hwnd)
+            && still_covers_end_rect(frame, self.end_rect)
+        {
+            let left = (frame.x - raw.x).max(0);
+            let top = (frame.y - raw.y).max(0);
+            if live.origin == (left, top) {
+                return Ok(false);
+            }
+            // Shared visuals keep their initial crop. Replace only the hidden
+            // live layer, preserving its position relative to the frozen one.
+            let crop = Rect::new(left, top, self.end_rect.width, self.end_rect.height);
+            let Ok((visual, image)) = device.thumbnail(
+                destination,
+                HWND(live.hwnd as *mut _),
+                crop,
+                crop.width,
+                crop.height,
+                false,
+            ) else {
+                return Ok(false);
+            };
+            unsafe {
+                if let Some(effect) = &self.live_fade {
+                    visual.SetEffect(effect)?;
+                }
+                self.group.AddVisual(&visual, true, &live.visual)?;
+                self.group.RemoveVisual(&live.visual)?;
+            }
+            live.visual = visual;
+            live._image = image;
+            live.origin = (left, top);
+            return Ok(true);
+        }
+        Ok(false)
     }
 }
 
 fn still_covers_end_rect(still_frame: Rect, end_rect: Rect) -> bool {
     still_frame.width.abs_diff(end_rect.width) <= 2
         && still_frame.height.abs_diff(end_rect.height) <= 2
+}
+
+fn hold_cached_image(motion: TileMotion, covers_end: bool, from: Rect, to: Rect) -> bool {
+    covers_end
+        && (motion == TileMotion::Enter
+            || (motion == TileMotion::Resize && (to.width > from.width || to.height > from.height)))
 }
 
 fn tile_handoff_policy(kind: ResizeKind, still_covers_end: bool) -> HandoffPolicy {
@@ -167,7 +230,7 @@ fn tile_handoff_policy(kind: ResizeKind, still_covers_end: bool) -> HandoffPolic
 /// previous window content remains visible without drawing an interior DWM
 /// border over the expanding live surface.
 fn still_behind_live(kind: ResizeKind, still_covers_end: bool) -> bool {
-    matches!(kind, ResizeKind::Reshape) || (kind == ResizeKind::Live && !still_covers_end)
+    kind != ResizeKind::Live || !still_covers_end
 }
 
 const DEFAULT_RESHAPE_BACKDROP_BGRA: [u8; 4] = [30, 30, 30, 255];
@@ -185,10 +248,53 @@ struct EdgeStripSpec {
     stretch_y: bool,
 }
 
+impl EdgeStripSpec {
+    fn crop(self, reshape: bool) -> Rect {
+        // A terminal's last visible row can contain text. Extending that row
+        // down the pane turns every glyph into a column of stripes.
+        let mut crop = self.source;
+        if self.stretch_y {
+            crop.x += (crop.width - 16).max(0);
+        } else if reshape {
+            crop.y += (crop.height - 16).max(0);
+            crop.x = (crop.x - 16).max(0);
+        } else {
+            return crop;
+        }
+        Rect::new(crop.x, crop.y, 1, 1)
+    }
+}
+
 struct EdgeFillVisual {
     scale: IDCompositionScaleTransform,
     spec: EdgeStripSpec,
     _image: Thumbnail,
+}
+
+// The fixed top and left borders are already in the still. Keep the opposite
+// edge at native thickness as the parent clip expands or contracts.
+struct DividerBorder {
+    visual: IDCompositionVisual2,
+    _image: Thumbnail,
+    axis: ResizeAxis,
+    thickness: i32,
+}
+
+fn divider_border_crop(frame: Rect, end: Rect, thickness: i32) -> Option<(ResizeAxis, Rect)> {
+    if thickness <= 0 || thickness >= frame.width.min(frame.height) {
+        return None;
+    }
+    match (frame.width != end.width, frame.height != end.height) {
+        (true, false) => Some((
+            ResizeAxis::Width,
+            Rect::new(frame.width - thickness, 0, thickness, frame.height),
+        )),
+        (false, true) => Some((
+            ResizeAxis::Height,
+            Rect::new(0, frame.height - thickness, frame.width, thickness),
+        )),
+        _ => None,
+    }
 }
 
 impl EdgeFillVisual {
@@ -214,8 +320,7 @@ impl EdgeFillVisual {
 }
 
 /// Computes `(right, bottom, corner)` edge-clamped frozen strips from `frame`
-/// that extend the window's exact per-row/per-column edge colors across any
-/// growing axis while `_live` waits for an app (e.g. Electron) to repaint.
+/// that cover the growing axes while the application repaints.
 fn compute_edge_fill_strips(
     frame: Rect,
     target_w: i32,
@@ -330,23 +435,34 @@ fn shrink_opacity_ramp(duration_ns: u64) -> Option<(f64, f64, f32)> {
 }
 
 const COLD_ENTER_MIN_HOLD_NS: u64 = 120 * 1_000_000;
-const ENTER_PROBE_DELAY_NS: u64 = 180 * 1_000_000;
-const ENTER_SIDEBAR_GRACE_NS: u64 = 130 * 1_000_000;
+const ENTER_PROBE_DELAY_NS: u64 = 100 * 1_000_000;
+const ENTER_SIDEBAR_GRACE_NS: u64 = 24 * 1_000_000;
 const ENTER_SETTLE_MAX_EXTRA_NS: u64 = 280 * 1_000_000;
-const ENTER_HANDOFF_FADE_NS: u64 = 32 * 1_000_000;
+const ENTER_HANDOFF_FADE_NS: u64 = 24 * 1_000_000;
+const REPAINT_LIMIT_NS: u64 = 120 * 1_000_000;
+const RESIZE_PRESENT_GRACE_NS: u64 = 17 * 1_000_000;
+const REVERSAL_PRESENT_GRACE_NS: u64 = 50 * 1_000_000;
 
-/// Keeps a cached full-resolution cross-monitor `Enter` still parked cleanly at
-/// its final resting position after the slide ends until WGC confirms Electron
-/// finished painting the full layout + responsive sidebar, then crossfades out.
+/// Motion ends on time. Keep the last image at its destination until the
+/// resized client has painted, with a bounded wait if capture is unavailable.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 enum PostSlideHold {
+    Reflow {
+        not_before_ns: u64,
+        release_ns: u64,
+    },
+    Resize {
+        end_ns: u64,
+        release_ns: u64,
+    },
     WaitingForLive {
         slide_end_ns: u64,
         max_release_ns: u64,
         not_before_ns: u64,
     },
-    SettlingLayout {
-        release_at_ns: u64,
+    ReversedGrowth {
+        end_ns: u64,
+        release_ns: u64,
     },
     FadingOut {
         done_at_ns: u64,
@@ -355,6 +471,50 @@ enum PostSlideHold {
 }
 
 impl PostSlideHold {
+    // Rapid reversals can leave more than one DPI resize queued on the
+    // client thread. Extend only the deadline, never the ready path.
+    fn interrupted_transfer(mut self) -> Self {
+        match &mut self {
+            Self::Reflow { release_ns, .. }
+            | Self::ReversedGrowth { release_ns, .. }
+            | Self::WaitingForLive {
+                max_release_ns: release_ns,
+                ..
+            } => {
+                *release_ns = release_ns.saturating_add(ENTER_SETTLE_MAX_EXTRA_NS);
+            }
+            _ => {}
+        }
+        self
+    }
+
+    fn reflow(start_ns: u64, duration_ns: u64, motion: TileMotion, monitor_transfer: bool) -> Self {
+        let end_ns = start_ns.saturating_add(duration_ns);
+        // A cold DPI change can finish well after a short transfer. Use the
+        // same late-paint budget as a cached transfer, without delaying a
+        // client that is already painted.
+        let extra = if monitor_transfer {
+            ENTER_SETTLE_MAX_EXTRA_NS
+        } else {
+            REPAINT_LIMIT_NS
+        };
+        Self::Reflow {
+            not_before_ns: if motion == TileMotion::Enter {
+                start_ns.saturating_add(COLD_ENTER_MIN_HOLD_NS.min(duration_ns))
+            } else {
+                0
+            },
+            release_ns: end_ns.saturating_add(extra),
+        }
+    }
+
+    fn resize(end_ns: u64) -> Self {
+        Self::Resize {
+            end_ns,
+            release_ns: end_ns.saturating_add(REPAINT_LIMIT_NS),
+        }
+    }
+
     fn new(start_ns: u64, duration_ns: u64) -> Self {
         let slide_end_ns = start_ns.saturating_add(duration_ns);
         let max_release_ns = slide_end_ns.saturating_add(ENTER_SETTLE_MAX_EXTRA_NS);
@@ -368,34 +528,85 @@ impl PostSlideHold {
         }
     }
 
-    fn mark_ready(&mut self, now_ns: u64) {
+    // Full -> narrow -> full can briefly deliver a painted frame of the first
+    // full layout, followed by the delayed narrow frame. Keep the complete
+    // still until a new capture at the destination can observe the last resize.
+    fn protect_reversed_growth(&mut self) {
         if let Self::WaitingForLive {
             slide_end_ns,
             max_release_ns,
             ..
         } = *self
         {
-            let release_at_ns = now_ns
-                .saturating_add(ENTER_SIDEBAR_GRACE_NS)
-                .max(slide_end_ns)
-                .min(max_release_ns);
-            *self = Self::SettlingLayout { release_at_ns };
+            *self = Self::ReversedGrowth {
+                end_ns: slide_end_ns,
+                // Leave room for the final presentation when a queued resize
+                // consumes the ordinary transfer budget.
+                release_ns: max_release_ns.saturating_add(REPAINT_LIMIT_NS),
+            };
         }
+    }
+
+    fn mark_ready(&mut self, now_ns: u64) -> Option<(u64, u64)> {
+        if let Self::Reflow { release_ns, .. } = self {
+            *release_ns = (*release_ns).min(now_ns.saturating_add(ENTER_HANDOFF_FADE_NS));
+            return None;
+        }
+        if let Self::Resize { end_ns, release_ns } = self {
+            // Let the desktop present a captured frame while the divider is
+            // still travelling. Never release the preview mid-animation.
+            let presented = now_ns.saturating_add(RESIZE_PRESENT_GRACE_NS);
+            *release_ns = (*release_ns).min(presented.max(*end_ns));
+            return None;
+        }
+        if let Self::ReversedGrowth { release_ns, end_ns } = self {
+            // The live thumbnail was registered at half width. Fading into
+            // that crop can flash a blank right half even after WGC confirms
+            // a full frame. Hand the still directly to the native window.
+            *release_ns = (*release_ns).min(
+                now_ns
+                    .saturating_add(REVERSAL_PRESENT_GRACE_NS)
+                    .max(*end_ns),
+            );
+            return None;
+        }
+        if let Self::WaitingForLive {
+            slide_end_ns,
+            max_release_ns,
+            ..
+        } = *self
+        {
+            // Schedule against the compositor clock now, so an early repaint
+            // can finish its fade by the last motion frame even on a busy UI thread.
+            let fade_start_ns = now_ns
+                .saturating_add(ENTER_SIDEBAR_GRACE_NS)
+                .max(slide_end_ns.saturating_sub(ENTER_HANDOFF_FADE_NS))
+                .min(max_release_ns)
+                .max(now_ns);
+            return Some(self.start_fade(fade_start_ns));
+        }
+        None
+    }
+
+    fn start_fade(&mut self, start_ns: u64) -> (u64, u64) {
+        *self = Self::FadingOut {
+            done_at_ns: start_ns.saturating_add(ENTER_HANDOFF_FADE_NS),
+        };
+        (start_ns, ENTER_HANDOFF_FADE_NS)
     }
 
     fn poll(&mut self, now_ns: u64) -> Option<(u64, u64)> {
         match *self {
-            Self::WaitingForLive { max_release_ns, .. } if now_ns >= max_release_ns => {
-                *self = Self::FadingOut {
-                    done_at_ns: now_ns.saturating_add(ENTER_HANDOFF_FADE_NS),
-                };
-                Some((now_ns, ENTER_HANDOFF_FADE_NS))
+            Self::Resize { release_ns, .. }
+            | Self::ReversedGrowth { release_ns, .. }
+            | Self::Reflow { release_ns, .. }
+                if now_ns >= release_ns =>
+            {
+                *self = Self::Done;
+                None
             }
-            Self::SettlingLayout { release_at_ns } if now_ns >= release_at_ns => {
-                *self = Self::FadingOut {
-                    done_at_ns: now_ns.saturating_add(ENTER_HANDOFF_FADE_NS),
-                };
-                Some((now_ns, ENTER_HANDOFF_FADE_NS))
+            Self::WaitingForLive { max_release_ns, .. } if now_ns >= max_release_ns => {
+                Some(self.start_fade(now_ns))
             }
             Self::FadingOut { done_at_ns } if now_ns >= done_at_ns => {
                 *self = Self::Done;
@@ -411,6 +622,17 @@ impl PostSlideHold {
 
     fn probe_window(&self) -> Option<(u64, u64)> {
         match *self {
+            Self::Reflow {
+                not_before_ns,
+                release_ns,
+            } => Some((not_before_ns, release_ns)),
+            Self::ReversedGrowth { end_ns, release_ns } => Some((end_ns, release_ns)),
+            // Overlap the GPU readback and presentation grace with the tail
+            // of motion. Avoid sampling every intermediate key repeat.
+            Self::Resize { end_ns, release_ns } => Some((
+                end_ns.saturating_sub(2 * RESIZE_PRESENT_GRACE_NS),
+                release_ns,
+            )),
             Self::WaitingForLive {
                 not_before_ns,
                 max_release_ns,
@@ -554,9 +776,53 @@ pub(super) enum TileMotion {
     Enter,
     Leave,
     Resize,
+    Divider,
 }
 
 impl ResizeScene {
+    // Reuse the first complete image during key repeat. Recapturing after
+    // each SetWindowPos can freeze an unpainted strip from the last step.
+    pub(super) fn retarget_divider(
+        &mut self,
+        generation: u64,
+        targets: &[crate::timeline::TrackTarget],
+    ) -> bool {
+        if self.tiles.len() != targets.len()
+            || !targets.iter().all(|target| {
+                let Some(tile) = self.tiles.get(&target.window) else {
+                    return false;
+                };
+                if tile.end_rect != target.start.rect {
+                    return false;
+                }
+                if tile.motion != TileMotion::Divider {
+                    return target.start == target.end && tile.still.is_none();
+                }
+                let Some(still) = &tile.still else {
+                    return false;
+                };
+                let end = target.end.rect;
+                // A different split axis needs a new edge strip and border.
+                (end.width == still.frame.width || tile.edge_fills.iter().any(|f| f.spec.stretch_x))
+                    && (end.height == still.frame.height
+                        || tile.edge_fills.iter().any(|f| f.spec.stretch_y))
+            })
+            || !self.tiles.values().any(|t| t.motion == TileMotion::Divider)
+        {
+            return false;
+        }
+        self.generation = generation;
+        self.phase = ScenePhase::StaticFallback;
+        for target in targets {
+            let tile = self.tiles.get_mut(&target.window).unwrap();
+            tile.fresh_still = false;
+            tile.source_frame = tile.end_rect;
+            tile.end_rect = target.end.rect;
+            tile.post_slide_hold = None;
+        }
+        true
+    }
+
     pub(super) fn needs_snapshot(&self) -> bool {
         self.tiles.values().any(|tile| tile.fresh_still)
     }
@@ -580,6 +846,11 @@ impl ResizeScene {
     }
 
     pub(super) fn has_post_slide_hold(&self) -> bool {
+        // A partial animation commit can leave a hold on an earlier tile.
+        // Static fallback never polls the GPU handoff, so it must retire on time.
+        if !self.phase.is_animating() {
+            return false;
+        }
         self.tiles.values().any(|tile| {
             tile.post_slide_hold
                 .as_ref()
@@ -599,7 +870,9 @@ impl ResizeScene {
             .iter()
             .filter_map(|(&window, tile)| {
                 let _saved = tile.still.as_ref()?;
-                if tile.handoff_policy() == HandoffPolicy::Shrink {
+                if tile.motion != TileMotion::Divider
+                    && tile.handoff_policy() == HandoffPolicy::Shrink
+                {
                     return None;
                 }
                 let post_slide_probe = tile
@@ -607,16 +880,8 @@ impl ResizeScene {
                     .as_ref()
                     .and_then(PostSlideHold::probe_window);
                 let needs_handoff = tile.handoff.as_ref().is_some_and(HandoffState::is_waiting);
-                let needs_live_reveal = tile
-                    .live_handoff
-                    .as_ref()
-                    .is_some_and(HandoffState::is_waiting);
                 let needs_backdrop_color = tile.backdrop.as_ref().is_some_and(|b| !b.colored);
-                if post_slide_probe.is_none()
-                    && !needs_handoff
-                    && !needs_live_reveal
-                    && !needs_backdrop_color
-                {
+                if post_slide_probe.is_none() && !needs_handoff && !needs_backdrop_color {
                     return None;
                 }
                 let &hwnd = hwnd_by_window.get(&window)?;
@@ -631,6 +896,10 @@ impl ResizeScene {
                     target_width: tile.end_rect.width,
                     target_height: tile.end_rect.height,
                     not_before_ns,
+                    defer_capture: matches!(
+                        tile.post_slide_hold,
+                        Some(PostSlideHold::ReversedGrowth { .. })
+                    ),
                     deadline_ns: target_deadline_ns,
                 })
             })
@@ -675,6 +944,16 @@ impl ResizeScene {
             for fill in &tile.edge_fills {
                 fill.update_scale(max_w, max_h)?;
             }
+            if let Some(edge) = &tile.divider_border {
+                match edge.axis {
+                    ResizeAxis::Width => edge
+                        .visual
+                        .SetOffsetX2((rect.width - edge.thickness) as f32)?,
+                    ResizeAxis::Height => edge
+                        .visual
+                        .SetOffsetY2((rect.height - edge.thickness) as f32)?,
+                }
+            }
             if let Some(live_clip) = &tile.live_clip {
                 let (right, bottom) = reshape_live_clip_inset(rect, tile.end_rect);
                 live_clip.SetRight2(right as f32)?;
@@ -693,7 +972,7 @@ impl ResizeScene {
                 });
                 let _ = live_handoff.poll_transition(now_ns);
                 let revealed = !live_handoff.is_waiting();
-                live_fade.SetOpacity2(if revealed { 1.0 } else { 0.0 })?;
+                live_fade.SetOpacity2(1.0 - live_handoff.opacity(now_ns))?;
                 if revealed
                     && tile.kind == ResizeKind::Live
                     && let Some(still_fade) = &tile.fade
@@ -722,11 +1001,8 @@ impl ResizeScene {
         Ok(())
     }
 
-    pub(super) fn commit(&self) -> Result<()> {
-        unsafe {
-            self.target.handle.SetRoot(&self.root)?;
-            self.target.device.Commit()
-        }
+    pub(super) fn stage_root(&self) -> Result<()> {
+        unsafe { self.target.handle.SetRoot(&self.root) }
     }
 }
 
@@ -764,6 +1040,9 @@ impl SlideDevice {
         }
         Ok(ResizeScene {
             generation,
+            monitor_transfer: false,
+            interrupted_repaint: previous
+                .is_some_and(|scene| scene.monitor_transfer && scene.has_post_slide_hold()),
             waiting_for_pixels: false,
             phase: ScenePhase::StaticFallback,
             root,
@@ -844,7 +1123,9 @@ impl SlideDevice {
         // display's original full-size image from the active scene or cache.
         let mut still = None;
         let mut fresh_still = false;
-        if !popin
+        let divider = motion == TileMotion::Divider;
+        if !divider
+            && !popin
             && let Some(old) = previous.and_then(|tree| tree.tiles.get_mut(&id))
             && old
                 .still
@@ -859,7 +1140,9 @@ impl SlideDevice {
             }
             still = Some(saved);
         }
-        if still.is_none() && !popin && !leaving {
+        // The monitor cache holds old destinations. For a shrink or reshape
+        // always take the current full-sized source before native placement.
+        if still.is_none() && !popin && !leaving && !divider && kind == ResizeKind::Live {
             let ttl = if motion == TileMotion::Enter {
                 STILL_CACHE_TTL_ENTER
             } else {
@@ -882,7 +1165,7 @@ impl SlideDevice {
             }
         }
         // DWM ignores crop updates on frozen sources. Clip the parent instead.
-        if should_capture_still(popin, motion, frame, end.rect, still.is_some()) {
+        if divider || should_capture_still(popin, motion, frame, end.rect, still.is_some()) {
             let (visual, handle) = image(frame, true)?;
             still = Some(Still {
                 frame,
@@ -895,8 +1178,8 @@ impl SlideDevice {
         let still_covers_end = still
             .as_ref()
             .is_some_and(|saved| still_covers_end_rect(saved.frame, end.rect));
-        let cacheable_still = motion != TileMotion::Enter || still_covers_end;
-        let behind_live = !leaving && still_behind_live(kind, still_covers_end);
+        let cacheable_still = !divider && (motion != TileMotion::Enter || still_covers_end);
+        let behind_live = divider || (!leaving && still_behind_live(kind, still_covers_end));
         let gate_live = behind_live && still.is_some();
         let pad_l = (frame.x - raw.x).max(0);
         let pad_t = (frame.y - raw.y).max(0);
@@ -913,15 +1196,34 @@ impl SlideDevice {
             unsafe { group.AddVisual(&bd_visual, false, None)? };
             backdrop = Some(bd);
         }
-        // Layer 1 (fresh Grow & Reshape): edge-clamped strips + 1:1 frozen still BEHIND `_live`.
+        // Keep the whole source behind a shrinking live view. Fading the
+        // source would expose wallpaper outside the smaller destination.
         if behind_live && let Some(saved) = &still {
-            let still_layer = unsafe { self.device.CreateVisual()? };
-            let effect = unsafe { self.device.CreateEffectGroup()? };
-            unsafe {
-                effect.SetOpacity2(1.0)?;
-                still_layer.SetEffect(&effect)?;
-                group.AddVisual(&still_layer, false, None)?;
-            }
+            let still_layer = if divider || kind != ResizeKind::Live {
+                group.clone()
+            } else {
+                unsafe {
+                    let layer = self.device.CreateVisual()?;
+                    let effect = self.device.CreateEffectGroup()?;
+                    effect.SetOpacity2(1.0)?;
+                    layer.SetEffect(&effect)?;
+                    group.AddVisual(&layer, false, None)?;
+                    fade = Some(effect);
+                    layer
+                }
+            };
+            // Prime both sides of a split so reversing past the original size
+            // can keep using the same complete frame.
+            let max_w = if divider && frame.width != end.rect.width {
+                max_w.max(frame.width + 1)
+            } else {
+                max_w
+            };
+            let max_h = if divider && frame.height != end.rect.height {
+                max_h.max(frame.height + 1)
+            } else {
+                max_h
+            };
             if saved.frame.max_boundary_delta(frame) <= 2 {
                 let (right, bottom, corner) = compute_edge_fill_strips(frame, max_w, max_h);
                 for spec in [corner, bottom, right].into_iter().flatten() {
@@ -933,6 +1235,7 @@ impl SlideDevice {
                         spec,
                         max_w,
                         max_h,
+                        kind == ResizeKind::Reshape && !divider,
                     ) {
                         unsafe {
                             still_layer.AddVisual(&fill_visual, false, None)?;
@@ -957,12 +1260,43 @@ impl SlideDevice {
                 still_layer.AddVisual(&saved.visual, false, None)?;
             }
             still_parent = still_layer;
-            fade = Some(effect);
+        }
+        let mut divider_border = None;
+        if divider {
+            let mut thickness = 0i32;
+            let hwnd = HWND(source as *mut _);
+            if unsafe {
+                DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWA_VISIBLE_FRAME_BORDER_THICKNESS,
+                    (&mut thickness as *mut i32).cast(),
+                    size_of::<i32>() as u32,
+                )
+            }
+            .is_ok()
+                && let Some((axis, crop)) = divider_border_crop(frame, end.rect, thickness)
+                && let Ok((visual, image)) = self.thumbnail(
+                    scene.destination,
+                    hwnd,
+                    Rect::new(crop.x + pad_l, crop.y + pad_t, crop.width, crop.height),
+                    crop.width,
+                    crop.height,
+                    true,
+                )
+            {
+                unsafe { group.AddVisual(&visual, false, None)? };
+                divider_border = Some(DividerBorder {
+                    visual,
+                    _image: image,
+                    axis,
+                    thickness,
+                });
+            }
         }
         // Layer 2: live 1:1 thumbnail. When growing/reshaping over a frozen still +
         // edge fills, keep `_live` hidden until WGC confirms painted non-black pixels
         // so Electron apps never expose an unpainted black resize bar.
-        let live = if leaving {
+        let live = if leaving || divider {
             None
         } else {
             let (base, handle) = image(end.rect, false)?;
@@ -970,7 +1304,7 @@ impl SlideDevice {
                 let transform = unsafe { self.device.CreateScaleTransform()? };
                 unsafe { base.SetTransform(&transform)? };
                 popin_scale = Some(transform);
-            } else if kind == ResizeKind::Reshape {
+            } else if matches!(kind, ResizeKind::Reshape | ResizeKind::Shrink) {
                 let clip = unsafe { self.device.CreateRectangleClip()? };
                 unsafe {
                     clip.SetLeft2(0.0)?;
@@ -990,9 +1324,14 @@ impl SlideDevice {
                 live_fade = Some(effect);
             }
             unsafe { group.AddVisual(&base, false, None)? };
-            Some(handle)
+            Some(LiveImage {
+                hwnd: source,
+                visual: base,
+                _image: handle,
+                origin: (pad_l, pad_t),
+            })
         };
-        // Layer 3 (Shrink, GrowCached, Leave): 1:1 frozen still ON TOP of `_live`.
+        // Layer 3 (GrowCached, Leave): 1:1 frozen still ON TOP of `_live`.
         if !behind_live && let Some(saved) = &still {
             unsafe {
                 group.AddVisual(&saved.visual, false, None)?;
@@ -1006,6 +1345,7 @@ impl SlideDevice {
                 }
             }
         }
+        scene.monitor_transfer |= matches!(motion, TileMotion::Enter | TileMotion::Leave);
         scene.waiting_for_pixels |=
             tile_waits_for_pixels(motion, frame, end.rect, still_covers_end);
         scene.tiles.insert(
@@ -1016,10 +1356,11 @@ impl SlideDevice {
                 backdrop,
                 still_parent,
                 edge_fills,
+                divider_border,
                 live_clip,
                 live_fade,
                 live_handoff: None,
-                _live: live,
+                live,
                 still,
                 cacheable_still,
                 fresh_still,
@@ -1053,13 +1394,37 @@ pub(super) struct SharedSlide {
     target: Rc<CompositionTarget>,
     wallpaper: Thumbnail,
     strip: IDCompositionVisual2,
-    sources: Vec<(WindowId, IDCompositionVisual2, Thumbnail)>,
+    sources: Vec<(WindowId, IDCompositionVisual2, Thumbnail, Option<Thumbnail>)>,
+}
+
+// In a two-pane swap the focused pane moves straight into its new slot.
+// Draw the neighbor on both sides of it so the outgoing part wraps around
+// the screen instead of leaving both outer halves empty at the midpoint.
+fn swap_neighbors(other: TrackTarget, focus: TrackTarget) -> Option<(Rect, Rect)> {
+    let a = other.end.rect;
+    let b = focus.end.rect;
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    if (dx == 0) == (dy == 0)
+        || a.width.abs_diff(b.width) > 1
+        || a.height.abs_diff(b.height) > 1
+        || a.overlaps(b)
+    {
+        return None;
+    }
+    let center = Pose::opaque(Rect::new(
+        focus.start.rect.x,
+        focus.start.rect.y,
+        a.width,
+        a.height,
+    ));
+    Some((center.shifted(dx, dy).rect, center.shifted(-dx, -dy).rect))
 }
 
 impl SharedSlide {
     pub(super) fn remove_source(&mut self, window: WindowId) -> Result<bool> {
-        if let Some(index) = self.sources.iter().position(|(id, _, _)| *id == window) {
-            let (_, visual, _thumbnail) = self.sources.swap_remove(index);
+        if let Some(index) = self.sources.iter().position(|(id, ..)| *id == window) {
+            let (_, visual, _thumbnail, _wrapped) = self.sources.swap_remove(index);
             if self.sources.is_empty() {
                 return Ok(false);
             }
@@ -1151,13 +1516,11 @@ impl SlideDevice {
         spec: EdgeStripSpec,
         target_w: i32,
         target_h: i32,
+        reshape: bool,
     ) -> Result<(IDCompositionVisual2, EdgeFillVisual)> {
-        let crop = Rect::new(
-            pad_l + spec.source.x,
-            pad_t + spec.source.y,
-            spec.source.width,
-            spec.source.height,
-        );
+        let mut crop = spec.crop(reshape);
+        crop.x += pad_l;
+        crop.y += pad_t;
         let (visual, image) = self.thumbnail(
             dest,
             source,
@@ -1302,7 +1665,7 @@ impl SlideDevice {
         let Some(tile) = scene.tiles.get_mut(&ready.window) else {
             return Ok(false);
         };
-        let mut dirty = false;
+        let mut dirty = tile.refresh_enter_crop(self, scene.destination)?;
         if let (Some(backdrop), Some(bgra)) = (&mut tile.backdrop, ready.fill_bgra)
             && self.fill_solid_surface(&backdrop.surface, bgra).is_ok()
         {
@@ -1310,21 +1673,42 @@ impl SlideDevice {
             backdrop.colored = true;
             dirty = true;
         }
-        if let (Some(live_handoff), Some(live_fade)) = (&mut tile.live_handoff, &tile.live_fade)
-            && live_handoff.mark_ready(now_ns).is_some()
-        {
-            unsafe { live_fade.SetOpacity2(1.0)? };
-            // On fresh Grow, hide the underlying still+edge_fills in the same commit
-            // so translucent/glass Electron windows never double-composite.
-            if tile.kind == ResizeKind::Live
-                && let Some(still_fade) = &tile.fade
-            {
-                unsafe { still_fade.SetOpacity2(0.0)? };
-            }
-            dirty = true;
-        }
         if let Some(hold) = &mut tile.post_slide_hold {
-            hold.mark_ready(now_ns);
+            // A bounds-only fallback has no pixel evidence for early release.
+            let now_ns = match *hold {
+                PostSlideHold::Resize { end_ns, .. } if ready.fill_bgra.is_none() => {
+                    now_ns.max(end_ns)
+                }
+                _ => now_ns,
+            };
+            if matches!(hold, PostSlideHold::Reflow { .. })
+                && let Some(effect) = &tile.live_fade
+            {
+                // The live image can be shorter than the current animated
+                // clip. Reveal it above the complete, opaque backing image.
+                let opacity = unsafe { self.device.CreateAnimation()? };
+                let seconds = ENTER_HANDOFF_FADE_NS as f64 / 1e9;
+                unsafe {
+                    opacity.SetAbsoluteBeginTime(self.begin_time_at(now_ns)?)?;
+                    opacity.AddCubic(0.0, 0.0, (1.0 / seconds) as f32, 0.0, 0.0)?;
+                    opacity.End(seconds, 1.0)?;
+                    effect.SetOpacity(&opacity)?;
+                }
+                if let Some(still) = &tile.fade {
+                    self.apply_fade(
+                        still,
+                        now_ns.saturating_add(ENTER_HANDOFF_FADE_NS),
+                        1_000_000,
+                    )?;
+                }
+                dirty = true;
+            }
+            if let Some((start_ns, fade_ns)) = hold.mark_ready(now_ns)
+                && let Some(effect) = &tile.fade
+            {
+                self.apply_fade(effect, start_ns, fade_ns)?;
+                dirty = true;
+            }
         }
         if let (Some(handoff), Some(effect)) = (&mut tile.handoff, &tile.fade)
             && let Some((start_ns, fade_ns)) = handoff.mark_ready(now_ns)
@@ -1338,19 +1722,9 @@ impl SlideDevice {
     pub(super) fn poll_scene_handoffs(&self, scene: &mut ResizeScene, now_ns: u64) -> Result<bool> {
         let mut dirty = false;
         for tile in scene.tiles.values_mut() {
-            if let (Some(live_handoff), Some(live_fade)) = (&mut tile.live_handoff, &tile.live_fade)
-                && live_handoff.poll_transition(now_ns).is_some()
-            {
-                unsafe { live_fade.SetOpacity2(1.0)? };
-                if tile.kind == ResizeKind::Live
-                    && let Some(still_fade) = &tile.fade
-                {
-                    unsafe { still_fade.SetOpacity2(0.0)? };
-                }
-                dirty = true;
-            }
-            if let (Some(hold), Some(effect)) = (&mut tile.post_slide_hold, &tile.fade)
+            if let Some(hold) = &mut tile.post_slide_hold
                 && let Some((start_ns, fade_ns)) = hold.poll(now_ns)
+                && let Some(effect) = &tile.fade
             {
                 self.apply_fade(effect, start_ns, fade_ns)?;
                 dirty = true;
@@ -1512,57 +1886,80 @@ impl SlideDevice {
                     live_clip.SetBottom2(to.height.max(1) as f32)?;
                 }
             }
+            if tile.motion == TileMotion::Divider {
+                if let Some(edge) = &tile.divider_border {
+                    let n = edge.thickness;
+                    match edge.axis {
+                        ResizeAxis::Width => edge.visual.SetOffsetX(&tween(
+                            x_timing,
+                            from.width - n,
+                            to.width - n,
+                        )?)?,
+                        ResizeAxis::Height => edge.visual.SetOffsetY(&tween(
+                            y_timing,
+                            from.height - n,
+                            to.height - n,
+                        )?)?,
+                    }
+                }
+                if to.width > from.width || to.height > from.height {
+                    tile.post_slide_hold = Some(PostSlideHold::resize(
+                        timing.start_ns.saturating_add(timing.duration_ns),
+                    ));
+                }
+                return Ok(());
+            }
             let policy = tile.handoff_policy();
             if let Some(live_fade) = &tile.live_fade {
                 live_fade.SetOpacity2(0.0)?;
-                let mut state = HandoffState::new(timing.start_ns, timing.duration_ns, policy);
-                if tile.motion == TileMotion::Enter {
-                    state = state.with_min_hold(COLD_ENTER_MIN_HOLD_NS);
-                }
-                tile.live_handoff = Some(state);
-                if let Some(effect) = &tile.fade {
-                    if policy == HandoffPolicy::Reshape {
-                        if let Some((hold_s, dur_s, slope)) =
-                            shrink_opacity_ramp(timing.duration_ns)
-                        {
-                            let opacity = self.device.CreateAnimation()?;
-                            opacity.SetAbsoluteBeginTime(begin)?;
-                            opacity.AddCubic(0.0, 1.0, 0.0, 0.0, 0.0)?;
-                            opacity.AddCubic(hold_s, 1.0, slope, 0.0, 0.0)?;
-                            opacity.End(dur_s, 0.0)?;
-                            effect.SetOpacity(&opacity)?;
-                        } else {
-                            effect.SetOpacity2(0.0)?;
-                        }
-                    } else {
-                        effect.SetOpacity2(1.0)?;
-                    }
-                }
-                tile.handoff = None;
-            } else if let Some(effect) = &tile.fade {
-                if tile.motion == TileMotion::Enter && tile.still_covers_end {
-                    // Hold the cached full-resolution still at opacity 1.0 across
-                    // the entire slide, then wait post-slide until WGC confirms
-                    // Electron finished painting + sidebar layout before fading out.
-                    effect.SetOpacity2(1.0)?;
-                    tile.handoff = None;
-                    tile.post_slide_hold =
-                        Some(PostSlideHold::new(timing.start_ns, timing.duration_ns));
-                } else if matches!(policy, HandoffPolicy::Shrink | HandoffPolicy::Reshape) {
+                if policy == HandoffPolicy::Shrink {
                     if let Some((hold_s, dur_s, slope)) = shrink_opacity_ramp(timing.duration_ns) {
                         let opacity = self.device.CreateAnimation()?;
                         opacity.SetAbsoluteBeginTime(begin)?;
-                        opacity.AddCubic(0.0, 1.0, 0.0, 0.0, 0.0)?;
-                        opacity.AddCubic(hold_s, 1.0, slope, 0.0, 0.0)?;
-                        opacity.End(dur_s, 0.0)?;
-                        effect.SetOpacity(&opacity)?;
+                        opacity.AddCubic(0.0, 0.0, 0.0, 0.0, 0.0)?;
+                        opacity.AddCubic(hold_s, 0.0, -slope, 0.0, 0.0)?;
+                        opacity.End(dur_s, 1.0)?;
+                        live_fade.SetOpacity(&opacity)?;
                     } else {
-                        effect.SetOpacity2(0.0)?;
+                        live_fade.SetOpacity2(1.0)?;
                     }
-                    tile.handoff = None;
-                    tile.post_slide_hold = None;
-                } else {
+                    tile.live_handoff = None;
+                    return Ok(());
+                }
+                if let Some(effect) = &tile.fade {
                     effect.SetOpacity2(1.0)?;
+                }
+                tile.live_handoff = None;
+                tile.post_slide_hold = Some(PostSlideHold::reflow(
+                    timing.start_ns,
+                    timing.duration_ns,
+                    tile.motion,
+                    scene.monitor_transfer,
+                ));
+                tile.handoff = None;
+            } else if let Some(effect) = &tile.fade {
+                effect.SetOpacity2(1.0)?;
+                // The growing neighbor can still be blank after a monitor
+                // transfer, even when the arriving window is fully painted.
+                if hold_cached_image(tile.motion, tile.still_covers_end, from, to) {
+                    tile.handoff = None;
+                    let mut hold = PostSlideHold::new(timing.start_ns, timing.duration_ns);
+                    if scene.monitor_transfer
+                        && tile.motion == TileMotion::Resize
+                        && (scene.interrupted_repaint
+                            || tile.still.as_ref().is_some_and(|saved| {
+                                saved.captured_at.elapsed()
+                                    < Duration::from_nanos(
+                                        timing
+                                            .duration_ns
+                                            .saturating_add(ENTER_SETTLE_MAX_EXTRA_NS),
+                                    )
+                            }))
+                    {
+                        hold.protect_reversed_growth();
+                    }
+                    tile.post_slide_hold = Some(hold);
+                } else {
                     tile.handoff = Some(HandoffState::new(
                         timing.start_ns,
                         timing.duration_ns,
@@ -1571,6 +1968,11 @@ impl SlideDevice {
                     tile.post_slide_hold = None;
                 }
             }
+        }
+        if scene.monitor_transfer && scene.interrupted_repaint {
+            tile.post_slide_hold = tile
+                .post_slide_hold
+                .map(PostSlideHold::interrupted_transfer);
         }
         Ok(())
     }
@@ -1586,6 +1988,7 @@ impl SlideDevice {
         current: &mut Option<SharedSlide>,
     ) -> Result<bool> {
         let swap = !timeline.is_workspace_slide();
+        let fade = !swap && timeline.fades_workspaces();
         let first = timeline.slide_targets().next().ok_or(E_FAIL)?;
         let dx = first
             .end
@@ -1594,6 +1997,7 @@ impl SlideDevice {
             .checked_sub(first.start.rect.x)
             .ok_or(E_FAIL)?;
         if !swap
+            && !fade
             && (dx == 0
                 || timeline
                     .slide_targets()
@@ -1630,11 +2034,20 @@ impl SlideDevice {
             root.AddVisual(&strip, true, &wallpaper)?;
         }
         let begin = self.begin_time(timing)?;
+        // Glide crosses the tiles in place with the focused window on top.
+        // The linear profile keeps its continuous, wrapping strip.
+        let wrap = if swap && !timeline.uses_glide() && timeline.track_count() == 2 {
+            let focus = timeline.slide_targets().nth(1).ok_or(E_FAIL)?;
+            swap_neighbors(first, focus).map(|positions| (positions, focus))
+        } else {
+            None
+        };
         for track in timeline.slide_targets() {
             let &hwnd = handles.get(&track.window).ok_or(E_FAIL)?;
             let raw = Win32Backend::raw_window_rect(hwnd).ok_or(E_FAIL)?;
             let visible = backend.extended_frame_bounds(hwnd).ok_or(E_FAIL)?;
-            let start = track.start.rect;
+            let neighbor = wrap.filter(|_| track.window == first.window);
+            let start = neighbor.map_or(track.start.rect, |((rect, _), _)| rect);
             let crop = Rect::new(
                 (visible.x - raw.x).max(0),
                 (visible.y - raw.y).max(0),
@@ -1655,16 +2068,39 @@ impl SlideDevice {
             unsafe {
                 visual.SetOffsetX2((start.x - area.x) as f32)?;
                 visual.SetOffsetY2((start.y - area.y) as f32)?;
+                if fade {
+                    let effect = device.CreateEffectGroup()?;
+                    let from = f32::from(track.start.alpha) / 255.0;
+                    let to = f32::from(track.end.alpha) / 255.0;
+                    effect.SetOpacity(&self.animation(timing, begin, from, to)?)?;
+                    visual.SetEffect(&effect)?;
+                }
             }
-            // A swap translates each app independently. A workspace slide
-            // animates their shared parent instead.
+            let mut wrapped = None;
             let layer = if swap {
                 let layer = unsafe { device.CreateVisual() }?;
                 unsafe {
                     layer.AddVisual(&visual, false, None)?;
                 }
-                let dx = track.end.rect.x - start.x;
-                let dy = track.end.rect.y - start.y;
+                if let Some(((_, opposite), _)) = neighbor {
+                    let (copy, image) = self.thumbnail(
+                        dest,
+                        HWND(hwnd as *mut _),
+                        crop,
+                        start.width,
+                        start.height,
+                        false,
+                    )?;
+                    unsafe {
+                        copy.SetOffsetX2((opposite.x - area.x) as f32)?;
+                        copy.SetOffsetY2((opposite.y - area.y) as f32)?;
+                        layer.AddVisual(&copy, false, None)?;
+                    }
+                    wrapped = Some(image);
+                }
+                let motion = neighbor.map_or(track, |(_, focus)| focus);
+                let dx = motion.end.rect.x - motion.start.rect.x;
+                let dy = motion.end.rect.y - motion.start.rect.y;
                 if dx != 0 {
                     let motion = self.translation(timing, begin, dx)?;
                     unsafe {
@@ -1684,10 +2120,10 @@ impl SlideDevice {
             unsafe {
                 strip.AddVisual(&layer, false, None)?;
             }
-            sources.push((track.window, layer, thumb));
+            sources.push((track.window, layer, thumb, wrapped));
         }
 
-        if !swap {
+        if !swap && !fade {
             let animation = self.translation(timing, begin, dx)?;
             unsafe {
                 strip.SetOffsetX(&animation)?;
@@ -1757,6 +2193,140 @@ mod tests {
     use super::*;
     use crate::config::{Easing, MotionConfig, MotionSection};
     use crate::timeline::{FrameStatus, Pose, TrackTarget, TransitionKind};
+
+    #[test]
+    fn divider_border_uses_native_pixels_relative_to_the_source_frame() {
+        let frame = Rect::new(-1000, 20, 480, 900);
+        let wider = Rect::new(-1000, 20, 500, 900);
+        let shorter = Rect::new(-1000, 20, 480, 850);
+        assert_eq!(
+            divider_border_crop(frame, wider, 1),
+            Some((ResizeAxis::Width, Rect::new(479, 0, 1, 900)))
+        );
+        assert_eq!(
+            divider_border_crop(frame, shorter, 2),
+            Some((ResizeAxis::Height, Rect::new(0, 898, 480, 2)))
+        );
+        assert_eq!(divider_border_crop(frame, frame, 2), None);
+        assert_eq!(divider_border_crop(frame, wider, 0), None);
+    }
+
+    #[test]
+    fn two_equal_tiles_slide_together_without_uncovering_the_desktop() {
+        let left = Rect::new(119, 32, 1354, 1736);
+        let right = Rect::new(1494, 32, 1354, 1736);
+        let top = Rect::new(119, 32, 2729, 858);
+        let bottom = Rect::new(119, 911, 2729, 857);
+        for (from, to) in [(left, right), (right, left), (top, bottom), (bottom, top)] {
+            let track = |id, start, end| TrackTarget {
+                window: WindowId(id),
+                start: Pose::opaque(start),
+                end: Pose::opaque(end),
+                native_scale: false,
+            };
+            let focus = track(1, from, to);
+            let neighbor = track(2, to, from);
+            let (outgoing, incoming) = swap_neighbors(neighbor, focus).unwrap();
+            assert!(outgoing.max_boundary_delta(to) <= 1);
+            let dx = to.x - from.x;
+            let dy = to.y - from.y;
+            assert_eq!(Pose::opaque(incoming).shifted(dx, dy).rect, from);
+            for step in 0..=100 {
+                let x = dx * step / 100;
+                let y = dy * step / 100;
+                let mut spans = [incoming, from, outgoing].map(|r| {
+                    if dx == 0 {
+                        (r.y + y, r.bottom() + y)
+                    } else {
+                        (r.x + x, r.right() + x)
+                    }
+                });
+                spans.sort_unstable();
+                assert!(
+                    spans
+                        .windows(2)
+                        .all(|p| (20..=22).contains(&(p[1].0 - p[0].1)))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn column_to_row_keeps_coverage_through_late_repaints() {
+        let end = 310_000_000;
+        let mut hold = PostSlideHold::reflow(0, end, TileMotion::Resize, false);
+        assert_eq!(hold.probe_window(), Some((0, end + REPAINT_LIMIT_NS)));
+        for now in [270_000_000, 302_000_000, end] {
+            assert_eq!(hold.poll(now), None);
+            assert!(hold.is_active());
+        }
+        assert_eq!(hold.mark_ready(325_000_000), None);
+        hold.poll(340_000_000);
+        assert!(hold.is_active());
+        hold.poll(325_000_000 + ENTER_HANDOFF_FADE_NS);
+        assert!(!hold.is_active());
+        let mut missed = PostSlideHold::reflow(0, end, TileMotion::Resize, false);
+        missed.poll(end + REPAINT_LIMIT_NS);
+        assert!(!missed.is_active());
+    }
+
+    #[test]
+    fn cold_transfer_covers_both_windows_until_their_first_paint() {
+        let end = 320_000_000;
+        for motion in [TileMotion::Enter, TileMotion::Resize] {
+            let mut hold = PostSlideHold::reflow(0, end, motion, true);
+            let first = if motion == TileMotion::Enter {
+                COLD_ENTER_MIN_HOLD_NS
+            } else {
+                0
+            };
+            assert_eq!(
+                hold.probe_window(),
+                Some((first, end + ENTER_SETTLE_MAX_EXTRA_NS))
+            );
+            hold.poll(451_000_000);
+            assert!(hold.is_active());
+            assert_eq!(hold.mark_ready(452_000_000), None);
+            hold.poll(452_000_000 + ENTER_HANDOFF_FADE_NS);
+            assert!(!hold.is_active());
+        }
+    }
+
+    #[test]
+    fn divider_waits_for_the_last_repaint_without_extending_motion() {
+        let end = 105_000_000;
+        let mut painted = PostSlideHold::resize(end);
+        let (probe_at, _) = painted.probe_window().unwrap();
+        assert!(probe_at < end - RESIZE_PRESENT_GRACE_NS);
+        assert_eq!(painted.mark_ready(probe_at), None);
+        painted.poll(end - 1);
+        assert!(painted.is_active());
+        painted.poll(end);
+        assert!(!painted.is_active());
+
+        let mut fast = PostSlideHold::resize(end);
+        assert_eq!(fast.mark_ready(end - 1), None);
+        fast.poll(end);
+        assert!(fast.is_active());
+        fast.poll(end + 17_000_000);
+        assert!(!fast.is_active());
+
+        let mut slow = PostSlideHold::resize(end);
+        assert!(slow.is_active());
+        assert!(slow.probe_window().unwrap().1 > end);
+        slow.poll(end);
+        assert!(slow.is_active());
+        assert_eq!(slow.mark_ready(156_000_000), None);
+        slow.poll(156_000_000);
+        assert!(slow.is_active());
+        slow.poll(180_000_000);
+        assert!(!slow.is_active());
+
+        let mut hung = PostSlideHold::resize(end);
+        assert_eq!(hung.mark_ready(end + 119_000_000), None);
+        hung.poll(end + 120_000_000);
+        assert!(!hung.is_active());
+    }
 
     #[test]
     fn handoff_policy_mapping_and_dynamic_ramp_complete_inside_move() {
@@ -1936,6 +2506,79 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_transfer_protects_delayed_paint_without_penalizing_ready_frames() {
+        let initial = PostSlideHold::new(0, 320_000_000);
+        let mut slow = initial.interrupted_transfer();
+        assert_eq!(slow.poll(764_000_000), None);
+        assert!(slow.is_active());
+        assert!(slow.mark_ready(780_000_000).is_some());
+        slow.poll(830_000_000);
+        assert!(!slow.is_active());
+        let mut normal = initial;
+        let mut fast = initial.interrupted_transfer();
+        assert_eq!(fast.mark_ready(225_000_000), normal.mark_ready(225_000_000));
+        let mut hung = initial.interrupted_transfer();
+        assert!(hung.poll(880_000_000).is_some());
+        hung.poll(905_000_000);
+        assert!(!hung.is_active());
+    }
+
+    #[test]
+    fn reversed_neighbor_waits_for_a_destination_capture_and_desktop_presentation() {
+        let mut hold = PostSlideHold::new(0, 320_000_000);
+        hold.protect_reversed_growth();
+        let mut hold = hold.interrupted_transfer();
+        assert_eq!(hold.probe_window(), Some((320_000_000, 1_000_000_000)));
+        let mut timed_out = hold;
+        assert_eq!(timed_out.poll(1_000_000_000), None);
+        assert!(!timed_out.is_active());
+        assert_eq!(hold.mark_ready(860_000_000), None);
+        hold.poll(909_000_000);
+        assert!(hold.is_active());
+        assert_eq!(hold.poll(910_000_000), None);
+        assert!(!hold.is_active());
+    }
+
+    #[test]
+    fn cached_neighbor_covers_a_late_dark_band_after_transfer() {
+        let half = Rect::new(1494, 32, 1354, 1736);
+        let full = Rect::new(119, 32, 2729, 1736);
+        assert!(hold_cached_image(TileMotion::Resize, true, half, full));
+        assert!(!hold_cached_image(TileMotion::Resize, true, full, half));
+        assert!(!hold_cached_image(TileMotion::Resize, true, half, half));
+        assert!(hold_cached_image(TileMotion::Enter, true, half, half));
+        let mut hold = PostSlideHold::new(0, 320_000_000);
+        for t in [320, 520, 534, 551] {
+            assert_eq!(hold.poll(t * 1_000_000), None);
+            assert!(hold.is_active());
+        }
+        assert_eq!(
+            hold.mark_ready(565_000_000),
+            Some((589_000_000, 24_000_000))
+        );
+        hold.poll(612_000_000);
+        assert!(hold.is_active());
+        hold.poll(613_000_000);
+        assert!(!hold.is_active());
+    }
+
+    #[test]
+    fn returning_window_needs_the_entire_expanded_neighbor_until_it_shrinks() {
+        let narrow = Rect::new(1494, 32, 1354, 1736);
+        let wide = Rect::new(119, 32, 2729, 1736);
+        let shrink = ResizeKind::between(wide, narrow, TileMotion::Resize);
+        // After a cold expansion the only cached image is still half width.
+        assert!(!shrink.reuse(narrow, wide, narrow, false));
+        assert!(shrink.reuse(wide, wide, narrow, false));
+        let grow = ResizeKind::between(narrow, wide, TileMotion::Resize);
+        assert!(grow.reuse(wide, narrow, wide, false));
+        let row = Rect::new(119, 32, 2729, 858);
+        let reshape = ResizeKind::between(row, narrow, TileMotion::Resize);
+        assert!(!reshape.reuse(narrow, row, narrow, false));
+        assert!(reshape.reuse(row, row, narrow, false));
+    }
+
+    #[test]
     fn growth_uses_live_pixels_and_only_reuses_a_matching_reversal() {
         let end = Rect::new(119, 32, 2729, 1736);
         for old in [
@@ -2002,7 +2645,7 @@ mod tests {
     fn reshape_preserves_still_behind_live_and_bounds_uncovered_corner() {
         assert!(still_behind_live(ResizeKind::Reshape, false));
         assert!(still_behind_live(ResizeKind::Live, false));
-        assert!(!still_behind_live(ResizeKind::Shrink, false));
+        assert!(still_behind_live(ResizeKind::Shrink, false));
         assert!(!still_behind_live(ResizeKind::Live, true));
 
         let mut timeline = MotionTimeline::with_capacity(1);
@@ -2517,12 +3160,12 @@ mod tests {
 
     #[test]
     fn shrink_handoff_holds_full_opacity_until_86_percent_for_full_portrait_motion() {
-        // Shrink tiles keep `still` on top and never wait for pixels or WGC probes.
+        // The full still covers the overhang while the smaller live view fades in.
         assert_eq!(
             tile_handoff_policy(ResizeKind::Shrink, false),
             HandoffPolicy::Shrink
         );
-        assert!(!still_behind_live(ResizeKind::Shrink, false));
+        assert!(still_behind_live(ResizeKind::Shrink, false));
         assert!(!tile_waits_for_pixels(
             TileMotion::Resize,
             Rect::new(119, 32, 2729, 1736),
@@ -2641,6 +3284,19 @@ mod tests {
     }
 
     #[test]
+    fn growing_a_stack_tile_never_stretches_a_text_row_into_stripes() {
+        let tile = Rect::new(119, 910, 1354, 858);
+        let (_, bottom, _) = compute_edge_fill_strips(tile, 1354, 1736);
+        let bottom = bottom.unwrap();
+        for reshape in [false, true] {
+            assert_eq!(bottom.crop(reshape), Rect::new(1338, 853, 1, 1));
+        }
+        let (right, _, _) = compute_edge_fill_strips(tile, 2729, 858);
+        let right = right.unwrap();
+        assert_eq!(right.crop(false), right.source);
+    }
+
+    #[test]
     fn edge_fill_strips_cover_growing_axes_inside_dwm_border_with_zero_seam() {
         // Horizontal grow (e.g. Electron 1354x1736 -> 2729x1736) or Win+Up Reshape (1354x1736 -> 2729x858).
         let col = Rect::new(119, 32, 1354, 1736);
@@ -2683,7 +3339,7 @@ mod tests {
     #[test]
     fn post_slide_hold_and_cold_enter_min_hold_cover_electron_dpi_settle() {
         let start = 1_000 * 1_000_000;
-        let dur = 520 * 1_000_000;
+        let dur = 320 * 1_000_000;
         let slide_end = start + dur;
 
         let mut cold =
@@ -2697,40 +3353,40 @@ mod tests {
         );
         assert!(!cold.is_waiting());
 
-        // Slow Electron transfer: paints at 570 ms, sidebar reopens by 700 ms, fades 700..732 ms.
+        // Slow Electron transfer: keep the cached layer until paint plus a short grace.
         let mut slow = PostSlideHold::new(start, dur);
         assert!(slow.is_active());
         assert_eq!(
             slow.probe_window(),
             Some((
-                start + ENTER_PROBE_DELAY_NS,
+                start + 100 * 1_000_000,
                 slide_end + ENTER_SETTLE_MAX_EXTRA_NS
             ))
         );
         assert_eq!(slow.poll(slide_end), None);
         assert!(slow.is_active());
-        slow.mark_ready(start + 570 * 1_000_000);
-        assert_eq!(slow.probe_window(), None);
-        assert_eq!(slow.poll(start + 699 * 1_000_000), None);
         assert_eq!(
-            slow.poll(start + 700 * 1_000_000),
-            Some((start + 700 * 1_000_000, ENTER_HANDOFF_FADE_NS))
+            slow.mark_ready(start + 570 * 1_000_000),
+            Some((start + 594 * 1_000_000, ENTER_HANDOFF_FADE_NS))
         );
+        assert_eq!(slow.probe_window(), None);
         assert!(slow.is_active());
-        assert_eq!(slow.poll(start + 731 * 1_000_000), None);
+        assert_eq!(slow.poll(start + 617 * 1_000_000), None);
         assert!(slow.is_active());
-        assert_eq!(slow.poll(start + 732 * 1_000_000), None);
+        assert_eq!(slow.poll(start + 618 * 1_000_000), None);
         assert!(!slow.is_active());
 
-        // Fast Chrome transfer: ready at 190 ms -> fades immediately when slide arrives at 520 ms.
+        // Ready early enough to complete the entire fade during motion.
         let mut fast = PostSlideHold::new(start, dur);
-        fast.mark_ready(start + 190 * 1_000_000);
-        assert_eq!(fast.poll(slide_end - 1), None);
+        let fade_start = slide_end - ENTER_HANDOFF_FADE_NS;
         assert_eq!(
-            fast.poll(slide_end),
-            Some((slide_end, ENTER_HANDOFF_FADE_NS))
+            fast.mark_ready(start + 190 * 1_000_000),
+            Some((fade_start, ENTER_HANDOFF_FADE_NS))
         );
-        assert_eq!(fast.poll(slide_end + ENTER_HANDOFF_FADE_NS), None);
+        assert_eq!(fast.mark_ready(start + 195 * 1_000_000), None);
+        assert_eq!(fast.poll(slide_end - 1), None);
+        assert!(fast.is_active());
+        assert_eq!(fast.poll(slide_end), None);
         assert!(!fast.is_active());
 
         // Hung app: bounded cap releases at slide_end + ENTER_SETTLE_MAX_EXTRA_NS.

@@ -115,6 +115,7 @@ enum KeyState {
     Passed,
     Consumed,
     Resize,
+    PreviousArrow,
 }
 
 /// Remember which side owned each key down until its matching release.
@@ -189,6 +190,15 @@ impl HotkeyRouter {
         if ev.vk == vk::LWIN {
             if ev.is_key_down {
                 if !self.win_down() {
+                    // Swallowed arrows have no OS key state to reconcile. A
+                    // fresh Win gesture may reuse one after a missed release,
+                    // but a delayed key-up still belongs to MotionWM.
+                    for arrow in [vk::LEFT, vk::RIGHT, vk::UP, vk::DOWN] {
+                        let state = &mut self.keys[usize::from(arrow)];
+                        if matches!(state, KeyState::Consumed | KeyState::Resize) {
+                            *state = KeyState::PreviousArrow;
+                        }
+                    }
                     self.win = if self.keys.iter().all(|&key| key == KeyState::Up) {
                         WinGesture::Bare
                     } else {
@@ -220,7 +230,9 @@ impl HotkeyRouter {
         if !ev.is_key_down {
             self.keys[index] = KeyState::Up;
             return match state {
-                KeyState::Consumed | KeyState::Resize => KeyDecision::plain(InputAction::Consume),
+                KeyState::Consumed | KeyState::Resize | KeyState::PreviousArrow => {
+                    KeyDecision::plain(InputAction::Consume)
+                }
                 _ => pass,
             };
         }
@@ -238,7 +250,10 @@ impl HotkeyRouter {
                     },
                 );
             }
-            KeyState::Up => {}
+            KeyState::PreviousArrow if !self.win_down() => {
+                return KeyDecision::plain(InputAction::Consume);
+            }
+            KeyState::Up | KeyState::PreviousArrow => {}
         }
 
         let action = self.binding(ev.vk);

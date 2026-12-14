@@ -34,16 +34,17 @@ enabled = true
 compositor_slides = true
 # Choose "balanced" for a gentler start, "ease_out" for the original curve,
 # "smooth" for cubic Bézier easing, or "linear" for constant speed.
-# Workspace slides and all other window transitions can use different curves.
-workspace_easing = "balanced"
-window_easing = "balanced"
-workspace_switch_ms = 500
-move_and_follow_ms = 220
-# Give apps time to redraw when the two displays use different DPI settings.
-monitor_transfer_ms = 520
-open_ms = 330
-small_adjustment_ms = 105
-reflow_or_swap_ms = 310
+# "glide" crosses tiles directly and fades workspaces in place.
+# Set each option independently to keep sliding workspaces or wrapping swaps.
+workspace_easing = "glide"
+window_easing = "glide"
+workspace_switch_ms = 220
+move_and_follow_ms = 180
+# Mixed-DPI windows can finish painting under a stationary preview.
+monitor_transfer_ms = 320
+open_ms = 280
+small_adjustment_ms = 95
+reflow_or_swap_ms = 330
 
 [input]
 # Bare Left Win tap sends this registered Windows message to toggle Wincast.

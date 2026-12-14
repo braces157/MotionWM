@@ -75,6 +75,7 @@ pub enum Easing {
     Balanced,
     Smooth,
     Linear,
+    Glide,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]

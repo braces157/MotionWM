@@ -424,7 +424,12 @@ impl<B: PlatformBackend> Controller<B> {
                 .monitor_spec(monitor)
                 .expect("validated workspace monitor")
                 .work_rect;
-            let mut tracks = workspace_tracks(&transition, monitor, direction * area.width);
+            let mut tracks = workspace_tracks(
+                &transition,
+                monitor,
+                direction * area.width,
+                self.timeline().fades_workspaces(),
+            );
             if direction != 0 {
                 self.continue_slide(&mut tracks, monitor, area, direction * area.width, now_ns);
             }
@@ -657,7 +662,7 @@ impl<B: PlatformBackend> Controller<B> {
             return;
         };
         let residual = pose.rect.x - end.rect.x;
-        let continuing = residual.signum() == offset.signum();
+        let continuing = !timeline.fades_workspaces() && residual.signum() == offset.signum();
         if continuing {
             for track in tracks.iter_mut() {
                 track.start = track.start.shifted(residual, 0);
@@ -833,6 +838,19 @@ impl<B: PlatformBackend> Controller<B> {
                 }
             };
             let target = entry.target_rect;
+            // With SWP_ASYNCWINDOWPOS the first observation can still be on
+            // the old display. Its frame padding belongs to the old DPI.
+            // Wait one more frame before spending the single correction.
+            if entry.transferred
+                && !entry.corrected_once
+                && !entry.rechecked_transfer
+                && !target.overlaps(observed)
+            {
+                entry.rechecked_transfer = true;
+                entry.due_ms = now_ms.saturating_add(TRANSFER_LATE_RESIZE_DELAY_MS);
+                self.settle_queue.insert(id, entry);
+                continue;
+            }
             if target.x.abs_diff(observed.x) <= SETTLE_TOLERANCE_PX
                 && target.y.abs_diff(observed.y) <= SETTLE_TOLERANCE_PX
                 && target.width.abs_diff(observed.width) <= SETTLE_TOLERANCE_PX
@@ -885,7 +903,12 @@ impl<B: PlatformBackend> Controller<B> {
     }
 }
 
-fn workspace_tracks(transition: &ModelTransition, monitor: usize, offset: i32) -> Vec<TrackTarget> {
+fn workspace_tracks(
+    transition: &ModelTransition,
+    monitor: usize,
+    offset: i32,
+    fade: bool,
+) -> Vec<TrackTarget> {
     if offset == 0 {
         return Vec::new();
     }
@@ -896,10 +919,17 @@ fn workspace_tracks(transition: &ModelTransition, monitor: usize, offset: i32) -
     ] {
         for tile in tiles.iter().filter(|p| p.monitor == monitor) {
             let base = Pose::opaque(tile.rect);
+            let pose = |shift| {
+                if fade && shift != 0 {
+                    Pose::new(tile.rect, 0)
+                } else {
+                    base.shifted(shift, 0)
+                }
+            };
             tracks.push(TrackTarget {
                 window: tile.window,
-                start: base.shifted(from, 0),
-                end: base.shifted(to, 0),
+                start: pose(from),
+                end: pose(to),
                 native_scale: false,
             });
         }

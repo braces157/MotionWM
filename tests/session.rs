@@ -455,6 +455,35 @@ fn both_modifier_sides_and_previously_passed_repeats_keep_their_owner() {
 }
 
 #[test]
+fn win_arrows_recover_after_resize_without_leaking_delayed_key_ups() {
+    let mut router = HotkeyRouter::default();
+    for event in [
+        down(vk::LALT),
+        down(vk::LSHIFT),
+        down(vk::KEY_E),
+        up(vk::KEY_E),
+        up(vk::LSHIFT),
+        up(vk::LALT),
+        down(vk::UP),
+        down(vk::DOWN),
+        down(vk::ESCAPE),
+        up(vk::ESCAPE),
+    ] {
+        router.route(event);
+    }
+    router.route(down(vk::LWIN));
+    assert!(router.route(up(vk::UP)).consume(false));
+    assert_eq!(
+        router.route(down(vk::DOWN)).action,
+        InputAction::Command(ManagerCommand::MoveDirection {
+            direction: Direction::Down
+        })
+    );
+    assert_eq!(router.route(down(vk::DOWN)).action, InputAction::Consume);
+    assert!(router.route(up(vk::DOWN)).consume(false));
+}
+
+#[test]
 fn stale_shift_and_win_after_snipping_shortcut_do_not_break_win_up_or_wincast() {
     let mut router = HotkeyRouter::default();
     // Simulate Win + Shift + S opening ScreenClippingHost, which swallows the key-ups.

@@ -79,6 +79,12 @@ struct WindowPreview {
 
 #[cfg(windows)]
 impl WindowPreview {
+    fn finish_path(&mut self) {
+        if let Some(path) = self.path.take() {
+            self.current = path.end;
+        }
+    }
+
     fn prepare(&mut self, area: Rect, target: TrackTarget) {
         let from = target.start.rect;
         let to = target.end.rect;
@@ -384,14 +390,15 @@ impl OverlayPresenter {
         if !self.overlays.iter().any(|o| o.resize.is_some()) {
             return Vec::new();
         }
+        // Freeze the source before starting the first visible frame.
+        let fresh_start = timeline.needs_start_frame();
         let slowest = self
             .overlays
             .iter()
             .filter(|overlay| {
-                overlay
-                    .resize
-                    .as_ref()
-                    .is_some_and(|scene| scene.waiting_for_pixels)
+                overlay.resize.as_ref().is_some_and(|scene| {
+                    scene.waiting_for_pixels || (fresh_start && scene.needs_snapshot())
+                })
             })
             .filter_map(|overlay| overlay.refresh_hz)
             .filter(|&hz| hz > 1)
@@ -482,6 +489,7 @@ impl OverlayPresenter {
         workspace_area: Option<Rect>,
         targets: &[TrackTarget],
         hwnd_by_window: &HashMap<WindowId, isize>,
+        divider: bool,
     ) -> bool {
         // Keep failed or incompatible shared roots alive until the legacy frame is ready.
         let mut retiring = Vec::new();
@@ -507,6 +515,13 @@ impl OverlayPresenter {
             if overlay.workspace_slide {
                 overlay.resize = None;
                 timeline.set_slide_refresh(overlay.refresh_hz);
+            }
+            if divider
+                && let Some(scene) = &mut overlay.resize
+                && scene.retarget_divider(timeline.generation(), targets)
+            {
+                overlay.last_submit_ns = 0;
+                continue;
             }
             let timing = if overlay.workspace_slide {
                 timeline.compositor_timing(self.primary_hz)
@@ -592,6 +607,7 @@ impl OverlayPresenter {
                     && let Some(device) = &self.slide_device
                 {
                     let motion = match preview.path {
+                        None if divider && target.native_scale => TileMotion::Divider,
                         None => TileMotion::Resize,
                         Some(path) if overlay.area.overlaps(path.end) => TileMotion::Enter,
                         Some(_) => TileMotion::Leave,
@@ -714,6 +730,19 @@ impl OverlayPresenter {
             if workspace_area.is_some() {
                 self.hide_preview(workspace_area);
             } else {
+                // DComp advances without updating WindowPreview on every tick.
+                // A repaint hold can keep these objects alive after the slide.
+                for overlay in &mut self.overlays {
+                    if overlay
+                        .resize
+                        .as_ref()
+                        .is_some_and(ResizeScene::has_post_slide_hold)
+                    {
+                        for preview in overlay.thumbnails.values_mut() {
+                            preview.finish_path();
+                        }
+                    }
+                }
                 self.hide_completed_previews();
             }
         }
@@ -731,6 +760,7 @@ impl OverlayPresenter {
             .resize_timing()
             .map_or(0, |timing| timing.duration_ns);
         let any_dirty = self.frame_buf.iter().any(|track| track.dirty);
+        let mut staged = false;
         for overlay in &mut self.overlays {
             if workspace_area.is_some_and(|area| area != overlay.area) {
                 continue;
@@ -791,15 +821,38 @@ impl OverlayPresenter {
                 continue;
             }
             if let Some(scene) = &overlay.resize {
-                if let Err(err) = scene.commit() {
+                if let Err(err) = scene.stage_root() {
                     SlideDevice::fallback(err);
                     overlay.hide();
                     continue;
                 }
-                overlay.retiring = None;
+                staged = true;
             }
             overlay.last_submit_ns = now_ns.max(1);
             overlay.skipped_dirty = false;
+        }
+        // Commit is device-wide. A reversal reparents a frozen visual from
+        // the old tree, so both displays need their new roots before either
+        // can publish the detach. Keep the outgoing handles until then.
+        if staged && let Some(device) = &self.slide_device {
+            let result = device.commit();
+            for overlay in &mut self.overlays {
+                if workspace_area.is_none_or(|area| area == overlay.area)
+                    && overlay
+                        .resize
+                        .as_ref()
+                        .is_some_and(|scene| matches!(scene.phase, ScenePhase::StaticFallback))
+                {
+                    if result.is_err() {
+                        overlay.hide();
+                    } else {
+                        overlay.retiring = None;
+                    }
+                }
+            }
+            if let Err(err) = result {
+                SlideDevice::fallback(err);
+            }
         }
     }
 
@@ -844,6 +897,37 @@ impl Drop for OverlayPresenter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn reverse_during_repaint_starts_at_the_arrived_tile() {
+        let primary = Rect::new(105, 18, 2757, 1764);
+        let portrait = Rect::new(-1022, 10, 1012, 1900);
+        let a = Rect::new(119, 32, 1354, 1736);
+        let b = Rect::new(-1012, 20, 992, 1880);
+        for area in [primary, portrait] {
+            let incoming = LocalPath::transfer(area, a, b).unwrap();
+            let mut preview = WindowPreview {
+                live: None,
+                path: Some(incoming),
+                current: incoming.start,
+            };
+            preview.finish_path();
+            preview.prepare(
+                area,
+                TrackTarget {
+                    window: WindowId(1),
+                    start: crate::timeline::Pose::opaque(b),
+                    end: crate::timeline::Pose::opaque(a),
+                    native_scale: true,
+                },
+            );
+            let back = preview.path.unwrap();
+            assert_eq!(back.start, incoming.end);
+            assert_eq!(back.end, incoming.start);
+            assert_ne!(back.start, back.end);
+        }
+    }
 
     #[test]
     fn mixed_dpi_transfer_keeps_both_views_full_height_and_against_the_seam() {

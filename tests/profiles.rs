@@ -264,6 +264,50 @@ fn floating_window_aligns_to_an_edge_without_moving_its_sibling() {
 }
 
 #[test]
+fn fresh_win_arrows_promote_columns_after_a_missed_arrow_release() {
+    use motionwm::commands::CommandDispatcher;
+    use motionwm::input::{HotkeyRouter, InputAction, KeyEvent, vk};
+    use motionwm::layout::ReplayFixture;
+
+    let desktop = ReplayFixture::from_json_str(include_str!("fixtures/four-terminals.json"))
+        .unwrap()
+        .compile()
+        .unwrap();
+    let mut columns =
+        WorkspaceModel::new(desktop.monitor_specs, desktop.initial_focused_monitor).unwrap();
+    for (id, monitor) in [(1, 0), (2, 1), (3, 1)] {
+        columns
+            .open_window(WindowId(id), None, Some(monitor), None, None)
+            .unwrap();
+    }
+    for (arrow, top) in [(vk::UP, true), (vk::DOWN, false)] {
+        let mut model = columns.clone();
+        let mut router = HotkeyRouter::default();
+        let key = |vk, is_key_down| KeyEvent { vk, is_key_down };
+        router.route(key(vk::LWIN, true));
+        assert!(router.route(key(arrow, true)).consume(true));
+        router.mask_delivered();
+        router.route(key(vk::LWIN, false));
+        // The arrow release went to another input desktop.
+        router.sync_passed_keys(|_| false);
+        router.route(key(vk::LWIN, true));
+        router.sync_passed_keys(|vk| vk == vk::LWIN);
+        let action = router.route(key(arrow, true)).action;
+        let InputAction::Command(cmd) = action else {
+            panic!("fresh Win+arrow lost to {action:?}");
+        };
+        CommandDispatcher::dispatch(&mut model, cmd, 0).unwrap();
+        router.mask_delivered();
+        router.route(key(vk::LWIN, true));
+        assert_eq!(router.route(key(arrow, true)).action, InputAction::Consume);
+        assert!(router.route(key(arrow, false)).consume(false));
+        assert_eq!(tile(&model, 1), Rect::new(-1012, 20, 992, 1880));
+        assert_eq!(tile(&model, 3).width, 2729);
+        assert_eq!(tile(&model, 3).y < tile(&model, 2).y, top);
+    }
+}
+
+#[test]
 fn arrow_and_cycle_shortcuts_rearrange_only_the_active_workspace() {
     use motionwm::commands::{CommandDispatcher, ManagerCommand};
     use motionwm::input::{HotkeyRouter, InputAction, KeyEvent, vk};

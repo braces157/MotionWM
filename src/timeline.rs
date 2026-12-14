@@ -44,6 +44,19 @@ impl TransitionKind {
     }
 }
 
+// CSS cubic-bezier(0.28, 0, 0.25, 1). Time is x(u), so solve for u
+// before evaluating position and dy/dx on the same curve. The minimum
+// x'(u) exceeds 0.57, keeping the Newton steps well conditioned.
+fn glide_position_and_slope(t: f64) -> (f64, f64) {
+    let dx = |u: f64| 0.84 + u * (-1.86 + 3.27 * u);
+    let mut u = t;
+    for _ in 0..6 {
+        let x = u * (0.84 + u * (-0.93 + 1.09 * u));
+        u -= (x - t) / dx(u);
+    }
+    (u * u * (3.0 - 2.0 * u), 6.0 * u * (1.0 - u) / dx(u))
+}
+
 impl Easing {
     pub(crate) fn derivative(self, t: f64) -> f64 {
         match self {
@@ -54,6 +67,7 @@ impl Easing {
             }
             Easing::Smooth => 3.0 * (1.0 - t).powi(2),
             Easing::Linear => 1.0,
+            Easing::Glide => glide_position_and_slope(t).1,
         }
     }
 
@@ -69,6 +83,7 @@ impl Easing {
                 1.0 - inv * inv * inv
             }
             Self::Linear => t,
+            Self::Glide => glide_position_and_slope(t).0,
         }
     }
 }
@@ -346,6 +361,7 @@ pub(crate) struct SlideTiming {
     pub start_ns: u64,
     pub duration_ns: u64,
     curve: SlideCurve,
+    shared_axes: bool,
 }
 
 #[cfg(windows)]
@@ -357,6 +373,9 @@ impl SlideTiming {
         self.curve.derivative(t)
     }
     pub(crate) fn with_reshape_axis(self, shrinking: bool) -> Self {
+        if self.shared_axes {
+            return self;
+        }
         Self {
             curve: if shrinking {
                 SlideCurve::Preset(Easing::EaseOut)
@@ -427,6 +446,24 @@ impl MotionTimeline {
     #[cfg(windows)]
     pub(crate) fn window_progress(&self) -> f64 {
         self.slide_curve.sample(self.sampled_t)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn uses_glide(&self) -> bool {
+        self.motion.window_easing == Easing::Glide
+    }
+
+    pub(crate) fn fades_workspaces(&self) -> bool {
+        self.motion.workspace_easing == Easing::Glide
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn needs_start_frame(&self) -> bool {
+        self.composed_ns.is_none()
+            && matches!(
+                self.slide_curve,
+                SlideCurve::Preset(Easing::Linear | Easing::Glide)
+            )
     }
 
     // SetWindowPos can finish before the compositor has the larger surface.
@@ -549,7 +586,14 @@ impl MotionTimeline {
         let redirecting = self.can_redirect(now_ns);
         let duration_ns = self.duration_ms(kind).saturating_mul(1_000_000);
         let sliding = kind == TransitionKind::WorkspaceSwitch;
-        self.slide_curve = if !sliding {
+        let easing = if sliding {
+            self.motion.workspace_easing
+        } else {
+            self.motion.window_easing
+        };
+        self.slide_curve = if easing == Easing::Linear {
+            SlideCurve::Preset(Easing::Linear)
+        } else if !sliding {
             if redirecting && !self.sliding {
                 self.window_continuation_slope(targets, duration_ns)
                     .map(SlideCurve::Continuation)
@@ -647,6 +691,9 @@ impl MotionTimeline {
             start_ns: self.started_ns.saturating_add(delay),
             duration_ns,
             curve,
+            // A redirect can replace the preset with a continuation curve.
+            // Keep the original axis policy through that replacement.
+            shared_axes: self.uses_glide() || self.motion.window_easing == Easing::Linear,
         })
     }
 
@@ -694,6 +741,7 @@ impl MotionTimeline {
                 start_ns: self.started_ns.saturating_add(delay),
                 duration_ns,
                 curve,
+                ..timing
             }
         })
     }
@@ -735,6 +783,7 @@ impl MotionTimeline {
             start_ns: self.started_ns.saturating_add(delay),
             duration_ns,
             curve,
+            shared_axes: true,
         })
     }
 
@@ -896,6 +945,122 @@ fn summarize_gaps(timestamps_ns: &[u64], threshold_ms: f64) -> (Vec<f64>, f64, f
     let worst = *sorted.last().unwrap_or(&0.0);
     gaps.shrink_to_fit();
     (gaps, over_pct, p99, worst)
+}
+
+#[test]
+fn glide_tracks_the_reference_and_arrives_at_rest() {
+    let config = crate::config::MotionConfig::from_toml_str(
+        "[motion]\nwindow_easing = 'glide'\nworkspace_easing = 'glide'",
+    )
+    .unwrap();
+    let curve = config.motion.window_easing;
+    assert_eq!(config.motion.workspace_easing, curve);
+    assert_eq!(curve.sample(-1.0), 0.0);
+    assert_eq!(curve.sample(0.0), 0.0);
+    assert_eq!(curve.sample(1.0), 1.0);
+    assert_eq!(curve.sample(2.0), 1.0);
+    assert_eq!(curve.derivative(0.0), 0.0);
+    assert_eq!(curve.derivative(1.0), 0.0);
+
+    // Approximate normalized progress from the 60 Hz tile crossing.
+    for (t, progress) in [
+        (0.1, 0.05),
+        (0.25, 0.33),
+        (0.5, 0.75),
+        (0.75, 0.95),
+        (0.9, 0.993),
+    ] {
+        assert!((curve.sample(t) - progress).abs() < 0.03);
+    }
+    let mut last = 0.0;
+    for tick in 1..1000 {
+        let t = f64::from(tick) / 1000.0;
+        let value = curve.sample(t);
+        assert!(last < value && value < 1.0);
+        let slope = (curve.sample(t + 1e-6) - curve.sample(t - 1e-6)) / 2e-6;
+        assert!((curve.derivative(t) - slope).abs() < 1e-7);
+        last = value;
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn glide_reshapes_keep_one_clock_and_velocity_on_repeated_commands() {
+    let mut timeline = MotionTimeline::with_capacity(1);
+    timeline.set_motion(MotionSection {
+        compositor_slides: true,
+        window_easing: Easing::Glide,
+        reflow_or_swap_ms: 320,
+        ..Default::default()
+    });
+    let track = TrackTarget {
+        window: WindowId(1),
+        start: Pose::opaque(Rect::new(0, 0, 1000, 1200)),
+        end: Pose::opaque(Rect::new(0, 0, 1400, 800)),
+        native_scale: true,
+    };
+    let kind = TransitionKind::ReflowOrSwap;
+    timeline.start_or_retarget(1, 0, kind, &[track]);
+    let first = timeline.resize_timing().unwrap();
+    let mut frames = Vec::new();
+    timeline.evaluate_frame(80_000_000, &mut frames);
+    let visible = frames[0].pose;
+    assert_eq!(
+        visible,
+        Pose::interpolate(track.start, track.end, first.sample(0.25))
+    );
+    let next = TrackTarget {
+        start: track.end,
+        end: Pose::opaque(Rect::new(0, 0, 1800, 400)),
+        ..track
+    };
+    timeline.start_or_retarget(2, 80_000_000, kind, &[next]);
+    let second = timeline.resize_timing().unwrap();
+    let remaining = f64::from(next.end.rect.width - visible.rect.width);
+    let velocity = 400.0 * first.derivative(0.25);
+    assert!(velocity > 0.0);
+    assert!((remaining * second.derivative(0.0) - velocity).abs() < 1e-6);
+    for timing in [first, second] {
+        for shrinking in [false, true] {
+            let axis = timing.with_reshape_axis(shrinking);
+            assert_eq!(axis.sample(0.25), timing.sample(0.25));
+            assert_eq!(axis.derivative(0.25), timing.derivative(0.25));
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn linear_reshapes_and_reversals_move_both_axes_at_constant_speed() {
+    let mut timeline = MotionTimeline::with_capacity(1);
+    timeline.set_motion(MotionSection {
+        compositor_slides: true,
+        window_easing: Easing::Linear,
+        reflow_or_swap_ms: 300,
+        ..Default::default()
+    });
+    let track = TrackTarget {
+        window: WindowId(1),
+        start: Pose::opaque(Rect::new(0, 0, 600, 900)),
+        end: Pose::opaque(Rect::new(0, 0, 1200, 450)),
+        native_scale: true,
+    };
+    timeline.start_or_retarget(1, 0, TransitionKind::ReflowOrSwap, &[track]);
+    let timing = timeline.resize_timing().unwrap();
+    for shrinking in [false, true] {
+        assert_eq!(timing.with_reshape_axis(shrinking).sample(0.25), 0.25);
+    }
+    let mut frames = Vec::new();
+    timeline.evaluate_frame(150_000_000, &mut frames);
+    assert_eq!(frames[0].pose.rect, Rect::new(0, 0, 900, 675));
+    let reverse = TrackTarget {
+        start: track.end,
+        end: track.start,
+        ..track
+    };
+    timeline.start_or_retarget(2, 150_000_000, TransitionKind::ReflowOrSwap, &[reverse]);
+    timeline.evaluate_frame(225_000_000, &mut frames);
+    assert_eq!(frames[0].pose.rect.width, 825);
 }
 
 #[test]

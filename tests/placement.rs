@@ -204,6 +204,29 @@ fn sample_slides(ctrl: &mut Controller<MockBackend>, time_ms: u64) -> [Option<Po
 }
 
 #[test]
+fn glide_workspace_fades_in_place_and_reverses_from_the_visible_opacity() {
+    use motionwm::config::{Easing, MotionSection};
+    let mut ctrl = controller();
+    ctrl.set_motion(MotionSection {
+        workspace_easing: Easing::Glide,
+        workspace_switch_ms: 220,
+        ..MotionSection::DEFAULT
+    });
+    open(&mut ctrl, 1, 1, 0);
+    ctrl.execute_command(switch(2), 1_000_000_000).unwrap();
+    let midway = sample_slides(&mut ctrl, 1100)[1].unwrap();
+    let bounds = Rect::new(119, 32, 2729, 1736);
+    assert_eq!(midway.rect, bounds);
+    assert!((1..255).contains(&midway.alpha));
+    ctrl.execute_command(switch(4), 1_101_000_000).unwrap();
+    assert_eq!(sample_slides(&mut ctrl, 1101)[1], Some(midway));
+    assert_eq!(
+        sample_slides(&mut ctrl, 1321)[1],
+        Some(Pose::opaque(bounds))
+    );
+}
+
+#[test]
 fn workspace_slides_finish_at_their_own_deadlines() {
     let mut ctrl = concurrent_slides();
     let initial = sample_slides(&mut ctrl, 1100);
@@ -1758,6 +1781,36 @@ fn closing_or_minimizing_focused_window_focuses_surviving_sibling() {
     )
     .unwrap();
     assert_eq!(ctrl.backend().foreground, Some(4));
+}
+
+#[test]
+fn transfer_still_on_source_monitor_does_not_spend_the_dpi_correction() {
+    let mut ctrl = controller();
+    open(&mut ctrl, 1, 1, 0);
+    let original = ctrl.backend().windows[&1].bounds;
+    ctrl.execute_command(
+        ManagerCommand::MoveDirection {
+            direction: motionwm::layout::Direction::Left,
+        },
+        1_000_000_000,
+    )
+    .unwrap();
+    let target = ctrl.backend().windows[&1].bounds;
+    assert_eq!(target, Rect::new(-1012, 20, 992, 1880));
+    // The asynchronous placement is still queued on the other UI thread.
+    ctrl.backend_mut().windows.get_mut(&1).unwrap().bounds = original;
+    assert!(ctrl.poll_settle_checks(1040).is_empty());
+    ctrl.backend_mut().windows.get_mut(&1).unwrap().bounds = Rect::new(-1014, 20, 996, 1882);
+    assert!(matches!(
+        ctrl.poll_settle_checks(1070).as_slice(),
+        [SettleAction::Corrected { .. }]
+    ));
+    assert_eq!(ctrl.backend().windows[&1].bounds, target);
+    ctrl.backend_mut().windows.get_mut(&1).unwrap().bounds = original;
+    assert!(matches!(
+        ctrl.poll_settle_checks(1400).as_slice(),
+        [SettleAction::SkippedAlreadyCorrected { .. }]
+    ));
 }
 
 #[test]

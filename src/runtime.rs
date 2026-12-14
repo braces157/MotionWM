@@ -51,6 +51,16 @@ pub mod live {
         bar_meta: BarWindowMeta,
     }
 
+    // A resize repeat can arrive while the previous preview is being prepared.
+    // Give it a fresh start even when both commands drain in the same loop.
+    fn command_start_ns(command: ManagerCommand, loop_ns: u64, origin: Instant) -> u64 {
+        if matches!(command, ManagerCommand::Resize { .. }) {
+            origin.elapsed().as_nanos() as u64
+        } else {
+            loop_ns
+        }
+    }
+
     fn mouse_pressed() -> bool {
         use windows::Win32::UI::Input::KeyboardAndMouse::{
             GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON,
@@ -588,7 +598,7 @@ pub mod live {
                             bar_ws.as_ref(),
                             kb_hook.in_resize_mode(),
                             cmd,
-                            now_ns,
+                            command_start_ns(cmd, now_ns, origin),
                             &mut pending_focus,
                             &mut pending_decorations,
                             &mut last_foreground,
@@ -694,7 +704,7 @@ pub mod live {
                     bar_ws.as_ref(),
                     in_resize,
                     command,
-                    now_ns,
+                    command_start_ns(command, now_ns, origin),
                     &mut pending_focus,
                     &mut pending_decorations,
                     &mut last_foreground,
@@ -726,7 +736,7 @@ pub mod live {
             // 4. Drain named-pipe CLI IPC requests.
             let previous_modes = config.layout.modes();
             let previous_compositor_slides = config.motion.compositor_slides;
-            drain_ipc_requests(
+            let reset_previews = drain_ipc_requests(
                 &ipc_rx,
                 reload_requested,
                 &mut controller,
@@ -739,7 +749,8 @@ pub mod live {
             );
 
             let layout_changed = previous_modes != config.layout.modes();
-            if layout_changed
+            if reset_previews
+                || layout_changed
                 || (overlays.is_visible()
                     && !controller.has_active_previews()
                     && !overlays.has_post_slide_hold())
@@ -773,6 +784,7 @@ pub mod live {
                 if !controller.has_active_previews() && overlays.has_post_slide_hold() {
                     if mouse_pressed() {
                         overlays.cancel_and_hide();
+                        redraw_probe.clear();
                     } else {
                         overlays.tick_post_slide_hold(frame_ns);
                     }
@@ -780,7 +792,7 @@ pub mod live {
                 pacer.complete_pending_frame();
                 if !overlays.is_visible() {
                     pacer.set_active(false);
-                    redraw_probe.clear();
+                    redraw_probe.finish();
                 }
             }
 
@@ -806,12 +818,13 @@ pub mod live {
                 if !controller.has_active_previews() && overlays.has_post_slide_hold() {
                     if mouse_pressed() {
                         overlays.cancel_and_hide();
+                        redraw_probe.clear();
                     } else {
                         overlays.tick_post_slide_hold(origin.elapsed().as_nanos() as u64);
                     }
                     if !overlays.is_visible() {
                         pacer.set_active(false);
-                        redraw_probe.clear();
+                        redraw_probe.finish();
                     }
                 }
                 if overlays.is_visible() {
@@ -881,6 +894,7 @@ pub mod live {
                 && let Some(fp) = window.handle
                 && controller.backend().is_window_valid(fp)
             {
+                redraw_probe.clear();
                 let _ = unsafe { ShowWindowAsync(HWND(fp.hwnd as *mut _), SW_MINIMIZE) };
             }
             return;
@@ -914,8 +928,14 @@ pub mod live {
         let result = controller.execute_with_preview(command, now_ns, |timeline, targets| {
             // Wait for the compositor concurrently with thumbnail registration.
             pacer.set_active(true);
-            if !overlays.prepare_transition(timeline, now_ns, workspace_area, targets, hwnd_by_win)
-            {
+            if !overlays.prepare_transition(
+                timeline,
+                now_ns,
+                workspace_area,
+                targets,
+                hwnd_by_win,
+                matches!(command, ManagerCommand::Resize { .. }),
+            ) {
                 timeline.cancel();
             }
         });
@@ -931,12 +951,30 @@ pub mod live {
             }
         };
 
+        if workspace_area.is_some()
+            || !transition.visibility_changes.is_empty()
+            || matches!(
+                command,
+                ManagerCommand::TogglePause
+                    | ManagerCommand::CloseWindow { .. }
+                    | ManagerCommand::MinimizeWindow { .. }
+            )
+        {
+            redraw_probe.clear();
+        }
         if workspace_area.is_none() && controller.timeline().generation() == transition.generation {
-            let probe_targets = overlays.after_placement(controller.timeline_mut(), hwnd_by_win);
+            let mut probe_targets =
+                overlays.after_placement(controller.timeline_mut(), hwnd_by_win);
+            probe_targets.retain(|target| {
+                !transition.visibility_changes.iter().any(|change| {
+                    change.window == target.window
+                        && change.after == crate::layout::Visibility::Hidden
+                })
+            });
             if !probe_targets.is_empty() {
                 redraw_probe.track(transition.generation, probe_targets);
             } else {
-                redraw_probe.clear();
+                redraw_probe.finish();
             }
         }
 
@@ -960,10 +998,11 @@ pub mod live {
         }
         if overlays.is_visible() && !controller.has_active_previews() {
             overlays.cancel_and_hide();
+            redraw_probe.clear();
         }
         if !overlays.is_visible() {
             pacer.set_active(false);
-            redraw_probe.clear();
+            redraw_probe.finish();
         }
         let now_ms = now_ns / 1_000_000;
         let mut schedule_decorate = |id: WindowId, controller: &mut Controller<Win32Backend>| {
@@ -1283,9 +1322,9 @@ pub mod live {
                     overlays.remove_source(meta.window_id, |area| {
                         controller.cancel_preview(Some(area))
                     });
+                    redraw_probe.clear();
                     if !overlays.is_visible() {
                         pacer.set_active(false);
-                        redraw_probe.clear();
                     }
                 }
             }
@@ -1374,7 +1413,8 @@ pub mod live {
         by_hwnd: &HashMap<isize, ManagedMeta>,
         config_path: Option<&Path>,
         shutdown_flag: &Arc<AtomicBool>,
-    ) {
+    ) -> bool {
+        let mut reset_previews = false;
         let requests = reload_requested
             .then_some((IpcRequest::Reload, None))
             .into_iter()
@@ -1432,12 +1472,14 @@ pub mod live {
                     IpcResponse::ok("stopping live MotionWM session")
                 }
             };
+            reset_previews |= resp.ok && !matches!(req, IpcRequest::Status);
             if let Some(reply) = reply {
                 let _ = reply.send(resp);
             } else if !resp.ok {
                 eprintln!("MotionWM reload failed: {}", resp.message);
             }
         }
+        reset_previews
     }
 
     fn active_layout(model: &WorkspaceModel) -> crate::model::LayoutMode {
@@ -1599,6 +1641,51 @@ pub mod live {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn resize_queued_during_preview_setup_gets_its_own_deadline() {
+            use crate::layout::ResizeAxis;
+            use crate::timeline::{FrameStatus, MotionTimeline, Pose, TrackTarget, TransitionKind};
+
+            let mut timeline = MotionTimeline::with_capacity(1);
+            let kind = TransitionKind::SmallAdjustment;
+            let step = TrackTarget {
+                window: WindowId(1),
+                start: Pose::opaque(Rect::new(119, 32, 1246, 1736)),
+                end: Pose::opaque(Rect::new(119, 32, 1300, 1736)),
+                native_scale: true,
+            };
+            timeline.start_or_retarget(1, 0, kind, &[step]);
+            // The next repeat arrives while the same input queue is draining.
+            let origin = Instant::now() - Duration::from_millis(43);
+            let resize = ManagerCommand::Resize {
+                axis: ResizeAxis::Width,
+                delta_percent: 2,
+            };
+            let start = command_start_ns(resize, 0, origin);
+            timeline.start_or_retarget(
+                2,
+                start,
+                kind,
+                &[TrackTarget {
+                    start: step.end,
+                    end: Pose::opaque(Rect::new(119, 32, 1354, 1736)),
+                    ..step
+                }],
+            );
+            let mut frames = Vec::new();
+            let first_deadline = kind.duration_ns();
+            let status = timeline.evaluate_frame(first_deadline, &mut frames);
+            assert!(
+                matches!(status, FrameStatus::Active { .. }),
+                "{status:?} at the previous deadline"
+            );
+            assert!(matches!(
+                timeline.evaluate_frame(start + first_deadline, &mut frames),
+                FrameStatus::Completed { .. }
+            ));
+            assert_eq!(frames[0].pose.rect.width, 1354);
+        }
 
         fn registered(window: u32) -> ManagedMeta {
             ManagedMeta {

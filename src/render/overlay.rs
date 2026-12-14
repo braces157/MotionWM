@@ -7,7 +7,7 @@ use super::readiness::{CapturedFrame, ProbeTarget, RedrawReady};
 #[cfg(windows)]
 use super::shared_slide::{
     ResizeScene, ScenePhase, SharedSlide, SlideDevice, Still, TileMotion, monitor_frame_period_ns,
-    window_corner_radius_px,
+    trace_handoff_enabled, window_corner_radius_px,
 };
 use std::collections::HashMap;
 use std::time::Instant;
@@ -207,6 +207,7 @@ pub struct OverlayPresenter {
     gpu_cache: GpuSurfaceCache,
     gpu_surface_cache_enabled: bool,
     rounded_corners: bool,
+    last_transfer_at: Option<Instant>,
     origin: Instant,
     primary_hz: Option<u32>,
 }
@@ -248,6 +249,7 @@ impl OverlayPresenter {
             gpu_cache: GpuSurfaceCache::default(),
             gpu_surface_cache_enabled,
             rounded_corners,
+            last_transfer_at: None,
             origin,
             primary_hz: displays
                 .iter()
@@ -359,6 +361,16 @@ impl OverlayPresenter {
                 .as_ref()
                 .is_some_and(ResizeScene::has_post_slide_hold)
             {
+                if trace_handoff_enabled() && overlay.resize.is_some() {
+                    let generation = overlay.resize.as_ref().map_or(0, |s| s.generation);
+                    eprintln!(
+                        "[handoff] hide gen={} area={:?} at_ms={:.1} gpu_cache={:?}",
+                        generation,
+                        overlay.area,
+                        self.origin.elapsed().as_secs_f64() * 1e3,
+                        self.gpu_cache.stats()
+                    );
+                }
                 overlay.hide();
             }
         }
@@ -470,22 +482,24 @@ impl OverlayPresenter {
         };
         if self.gpu_surface_cache_enabled
             && let Some(frame) = captured
+            && frame.generation == ready.generation
+            && let Some((target_rect, dpi_x)) = self.overlays.iter().find_map(|overlay| {
+                overlay
+                    .resize
+                    .as_ref()
+                    .filter(|scene| {
+                        scene.phase.is_animating() && scene.generation == ready.generation
+                    })
+                    .and_then(|scene| scene.tile_end_rect(ready.window))
+                    .map(|rect| (rect, overlay.dpi_x))
+            })
         {
-            let target_rect = self
-                .overlays
-                .iter()
-                .find_map(|overlay| {
-                    overlay
-                        .resize
-                        .as_ref()
-                        .and_then(|scene| scene.tile_end_rect(ready.window))
-                })
-                .unwrap_or(Rect::new(0, 0, frame.width as i32, frame.height as i32));
             let _ = self.gpu_cache.upload_from_texture(
                 &device.gpu_context(),
                 device.dcomp(),
                 ready.window,
                 target_rect,
+                dpi_x,
                 &frame.texture,
                 frame.width,
                 frame.height,
@@ -572,6 +586,20 @@ impl OverlayPresenter {
         hwnd_by_window: &HashMap<WindowId, isize>,
         divider: bool,
     ) -> bool {
+        let is_monitor_transfer = workspace_area.is_none()
+            && self.overlays.len() > 1
+            && targets.iter().any(|t| {
+                self.overlays
+                    .iter()
+                    .any(|o| o.area.overlaps(t.start.rect) != o.area.overlaps(t.end.rect))
+            });
+        let recent_transfer = is_monitor_transfer
+            && self
+                .last_transfer_at
+                .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(750));
+        if is_monitor_transfer {
+            self.last_transfer_at = Some(Instant::now());
+        }
         // Keep failed or incompatible shared roots alive until the legacy frame is ready.
         let mut retiring = Vec::new();
         for overlay in &mut self.overlays {
@@ -645,8 +673,10 @@ impl OverlayPresenter {
                         dest,
                         overlay.area,
                         timeline.generation(),
+                        overlay.dpi_x,
                         monitor_frame_period_ns(overlay.refresh_hz),
                         window_corner_radius_px(overlay.dpi_x, self.rounded_corners),
+                        recent_transfer,
                         overlay.resize.as_ref(),
                         overlay.shared.as_ref(),
                     )

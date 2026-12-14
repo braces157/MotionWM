@@ -1,10 +1,11 @@
 //! Persistent bounded GPU texture cache backed by Direct3D 11 textures and
 //! DirectComposition surfaces.
 //!
-//! Stores per-window, per-size GPU snapshots captured from Windows Graphics Capture
-//! (`ID3D11Texture2D`) via GPU-to-GPU `CopySubresourceRegion` into reusable
-//! `IDCompositionSurface` objects. Bounded by both entry count and total VRAM bytes
-//! with LRU eviction, per-window invalidation, and TTL expiry.
+//! Stores per-window, per-size, per-DPI GPU snapshots captured from Windows
+//! Graphics Capture (`ID3D11Texture2D`) via GPU-to-GPU `CopySubresourceRegion`
+//! into immutable-while-displayed `IDCompositionSurface` objects. Bounded by
+//! entry count, per-window variant count, and total VRAM bytes with LRU
+//! eviction, per-window invalidation, and TTL expiry.
 
 use std::time::{Duration, Instant};
 
@@ -26,6 +27,7 @@ pub const CACHE_ENTRY_TTL: Duration = Duration::from_secs(90);
 pub struct CachedTextureMeta {
     pub window: WindowId,
     pub frame: Rect,
+    pub dpi_x: u32,
     pub width: u32,
     pub height: u32,
     pub byte_size: usize,
@@ -35,16 +37,16 @@ pub struct CachedTextureMeta {
 }
 
 impl CachedTextureMeta {
-    pub fn matches_size(&self, width: i32, height: i32) -> bool {
-        if width <= 0 || height <= 0 {
+    pub fn matches_size_and_dpi(&self, width: i32, height: i32, dpi_x: u32) -> bool {
+        if width <= 0 || height <= 0 || self.dpi_x != dpi_x {
             return false;
         }
         (self.width as i32).abs_diff(width) <= SIZE_MATCH_TOLERANCE_PX as u32
             && (self.height as i32).abs_diff(height) <= SIZE_MATCH_TOLERANCE_PX as u32
     }
 
-    pub fn matches_exact_surface(&self, width: u32, height: u32) -> bool {
-        self.width == width && self.height == height
+    pub fn matches_exact_surface(&self, width: u32, height: u32, dpi_x: u32) -> bool {
+        self.width == width && self.height == height && self.dpi_x == dpi_x
     }
 }
 
@@ -57,11 +59,11 @@ pub struct CacheStats {
     pub misses: u64,
     pub uploads: u64,
     pub surface_reuses: u64,
+    pub immutable_allocs: u64,
     pub evictions: u64,
 }
 
-/// Generic bounded LRU GPU cache parameterized over the GPU payload `T`
-/// (`GpuSurfacePayload` on Windows, `()` in pure unit tests).
+/// Generic bounded LRU GPU cache parameterized over the GPU payload `T`.
 pub struct BoundedTextureCache<T> {
     entries: Vec<(CachedTextureMeta, T)>,
     total_bytes: usize,
@@ -73,6 +75,7 @@ pub struct BoundedTextureCache<T> {
     misses: u64,
     uploads: u64,
     surface_reuses: u64,
+    immutable_allocs: u64,
     evictions: u64,
 }
 
@@ -105,6 +108,7 @@ impl<T> BoundedTextureCache<T> {
             misses: 0,
             uploads: 0,
             surface_reuses: 0,
+            immutable_allocs: 0,
             evictions: 0,
         }
     }
@@ -117,6 +121,7 @@ impl<T> BoundedTextureCache<T> {
             misses: self.misses,
             uploads: self.uploads,
             surface_reuses: self.surface_reuses,
+            immutable_allocs: self.immutable_allocs,
             evictions: self.evictions,
         }
     }
@@ -156,13 +161,14 @@ impl<T> BoundedTextureCache<T> {
         before - self.entries.len()
     }
 
-    /// Finds the most recently captured valid entry for `window` matching `(width, height)`
+    /// Finds the most recently captured valid entry for `(window, width, height, dpi_x)`
     /// within [`SIZE_MATCH_TOLERANCE_PX`] and `max_age`, touching its LRU position.
     pub fn lookup(
         &mut self,
         window: WindowId,
         width: i32,
         height: i32,
+        dpi_x: u32,
         max_age: Duration,
         now: Instant,
     ) -> Option<&(CachedTextureMeta, T)> {
@@ -173,7 +179,7 @@ impl<T> BoundedTextureCache<T> {
             .enumerate()
             .filter(|(_, (meta, _))| {
                 meta.window == window
-                    && meta.matches_size(width, height)
+                    && meta.matches_size_and_dpi(width, height, dpi_x)
                     && now.saturating_duration_since(meta.captured_at) <= max_age
             })
             .max_by_key(|(_, (meta, _))| (meta.captured_qpc_100ns, meta.captured_at))
@@ -184,7 +190,6 @@ impl<T> BoundedTextureCache<T> {
             return None;
         };
 
-        // Move matched entry to the MRU tail.
         let mut entry = self.entries.remove(idx);
         entry.0.last_used = now;
         self.entries.push(entry);
@@ -192,16 +197,21 @@ impl<T> BoundedTextureCache<T> {
         self.entries.last()
     }
 
-    /// Finds an existing entry for `(window, width, height)` whose GPU surface can be
-    /// overwritten in place without allocating a new `IDCompositionSurface`.
+    /// Finds an existing entry for `(window, width, height, dpi_x)` whose payload
+    /// satisfies `can_overwrite` (e.g. `Arc::strong_count == 1`, not currently
+    /// displayed on any active or retiring DirectComposition visual).
     pub fn find_reusable_mut(
         &mut self,
         window: WindowId,
         width: u32,
         height: u32,
+        dpi_x: u32,
+        can_overwrite: impl Fn(&T) -> bool,
     ) -> Option<&mut (CachedTextureMeta, T)> {
-        let idx = self.entries.iter().position(|(meta, _)| {
-            meta.window == window && meta.matches_exact_surface(width, height)
+        let idx = self.entries.iter().position(|(meta, payload)| {
+            meta.window == window
+                && meta.matches_exact_surface(width, height, dpi_x)
+                && can_overwrite(payload)
         })?;
         let entry = self.entries.remove(idx);
         self.entries.push(entry);
@@ -210,15 +220,19 @@ impl<T> BoundedTextureCache<T> {
         self.entries.last_mut()
     }
 
+    pub fn record_immutable_alloc(&mut self) {
+        self.immutable_allocs += 1;
+    }
+
     /// Inserts a newly allocated entry, enforcing per-window variant limit, entry count
     /// limit, and total byte budget via LRU eviction.
     pub fn insert(&mut self, meta: CachedTextureMeta, payload: T) {
         self.expire(meta.last_used);
 
-        // Replace any existing entry for the same window & approximate size bucket.
+        // Replace any existing entry for the same window, DPI, and approximate size bucket.
         if let Some(idx) = self.entries.iter().position(|(existing, _)| {
             existing.window == meta.window
-                && existing.matches_size(meta.width as i32, meta.height as i32)
+                && existing.matches_size_and_dpi(meta.width as i32, meta.height as i32, meta.dpi_x)
         }) {
             let (removed, _) = self.entries.remove(idx);
             self.total_bytes = self.total_bytes.saturating_sub(removed.byte_size);
@@ -263,6 +277,7 @@ impl<T> BoundedTextureCache<T> {
 
 #[cfg(windows)]
 mod win {
+    use std::rc::Rc;
     use std::time::{Duration, Instant};
 
     use windows::Win32::Foundation::{E_FAIL, POINT};
@@ -275,17 +290,19 @@ mod win {
     };
     use windows::core::Result;
 
-    use super::{BoundedTextureCache, CacheStats, CachedTextureMeta};
+    use super::{BoundedTextureCache, CacheStats, CachedTextureMeta, SIZE_MATCH_TOLERANCE_PX};
     use crate::layout::{Rect, WindowId};
     use crate::render::d3d11::D3d11Context;
 
-    /// GPU-backed window snapshot stored in [`GpuSurfaceCache`].
+    /// Immutable-while-displayed GPU window snapshot stored in [`GpuSurfaceCache`].
     ///
-    /// Keeps an `IDCompositionSurface` alive across transitions so DirectComposition
-    /// visuals can bind it with zero GPU allocation or CPU readback.
+    /// Wrapping `IDCompositionSurface` in `Rc` (UI-thread DirectComposition object)
+    /// lets `upload_from_texture` verify `Rc::strong_count == 1` before overwriting
+    /// a surface in place. Any surface currently bound to an active or retiring
+    /// DirectComposition tile remains strictly immutable until that tile drops it.
     #[derive(Clone)]
     pub struct GpuSurfacePayload {
-        pub surface: IDCompositionSurface,
+        pub surface: Rc<IDCompositionSurface>,
     }
 
     /// Persistent bounded GPU surface cache for Windows 11 DirectComposition.
@@ -307,26 +324,30 @@ mod win {
             self.inner.remove_window(window)
         }
 
-        /// Looks up a cached DirectComposition surface matching `(window, width, height)`
+        /// Looks up a cached DirectComposition surface matching `(window, width, height, dpi_x)`
         /// captured within `max_age`.
         pub fn lookup(
             &mut self,
             window: WindowId,
             width: i32,
             height: i32,
+            dpi_x: u32,
             max_age: Duration,
-        ) -> Option<(CachedTextureMeta, IDCompositionSurface)> {
+        ) -> Option<(CachedTextureMeta, Rc<IDCompositionSurface>)> {
             let (meta, payload) =
                 self.inner
-                    .lookup(window, width, height, max_age, Instant::now())?;
-            Some((*meta, payload.surface.clone()))
+                    .lookup(window, width, height, dpi_x, max_age, Instant::now())?;
+            Some((*meta, Rc::clone(&payload.surface)))
         }
 
-        /// Uploads `(0, 0, width, height)` from a WGC `ID3D11Texture2D` directly into a
+        /// Uploads `(0, 0, valid_w, valid_h)` from a WGC `ID3D11Texture2D` directly into a
         /// cached `IDCompositionSurface` via GPU-to-GPU `CopySubresourceRegion`.
         ///
-        /// Reuses the existing `IDCompositionSurface` in place whenever `(width, height)`
-        /// matches a cached entry for `window`.
+        /// Rejects textures whose dimensions do not match `frame` within
+        /// [`SIZE_MATCH_TOLERANCE_PX`]. Reuses the existing `IDCompositionSurface` in
+        /// place ONLY when `(width, height, dpi_x)` matches AND no active visual holds
+        /// a reference (`Rc::strong_count == 1`); otherwise allocates a fresh surface
+        /// so displayed snapshots are never overwritten mid-frame.
         #[allow(clippy::too_many_arguments)]
         pub fn upload_from_texture(
             &mut self,
@@ -334,42 +355,54 @@ mod win {
             dcomp: &IDCompositionDesktopDevice,
             window: WindowId,
             frame: Rect,
+            dpi_x: u32,
             src_texture: &ID3D11Texture2D,
             valid_w: u32,
             valid_h: u32,
             captured_qpc_100ns: i64,
-        ) -> Result<IDCompositionSurface> {
+        ) -> Result<Rc<IDCompositionSurface>> {
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             unsafe { src_texture.GetDesc(&mut desc) };
             let copy_w = valid_w.min(desc.Width);
             let copy_h = valid_h.min(desc.Height);
-            if copy_w == 0 || copy_h == 0 {
+            if copy_w == 0
+                || copy_h == 0
+                || dpi_x == 0
+                || (copy_w as i32).abs_diff(frame.width) > SIZE_MATCH_TOLERANCE_PX as u32
+                || (copy_h as i32).abs_diff(frame.height) > SIZE_MATCH_TOLERANCE_PX as u32
+            {
                 return Err(E_FAIL.into());
             }
 
             let now = Instant::now();
-            if let Some((meta, payload)) = self.inner.find_reusable_mut(window, copy_w, copy_h) {
+            if let Some((meta, payload)) =
+                self.inner
+                    .find_reusable_mut(window, copy_w, copy_h, dpi_x, |p| {
+                        Rc::strong_count(&p.surface) == 1
+                    })
+            {
                 blit_texture_to_surface(gpu, &payload.surface, src_texture, copy_w, copy_h)?;
                 meta.frame = frame;
                 meta.captured_at = now;
                 meta.captured_qpc_100ns = captured_qpc_100ns;
                 meta.last_used = now;
-                return Ok(payload.surface.clone());
+                return Ok(Rc::clone(&payload.surface));
             }
 
-            let surface = unsafe {
+            let surface = Rc::new(unsafe {
                 dcomp.CreateSurface(
                     copy_w,
                     copy_h,
                     DXGI_FORMAT_B8G8R8A8_UNORM,
                     DXGI_ALPHA_MODE_PREMULTIPLIED,
                 )?
-            };
+            });
             blit_texture_to_surface(gpu, &surface, src_texture, copy_w, copy_h)?;
 
             let meta = CachedTextureMeta {
                 window,
                 frame,
+                dpi_x,
                 width: copy_w,
                 height: copy_h,
                 byte_size: (copy_w as usize)
@@ -379,7 +412,8 @@ mod win {
                 captured_qpc_100ns,
                 last_used: now,
             };
-            let result = surface.clone();
+            let result = Rc::clone(&surface);
+            self.inner.record_immutable_alloc();
             self.inner.insert(meta, GpuSurfacePayload { surface });
             Ok(result)
         }
@@ -429,12 +463,15 @@ pub use win::{GpuSurfaceCache, GpuSurfacePayload};
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
 
-    fn meta(window: u32, w: u32, h: u32, at: Instant, qpc: i64) -> CachedTextureMeta {
+    fn meta(window: u32, w: u32, h: u32, dpi_x: u32, at: Instant, qpc: i64) -> CachedTextureMeta {
         CachedTextureMeta {
             window: WindowId(window),
             frame: Rect::new(0, 0, w as i32, h as i32),
+            dpi_x,
             width: w,
             height: h,
             byte_size: (w as usize) * (h as usize) * 4,
@@ -446,68 +483,90 @@ mod tests {
 
     #[test]
     fn lru_and_byte_budget_eviction_keeps_most_recently_used_variants() {
-        // Budget allows two 1000x1000 BGRA textures (4 MB each = 8 MB).
         let mut cache = BoundedTextureCache::new(6, 8 * 1024 * 1024, 2, Duration::from_secs(60));
         let t0 = Instant::now();
-        cache.insert(meta(1, 1000, 1000, t0, 10), "w1-a");
-        cache.insert(meta(2, 1000, 1000, t0, 20), "w2-a");
+        cache.insert(meta(1, 1000, 1000, 168, t0, 10), "w1-a");
+        cache.insert(meta(2, 1000, 1000, 168, t0, 20), "w2-a");
         assert_eq!(cache.stats().entries, 2);
         assert_eq!(cache.stats().evictions, 0);
 
-        // Touch window 1 so window 2 becomes LRU.
         assert_eq!(
             cache
-                .lookup(WindowId(1), 1000, 1000, Duration::from_secs(60), t0)
+                .lookup(WindowId(1), 1000, 1000, 168, Duration::from_secs(60), t0)
                 .map(|(_, v)| *v),
             Some("w1-a")
         );
 
-        // Inserting window 3 must evict window 2 (LRU) while keeping window 1.
-        cache.insert(meta(3, 1000, 1000, t0, 30), "w3-a");
+        cache.insert(meta(3, 1000, 1000, 168, t0, 30), "w3-a");
         assert_eq!(cache.stats().entries, 2);
         assert_eq!(cache.stats().evictions, 1);
         assert!(
             cache
-                .lookup(WindowId(2), 1000, 1000, Duration::from_secs(60), t0)
+                .lookup(WindowId(2), 1000, 1000, 168, Duration::from_secs(60), t0)
                 .is_none()
         );
         assert_eq!(
             cache
-                .lookup(WindowId(1), 1002, 999, Duration::from_secs(60), t0)
+                .lookup(WindowId(1), 1002, 999, 168, Duration::from_secs(60), t0)
                 .map(|(_, v)| *v),
             Some("w1-a")
         );
     }
 
     #[test]
+    fn dpi_isolation_and_immutable_in_use_guard_prevent_cross_dpi_and_overwrite() {
+        let mut cache: BoundedTextureCache<Arc<&'static str>> =
+            BoundedTextureCache::new(12, 128 * 1024 * 1024, 3, Duration::from_secs(60));
+        let t0 = Instant::now();
+        let surf_175 = Arc::new("175pct");
+        cache.insert(meta(1, 1354, 1736, 168, t0, 10), Arc::clone(&surf_175));
+
+        // 125% DPI lookup must NOT match a 175% DPI texture even at the same pixel size.
+        assert!(
+            cache
+                .lookup(WindowId(1), 1354, 1736, 120, Duration::from_secs(60), t0)
+                .is_none()
+        );
+
+        // While a displayed tile holds a clone (`strong_count == 2`), in-place overwrite
+        // must be refused so the displayed snapshot stays immutable.
+        assert!(
+            cache
+                .find_reusable_mut(WindowId(1), 1354, 1736, 168, |p| Arc::strong_count(p) == 1)
+                .is_none()
+        );
+
+        // Once the displayed tile drops its handle, in-place reuse succeeds.
+        drop(surf_175);
+        assert!(
+            cache
+                .find_reusable_mut(WindowId(1), 1354, 1736, 168, |p| Arc::strong_count(p) == 1)
+                .is_some()
+        );
+        assert_eq!(cache.stats().surface_reuses, 1);
+    }
+
+    #[test]
     fn per_window_variants_and_invalidation_work_across_monitors() {
         let mut cache = BoundedTextureCache::new(12, 128 * 1024 * 1024, 2, Duration::from_secs(60));
         let t0 = Instant::now();
-        // Same window on landscape full, landscape split, and portrait.
-        cache.insert(meta(1, 2729, 1736, t0, 10), "full");
-        cache.insert(meta(1, 992, 1880, t0, 20), "portrait");
+        cache.insert(meta(1, 2729, 1736, 168, t0, 10), "full");
+        cache.insert(meta(1, 992, 1880, 120, t0, 20), "portrait");
         assert_eq!(cache.stats().entries, 2);
 
-        // Third size variant evicts oldest variant ("full") for window 1.
-        cache.insert(meta(1, 1354, 1736, t0, 30), "split");
+        cache.insert(meta(1, 1354, 1736, 168, t0, 30), "split");
         assert_eq!(cache.stats().entries, 2);
         assert!(
             cache
-                .lookup(WindowId(1), 2729, 1736, Duration::from_secs(60), t0)
+                .lookup(WindowId(1), 2729, 1736, 168, Duration::from_secs(60), t0)
                 .is_none()
         );
         assert_eq!(
             cache
-                .lookup(WindowId(1), 992, 1880, Duration::from_secs(60), t0)
+                .lookup(WindowId(1), 992, 1880, 120, Duration::from_secs(60), t0)
                 .map(|(_, v)| *v),
             Some("portrait")
         );
-
-        // Reusing exact dimensions increments surface_reuses without growing entries.
-        assert!(cache.find_reusable_mut(WindowId(1), 1354, 1736).is_some());
-        assert_eq!(cache.stats().surface_reuses, 1);
-
-        // Window close removes all variants cleanly.
         assert_eq!(cache.remove_window(WindowId(1)), 2);
         assert_eq!(cache.stats().entries, 0);
         assert_eq!(cache.stats().total_bytes, 0);
@@ -517,7 +576,7 @@ mod tests {
     fn ttl_expiry_purges_stale_entries() {
         let mut cache = BoundedTextureCache::new(4, 32 * 1024 * 1024, 2, Duration::from_millis(50));
         let t0 = Instant::now();
-        cache.insert(meta(1, 500, 500, t0, 10), "old");
+        cache.insert(meta(1, 500, 500, 168, t0, 10), "old");
         assert_eq!(cache.expire(t0 + Duration::from_millis(60)), 1);
         assert_eq!(cache.stats().entries, 0);
         assert_eq!(cache.stats().total_bytes, 0);

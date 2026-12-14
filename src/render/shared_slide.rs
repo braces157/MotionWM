@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::rc::Rc;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use windows::Wdk::System::SystemServices::RtlGetVersion;
@@ -112,12 +113,22 @@ impl ScenePhase {
     }
 }
 
+pub(super) fn trace_handoff_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("MOTIONWM_TRACE_HANDOFF")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    })
+}
+
 pub(super) struct ResizeScene {
     pub(super) generation: u64,
     monitor_transfer: bool,
     interrupted_repaint: bool,
     pub(super) waiting_for_pixels: bool,
     pub(super) phase: ScenePhase,
+    dpi_x: u32,
     frame_period_ns: u64,
     corner_radius_px: f32,
     target: Rc<CompositionTarget>,
@@ -140,6 +151,10 @@ struct ResizeTile {
     live_handoff: Option<HandoffState>,
     live: Option<LiveImage>,
     still: Option<Still>,
+    /// Optional cached destination-sized backing surface (e.g. Columns surface
+    /// held behind a Rows still during Reshape so newly exposed bottom/right
+    /// regions show real UI instead of stretched edge strips or flat fills).
+    end_backing: Option<Still>,
     cacheable_still: bool,
     fresh_still: bool,
     still_covers_end: bool,
@@ -236,7 +251,7 @@ fn still_behind_live(kind: ResizeKind, still_covers_end: bool) -> bool {
     kind != ResizeKind::Live || !still_covers_end
 }
 
-const DEFAULT_RESHAPE_BACKDROP_BGRA: [u8; 4] = [30, 30, 30, 255];
+const DEFAULT_RESHAPE_BACKDROP_BGRA: [u8; 4] = [28, 22, 24, 255];
 const RESHAPE_BORDER_INSET_PX: i32 = 2;
 /// Inset inside the window's extended frame so edge-fill strips never sample
 /// the 1–2 px DWM active/inactive border (at 100%–175% DPI).
@@ -440,18 +455,20 @@ fn shrink_opacity_ramp(duration_ns: u64) -> Option<(f64, f64, f32)> {
 const COLD_ENTER_MIN_HOLD_NS: u64 = 60 * 1_000_000;
 const ENTER_PROBE_DELAY_NS: u64 = 35 * 1_000_000;
 const ENTER_SIDEBAR_GRACE_NS: u64 = 16 * 1_000_000;
-const ENTER_SETTLE_MAX_EXTRA_NS: u64 = 240 * 1_000_000;
-const REVERSAL_SETTLE_MAX_EXTRA_NS: u64 = 120 * 1_000_000;
+const ENTER_SETTLE_MAX_EXTRA_NS: u64 = 280 * 1_000_000;
+/// Minimum total repaint budget from command start for large growth or reshape
+/// transitions (e.g. Split -> Empty Workspace at 180 ms motion, or Rows -> Columns
+/// at 330 ms motion) where Electron needs ~416–510 ms to repaint the new pane.
+const LARGE_REFLOW_MIN_BUDGET_NS: u64 = 580 * 1_000_000;
+/// Maximum post-slide hold budget for rapidly reversed expanding neighbors where
+/// a delayed queued narrow resize can clear and repaint as late as ~640–765 ms.
+const REVERSAL_SETTLE_MAX_EXTRA_NS: u64 = 580 * 1_000_000;
 const ENTER_HANDOFF_FADE_NS: u64 = 16 * 1_000_000;
-const REPAINT_LIMIT_NS: u64 = 110 * 1_000_000;
+const REPAINT_LIMIT_NS: u64 = 120 * 1_000_000;
 const RESIZE_PRESENT_GRACE_MIN_NS: u64 = 8 * 1_000_000;
 const RESIZE_PRESENT_GRACE_MAX_NS: u64 = 17 * 1_000_000;
 const REVERSAL_PRESENT_GRACE_NS: u64 = 16 * 1_000_000;
-
-/// Freshness ceiling for reusing a GPU-cached texture as the *starting* source
-/// frame (avoiding `DWM_TNP_FREEZE` + `WaitForCommitCompletion()` during rapid
-/// resize bursts and back-and-forth transitions).
-const FRESH_SOURCE_GPU_CACHE_AGE: Duration = Duration::from_millis(1200);
+const LARGE_REFLOW_DELTA_PX: i32 = 180;
 
 pub(super) fn monitor_frame_period_ns(refresh_hz: Option<u32>) -> u64 {
     refresh_hz
@@ -503,18 +520,18 @@ enum PostSlideHold {
 
 impl PostSlideHold {
     // Rapid reversals can leave more than one DPI resize queued on the client
-    // thread. Bound extra wait tightly so stationary previews never stall past ~450 ms.
+    // thread. Extend only the safety ceiling, never the ready path.
     fn interrupted_transfer(mut self) -> Self {
         match &mut self {
             Self::Reflow { release_ns, .. } => {
-                *release_ns = release_ns.saturating_add(REVERSAL_SETTLE_MAX_EXTRA_NS / 2);
+                *release_ns = release_ns.saturating_add(ENTER_SETTLE_MAX_EXTRA_NS / 2);
             }
             Self::WaitingForLive {
                 slide_end_ns,
                 max_release_ns,
                 ..
             } => {
-                let cap = slide_end_ns.saturating_add(ENTER_SETTLE_MAX_EXTRA_NS);
+                let cap = slide_end_ns.saturating_add(REVERSAL_SETTLE_MAX_EXTRA_NS);
                 *max_release_ns = (*max_release_ns).max(cap);
             }
             Self::ReversedGrowth {
@@ -527,12 +544,20 @@ impl PostSlideHold {
         self
     }
 
-    fn reflow(start_ns: u64, duration_ns: u64, motion: TileMotion, monitor_transfer: bool) -> Self {
+    fn reflow(
+        start_ns: u64,
+        duration_ns: u64,
+        motion: TileMotion,
+        monitor_transfer: bool,
+        large_reflow: bool,
+    ) -> Self {
         let end_ns = start_ns.saturating_add(duration_ns);
-        let extra = if monitor_transfer {
-            ENTER_SETTLE_MAX_EXTRA_NS
+        let release_ns = if monitor_transfer || large_reflow {
+            end_ns
+                .saturating_add(ENTER_SETTLE_MAX_EXTRA_NS)
+                .max(start_ns.saturating_add(LARGE_REFLOW_MIN_BUDGET_NS))
         } else {
-            REPAINT_LIMIT_NS
+            end_ns.saturating_add(REPAINT_LIMIT_NS)
         };
         Self::Reflow {
             not_before_ns: if motion == TileMotion::Enter {
@@ -540,7 +565,7 @@ impl PostSlideHold {
             } else {
                 0
             },
-            release_ns: end_ns.saturating_add(extra),
+            release_ns,
         }
     }
 
@@ -665,15 +690,7 @@ impl PostSlideHold {
                 not_before_ns,
                 release_ns,
             } => Some((not_before_ns, release_ns)),
-            Self::ReversedGrowth {
-                start_ns,
-                end_ns,
-                release_ns,
-                ..
-            } => Some((
-                start_ns.saturating_add(ENTER_PROBE_DELAY_NS).min(end_ns),
-                release_ns,
-            )),
+            Self::ReversedGrowth { release_ns, .. } => Some((0, release_ns)),
             // Start probing immediately after SetWindowPos so fast repaints
             // confirm during motion and release at `end_ns` with zero extra wait.
             Self::Resize { release_ns, .. } => Some((0, release_ns)),
@@ -780,8 +797,8 @@ const STILL_CACHE_TTL_RESIZE: Duration = Duration::from_secs(10);
 enum StillBacking {
     /// Legacy DWM frozen thumbnail visual (`DWM_TNP_FREEZE`).
     Dwm(Thumbnail),
-    /// Persistent DirectComposition GPU surface populated from WGC (`ID3D11Texture2D`).
-    GpuSurface(IDCompositionSurface),
+    /// Immutable-while-displayed DirectComposition GPU surface populated from WGC.
+    GpuSurface(Rc<IDCompositionSurface>),
 }
 
 pub(super) struct Still {
@@ -885,6 +902,16 @@ impl ResizeScene {
     /// and may later return to the same slot size).
     pub(super) fn drain_cacheable_stills(&mut self, cache: &mut HashMap<WindowId, Still>) {
         for (&id, tile) in &mut self.tiles {
+            if let Some(backing) = tile.end_backing.take() {
+                unsafe {
+                    let _ = tile.still_parent.RemoveVisual(&backing.visual);
+                    let _ = backing.visual.SetClip(None);
+                    let _ = backing.visual.SetEffect(None);
+                }
+                if !tile.cacheable_still {
+                    cache.insert(id, backing);
+                }
+            }
             if tile.cacheable_still
                 && let Some(saved) = tile.still.take()
             {
@@ -1074,13 +1101,13 @@ impl SlideDevice {
 
     fn gpu_surface_still(
         &self,
-        surface: IDCompositionSurface,
+        surface: Rc<IDCompositionSurface>,
         frame: Rect,
         captured_at: Instant,
     ) -> Result<Still> {
         let visual = unsafe { self.device.CreateVisual()? };
         unsafe {
-            visual.SetContent(&surface)?;
+            visual.SetContent(surface.as_ref())?;
         }
         Ok(Still {
             frame,
@@ -1096,8 +1123,10 @@ impl SlideDevice {
         dest: isize,
         area: Rect,
         generation: u64,
+        dpi_x: u32,
         frame_period_ns: u64,
         corner_radius_px: f32,
+        recent_transfer: bool,
         previous: Option<&ResizeScene>,
         slide: Option<&SharedSlide>,
     ) -> Result<ResizeScene> {
@@ -1127,10 +1156,12 @@ impl SlideDevice {
         Ok(ResizeScene {
             generation,
             monitor_transfer: false,
-            interrupted_repaint: previous
-                .is_some_and(|scene| scene.monitor_transfer && scene.has_post_slide_hold()),
+            interrupted_repaint: recent_transfer
+                || previous
+                    .is_some_and(|scene| scene.monitor_transfer && scene.has_post_slide_hold()),
             waiting_for_pixels: false,
             phase: ScenePhase::StaticFallback,
+            dpi_x,
             frame_period_ns,
             corner_radius_px,
             root,
@@ -1222,8 +1253,10 @@ impl SlideDevice {
         // finishes can leave the live image blank or narrow. Reuse this
         // display's original full-size image from the active scene or cache.
         let mut still = None;
+        let mut end_backing = None;
         let mut fresh_still = false;
         let divider = motion == TileMotion::Divider;
+        let mut gpu_cache = gpu_cache;
         if !divider
             && !popin
             && let Some(old) = previous.and_then(|tree| tree.tiles.get_mut(&id))
@@ -1240,31 +1273,48 @@ impl SlideDevice {
             }
             still = Some(saved);
         }
-        // Prefer the persistent GPU texture cache (WGC -> IDCompositionSurface)
-        // for returning destinations and warm back-and-forth source frames.
+        // Prefer the persistent DPI-matched GPU texture cache (WGC -> immutable
+        // IDCompositionSurface) for returning destinations (`Enter` / growing
+        // `Resize` / `MoveAndFollow` full-width return). Never reuse stale GPU
+        // cache entries as the *starting* source frame of a Shrink/Reshape/Leave.
         if still.is_none()
             && !popin
-            && let Some(cache) = gpu_cache
+            && !leaving
+            && !divider
+            && kind == ResizeKind::Live
+            && let Some(cache) = gpu_cache.as_deref_mut()
+            && let Some((meta, surface)) = cache.lookup(
+                id,
+                end.rect.width,
+                end.rect.height,
+                scene.dpi_x,
+                CACHE_ENTRY_TTL,
+            )
+            && let Ok(gpu_still) = self.gpu_surface_still(surface, meta.frame, meta.captured_at)
         {
-            if !leaving
-                && !divider
-                && kind == ResizeKind::Live
-                && let Some((meta, surface)) =
-                    cache.lookup(id, end.rect.width, end.rect.height, CACHE_ENTRY_TTL)
-                && let Ok(gpu_still) = self.gpu_surface_still(surface, meta.frame, meta.captured_at)
+            still = Some(gpu_still);
+        }
+        // For Reshape (e.g. Rows -> Columns), check GPU cache then per-monitor
+        // DWM still cache for a real destination-sized backing surface so newly
+        // exposed bottom/right panes show real UI instead of stretched 2px strips.
+        if !popin && !leaving && !divider && kind == ResizeKind::Reshape {
+            if let Some(cache) = gpu_cache
+                && let Some((meta, surface)) = cache.lookup(
+                    id,
+                    end.rect.width,
+                    end.rect.height,
+                    scene.dpi_x,
+                    CACHE_ENTRY_TTL,
+                )
+                && let Ok(gpu_backing) =
+                    self.gpu_surface_still(surface, meta.frame, meta.captured_at)
             {
-                still = Some(gpu_still);
-            } else if !divider
-                && (leaving
-                    || frame.width.abs_diff(end.rect.width) > 2
-                    || frame.height.abs_diff(end.rect.height) > 2)
-                && let Some((meta, surface)) =
-                    cache.lookup(id, frame.width, frame.height, FRESH_SOURCE_GPU_CACHE_AGE)
-                && let Ok(gpu_still) = self.gpu_surface_still(surface, frame, meta.captured_at)
-            {
-                // Warm GPU surface matches current source bounds: skip DWM_TNP_FREEZE
-                // and skip the 8-17 ms WaitForCommitCompletion() stall before placement.
-                still = Some(gpu_still);
+                end_backing = Some(gpu_backing);
+            } else if still_cache.get(&id).is_some_and(|saved| {
+                saved.captured_at.elapsed() <= STILL_CACHE_TTL_ENTER
+                    && still_covers_end_rect(saved.frame, end.rect)
+            }) {
+                end_backing = still_cache.remove(&id);
             }
         }
         // Fallback to per-monitor DWM still cache for destination reuse when cold.
@@ -1312,13 +1362,19 @@ impl SlideDevice {
         let max_w = frame.width.max(start.rect.width).max(end.rect.width);
         let max_h = frame.height.max(start.rect.height).max(end.rect.height);
 
-        // Layer 0 (Reshape only): transparent backdrop until real WGC color arrives.
+        // Layer 0 (Reshape only): solid backdrop behind still_layer. Keep it
+        // opaque when `end_backing` replaces stretched edge strips so transient
+        // shrinking-axis corners stay dark and never expose wallpaper or bright
+        // stretched bottom-bar pixels.
         if !popin
             && !leaving
             && kind == ResizeKind::Reshape
             && let Ok((bd_visual, bd)) =
                 self.create_solid_backdrop(DEFAULT_RESHAPE_BACKDROP_BGRA, max_w, max_h)
         {
+            if end_backing.is_some() {
+                unsafe { bd.fade.SetOpacity2(1.0)? };
+            }
             unsafe { group.AddVisual(&bd_visual, false, None)? };
             backdrop = Some(bd);
         }
@@ -1350,7 +1406,7 @@ impl SlideDevice {
             } else {
                 max_h
             };
-            if saved.frame.max_boundary_delta(frame) <= 2 {
+            if saved.frame.max_boundary_delta(frame) <= 2 && end_backing.is_none() {
                 let (right, bottom, corner) = compute_edge_fill_strips(frame, max_w, max_h);
                 for spec in [corner, bottom, right].into_iter().flatten() {
                     if let Ok((fill_visual, fill)) = self.create_edge_fill_strip(
@@ -1370,7 +1426,12 @@ impl SlideDevice {
                     }
                 }
             }
-            if !edge_fills.is_empty()
+            if let Some(backing) = &end_backing {
+                unsafe {
+                    still_layer.AddVisual(&backing.visual, false, None)?;
+                }
+            }
+            if (!edge_fills.is_empty() || end_backing.is_some())
                 && let Some((clip_r, clip_b)) = still_growing_edge_clip(saved.frame, max_w, max_h)
             {
                 let still_clip = unsafe { self.device.CreateRectangleClip()? };
@@ -1488,6 +1549,7 @@ impl SlideDevice {
                 live_handoff: None,
                 live,
                 still,
+                end_backing,
                 cacheable_still,
                 fresh_still,
                 still_covers_end,
@@ -1799,6 +1861,19 @@ impl SlideDevice {
             backdrop.colored = true;
             dirty = true;
         }
+        if trace_handoff_enabled() {
+            eprintln!(
+                "[handoff] ready gen={} win={} now_ms={:.1} frame_ms={:?} transient={} hold={:?}",
+                scene.generation,
+                ready.window.0,
+                now_ns as f64 / 1e6,
+                ready
+                    .frame_ns
+                    .map(|ns| (ns as f64 / 1e6 * 10.0).round() / 10.0),
+                ready.saw_transient,
+                tile.post_slide_hold
+            );
+        }
         if let Some(hold) = &mut tile.post_slide_hold {
             // A bounds-only fallback has no pixel evidence for early release.
             let now_ns = match *hold {
@@ -2057,11 +2132,21 @@ impl SlideDevice {
                     effect.SetOpacity2(1.0)?;
                 }
                 tile.live_handoff = None;
+                let large_reflow = to.width.saturating_sub(from.width) > LARGE_REFLOW_DELTA_PX
+                    || to.height.saturating_sub(from.height) > LARGE_REFLOW_DELTA_PX
+                    || tile.end_rect.width.saturating_sub(tile.source_frame.width)
+                        > LARGE_REFLOW_DELTA_PX
+                    || tile
+                        .end_rect
+                        .height
+                        .saturating_sub(tile.source_frame.height)
+                        > LARGE_REFLOW_DELTA_PX;
                 tile.post_slide_hold = Some(PostSlideHold::reflow(
                     timing.start_ns,
                     timing.duration_ns,
                     tile.motion,
                     scene.monitor_transfer,
+                    large_reflow,
                 ));
                 tile.handoff = None;
             } else if let Some(effect) = &tile.fade {
@@ -2381,7 +2466,7 @@ mod tests {
     #[test]
     fn column_to_row_keeps_coverage_through_late_repaints() {
         let end = 310_000_000;
-        let mut hold = PostSlideHold::reflow(0, end, TileMotion::Resize, false);
+        let mut hold = PostSlideHold::reflow(0, end, TileMotion::Resize, false, false);
         assert_eq!(hold.probe_window(), Some((0, end + REPAINT_LIMIT_NS)));
         for now in [270_000_000, 302_000_000, end] {
             assert_eq!(hold.poll(now), None);
@@ -2392,16 +2477,33 @@ mod tests {
         assert!(hold.is_active());
         hold.poll(325_000_000 + ENTER_HANDOFF_FADE_NS);
         assert!(!hold.is_active());
-        let mut missed = PostSlideHold::reflow(0, end, TileMotion::Resize, false);
+        let mut missed = PostSlideHold::reflow(0, end, TileMotion::Resize, false, false);
         missed.poll(end + REPAINT_LIMIT_NS);
         assert!(!missed.is_active());
+
+        // Large reflow (Rows -> Columns at 330 ms or Split -> Empty Workspace at 180 ms)
+        // keeps coverage through ~503 ms Electron repaints while releasing promptly when ready.
+        let mut split_to_empty =
+            PostSlideHold::reflow(0, 180_000_000, TileMotion::Resize, false, true);
+        assert_eq!(
+            split_to_empty.probe_window(),
+            Some((0, LARGE_REFLOW_MIN_BUDGET_NS))
+        );
+        split_to_empty.poll(415_000_000);
+        assert!(split_to_empty.is_active());
+        assert_eq!(
+            split_to_empty.mark_ready(416_000_000, Some(414_000_000)),
+            None
+        );
+        split_to_empty.poll(416_000_000 + ENTER_HANDOFF_FADE_NS);
+        assert!(!split_to_empty.is_active());
     }
 
     #[test]
     fn cold_transfer_covers_both_windows_until_their_first_paint() {
         let end = 320_000_000;
         for motion in [TileMotion::Enter, TileMotion::Resize] {
-            let mut hold = PostSlideHold::reflow(0, end, motion, true);
+            let mut hold = PostSlideHold::reflow(0, end, motion, true, true);
             let first = if motion == TileMotion::Enter {
                 COLD_ENTER_MIN_HOLD_NS
             } else {
@@ -2638,10 +2740,10 @@ mod tests {
     fn interrupted_transfer_protects_delayed_paint_without_penalizing_ready_frames() {
         let initial = PostSlideHold::new(0, 320_000_000);
         let mut slow = initial.interrupted_transfer();
-        assert_eq!(slow.poll(500_000_000), None);
+        assert_eq!(slow.poll(650_000_000), None);
         assert!(slow.is_active());
-        assert!(slow.mark_ready(510_000_000, Some(506_000_000)).is_some());
-        slow.poll(550_000_000);
+        assert!(slow.mark_ready(660_000_000, Some(656_000_000)).is_some());
+        slow.poll(700_000_000);
         assert!(!slow.is_active());
         let mut normal = initial;
         let mut fast = initial.interrupted_transfer();
@@ -2650,32 +2752,28 @@ mod tests {
             normal.mark_ready(225_000_000, Some(220_000_000))
         );
         let mut hung = initial.interrupted_transfer();
-        let cap = 320_000_000 + ENTER_SETTLE_MAX_EXTRA_NS;
+        let cap = 320_000_000 + REVERSAL_SETTLE_MAX_EXTRA_NS;
         assert!(hung.poll(cap).is_some());
         hung.poll(cap + ENTER_HANDOFF_FADE_NS);
         assert!(!hung.is_active());
     }
 
     #[test]
-    fn reversed_neighbor_probes_concurrently_and_stays_under_450ms_cap() {
+    fn reversed_neighbor_probes_concurrently_and_covers_delayed_electron_narrow_paint() {
         let hz120 = monitor_frame_period_ns(Some(120));
         let mut hold = PostSlideHold::new(0, 320_000_000);
         hold.protect_reversed_growth(0, hz120);
         let mut hold = hold.interrupted_transfer();
         let expected_cap = 320_000_000 + REVERSAL_SETTLE_MAX_EXTRA_NS;
-        assert!(expected_cap <= 450_000_000);
-        assert_eq!(
-            hold.probe_window(),
-            Some((ENTER_PROBE_DELAY_NS, expected_cap))
-        );
+        assert_eq!(hold.probe_window(), Some((0, expected_cap)));
         let mut timed_out = hold;
         assert_eq!(timed_out.poll(expected_cap), None);
         assert!(!timed_out.is_active());
-        // Ready frame at 340 ms releases promptly after 16 ms presentation grace.
-        assert_eq!(hold.mark_ready(342_000_000, Some(340_000_000)), None);
-        hold.poll(355_000_000);
+        // Ready frame after delayed Electron paint at 640 ms releases promptly after 16 ms grace.
+        assert_eq!(hold.mark_ready(642_000_000, Some(640_000_000)), None);
+        hold.poll(655_000_000);
         assert!(hold.is_active());
-        assert_eq!(hold.poll(356_000_000), None);
+        assert_eq!(hold.poll(656_000_000), None);
         assert!(!hold.is_active());
     }
 

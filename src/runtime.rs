@@ -787,7 +787,7 @@ pub mod live {
             let mut got_ready = false;
             while let Ok(ready) = ready_rx.try_recv() {
                 got_ready = true;
-                let captured = redraw_probe.take_captured_frame(ready.window);
+                let captured = redraw_probe.take_captured_frame(ready.window, ready.generation);
                 overlays.on_redraw_ready(ready, captured, origin.elapsed().as_nanos() as u64);
             }
             if got_ready && !controller.has_active_previews() && overlays.has_post_slide_hold() {

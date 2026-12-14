@@ -18,10 +18,19 @@ const SAMPLE_EDGE_INSET_PX: u32 = 20;
 const MAX_SAMPLE_POINTS: usize = 2 * 3 * 2 + 4;
 const PROBE_ACTIVE_WAIT_MS: u64 = 4;
 const FLAT_SPREAD_TOLERANCE: u8 = 4;
-/// QPC dwell window (in 100 ns units) confirming a reversed full-size frame
-/// is not immediately followed by a queued narrow/blank resize.
+/// Minimum QPC dwell after a valid full-size frame when a reversal has NOT yet
+/// observed a transient narrow/blank resize (guards against stale pre-narrow frames).
 #[cfg(windows)]
 const REVERSAL_DWELL_100NS: i64 = 65 * 10_000;
+/// Guard window from `submitted_100ns` before accepting a reversal frame that has
+/// not yet observed a transient narrow/blank resize (delayed Electron narrow frames
+/// were measured arriving up to 440–462 ms after rapid reversals).
+#[cfg(windows)]
+const REVERSAL_STALE_GUARD_100NS: i64 = 520 * 10_000;
+/// Short confirmation dwell once a transient narrow/blank resize HAS been observed
+/// and followed by a valid painted full-size frame.
+#[cfg(windows)]
+const REVERSAL_POST_TRANSIENT_DWELL_100NS: i64 = 32 * 10_000;
 
 /// Pixel tolerance when checking whether a window's frame bounds have settled
 /// on the requested target dimensions.
@@ -250,6 +259,7 @@ pub struct ProbeTarget {
 /// with zero CPU full-frame readback.
 #[cfg(windows)]
 pub struct CapturedFrame {
+    pub generation: u64,
     pub texture: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
     pub width: u32,
     pub height: u32,
@@ -271,6 +281,9 @@ pub struct RedrawReady {
     /// Monotonic `origin`-relative timestamp (ns) of the actual captured WGC
     /// frame (`SystemRelativeTime`), or `None` when unavailable (fallback path).
     pub frame_ns: Option<u64>,
+    /// True if WGC observed an intermediate narrow/blank frame flush before the
+    /// final painted frame arrived.
+    pub saw_transient: bool,
 }
 
 /// Computes interior sample coordinates inside the newly grown width band
@@ -580,15 +593,17 @@ impl RedrawProbe {
         }
     }
 
-    /// Takes the most recently validated GPU frame for `window`, if any.
+    /// Takes the most recently validated GPU frame for `(window, generation)`, if any.
     #[cfg(windows)]
-    pub fn take_captured_frame(&self, window: WindowId) -> Option<CapturedFrame> {
+    pub fn take_captured_frame(&self, window: WindowId, generation: u64) -> Option<CapturedFrame> {
         let mut frames = self
             .shared
             .captured_frames
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let idx = frames.iter().position(|(id, _)| *id == window)?;
+        let idx = frames
+            .iter()
+            .position(|(id, frame)| *id == window && frame.generation == generation)?;
         Some(frames.swap_remove(idx).1)
     }
 
@@ -859,7 +874,7 @@ fn run_probe_worker<F>(
                             wgc::TargetTracker::Fallback {
                                 ticks_remaining: None,
                             },
-                            wgc::TargetTracker::Wgc,
+                            |session| wgc::TargetTracker::Wgc(Box::new(session)),
                         );
                     active.push(wgc::TrackedTarget { target, tracker });
                 }
@@ -867,7 +882,7 @@ fn run_probe_worker<F>(
                 // in this batch so switching focus/windows keeps them warm.
                 for leftover in previous {
                     if let wgc::TargetTracker::Wgc(session) = leftover.tracker {
-                        warm.park(leftover.target, session);
+                        warm.park(leftover.target, *session);
                     }
                 }
             }
@@ -892,7 +907,7 @@ fn run_probe_worker<F>(
             if now_ns >= active[i].target.deadline_ns {
                 let expired = active.swap_remove(i);
                 if let wgc::TargetTracker::Wgc(session) = expired.tracker {
-                    warm.park(expired.target, session);
+                    warm.park(expired.target, *session);
                 }
                 continue;
             }
@@ -916,6 +931,7 @@ fn run_probe_worker<F>(
                             wgc::PollOutcome::Ready {
                                 fill_bgra: None,
                                 frame_ns: None,
+                                saw_transient: false,
                                 captured: None,
                             }
                         } else {
@@ -934,6 +950,7 @@ fn run_probe_worker<F>(
             if let wgc::PollOutcome::Ready {
                 fill_bgra,
                 frame_ns,
+                saw_transient,
                 captured,
             } = outcome
             {
@@ -962,10 +979,11 @@ fn run_probe_worker<F>(
                         window: target.window,
                         fill_bgra,
                         frame_ns,
+                        saw_transient,
                     });
                 }
                 if let wgc::TargetTracker::Wgc(session) = done.tracker {
-                    warm.park(target, session);
+                    warm.park(target, *session);
                 }
             } else {
                 i += 1;
@@ -1029,7 +1047,8 @@ mod wgc {
 
     use super::{
         CapturedFrame, MAX_SAMPLE_POINTS, ProbeShared, ProbeTarget, REVERSAL_DWELL_100NS,
-        SETTLE_TOLERANCE_PX, bounds_settled, newly_exposed_sample_points, pick_backdrop_bgra,
+        REVERSAL_POST_TRANSIENT_DWELL_100NS, REVERSAL_STALE_GUARD_100NS, SETTLE_TOLERANCE_PX,
+        bounds_settled, newly_exposed_sample_points, pick_backdrop_bgra,
         samples_cover_exposed_region_bgra, samples_cover_with_interior,
     };
     use crate::layout::WindowId;
@@ -1076,7 +1095,7 @@ mod wgc {
                 Instant::now() + WARM_TTL,
                 TrackedTarget {
                     target,
-                    tracker: TargetTracker::Wgc(session),
+                    tracker: TargetTracker::Wgc(Box::new(session)),
                 },
             ));
         }
@@ -1111,7 +1130,7 @@ mod wgc {
                 self.0.remove(index)?.1
             };
             match entry.tracker {
-                TargetTracker::Wgc(session) => Some(session),
+                TargetTracker::Wgc(session) => Some(*session),
                 TargetTracker::Fallback { .. } => None,
             }
         }
@@ -1194,6 +1213,7 @@ mod wgc {
 
         fn copy_gpu_snapshot(
             &self,
+            generation: u64,
             src_texture: &ID3D11Texture2D,
             width: u32,
             height: u32,
@@ -1249,6 +1269,7 @@ mod wgc {
                 }
             }
             Some(CapturedFrame {
+                generation,
                 texture: dst,
                 width,
                 height,
@@ -1270,15 +1291,34 @@ mod wgc {
         Ready {
             fill_bgra: Option<[u8; 4]>,
             frame_ns: Option<u64>,
+            saw_transient: bool,
             captured: Option<CapturedFrame>,
         },
     }
 
     struct PendingConfirmation {
         first_qpc_100ns: i64,
+        after_transient: bool,
         fill_bgra: Option<[u8; 4]>,
         frame_ns: Option<u64>,
         captured: Option<CapturedFrame>,
+    }
+
+    impl PendingConfirmation {
+        fn is_satisfied(&self, now_qpc: i64, submitted_100ns: Option<i64>) -> bool {
+            // On a rapid reversal (`ReversedGrowth`), NEVER accept readiness before
+            // `REVERSAL_STALE_GUARD_100NS` (520 ms from submit), even if an early
+            // starting-size or transient frame arrived at t=15 ms: Electron's delayed
+            // narrow repaint was observed blanking the right half at 385–462 ms.
+            let stale_guard_ok = submitted_100ns
+                .is_none_or(|sub| now_qpc.saturating_sub(sub) >= REVERSAL_STALE_GUARD_100NS);
+            let dwell = if self.after_transient {
+                REVERSAL_POST_TRANSIENT_DWELL_100NS
+            } else {
+                REVERSAL_DWELL_100NS
+            };
+            stale_guard_ok && now_qpc.saturating_sub(self.first_qpc_100ns) >= dwell
+        }
     }
 
     pub(super) struct WgcTargetSession {
@@ -1487,20 +1527,37 @@ mod wgc {
         ) -> PollOutcome {
             let mut latest: Option<FrameGuard> = None;
             while let Ok(frame) = self.pool.TryGetNextFrame() {
+                // Inspect intermediate frames' ContentSize so a queued narrow
+                // resize followed immediately by a full frame still marks
+                // `saw_transient_resize` instead of being silently dropped.
+                if let Ok(sz) = frame.ContentSize()
+                    && self.submitted_100ns.is_none_or(|sub| {
+                        frame
+                            .SystemRelativeTime()
+                            .is_ok_and(|time| time.duration > sub)
+                    })
+                    && (sz.Width < target.target_width - SETTLE_TOLERANCE_PX
+                        || sz.Height < target.target_height - SETTLE_TOLERANCE_PX)
+                {
+                    self.saw_transient_resize = true;
+                    self.pending_confirm = None;
+                }
                 latest = Some(FrameGuard(frame));
             }
             let Some(frame) = latest else {
                 // Static windows stop emitting WGC frames once painted. Confirm
-                // a pending reversal candidate once real QPC dwell elapses with
-                // no intervening narrow or blank frame.
+                // a pending reversal candidate only once BOTH the stability dwell
+                // AND (if no transient narrow/blank resize was observed) the stale
+                // pre-narrow guard window have elapsed with no bad frame arriving.
                 if let Some(pending) = &self.pending_confirm
                     && let Some(now_qpc) = qpc_100ns()
-                    && now_qpc.saturating_sub(pending.first_qpc_100ns) >= REVERSAL_DWELL_100NS
+                    && pending.is_satisfied(now_qpc, self.submitted_100ns)
                 {
                     let done = self.pending_confirm.take().unwrap();
                     return PollOutcome::Ready {
                         fill_bgra: done.fill_bgra,
                         frame_ns: done.frame_ns,
+                        saw_transient: done.after_transient,
                         captured: done.captured,
                     };
                 }
@@ -1669,28 +1726,48 @@ mod wgc {
                 pick_backdrop_bgra(&sample_buf[..self.exposed_count.min(sample_buf.len())]);
             let qpc = frame_qpc.or_else(qpc_100ns).unwrap_or(0);
             let frame_ns = frame_qpc.and_then(|t| frame_qpc_to_origin_ns(origin, t));
-            let captured = ctx.copy_gpu_snapshot(&texture, valid_w, valid_h, qpc);
+            // Only export a GPU snapshot when exact captured dimensions match target
+            // within tolerance so mismatched/DPI-transitional textures never enter cache.
+            let exact_size = bounds_settled(
+                valid_w as i32,
+                valid_h as i32,
+                target.target_width,
+                target.target_height,
+            );
+            let captured = if exact_size {
+                ctx.copy_gpu_snapshot(target.generation, &texture, valid_w, valid_h, qpc)
+            } else {
+                None
+            };
 
-            if target.defer_capture && !self.saw_transient_resize {
-                // On a rapid reversal where no intermediate narrow/blank frame
-                // was observed yet, hold a candidate across a brief QPC dwell
-                // window so a late queued narrow frame resets it, while idle
-                // static windows still confirm cleanly without hanging.
+            if target.defer_capture {
+                // Adaptive reversal confirmation:
+                // - If a transient narrow/blank resize ALREADY flushed (`saw_transient_resize`),
+                //   confirm promptly after a short 32 ms quiet dwell.
+                // - Otherwise, guard against delayed pre-reversal narrow frames until
+                //   `REVERSAL_STALE_GUARD_100NS` (520 ms from submit) while staying ready
+                //   to reset immediately if a blank/narrow frame arrives.
+                let now_qpc = qpc_100ns().unwrap_or(qpc);
                 if let Some(existing) = &mut self.pending_confirm {
                     existing.fill_bgra = fill_bgra;
                     existing.frame_ns = frame_ns;
-                    existing.captured = captured;
-                    if qpc.saturating_sub(existing.first_qpc_100ns) >= REVERSAL_DWELL_100NS {
+                    existing.after_transient |= self.saw_transient_resize;
+                    if captured.is_some() {
+                        existing.captured = captured;
+                    }
+                    if existing.is_satisfied(now_qpc, self.submitted_100ns) {
                         let done = self.pending_confirm.take().unwrap();
                         return PollOutcome::Ready {
                             fill_bgra: done.fill_bgra,
                             frame_ns: done.frame_ns,
+                            saw_transient: done.after_transient,
                             captured: done.captured,
                         };
                     }
                 } else {
                     self.pending_confirm = Some(PendingConfirmation {
                         first_qpc_100ns: qpc,
+                        after_transient: self.saw_transient_resize,
                         fill_bgra,
                         frame_ns,
                         captured,
@@ -1703,6 +1780,7 @@ mod wgc {
             PollOutcome::Ready {
                 fill_bgra,
                 frame_ns,
+                saw_transient: self.saw_transient_resize,
                 captured,
             }
         }
@@ -1719,7 +1797,7 @@ mod wgc {
     }
 
     pub(super) enum TargetTracker {
-        Wgc(WgcTargetSession),
+        Wgc(Box<WgcTargetSession>),
         Fallback { ticks_remaining: Option<u8> },
     }
 
@@ -2474,20 +2552,32 @@ mod tests {
         expect_painted(45, [51, 102, 204, 255]);
         assert_eq!(probe.shared.reuse_count.load(Ordering::Relaxed), 2);
 
-        // A reversed growth on a static window (one present, then idle) must
-        // reuse the warm WGC session, wait for the QPC stability dwell without
-        // hanging for a phantom second frame, and export a GPU frame snapshot.
+        // A reversed growth must NOT confirm early before REVERSAL_STALE_GUARD_100NS
+        // (even after an early blank frame), and must confirm cleanly once the stale
+        // guard + post-transient dwell elapse without hanging on a static window.
         let start = Instant::now();
         let now_ns = origin.elapsed().as_nanos() as u64;
         probe.track(
             46,
             vec![ProbeTarget {
                 defer_capture: true,
-                not_before_ns: now_ns + 20 * NS_PER_MS,
-                deadline_ns: now_ns + 600 * NS_PER_MS,
+                not_before_ns: 0,
+                deadline_ns: now_ns + 1_000 * NS_PER_MS,
                 ..resize
             }],
         );
+        // Simulate transient blank frame from queued narrow resize, then real full paint.
+        clear_and_present(&d3d11, &swap_chain, [0.0, 0.0, 0.0, 0.0]);
+        unsafe { dcomp.Commit() }.unwrap();
+        let blank_wait = Instant::now();
+        while blank_wait.elapsed() < Duration::from_millis(40) {
+            pump_messages();
+            assert!(
+                rx.try_recv().is_err(),
+                "reversed probe must not fire during transient blank frame"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
         clear_and_present(&d3d11, &swap_chain, [0.1, 0.6, 0.4, 1.0]);
         unsafe { dcomp.Commit() }.unwrap();
         let ready = loop {
@@ -2496,25 +2586,36 @@ mod tests {
                 break ready;
             }
             assert!(
-                start.elapsed() < Duration::from_millis(400),
-                "static reversed window hung instead of confirming after QPC dwell"
+                start.elapsed() < Duration::from_millis(800),
+                "reversed static window hung instead of confirming after stale guard"
             );
             std::thread::sleep(Duration::from_millis(6));
         };
-        assert!(start.elapsed() >= Duration::from_millis(65));
+        assert!(
+            start.elapsed() >= Duration::from_millis(500),
+            "reversed probe fired too early at {:?}, risking delayed Electron blank bar",
+            start.elapsed()
+        );
         assert_eq!(ready.generation, 46);
         assert!(ready.fill_bgra.is_some());
         assert!(ready.frame_ns.is_some());
+        assert!(ready.saw_transient);
         assert_eq!(probe.shared.reuse_count.load(Ordering::Relaxed), 3);
 
-        // Verify shared-GPU frame snapshot export works with zero CPU full-frame readback.
+        // Verify shared-GPU frame snapshot export checks generation & exact size.
         let gpu_probe = RedrawProbe::spawn_with_gpu(origin, Some(d3d11.clone()), move |r| {
             let _ = tx_gpu.send(r);
         });
+        use crate::win32::PlatformBackend;
+        let phys_bounds = crate::win32::Win32Backend::new()
+            .extended_frame_bounds(hwnd.0 as isize)
+            .unwrap();
         gpu_probe.track(
             47,
             vec![ProbeTarget {
                 generation: 47,
+                target_width: phys_bounds.width,
+                target_height: phys_bounds.height,
                 deadline_ns: origin.elapsed().as_nanos() as u64 + 1_000 * NS_PER_MS,
                 ..resize
             }],
@@ -2532,14 +2633,15 @@ mod tests {
             assert!(snap_start.elapsed() < Duration::from_millis(400));
             std::thread::sleep(Duration::from_millis(5));
         }
+        // Wrong generation lookup must return None.
+        assert!(gpu_probe.take_captured_frame(resize.window, 46).is_none());
         let captured = gpu_probe
-            .take_captured_frame(resize.window)
-            .expect("shared-GPU probe must export GPU texture snapshot");
+            .take_captured_frame(resize.window, 47)
+            .expect("shared-GPU probe must export generation-matched GPU snapshot");
+        assert_eq!(captured.generation, 47);
         assert!(
-            captured.width >= new_w as u32 && captured.height >= new_h as u32,
-            "unexpected GPU snapshot dimensions {}x{} (expected at least {new_w}x{new_h})",
-            captured.width,
-            captured.height
+            captured.width.abs_diff(phys_bounds.width as u32) <= 2
+                && captured.height.abs_diff(phys_bounds.height as u32) <= 2
         );
         gpu_probe.evict_window(resize.window);
         drop(gpu_probe);

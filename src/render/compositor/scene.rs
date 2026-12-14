@@ -812,6 +812,8 @@ mod win_scene {
                     let current_title_hash = query_window_title_hash(hwnd);
                     let mut cache_age_ms: Option<u64> = None;
                     let mut dest_tex_size = (0i32, 0i32);
+                    let mut cached_dest_bg: Option<[u8; 4]> = None;
+                    let mut cached_dest_edge_bands = None;
                     let (cached_dest, dest_lookup_label) = if !self.config.gpu_surface_cache {
                         (None, CacheMissReason::Disabled.as_str())
                     } else if !is_leave && !is_popin && !divider && !stage.is_workspace_slide {
@@ -827,6 +829,8 @@ mod win_scene {
                                 cache_age_ms = Some(meta.captured_at.elapsed().as_millis() as u64);
                                 dest_tex_size =
                                     (meta.content_width as i32, meta.content_height as i32);
+                                cached_dest_bg = meta.dominant_bg_bgra;
+                                cached_dest_edge_bands = meta.edge_bands;
                                 (Some(surf), "Hit")
                             }
                             Err(reason) => (None, reason.as_str()),
@@ -928,7 +932,7 @@ mod win_scene {
                         continue;
                     }
 
-                    let (bg_hint, edge_bands_hint, _) =
+                    let (mut bg_hint, mut edge_bands_hint, _) =
                         self.pool.window_appearance_hint(target.window);
 
                     // Single-authoritative-content selection:
@@ -986,6 +990,12 @@ mod win_scene {
                         source_backing_dpi = stage.dpi_x;
                         source_covers_end = true;
                         authoritative_content = AuthoritativeContent::CachedDestination;
+                        if cached_dest_bg.is_some() {
+                            bg_hint = cached_dest_bg;
+                        }
+                        if cached_dest_edge_bands.is_some() {
+                            edge_bands_hint = cached_dest_edge_bands;
+                        }
                     } else if !matches!(
                         shape,
                         TileTransitionShape::ConstantSize | TileTransitionShape::PopIn

@@ -1230,9 +1230,19 @@ pub fn evaluate_frame_analysis(
     if analysis.exposed_non_black_ratio <= 0.01 {
         return FrameVerdict::Rejected(RejectReason::DarkBlankFill);
     }
+    let unexposed_is_oled_black = analysis
+        .unexposed_bg_bgr
+        .is_some_and(|bg| bg[0] <= 6 && bg[1] <= 6 && bg[2] <= 6)
+        && analysis.unexposed_non_black_ratio <= 0.75;
+    let oled_centered_outer_margin = unexposed_is_oled_black
+        && !analysis.worst_band_is_seam
+        && analysis.exposed_non_black_ratio >= 0.20
+        && analysis.exposed_edge_density >= 0.5;
     if analysis.worst_band_non_black_ratio <= 0.05 {
-        if analysis.unexposed_non_black_ratio < 0.15 {
-            // Legitimate pure-black OLED terminal/media canvas: confirm via quiescence.
+        if analysis.unexposed_non_black_ratio < 0.15 || oled_centered_outer_margin {
+            // Legitimate pure-black OLED terminal/media/centered web canvas (e.g. X.com dark
+            // mode where unexposed interior is already #000000 and newly exposed seam+middle
+            // already painted real UI): confirm via quiescence instead of hard timing out.
             return FrameVerdict::SuspectFlat(RejectReason::DarkBlankFill);
         }
         return FrameVerdict::Rejected(RejectReason::DarkBlankFill);
@@ -1265,15 +1275,15 @@ pub fn evaluate_frame_analysis(
         {
             return FrameVerdict::SuspectFlat(RejectReason::DarkBlankFill);
         }
-        // On a large resize of a dark-themed editor, a smaller localized dark outer edge
-        // matching the editor's OWN unexposed dark theme background may be legitimate empty
-        // margin to the right of code lines — hold via quiescence rather than permanently
-        // rejecting until timeout, while seam voids, mismatched gutters, and >=500 px voids
-        // remain hard Rejected.
+        // On a large resize of a dark-themed editor or centered OLED dark site, a localized
+        // dark outer margin matching the app's OWN unexposed dark background (with real UI
+        // already painted across the exposed seam/middle) confirms via quiescence rather than
+        // hard timing out; seam voids, mismatched gutters, and non-OLED >=500 px voids stay
+        // hard Rejected.
         if !dark_blank_uniform
             && localized_dark_band
             && !analysis.worst_band_is_seam
-            && !huge_contiguous_dark
+            && (!huge_contiguous_dark || oled_centered_outer_margin)
             && band_matches_unexposed_dark_theme
             && analysis.interior_edge_density >= 0.5
         {
@@ -1690,6 +1700,10 @@ impl AppRepaintProfiler {
             if saw_blank && multi_stage { 65 } else { 32 }
         } else if dpi_changed {
             if saw_reflow_delta { 75 } else { 115 }
+        } else if st.engine_hint == ClientEngineHint::NativeFast && !multi_stage {
+            // Native single-swapchain apps (GPUI/Zed/Win32) commit resized frames atomically
+            // once painted; confirm quickly without Electron multi-stage dwell overhead.
+            24
         } else if saw_reflow_delta {
             60
         } else if saw_blank || (was_uncloaked_resize && multi_stage) {
@@ -4104,5 +4118,79 @@ mod tests {
             mixed_dpi / 10_000
         );
         assert!(reversal >= 500 * 10_000);
+    }
+
+    #[test]
+    fn oled_centered_web_page_uses_quiescence_while_non_oled_and_seam_voids_reject() {
+        let oled_painted_seam = FrameAnalysis {
+            exposed_cells: 60,
+            exposed_opaque_ratio: 1.0,
+            unexposed_opaque_ratio: 1.0,
+            exposed_non_black_ratio: 0.42,
+            unexposed_non_black_ratio: 0.48,
+            exposed_flat_ratio: 0.55,
+            exposed_dominant_flat_ratio: 0.55,
+            exposed_dark_flat_ratio: 0.55,
+            exposed_all_same_color: false,
+            exposed_color_bgr: [0, 0, 0],
+            exposed_edge_density: 3.2,
+            unexposed_edge_density: 3.5,
+            interior_edge_density: 3.4,
+            quadrant_edges: [3.2, 3.0, 2.8, 3.1],
+            exposed_hash: 42,
+            content_hash: 99,
+            dominant_interior_bgra: Some([0, 0, 0, 255]),
+            edge_bands: None,
+            narrow_vertical_only: false,
+            narrow_marginal_strip: false,
+            large_horizontal_growth: true,
+            large_vertical_growth: false,
+            worst_band_opaque_ratio: 1.0,
+            worst_band_non_black_ratio: 0.0,
+            worst_band_dark_flat_ratio: 1.0,
+            worst_band_dark_bgr: Some([0, 0, 0]),
+            worst_band_is_seam: false,
+            unexposed_bg_bgr: Some([0, 0, 0]),
+            max_contiguous_dark_px: 700,
+            exposed_span_px: 1375,
+        };
+        assert_eq!(
+            evaluate_frame_analysis(&oled_painted_seam, 3.0, false),
+            FrameVerdict::SuspectFlat(RejectReason::DarkBlankFill),
+            "centered #000000 OLED site with painted seam+middle must confirm via quiescence"
+        );
+
+        // Non-OLED dark-slate app (`#20242c`) with a #000000 outer black edge MUST stay hard Rejected!
+        let mut non_oled = oled_painted_seam;
+        non_oled.unexposed_bg_bgr = Some([44, 36, 32]);
+        non_oled.unexposed_non_black_ratio = 1.0;
+        assert_eq!(
+            evaluate_frame_analysis(&non_oled, 3.0, false),
+            FrameVerdict::Rejected(RejectReason::DarkBlankFill),
+            "non-OLED app with pure-black outer edge must remain hard Rejected"
+        );
+
+        // OLED app with a pure-black SEAM void immediately after old_width MUST stay hard Rejected!
+        let mut seam_void = oled_painted_seam;
+        seam_void.worst_band_is_seam = true;
+        assert_eq!(
+            evaluate_frame_analysis(&seam_void, 3.0, false),
+            FrameVerdict::Rejected(RejectReason::DarkBlankFill),
+            "pure-black seam gap on OLED app must remain hard Rejected"
+        );
+    }
+
+    #[test]
+    fn native_fast_same_dpi_uses_short_stability_dwell() {
+        let mut prof = AppRepaintProfiler::default();
+        prof.set_client_engine_hint(101, ClientEngineHint::NativeFast);
+        prof.set_client_engine_hint(202, ClientEngineHint::ChromiumElectron);
+        let (native_dwell, _) = prof.stability_window_100ns(101, true, true, false, false, false);
+        let (electron_dwell, _) = prof.stability_window_100ns(202, true, true, false, false, false);
+        let (native_dpi_dwell, _) =
+            prof.stability_window_100ns(101, true, true, false, true, false);
+        assert_eq!(native_dwell, 24 * 10_000);
+        assert_eq!(electron_dwell, 80 * 10_000);
+        assert_eq!(native_dpi_dwell, 115 * 10_000);
     }
 }

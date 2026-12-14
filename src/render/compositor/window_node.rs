@@ -1003,8 +1003,8 @@ mod win_node {
                 // shrinking-axis gutters when CachedDestination is used during Reshape!).
                 expose_right = max_w > eff_w + 2;
                 expose_bottom = max_h > eff_h + 2;
-                let clip_right = !source_covers_end && expose_right;
-                let clip_bottom = !source_covers_end && expose_bottom;
+                let clip_right = expose_right;
+                let clip_bottom = expose_bottom;
                 let src_w = if source_content_size.0 > 0 {
                     source_content_size.0
                 } else {
@@ -1015,8 +1015,16 @@ mod win_node {
                 } else {
                     source_frame.height
                 };
-                let edge_inset = (((4 * source_backing_dpi.max(96) + 48) / 96) as i32)
-                    .max(GROW_EDGE_CLIP_INSET_PX);
+                // On cold growing edges, clip the full DPI-scaled outer DWM border (4–7 px).
+                // On warm `CachedDestination` shrinking-axis edges (Columns <-> Rows), clip 2 px
+                // to hide the 1px DWM edge line mid-flight while staying covered by Layer 5's
+                // border overlay once landed.
+                let edge_inset = if source_covers_end {
+                    2
+                } else {
+                    (((4 * source_backing_dpi.max(96) + 48) / 96) as i32)
+                        .max(GROW_EDGE_CLIP_INSET_PX)
+                };
                 if (clip_right || clip_bottom) && src_w > edge_inset * 2 && src_h > edge_inset * 2 {
                     let cr = if clip_right {
                         src_w - edge_inset

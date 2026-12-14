@@ -9,20 +9,31 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tungstenite::{Message, accept};
 
-use crate::layout::{Direction, LOCAL_WORKSPACES, Rect, SplitAxis, WindowId};
+use crate::layout::{Direction, LOCAL_WORKSPACES, Rect, ResizeAxis, SplitAxis, WindowId};
 use crate::model::{LayoutMode, WindowMode, WorkspaceModel};
 
 /// Commands sent from external bars (YASB, Caelestia, Zebar, custom bars) over WebSocket.
 #[derive(Clone, Eq, PartialEq, Debug)]
 pub enum CompatCommand {
-    FocusWorkspace { name: String },
+    FocusWorkspace {
+        name: String,
+    },
     FocusNextWorkspace,
     FocusPrevWorkspace,
-    MoveToWorkspace { name: String },
+    MoveToWorkspace {
+        name: String,
+    },
     ToggleTilingDirection,
     SetLayout(LayoutMode),
-    CycleLayout { reverse: bool },
+    CycleLayout {
+        reverse: bool,
+    },
     MoveDirection(Direction),
+    FocusDirection(Direction),
+    Resize {
+        axis: ResizeAxis,
+        delta_percent: i32,
+    },
     ToggleFloating,
     ToggleFullscreen,
     ToggleMinimized,
@@ -639,6 +650,21 @@ pub fn parse_compat_command(args: &[&str]) -> Option<CompatCommand> {
         ["move", "--direction", dir] => serde_json::from_value(json!(dir))
             .ok()
             .map(CompatCommand::MoveDirection),
+        ["focus", "--direction", dir] => serde_json::from_value(json!(dir))
+            .ok()
+            .map(CompatCommand::FocusDirection),
+        ["resize", "--width", raw] => {
+            parse_resize_pct(raw).map(|delta_percent| CompatCommand::Resize {
+                axis: ResizeAxis::Width,
+                delta_percent,
+            })
+        }
+        ["resize", "--height", raw] => {
+            parse_resize_pct(raw).map(|delta_percent| CompatCommand::Resize {
+                axis: ResizeAxis::Height,
+                delta_percent,
+            })
+        }
         ["toggle-tiling-direction"] => Some(CompatCommand::ToggleTilingDirection),
         ["toggle-floating"] => Some(CompatCommand::ToggleFloating),
         ["toggle-fullscreen"] => Some(CompatCommand::ToggleFullscreen),
@@ -649,6 +675,12 @@ pub fn parse_compat_command(args: &[&str]) -> Option<CompatCommand> {
         ["wm-exit"] => Some(CompatCommand::Exit),
         _ => None,
     }
+}
+
+fn parse_resize_pct(raw: &str) -> Option<i32> {
+    let trimmed = raw.strip_suffix('%').unwrap_or(raw);
+    let val: i32 = trimmed.parse().ok()?;
+    (val != 0 && (-50..=50).contains(&val)).then_some(val)
 }
 
 fn client_ok(client_message: &str, data: Value) -> String {

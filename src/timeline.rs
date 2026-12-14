@@ -329,7 +329,8 @@ impl SlideCurve {
                         && a.height <= b.height
                         && (b.width.abs_diff(a.width) > 2 || b.height.abs_diff(a.height) > 2)
                 }));
-        if expanding && motion.compositor_slides && motion.window_easing == Easing::Balanced {
+        if expanding && motion.uses_compositor_slides() && motion.window_easing == Easing::Balanced
+        {
             Self::Expansion
         } else {
             Self::Preset(motion.window_easing)
@@ -748,7 +749,7 @@ impl MotionTimeline {
 
     #[cfg(windows)]
     pub(crate) fn resize_timing(&self) -> Option<SlideTiming> {
-        if !self.active || self.sliding || !self.motion.compositor_slides {
+        if !self.active || self.sliding || !self.motion.uses_compositor_slides() {
             return None;
         }
         let delay = self.composed_ns.map_or(0, |frame| {
@@ -845,7 +846,7 @@ impl MotionTimeline {
     /// A redirected slide already has a visible root and starts at its last pose.
     #[cfg(windows)]
     pub(crate) fn compositor_timing(&self, hz: Option<u32>) -> Option<SlideTiming> {
-        if !self.active || !self.sliding || !self.motion.compositor_slides {
+        if !self.active || !self.sliding || !self.motion.uses_compositor_slides() {
             return None;
         }
         let delay = match (self.slide_lead_ns, hz) {

@@ -304,6 +304,20 @@ impl<B: PlatformBackend> Controller<B> {
         now_ns: u64,
         prepare: impl FnOnce(&mut MotionTimeline, &[TrackTarget]),
     ) -> Result<ModelTransition, ControllerError> {
+        self.execute_with_preview_meta(command, now_ns, |timeline, targets, _, _| {
+            prepare(timeline, targets);
+        })
+    }
+
+    /// Variant of [`Self::execute_with_preview`] exposing the classified [`TransitionKind`]
+    /// and post-command focused window so the hybrid GPU compositor can align borders,
+    /// z-order, and adaptive repaint budgets accurately before native placement runs.
+    pub fn execute_with_preview_meta(
+        &mut self,
+        command: ManagerCommand,
+        now_ns: u64,
+        prepare: impl FnOnce(&mut MotionTimeline, &[TrackTarget], TransitionKind, Option<WindowId>),
+    ) -> Result<ModelTransition, ControllerError> {
         let slide = command
             .workspace_switch(&self.model)
             .and_then(|(monitor, workspace)| {
@@ -461,7 +475,12 @@ impl<B: PlatformBackend> Controller<B> {
             let _ = preview
                 .lifecycle
                 .start_or_retarget(now_ms, duration_ms, &source_ids);
-            prepare(&mut preview.timeline, &tracks);
+            prepare(
+                &mut preview.timeline,
+                &tracks,
+                kind,
+                transition.focused_window_after,
+            );
             if !preview.timeline.is_active() {
                 preview.lifecycle.cancel();
             }

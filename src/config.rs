@@ -79,11 +79,36 @@ pub enum Easing {
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RendererMode {
+    Native,
+    Legacy,
+    Hybrid,
+}
+
+impl RendererMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Legacy => "legacy",
+            Self::Hybrid => "hybrid",
+        }
+    }
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MotionSection {
     pub enabled: bool,
+    pub renderer: Option<RendererMode>,
     pub compositor_slides: bool,
     pub gpu_surface_cache: bool,
+    pub gpu_memory_budget_mb: u32,
+    pub max_cached_surfaces: usize,
+    pub max_variants_per_window: usize,
+    pub capture_retention_ms: u64,
+    pub adaptive_repaint_protection: bool,
+    pub diagnostics: bool,
     pub workspace_easing: Easing,
     pub window_easing: Easing,
     pub workspace_switch_ms: u64,
@@ -97,8 +122,15 @@ pub struct MotionSection {
 impl MotionSection {
     pub const DEFAULT: Self = Self {
         enabled: true,
+        renderer: None,
         compositor_slides: false,
         gpu_surface_cache: true,
+        gpu_memory_budget_mb: 160,
+        max_cached_surfaces: 16,
+        max_variants_per_window: 4,
+        capture_retention_ms: 8_000,
+        adaptive_repaint_protection: true,
+        diagnostics: false,
         workspace_easing: Easing::EaseOut,
         window_easing: Easing::EaseOut,
         workspace_switch_ms: 500,
@@ -108,6 +140,36 @@ impl MotionSection {
         small_adjustment_ms: 105,
         reflow_or_swap_ms: 310,
     };
+
+    /// Resolves the active renderer preserving backward compatibility for
+    /// existing configs that omit `renderer`.
+    pub const fn effective_renderer(&self) -> RendererMode {
+        if !self.enabled {
+            return RendererMode::Native;
+        }
+        match self.renderer {
+            Some(mode) => mode,
+            None => {
+                if self.compositor_slides {
+                    RendererMode::Hybrid
+                } else {
+                    RendererMode::Legacy
+                }
+            }
+        }
+    }
+
+    /// True when DirectComposition compositor-clock timing should be used.
+    pub const fn uses_compositor_slides(&self) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        match self.renderer {
+            Some(RendererMode::Native) => false,
+            Some(RendererMode::Hybrid) => true,
+            Some(RendererMode::Legacy) | None => self.compositor_slides,
+        }
+    }
 }
 
 impl Default for MotionSection {
@@ -298,6 +360,30 @@ impl MotionConfig {
                     "appearance.{label} must be #RRGGBB (got '{hex}')"
                 )));
             }
+        }
+        if !(16..=1024).contains(&self.motion.gpu_memory_budget_mb) {
+            return Err(ConfigError::Validation(format!(
+                "motion.gpu_memory_budget_mb must be in 16..=1024 (got {})",
+                self.motion.gpu_memory_budget_mb
+            )));
+        }
+        if !(2..=64).contains(&self.motion.max_cached_surfaces) {
+            return Err(ConfigError::Validation(format!(
+                "motion.max_cached_surfaces must be in 2..=64 (got {})",
+                self.motion.max_cached_surfaces
+            )));
+        }
+        if !(1..=8).contains(&self.motion.max_variants_per_window) {
+            return Err(ConfigError::Validation(format!(
+                "motion.max_variants_per_window must be in 1..=8 (got {})",
+                self.motion.max_variants_per_window
+            )));
+        }
+        if self.motion.capture_retention_ms > 60_000 {
+            return Err(ConfigError::Validation(format!(
+                "motion.capture_retention_ms must be <= 60000 ms (got {})",
+                self.motion.capture_retention_ms
+            )));
         }
         for (name, ms) in [
             ("workspace_switch_ms", self.motion.workspace_switch_ms),

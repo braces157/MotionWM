@@ -105,6 +105,7 @@ pub struct GpuTextureMeta {
     pub dominant_bg_bgra: Option<[u8; 4]>,
     pub edge_bands: Option<SafeEdgeBands>,
     pub baseline_edge_density: f32,
+    pub dark_band_mask: (u16, u16),
     pub content_hash: u64,
     pub title_hash: u64,
     pub content_epoch: u64,
@@ -1095,7 +1096,8 @@ mod win {
             generation: u64,
             dominant_bg_bgra: Option<[u8; 4]>,
             edge_bands: Option<SafeEdgeBands>,
-            baseline_edge_density: f32,
+            baseline_edge_density: Option<f32>,
+            dark_band_mask: Option<(u16, u16)>,
             content_hash: u64,
             title_hash: u64,
         ) -> Result<Rc<IDCompositionSurface>> {
@@ -1140,8 +1142,11 @@ mod win {
                 if edge_bands.is_some() {
                     meta.edge_bands = edge_bands;
                 }
-                if baseline_edge_density > 0.0 {
-                    meta.baseline_edge_density = baseline_edge_density;
+                if let Some(density) = baseline_edge_density {
+                    meta.baseline_edge_density = density;
+                }
+                if let Some(mask) = dark_band_mask {
+                    meta.dark_band_mask = mask;
                 }
                 if content_hash != 0 {
                     meta.content_hash = content_hash;
@@ -1156,7 +1161,7 @@ mod win {
                     window,
                     dominant_bg_bgra,
                     edge_bands,
-                    baseline_edge_density,
+                    baseline_edge_density.unwrap_or(0.0),
                 );
                 return Ok(surface);
             }
@@ -1200,7 +1205,8 @@ mod win {
                 validity: TextureValidity::Valid,
                 dominant_bg_bgra,
                 edge_bands,
-                baseline_edge_density,
+                baseline_edge_density: baseline_edge_density.unwrap_or(0.0),
+                dark_band_mask: dark_band_mask.unwrap_or((0, 0)),
                 content_hash,
                 title_hash,
                 content_epoch: current_epoch,
@@ -1306,6 +1312,7 @@ mod tests {
             dominant_bg_bgra: Some([30, 28, 34, 255]),
             edge_bands: None,
             baseline_edge_density: 0.25,
+            dark_band_mask: (0, 0),
             content_hash: 0xABCD,
             title_hash: 0x1111,
             content_epoch: 0,
@@ -1676,5 +1683,135 @@ mod tests {
                 .lookup(WindowId(9), 900, 600, 96, Duration::from_secs(60), t0)
                 .is_some()
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reused_surface_replaces_stale_density_on_measured_zero_but_preserves_unmeasured() {
+        use windows::Win32::Graphics::Direct3D11::{D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT};
+        use windows::Win32::Graphics::DirectComposition::{
+            DCompositionCreateDevice2, IDCompositionDesktopDevice,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+        };
+        use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+        use windows::core::Interface;
+
+        let gpu = crate::render::d3d11::D3d11Context::new().expect("D3D11 device");
+        let dxgi: IDXGIDevice = gpu.device().cast().expect("IDXGIDevice");
+        let dcomp: IDCompositionDesktopDevice =
+            unsafe { DCompositionCreateDevice2(&dxgi) }.expect("DComp device");
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: 64,
+            Height: 64,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: 0,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut tex = None;
+        unsafe { gpu.device().CreateTexture2D(&desc, None, Some(&mut tex)) }.expect("tex");
+        let tex = tex.unwrap();
+        let rect = Rect::new(0, 0, 64, 64);
+
+        let mut pool = GpuTexturePool::new(TexturePoolConfig::default());
+        let first = pool
+            .upload_validated(
+                &gpu,
+                &dcomp,
+                WindowId(1),
+                1,
+                100,
+                0,
+                96,
+                rect,
+                rect,
+                &tex,
+                64,
+                64,
+                100,
+                1,
+                None,
+                None,
+                Some(3.5),
+                Some((1 << 8, 0)),
+                11,
+                22,
+            )
+            .expect("first upload");
+        drop(first);
+
+        // Unmeasured input (None) must preserve the existing baseline and seam mask.
+        let keep = pool
+            .upload_validated(
+                &gpu,
+                &dcomp,
+                WindowId(1),
+                1,
+                100,
+                0,
+                96,
+                rect,
+                rect,
+                &tex,
+                64,
+                64,
+                200,
+                2,
+                None,
+                None,
+                None,
+                None,
+                12,
+                22,
+            )
+            .expect("unmeasured overwrite");
+        drop(keep);
+        let (meta_keep, surf_keep) = pool
+            .lookup_detailed(WindowId(1), 64, 64, 96, Duration::from_secs(60), 22)
+            .expect("lookup after None");
+        assert_eq!(meta_keep.baseline_edge_density, 3.5);
+        assert_eq!(meta_keep.dark_band_mask, (1 << 8, 0));
+        drop(surf_keep);
+
+        // Measured zero (Some(0.0)) and cleared mask must replace stale metadata.
+        let zeroed = pool
+            .upload_validated(
+                &gpu,
+                &dcomp,
+                WindowId(1),
+                1,
+                100,
+                0,
+                96,
+                rect,
+                rect,
+                &tex,
+                64,
+                64,
+                300,
+                3,
+                None,
+                None,
+                Some(0.0),
+                Some((0, 0)),
+                13,
+                22,
+            )
+            .expect("measured zero overwrite");
+        drop(zeroed);
+        let (meta_zero, _) = pool
+            .lookup_detailed(WindowId(1), 64, 64, 96, Duration::from_secs(60), 22)
+            .expect("lookup after Some(0.0)");
+        assert_eq!(meta_zero.baseline_edge_density, 0.0);
+        assert_eq!(meta_zero.dark_band_mask, (0, 0));
     }
 }

@@ -22,6 +22,18 @@ const PROBE_ACTIVE_WAIT_MS: u64 = 3;
 const POST_HANDOFF_WATCH_MS: u64 = 350;
 pub const SETTLE_TOLERANCE_PX: i32 = 2;
 
+/// Whether a same-display pair still needs a texture for this tile.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum PairCapture {
+    None,
+    Cold,
+    Cached {
+        edge_density_bits: u32,
+        dark_cols: u16,
+        dark_rows: u16,
+    },
+}
+
 /// Capture/validation request submitted for one window during a transition.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct CaptureTarget {
@@ -37,12 +49,14 @@ pub struct CaptureTarget {
     pub is_reversed_growth: bool,
     pub previous_content_hash: Option<u64>,
     pub deadline_ns: u64,
+    pub monitor_deadline_ns: u64,
     pub adaptive_protection: bool,
     pub was_uncloaked_resize: bool,
     pub source_dpi: u32,
     pub target_dpi: u32,
     pub monitor_id: u32,
     pub cache_only: bool,
+    pub pair: PairCapture,
     pub category: TransitionCategory,
     pub engine_hint: ClientEngineHint,
 }
@@ -51,6 +65,11 @@ pub struct CaptureTarget {
 impl CaptureTarget {
     fn is_shrink(&self) -> bool {
         self.target_width <= self.old_width && self.target_height <= self.old_height
+    }
+
+    fn effective_monitor_deadline_ns(&self) -> u64 {
+        self.monitor_deadline_ns
+            .max(self.deadline_ns.saturating_add(200_000_000))
     }
 }
 
@@ -68,6 +87,7 @@ pub struct ValidatedGpuFrame {
     pub frame_qpc_100ns: i64,
     pub dominant_bg_bgra: Option<[u8; 4]>,
     pub interior_edge_density: f32,
+    pub dark_band_mask: (u16, u16),
     pub content_hash: u64,
 }
 
@@ -274,6 +294,22 @@ pub(crate) fn should_monitor_until_handoff(target: &CaptureTarget, is_multi_stag
                 | TransitionCategory::MonitorDpiTransfer
                 | TransitionCategory::RapidReversal
         )
+}
+
+// Only checked on the latest, drained frame. The normal static-page
+// timeout remains in effect for any margin without continuous coverage.
+#[cfg(any(windows, test))]
+fn margin_settled(since: Option<i64>, now: i64) -> bool {
+    since.is_some_and(|start| start > 0 && now.saturating_sub(start) >= 90 * 10_000)
+}
+
+#[cfg(any(windows, test))]
+fn cold_pair_needs_preview(
+    pair: PairCapture,
+    emitted_preview: bool,
+    painted_margin_since: Option<i64>,
+) -> bool {
+    pair == PairCapture::Cold && !emitted_preview && painted_margin_since.is_some()
 }
 
 /// Unified confirmation requirements ensuring rapid reversals can NEVER bypass mixed-DPI
@@ -726,9 +762,10 @@ mod win_worker {
 
     use super::{
         CaptureEvent, CapturePoolConfig, CaptureShared, CaptureTarget, CompletionDisposition,
-        FrameSequencer, POST_HANDOFF_WATCH_MS, PROBE_ACTIVE_WAIT_MS, SETTLE_TOLERANCE_PX,
-        ValidatedGpuFrame, compute_confirmation_requirements, frame_is_invalidating_size,
-        is_inflight_stale_after_invalidation, should_monitor_until_handoff,
+        FrameSequencer, POST_HANDOFF_WATCH_MS, PROBE_ACTIVE_WAIT_MS, PairCapture,
+        SETTLE_TOLERANCE_PX, ValidatedGpuFrame, compute_confirmation_requirements,
+        frame_is_invalidating_size, is_inflight_stale_after_invalidation,
+        should_monitor_until_handoff,
     };
     use crate::layout::WindowId;
     use crate::model::HandleFingerprint;
@@ -840,6 +877,7 @@ mod win_worker {
             frame_qpc_100ns: i64,
             dominant_bg_bgra: Option<[u8; 4]>,
             interior_edge_density: f32,
+            dark_band_mask: (u16, u16),
             content_hash: u64,
         ) -> Option<ValidatedGpuFrame> {
             if !self.shared_with_compositor || width == 0 || height == 0 {
@@ -912,6 +950,7 @@ mod win_worker {
                 frame_qpc_100ns,
                 dominant_bg_bgra,
                 interior_edge_density,
+                dark_band_mask,
                 content_hash,
             })
         }
@@ -936,6 +975,8 @@ mod win_worker {
     }
 
     struct PendingQuiescence {
+        painted_margin_since: Option<i64>,
+        emitted_preview: bool,
         first_qpc_100ns: i64,
         frame_seq: u64,
         content_hash: u64,
@@ -1633,7 +1674,9 @@ mod win_worker {
                         let prof = shared.profiler.lock().unwrap_or_else(|p| p.into_inner());
                         prof.flat_pane_quiescence_for_category_100ns(target.pid, target.category)
                     };
-                    if now_qpc.saturating_sub(q.first_qpc_100ns) >= wait_100ns {
+                    if now_qpc.saturating_sub(q.first_qpc_100ns) >= wait_100ns
+                        || super::margin_settled(q.painted_margin_since, now_qpc)
+                    {
                         let done = self.pending_quiescence.take().unwrap();
                         return PollResult::Ready {
                             dominant_bg_bgra: done.dominant_bg,
@@ -1698,7 +1741,29 @@ mod win_worker {
             );
             let observed_transparent = analysis.unexposed_opaque_ratio < 0.90;
 
-            match evaluate_frame_analysis(&analysis, baseline_edges, is_transparent) {
+            let mut verdict = evaluate_frame_analysis(&analysis, baseline_edges, is_transparent);
+            // A one-pixel difference in the old split can move the seam probe
+            // onto a dark line on a fully painted page. Require a fresh exact
+            // destination reference and matching structure before starting dwell.
+            let matched_seam = matches!(
+                target.pair,
+                PairCapture::Cached {
+                    edge_density_bits,
+                    dark_cols,
+                    dark_rows,
+                } if exact_size
+                    && !observed_transparent
+                    && !is_transparent
+                    && analysis.matches_cached_seam(
+                        f32::from_bits(edge_density_bits),
+                        dark_cols,
+                        dark_rows,
+                    )
+            );
+            if matched_seam && verdict == FrameVerdict::Rejected(RejectReason::DarkBlankFill) {
+                verdict = FrameVerdict::SuspectFlat(RejectReason::DarkBlankFill);
+            }
+            match verdict {
                 FrameVerdict::Rejected(reason) => {
                     self.saw_transient_resize = true;
                     self.saw_blank_pane = true;
@@ -1742,25 +1807,53 @@ mod win_worker {
                     let paint_ms = origin_qpc.map(|sub| {
                         (inflight.frame_qpc.saturating_sub(sub).max(0) as f64) / 10_000.0
                     });
-                    let captured = if exact_size {
-                        ctx.copy_validated_snapshot(
-                            target.generation,
-                            target.window,
-                            target.monitor_id,
-                            inflight.frame_seq,
-                            &inflight.texture,
-                            inflight.valid_w,
-                            inflight.valid_h,
-                            inflight.frame_qpc,
-                            analysis.dominant_interior_bgra,
-                            analysis.interior_edge_density,
-                            analysis.content_hash,
-                        )
-                    } else {
-                        None
-                    };
+                    // Reflow can change the exposed hash on every frame while the
+                    // page margin remains painted. Track its uninterrupted coverage
+                    // separately. A weak sample clears it, even on a matching hash.
+                    let (previous, prev_emitted) =
+                        self.pending_quiescence.as_ref().map_or((None, false), |q| {
+                            (q.painted_margin_since, q.emitted_preview)
+                        });
+                    let painted_margin_since = (target.pair != PairCapture::None
+                        && reason == RejectReason::DarkBlankFill
+                        && exact_size
+                        && !observed_transparent
+                        && !is_transparent
+                        && (analysis.painted_margin_preview() || matched_seam))
+                        .then_some(previous.unwrap_or(inflight.frame_qpc));
+                    // Track preview emission separately from margin dwell so a
+                    // transient allocation failure retries without resetting dwell.
+                    let emitted_preview = prev_emitted && painted_margin_since.is_some();
+                    // StaticQuiescence textures aren't published to the destination
+                    // cache. A cold tile needs just the first covered preview.
+                    let needs_preview = super::cold_pair_needs_preview(
+                        target.pair,
+                        emitted_preview,
+                        painted_margin_since,
+                    );
+                    let captured =
+                        if exact_size && (target.pair == PairCapture::None || needs_preview) {
+                            ctx.copy_validated_snapshot(
+                                target.generation,
+                                target.window,
+                                target.monitor_id,
+                                inflight.frame_seq,
+                                &inflight.texture,
+                                inflight.valid_w,
+                                inflight.valid_h,
+                                inflight.frame_qpc,
+                                analysis.dominant_interior_bgra,
+                                analysis.interior_edge_density,
+                                (analysis.dark_cols, analysis.dark_rows),
+                                analysis.content_hash,
+                            )
+                        } else {
+                            None
+                        };
                     match &mut self.pending_quiescence {
                         Some(q) if q.exposed_hash == analysis.exposed_hash => {
+                            q.painted_margin_since = painted_margin_since;
+                            q.emitted_preview = emitted_preview;
                             q.frame_seq = inflight.frame_seq;
                             q.content_hash = analysis.content_hash;
                             q.frame_ns = inflight.frame_ns;
@@ -1772,6 +1865,8 @@ mod win_worker {
                         }
                         _ => {
                             self.pending_quiescence = Some(PendingQuiescence {
+                                painted_margin_since,
+                                emitted_preview,
                                 first_qpc_100ns: inflight.frame_qpc,
                                 frame_seq: inflight.frame_seq,
                                 content_hash: analysis.content_hash,
@@ -1788,27 +1883,49 @@ mod win_worker {
                             });
                         }
                     }
+                    // The first covered capture may supply a preview. It never
+                    // enters the cache or authorizes handoff on its own.
+                    if needs_preview
+                        && let Some(q) = &mut self.pending_quiescence
+                        && let Some(frame) = q.captured.take()
+                    {
+                        q.emitted_preview = true;
+                        return PollResult::Provisional {
+                            dominant_bg_bgra: q.dominant_bg,
+                            edge_bands: q.edge_bands,
+                            interior_edge_density: q.interior_edge_density,
+                            content_hash: q.content_hash,
+                            frame_ns: q.frame_ns,
+                            frame_seq: q.frame_seq,
+                            exposed_cells: q.exposed_cells,
+                            readback_slot: q.readback_slot,
+                            captured: Some(frame),
+                        };
+                    }
                     PollResult::Rejected(reason)
                 }
                 FrameVerdict::Valid => {
                     self.pending_quiescence = None;
-                    let captured = if exact_size {
-                        ctx.copy_validated_snapshot(
-                            target.generation,
-                            target.window,
-                            target.monitor_id,
-                            inflight.frame_seq,
-                            &inflight.texture,
-                            inflight.valid_w,
-                            inflight.valid_h,
-                            inflight.frame_qpc,
-                            analysis.dominant_interior_bgra,
-                            analysis.interior_edge_density,
-                            analysis.content_hash,
-                        )
-                    } else {
-                        None
-                    };
+                    let cached_preview = matches!(target.pair, PairCapture::Cached { .. });
+                    let captured =
+                        if exact_size && !(cached_preview && provisional_only && !monitoring) {
+                            ctx.copy_validated_snapshot(
+                                target.generation,
+                                target.window,
+                                target.monitor_id,
+                                inflight.frame_seq,
+                                &inflight.texture,
+                                inflight.valid_w,
+                                inflight.valid_h,
+                                inflight.frame_qpc,
+                                analysis.dominant_interior_bgra,
+                                analysis.interior_edge_density,
+                                (analysis.dark_cols, analysis.dark_rows),
+                                analysis.content_hash,
+                            )
+                        } else {
+                            None
+                        };
 
                     // While monitoring a ready/post-handoff window, a valid frame does not
                     // revoke readiness; emit a fresh Provisional texture update if available.
@@ -1991,25 +2108,28 @@ mod win_worker {
                             // First valid frame entering confirmation: optionally surface a
                             // provisional GPU texture right away for crisp Layer 4 display while
                             // holding native handoff until reversal/stability confirmation completes.
-                            let provisional_copy =
-                                if !self.emitted_provisional_for_valid && exact_size {
-                                    self.emitted_provisional_for_valid = true;
-                                    ctx.copy_validated_snapshot(
-                                        target.generation,
-                                        target.window,
-                                        target.monitor_id,
-                                        inflight.frame_seq,
-                                        &inflight.texture,
-                                        inflight.valid_w,
-                                        inflight.valid_h,
-                                        inflight.frame_qpc,
-                                        analysis.dominant_interior_bgra,
-                                        analysis.interior_edge_density,
-                                        analysis.content_hash,
-                                    )
-                                } else {
-                                    None
-                                };
+                            let provisional_copy = if !cached_preview
+                                && !self.emitted_provisional_for_valid
+                                && exact_size
+                            {
+                                self.emitted_provisional_for_valid = true;
+                                ctx.copy_validated_snapshot(
+                                    target.generation,
+                                    target.window,
+                                    target.monitor_id,
+                                    inflight.frame_seq,
+                                    &inflight.texture,
+                                    inflight.valid_w,
+                                    inflight.valid_h,
+                                    inflight.frame_qpc,
+                                    analysis.dominant_interior_bgra,
+                                    analysis.interior_edge_density,
+                                    (analysis.dark_cols, analysis.dark_rows),
+                                    analysis.content_hash,
+                                )
+                            } else {
+                                None
+                            };
                             self.pending_confirmation = Some(PendingConfirmation {
                                 started_qpc_100ns: inflight.frame_qpc,
                                 first_stable_qpc_100ns: inflight.frame_qpc,
@@ -2653,9 +2773,9 @@ mod win_worker {
                         }
                     }
                     EntryPhase::MonitoringUntilHandoff { .. } => {
-                        // Allow brief blend-completion headroom past `deadline_ns` before
-                        // retiring an unnotified monitor entry safely.
-                        if now_ns >= active[i].target.deadline_ns.saturating_add(200_000_000) {
+                        // Keep monitoring active through any sibling/pair reveal tail,
+                        // with a bounded fallback if a handoff notification is lost.
+                        if now_ns >= active[i].target.effective_monitor_deadline_ns() {
                             let expired = active.swap_remove(i);
                             if let Tracker::Wgc(s) = expired.tracker {
                                 warm.park(
@@ -3326,12 +3446,14 @@ mod tests {
             is_reversed_growth: false,
             previous_content_hash: None,
             deadline_ns: 1_000_000_000,
+            monitor_deadline_ns: 0,
             adaptive_protection: true,
             was_uncloaked_resize: false,
             source_dpi: 168,
             target_dpi: 168,
             monitor_id: 0,
             cache_only: false,
+            pair: PairCapture::None,
             category: TransitionCategory::SmallAdjustment,
             engine_hint: ClientEngineHint::NativeFast,
         };
@@ -3341,6 +3463,66 @@ mod tests {
         target.engine_hint = ClientEngineHint::NativeFast;
         target.target_dpi = 120;
         assert!(should_monitor_until_handoff(&target, false));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn covered_margin_waits_for_continuous_evidence() {
+        let first = 1_000_000;
+        assert!(!margin_settled(None, first + 5_000_000));
+        assert!(!margin_settled(Some(first), first + 890_000));
+        assert!(margin_settled(Some(first), first + 900_000));
+        assert!(!margin_settled(Some(first + 880_000), first + 900_000));
+
+        // Failed copy keeps emitted_preview false so the next covered frame retries.
+        assert!(cold_pair_needs_preview(
+            PairCapture::Cold,
+            false,
+            Some(first)
+        ));
+        assert!(!cold_pair_needs_preview(
+            PairCapture::Cold,
+            true,
+            Some(first)
+        ));
+        assert!(!cold_pair_needs_preview(PairCapture::Cold, false, None));
+        assert!(!cold_pair_needs_preview(
+            PairCapture::None,
+            false,
+            Some(first)
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn monitor_deadline_honors_paired_reveal_tail_with_bounded_fallback() {
+        let mut target = CaptureTarget {
+            generation: 1,
+            window: WindowId(1),
+            hwnd: 1,
+            pid: 20,
+            old_width: 1354,
+            old_height: 1736,
+            target_width: 2729,
+            target_height: 858,
+            not_before_ns: 0,
+            is_reversed_growth: false,
+            previous_content_hash: None,
+            deadline_ns: 590_000_000,
+            monitor_deadline_ns: 0,
+            adaptive_protection: true,
+            was_uncloaked_resize: false,
+            source_dpi: 168,
+            target_dpi: 168,
+            monitor_id: 0,
+            cache_only: false,
+            pair: PairCapture::Cold,
+            category: TransitionCategory::LayoutReshape,
+            engine_hint: ClientEngineHint::ChromiumElectron,
+        };
+        assert_eq!(target.effective_monitor_deadline_ns(), 790_000_000);
+        target.monitor_deadline_ns = 1_240_000_000;
+        assert_eq!(target.effective_monitor_deadline_ns(), 1_240_000_000);
     }
 
     #[cfg(windows)]
@@ -3395,6 +3577,7 @@ mod tests {
                 frame_qpc_100ns: 1000,
                 dominant_bg_bgra: None,
                 interior_edge_density: 1.0,
+                dark_band_mask: (0, 0),
                 content_hash: 0xAA,
             });
             frames.push(ValidatedGpuFrame {
@@ -3409,6 +3592,7 @@ mod tests {
                 frame_qpc_100ns: 2000,
                 dominant_bg_bgra: None,
                 interior_edge_density: 1.5,
+                dark_band_mask: (0, 0),
                 content_hash: 0xBB,
             });
         }

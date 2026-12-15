@@ -162,6 +162,10 @@ pub struct FrameAnalysis {
     pub worst_band_dark_flat_ratio: f32,
     pub worst_band_dark_bgr: Option<[u8; 3]>,
     pub worst_band_is_seam: bool,
+    pub dark_cols: u16,
+    pub dark_rows: u16,
+    pub seam_dark_cols: u16,
+    pub seam_dark_rows: u16,
     pub max_contiguous_dark_px: i32,
     pub exposed_span_px: i32,
     pub interior_edge_density: f32,
@@ -174,6 +178,46 @@ pub struct FrameAnalysis {
     pub narrow_marginal_strip: bool,
     pub large_horizontal_growth: bool,
     pub large_vertical_growth: bool,
+}
+
+impl FrameAnalysis {
+    /// Evidence for a painted dark outer margin on two-tile reflows.
+    /// A painted toolbar above a blank pane cannot satisfy all four quadrants.
+    pub(super) fn painted_margin_preview(&self) -> bool {
+        !self.worst_band_is_seam && self.has_painted_quadrants()
+    }
+
+    pub(super) fn matches_cached_seam(
+        &self,
+        cached_edges: f32,
+        cached_dark_cols: u16,
+        cached_dark_rows: u16,
+    ) -> bool {
+        self.worst_band_is_seam
+            && (self.seam_dark_cols != 0 || self.seam_dark_rows != 0)
+            && (self.seam_dark_cols & !cached_dark_cols) == 0
+            && (self.seam_dark_rows & !cached_dark_rows) == 0
+            && self.worst_band_opaque_ratio >= 0.99
+            && self.worst_band_non_black_ratio >= 0.95
+            && self.max_contiguous_dark_px <= self.exposed_span_px / 6
+            && self.exposed_flat_ratio <= 0.65
+            && cached_edges >= 1.0
+            && (self.interior_edge_density - cached_edges).abs() <= cached_edges * 0.10
+            && self.has_painted_quadrants()
+    }
+
+    fn has_painted_quadrants(&self) -> bool {
+        self.exposed_opaque_ratio >= 0.99
+            && self.exposed_non_black_ratio >= 0.95
+            && self.exposed_flat_ratio <= 0.80
+            && self.exposed_edge_density >= 1.0
+            && self.quadrant_edges.iter().all(|&edges| edges >= 0.8)
+            && self.max_contiguous_dark_px <= self.exposed_span_px / 3
+            && self
+                .unexposed_bg_bgr
+                .zip(self.worst_band_dark_bgr)
+                .is_some_and(|(bg, margin)| bgr_matches_close(bg, margin, 8))
+    }
 }
 
 /// Extracts safe uniform background continuation bands from the 16x16 GPU grid.
@@ -848,8 +892,27 @@ fn analyze_grid_impl(
         is_seam: false,
     };
     let mut max_contiguous_dark_px = 0i32;
+    let mut dark_cols = 0u16;
+    for tx in 0..GRID_DIM {
+        if summarize_band((2..GRID_DIM - 2).map(|ty| cells[ty * GRID_DIM + tx]))
+            .is_some_and(|b| b.dark_flat_ratio >= 0.85)
+        {
+            dark_cols |= 1u16 << tx;
+        }
+    }
+    let mut dark_rows = 0u16;
+    for ty in 0..GRID_DIM {
+        if summarize_band((2..GRID_DIM - 2).map(|tx| cells[ty * GRID_DIM + tx]))
+            .is_some_and(|b| b.dark_flat_ratio >= 0.85)
+        {
+            dark_rows |= 1u16 << ty;
+        }
+    }
+    let mut seam_dark_cols = 0u16;
+    let mut seam_dark_rows = 0u16;
 
     if grew_w {
+        let cell_w = nw / (GRID_DIM as f32);
         if let Some(strip) = right_strip {
             for &c in strip {
                 exposed.hash = fold_cell_hash(exposed.hash, c);
@@ -864,11 +927,17 @@ fn analyze_grid_impl(
             }
             if let Some(b) = summarize_band(strip.iter().copied()) {
                 worst.observe(b, true);
+                if b.dark_flat_ratio >= 0.85 || b.non_black_ratio <= 0.05 {
+                    let seam_pad = 8.0f32.min((nw - ow) / 8.0);
+                    let seam_w = ((nw - ow) / 4.0).clamp(1.0, 200.0);
+                    let center_x = (ow + seam_pad + seam_w * 0.5).min(nw - 1.0);
+                    let tx = ((center_x / cell_w) as usize).min(GRID_DIM - 1);
+                    seam_dark_cols |= 1u16 << tx;
+                }
             }
         }
         // Inspect every exposed column (including outer columns 14..15 and seam column)
         // across client-interior rows (skipping titlebar/status bar/rounded corners).
-        let cell_w = nw / (GRID_DIM as f32);
         let mut dark_run_cols = 0i32;
         for tx in 0..GRID_DIM {
             let cell_x_lo = (tx as f32) * cell_w;
@@ -883,6 +952,9 @@ fn analyze_grid_impl(
                     // unless a real GPU strip is present, while ALWAYS checking opacity & pure black.
                     if right_strip.is_some() || tx < GRID_DIM - 2 {
                         worst.observe(b, is_seam_col);
+                        if is_seam_col && (b.dark_flat_ratio >= 0.85 || b.non_black_ratio <= 0.05) {
+                            seam_dark_cols |= 1u16 << tx;
+                        }
                         if b.dark_flat_ratio >= 0.85 {
                             dark_run_cols += 1;
                             max_contiguous_dark_px = max_contiguous_dark_px
@@ -901,6 +973,7 @@ fn analyze_grid_impl(
     }
 
     if grew_h {
+        let cell_h = nh / (GRID_DIM as f32);
         if let Some(strip) = bottom_strip {
             for &c in strip {
                 exposed.hash = fold_cell_hash(exposed.hash, c);
@@ -915,9 +988,15 @@ fn analyze_grid_impl(
             }
             if let Some(b) = summarize_band(strip.iter().copied()) {
                 worst.observe(b, true);
+                if b.dark_flat_ratio >= 0.85 || b.non_black_ratio <= 0.05 {
+                    let seam_pad = 8.0f32.min((nh - oh) / 8.0);
+                    let seam_h = ((nh - oh) / 4.0).clamp(1.0, 200.0);
+                    let center_y = (oh + seam_pad + seam_h * 0.5).min(nh - 1.0);
+                    let ty = ((center_y / cell_h) as usize).min(GRID_DIM - 1);
+                    seam_dark_rows |= 1u16 << ty;
+                }
             }
         }
-        let cell_h = nh / (GRID_DIM as f32);
         let mut dark_run_rows = 0i32;
         for ty in 0..GRID_DIM {
             let cell_y_lo = (ty as f32) * cell_h;
@@ -928,6 +1007,9 @@ fn analyze_grid_impl(
                     let is_seam_row = cell_y_lo < oh + cell_h;
                     if bottom_strip.is_some() || ty < GRID_DIM - 2 {
                         worst.observe(b, is_seam_row);
+                        if is_seam_row && (b.dark_flat_ratio >= 0.85 || b.non_black_ratio <= 0.05) {
+                            seam_dark_rows |= 1u16 << ty;
+                        }
                         if b.dark_flat_ratio >= 0.85 {
                             dark_run_rows += 1;
                             max_contiguous_dark_px = max_contiguous_dark_px
@@ -1106,6 +1188,10 @@ fn analyze_grid_impl(
         worst_band_dark_flat_ratio,
         worst_band_dark_bgr,
         worst_band_is_seam,
+        dark_cols,
+        dark_rows,
+        seam_dark_cols,
+        seam_dark_rows,
         max_contiguous_dark_px,
         exposed_span_px,
         interior_edge_density,
@@ -3062,6 +3148,58 @@ mod tests {
     }
 
     #[test]
+    fn paired_margin_preview_requires_detail_beyond_the_toolbar() {
+        let grid = make_grid(|_, _| rich_cell([23, 17, 13, 255]));
+        let mut a = analyze_tile_grid(&grid, 1354, 1736, 2729, 858);
+        a.unexposed_bg_bgr = Some([23, 17, 13]);
+        a.worst_band_dark_bgr = a.unexposed_bg_bgr;
+        a.worst_band_is_seam = false;
+        a.exposed_flat_ratio = 0.75;
+        a.max_contiguous_dark_px = a.exposed_span_px / 4;
+        assert!(a.painted_margin_preview());
+        a.quadrant_edges[3] = 0.;
+        assert!(!a.painted_margin_preview());
+        a.quadrant_edges[3] = 1.;
+        a.worst_band_is_seam = true;
+        a.seam_dark_cols = 1 << 8;
+        assert!(!a.painted_margin_preview());
+        assert!(!a.matches_cached_seam(a.interior_edge_density, 1 << 8, 0));
+        a.max_contiguous_dark_px = a.exposed_span_px / 8;
+        a.exposed_flat_ratio = 0.50;
+        // Cached texture without dark pixels at seam column 8 must keep rejecting.
+        assert!(!a.matches_cached_seam(a.interior_edge_density, 0, 0));
+        assert!(!a.matches_cached_seam(a.interior_edge_density, 1 << 9, 0));
+        assert!(a.matches_cached_seam(a.interior_edge_density, 1 << 8, 0));
+        assert!(!a.matches_cached_seam(a.interior_edge_density / 2., 1 << 8, 0));
+        a.worst_band_non_black_ratio = 0.;
+        assert!(!a.matches_cached_seam(a.interior_edge_density, 1 << 8, 0));
+        a.worst_band_is_seam = false;
+        a.worst_band_dark_bgr = Some([32, 32, 32]);
+        assert!(!a.painted_margin_preview());
+
+        // A 171 px dark placeholder column at the seam (tx=8) on 1354x1736 -> 2729x858
+        // must fail matches_cached_seam when the cached texture was painted there.
+        let cached_painted = make_grid(|_, _| rich_cell([23, 17, 13, 255]));
+        let cached_analysis = analyze_tile_grid(&cached_painted, 2729, 858, 2729, 858);
+        assert_eq!(cached_analysis.dark_cols & (1 << 8), 0);
+        let blank_seam = make_grid(|tx, _| {
+            if tx == 8 {
+                flat_cell([23, 17, 13, 255])
+            } else {
+                rich_cell([23, 17, 13, 255])
+            }
+        });
+        let live_analysis = analyze_tile_grid(&blank_seam, 1354, 1736, 2729, 858);
+        assert!(live_analysis.worst_band_is_seam);
+        assert_ne!(live_analysis.seam_dark_cols & (1 << 8), 0);
+        assert!(!live_analysis.matches_cached_seam(
+            cached_analysis.interior_edge_density,
+            cached_analysis.dark_cols,
+            cached_analysis.dark_rows,
+        ));
+    }
+
+    #[test]
     fn rejects_flat_gray_and_purple_lower_half_on_reshape_failure_b() {
         // Rows -> Columns: top half has rich UI, bottom half is flat purple RGB(110, 82, 145)
         let purple_bgra = [145, 82, 110, 255];
@@ -4148,6 +4286,10 @@ mod tests {
             worst_band_dark_flat_ratio: 1.0,
             worst_band_dark_bgr: Some([0, 0, 0]),
             worst_band_is_seam: false,
+            dark_cols: 0,
+            dark_rows: 0,
+            seam_dark_cols: 0,
+            seam_dark_rows: 0,
             unexposed_bg_bgr: Some([0, 0, 0]),
             max_contiguous_dark_px: 700,
             exposed_span_px: 1375,

@@ -211,6 +211,35 @@ impl WindowStateMachine {
         )
     }
 
+    /// Re-arms `WaitingForNativeFrame` when a sibling kept the monitor stage covering this
+    /// node after it became eligible to retire, and pre-handoff monitoring subsequently
+    /// revoked readiness before native visibility was released.
+    pub fn rearm_wait_after_revoke(
+        &mut self,
+        generation: u64,
+        slide_end_ns: u64,
+        hard_deadline_ns: u64,
+        reason: WaitReason,
+    ) -> bool {
+        if generation != self.last_generation {
+            return false;
+        }
+        if matches!(
+            self.state,
+            WindowCompositorState::Idle | WindowCompositorState::Handoff { .. }
+        ) {
+            self.state = WindowCompositorState::WaitingForNativeFrame {
+                generation,
+                slide_end_ns,
+                hard_deadline_ns,
+                reason,
+            };
+            true
+        } else {
+            false
+        }
+    }
+
     /// Applies one event deterministically and returns the required compositor action.
     pub fn apply(&mut self, event: NodeEvent) -> NodeAction {
         match event {

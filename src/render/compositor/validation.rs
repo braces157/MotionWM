@@ -970,13 +970,11 @@ fn analyze_grid_impl(
     } else {
         0.0
     };
-    let agg_non_black_ratio = if exposed.samples_total > 0 {
+    // Keep aggregate `exposed_non_black_ratio` separate from `worst_band_non_black_ratio`
+    // so localized pure-black outer margins on centered #000000 OLED pages do not zero out
+    // the aggregate ratio before `evaluate_frame_analysis` checks the OLED exception.
+    let exposed_non_black_ratio = if exposed.samples_total > 0 {
         exposed.non_black_sum as f32 / exposed.samples_total as f32
-    } else {
-        0.0
-    };
-    let exposed_non_black_ratio = if exposed_cells > 0 {
-        agg_non_black_ratio.min(worst_band_non_black_ratio)
     } else {
         0.0
     };

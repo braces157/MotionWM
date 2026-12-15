@@ -235,6 +235,26 @@ impl<T> TexturePoolCore<T> {
             max_variants_per_window: config.max_variants_per_window.max(1),
             ttl: config.ttl,
         };
+        for st in self.windows.values_mut() {
+            while st.variants.len() > self.config.max_variants_per_window {
+                let victim = st
+                    .variants
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| can_evict(&s.payload))
+                    .min_by_key(|(_, s)| s.meta.last_used)
+                    .map(|(i, _)| i);
+                let Some(idx) = victim else {
+                    break;
+                };
+                let removed = st.variants.remove(idx);
+                self.total_bytes = self.total_bytes.saturating_sub(removed.meta.byte_size);
+                self.total_entries = self.total_entries.saturating_sub(1);
+                self.stats.evictions = self.stats.evictions.saturating_add(1);
+                self.last_evict_reason = Some(CacheEvictReason::VariantCap);
+            }
+            st.last_known_good_idx = newest_valid_index(&st.variants);
+        }
         self.evict_to_budget(0, &can_evict);
     }
 
@@ -616,6 +636,37 @@ impl<T> TexturePoolCore<T> {
             .map_or(0, |st| st.min_generation);
         if meta.generation < min_gen {
             self.stats.rejected_stale_gen = self.stats.rejected_stale_gen.saturating_add(1);
+            return false;
+        }
+
+        // Admission pre-check BEFORE discarding any existing cached entries:
+        // reject admission if the incoming surface exceeds the VRAM budget by itself or if
+        // non-evictable (currently displayed) entries prevent meeting per-window or global caps.
+        if meta.byte_size > self.config.max_bytes {
+            return false;
+        }
+        let non_evictable_win_slots = self.windows.get(&meta.window).map_or(0, |st| {
+            st.variants
+                .iter()
+                .filter(|s| !can_evict(&s.payload))
+                .count()
+        });
+        if non_evictable_win_slots >= self.config.max_variants_per_window {
+            return false;
+        }
+        let mut non_evictable_entries = 0usize;
+        let mut non_evictable_bytes = 0usize;
+        for st in self.windows.values() {
+            for s in &st.variants {
+                if !can_evict(&s.payload) {
+                    non_evictable_entries += 1;
+                    non_evictable_bytes = non_evictable_bytes.saturating_add(s.meta.byte_size);
+                }
+            }
+        }
+        if non_evictable_entries >= self.config.max_surfaces
+            || non_evictable_bytes.saturating_add(meta.byte_size) > self.config.max_bytes
+        {
             return false;
         }
 
@@ -1155,6 +1206,7 @@ mod win {
                 content_epoch: current_epoch,
                 last_used: now,
             };
+            let min_gen = self.core.min_generation(window);
             let result = Rc::clone(&surface);
             let inserted = self.core.insert_validated(
                 meta,
@@ -1162,10 +1214,16 @@ mod win {
                 GpuSnapshotHandle::is_exclusively_owned,
             );
             if !inserted {
-                if self.free_surfaces.len() < 8 {
-                    self.free_surfaces.push((copy_w, copy_h, result.clone()));
+                if generation < min_gen {
+                    if self.free_surfaces.len() < 8 {
+                        self.free_surfaces.push((copy_w, copy_h, result));
+                    }
+                    return Err(E_FAIL.into());
                 }
-                return Err(E_FAIL.into());
+                // Budget or pinned-cap prevented cache admission; return the freshly uploaded
+                // surface as an uncached transient handle so the active transition can still
+                // display its pixels without breaching cache limits.
+                return Ok(result);
             }
             Ok(result)
         }
@@ -1546,6 +1604,77 @@ mod tests {
             )
             .err(),
             Some(CacheMissReason::StaleUserContent)
+        );
+    }
+
+    #[test]
+    fn rejects_over_budget_and_pinned_cap_admission_without_evicting_existing_entries() {
+        let t0 = Instant::now();
+        let mut pool = TexturePoolCore::new(TexturePoolConfig {
+            max_surfaces: 2,
+            max_bytes: 16 * 1024 * 1024,
+            max_variants_per_window: 1,
+            ttl: Duration::from_secs(60),
+        });
+        // Seed one valid 4 MiB entry (1024x1024 BGRA).
+        let small = mk_meta(1, 1024, 1024, 96, 1, TextureValidity::Valid, t0, 100);
+        assert!(pool.insert_validated(small, "small", |_| true));
+        assert_eq!(pool.stats().active_entries, 1);
+
+        // Oversized 3840x2160 (~31.6 MiB > 16 MiB budget) MUST be rejected WITHOUT evicting `small`.
+        let huge = mk_meta(2, 3840, 2160, 96, 2, TextureValidity::Valid, t0, 200);
+        assert!(!pool.insert_validated(huge, "huge", |_| true));
+        assert_eq!(pool.stats().active_entries, 1);
+        assert_eq!(pool.stats().evictions, 0);
+        assert!(
+            pool.lookup(WindowId(1), 1024, 1024, 96, Duration::from_secs(60), t0)
+                .is_some()
+        );
+
+        // When all existing slots for a window are actively displayed (`can_evict = false`),
+        // a new variant exceeding `max_variants_per_window` MUST be rejected cleanly.
+        let other_variant = mk_meta(1, 800, 600, 96, 3, TextureValidity::Valid, t0, 300);
+        assert!(!pool.insert_validated(other_variant, "pinned-block", |_| false));
+        assert_eq!(pool.stats().active_entries, 1);
+
+        // Reconfiguring to a lower `max_variants_per_window` MUST trim excess evictable variants.
+        let mut pool2 = TexturePoolCore::new(TexturePoolConfig {
+            max_surfaces: 10,
+            max_bytes: 160 * 1024 * 1024,
+            max_variants_per_window: 6,
+            ttl: Duration::from_secs(60),
+        });
+        for (i, w) in [600u32, 700, 800, 900].into_iter().enumerate() {
+            assert!(pool2.insert_validated(
+                mk_meta(
+                    9,
+                    w,
+                    600,
+                    96,
+                    i as u64 + 1,
+                    TextureValidity::Valid,
+                    t0 + Duration::from_millis(i as u64),
+                    1000 + i as i64,
+                ),
+                w,
+                |_| true,
+            ));
+        }
+        assert_eq!(pool2.stats().active_entries, 4);
+        pool2.reconfigure(
+            TexturePoolConfig {
+                max_surfaces: 10,
+                max_bytes: 160 * 1024 * 1024,
+                max_variants_per_window: 1,
+                ttl: Duration::from_secs(60),
+            },
+            |_| true,
+        );
+        assert_eq!(pool2.stats().active_entries, 1);
+        assert!(
+            pool2
+                .lookup(WindowId(9), 900, 600, 96, Duration::from_secs(60), t0)
+                .is_some()
         );
     }
 }

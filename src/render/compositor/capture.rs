@@ -135,6 +135,7 @@ pub enum CaptureEvent {
         dpi_x: u32,
         width: u32,
         height: u32,
+        frame_seq: u64,
         dominant_bg_bgra: Option<[u8; 4]>,
         edge_bands: Option<SafeEdgeBands>,
         interior_edge_density: f32,
@@ -367,21 +368,16 @@ pub(crate) fn compute_confirmation_requirements(
 pub(crate) fn frame_is_invalidating_size(
     width: i32,
     height: i32,
-    old_w: i32,
-    old_h: i32,
+    _old_w: i32,
+    _old_h: i32,
     target_w: i32,
     target_h: i32,
 ) -> bool {
     if width <= 0 || height <= 0 {
         return true;
     }
-    let grew = target_w > old_w || target_h > old_h;
-    if grew {
-        width < target_w - SETTLE_TOLERANCE_PX || height < target_h - SETTLE_TOLERANCE_PX
-    } else {
-        width.abs_diff(target_w) > SETTLE_TOLERANCE_PX as u32
-            || height.abs_diff(target_h) > SETTLE_TOLERANCE_PX as u32
-    }
+    width.abs_diff(target_w) > SETTLE_TOLERANCE_PX as u32
+        || height.abs_diff(target_h) > SETTLE_TOLERANCE_PX as u32
 }
 
 /// Returns `true` when an in-flight GPU readback from `frame_qpc_100ns` has been
@@ -570,13 +566,14 @@ impl HybridCaptureManager {
         self.shared.wake.notify_one();
     }
 
-    /// Takes the most recently validated GPU frame matching `(window, generation, monitor_id)`.
+    /// Takes the validated GPU frame matching the exact `(window, generation, monitor_id, frame_seq)` token.
     #[cfg(windows)]
     pub fn take_validated_frame(
         &self,
         window: WindowId,
         generation: u64,
         monitor_id: u32,
+        frame_seq: u64,
     ) -> Option<ValidatedGpuFrame> {
         let mut frames = self
             .shared
@@ -584,7 +581,10 @@ impl HybridCaptureManager {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         let idx = frames.iter().position(|f| {
-            f.window == window && f.generation == generation && f.monitor_id == monitor_id
+            f.window == window
+                && f.generation == generation
+                && f.monitor_id == monitor_id
+                && f.frame_seq == frame_seq
         })?;
         Some(frames.swap_remove(idx))
     }
@@ -2254,6 +2254,7 @@ mod win_worker {
             .config;
 
         let mut active_batch_seq = 0u64;
+        let mut next_cache_seq = 1u64;
         let mut active: Vec<ActiveEntry> = Vec::new();
         let mut warm = WarmPool::new(init_cfg);
         let mut grid_buf = ResizeGridResult::default();
@@ -2263,22 +2264,23 @@ mod win_worker {
                 s.pending_frame = None;
             }
         };
-        let store_validated_frame =
-            |shared: &CaptureShared, target: CaptureTarget, frame: ValidatedGpuFrame| {
-                if let Ok(mut frames) = shared.validated_frames.lock() {
-                    if let Some(slot) = frames
-                        .iter_mut()
-                        .find(|f| f.window == target.window && f.monitor_id == target.monitor_id)
-                    {
-                        *slot = frame;
-                    } else {
-                        if frames.len() >= 8 {
-                            frames.remove(0);
-                        }
-                        frames.push(frame);
+        let store_validated_frame = |shared: &CaptureShared, frame: ValidatedGpuFrame| {
+            if let Ok(mut frames) = shared.validated_frames.lock() {
+                if let Some(slot) = frames.iter_mut().find(|f| {
+                    f.window == frame.window
+                        && f.generation == frame.generation
+                        && f.monitor_id == frame.monitor_id
+                        && f.frame_seq == frame.frame_seq
+                }) {
+                    *slot = frame;
+                } else {
+                    if frames.len() >= 16 {
+                        frames.remove(0);
                     }
+                    frames.push(frame);
                 }
-            };
+            }
+        };
 
         loop {
             warm.expire(Instant::now());
@@ -2612,12 +2614,15 @@ mod win_worker {
                                     && let Some(mut frame) = conf.captured
                                 {
                                     let (w, h) = (frame.width, frame.height);
+                                    let cache_seq = next_cache_seq;
+                                    next_cache_seq = next_cache_seq.wrapping_add(1).max(1);
                                     frame.generation = 0;
+                                    frame.frame_seq = cache_seq;
                                     let t = expired.target;
-                                    store_validated_frame(&shared, t, frame);
                                     if !shared.shutdown.load(Ordering::Acquire)
                                         && is_current_batch(&shared, active_batch_seq)
                                     {
+                                        store_validated_frame(&shared, frame);
                                         on_event(CaptureEvent::CacheSnapshotReady {
                                             window: t.window,
                                             hwnd: t.hwnd,
@@ -2626,6 +2631,7 @@ mod win_worker {
                                             dpi_x: t.target_dpi,
                                             width: w,
                                             height: h,
+                                            frame_seq: cache_seq,
                                             dominant_bg_bgra: conf
                                                 .last_analysis
                                                 .dominant_interior_bgra,
@@ -2796,11 +2802,14 @@ mod win_worker {
                                     {
                                         *refresh_cache_on_valid = false;
                                     }
+                                    let cache_seq = next_cache_seq;
+                                    next_cache_seq = next_cache_seq.wrapping_add(1).max(1);
                                     frame.generation = 0;
-                                    store_validated_frame(&shared, target, frame);
+                                    frame.frame_seq = cache_seq;
                                     if !shared.shutdown.load(Ordering::Acquire)
                                         && is_current_batch(&shared, active_batch_seq)
                                     {
+                                        store_validated_frame(&shared, frame);
                                         on_event(CaptureEvent::CacheSnapshotReady {
                                             window: target.window,
                                             hwnd: target.hwnd,
@@ -2809,6 +2818,7 @@ mod win_worker {
                                             dpi_x: target.target_dpi,
                                             width: w,
                                             height: h,
+                                            frame_seq: cache_seq,
                                             dominant_bg_bgra,
                                             edge_bands,
                                             interior_edge_density,
@@ -2834,12 +2844,12 @@ mod win_worker {
                                     {
                                         *last_content_hash = content_hash;
                                     }
-                                    if let Some(frame) = captured {
-                                        store_validated_frame(&shared, target, frame);
-                                    }
                                     if !shared.shutdown.load(Ordering::Acquire)
                                         && is_current_batch(&shared, active_batch_seq)
                                     {
+                                        if let Some(frame) = captured {
+                                            store_validated_frame(&shared, frame);
+                                        }
                                         on_event(CaptureEvent::ProvisionalFrame {
                                             generation: target.generation,
                                             window: target.window,
@@ -2953,49 +2963,62 @@ mod win_worker {
                                 .is_multi_stage_app(target.pid)
                         };
 
-                        let cap_dims = captured.as_ref().map(|f| (f.width, f.height));
-                        if let Some(frame) = captured {
-                            store_validated_frame(&shared, target, frame);
-                        }
-                        if !shared.shutdown.load(Ordering::Acquire)
-                            && is_current_batch(&shared, active_batch_seq)
+                        if shared.shutdown.load(Ordering::Acquire)
+                            || !is_current_batch(&shared, active_batch_seq)
                         {
-                            if target.cache_only {
-                                if let Some((width, height)) = cap_dims {
-                                    on_event(CaptureEvent::CacheSnapshotReady {
-                                        window: target.window,
-                                        hwnd: target.hwnd,
-                                        pid: target.pid,
-                                        monitor_id: target.monitor_id,
-                                        dpi_x: target.target_dpi,
-                                        width,
-                                        height,
-                                        dominant_bg_bgra,
-                                        edge_bands,
-                                        interior_edge_density,
-                                        content_hash,
-                                    });
-                                }
-                            } else {
-                                on_event(CaptureEvent::FrameReady {
-                                    generation: target.generation,
+                            // A concurrent batch change (such as evicting a closed sibling window)
+                            // bumped `batch_seq` while polling this entry. Leave this entry in
+                            // `Validating` rather than advancing it to monitoring/parked without
+                            // delivering `FrameReady` to the UI.
+                            superseded = true;
+                            break;
+                        }
+
+                        if target.cache_only {
+                            if let Some(mut frame) = captured {
+                                let (width, height) = (frame.width, frame.height);
+                                let cache_seq = next_cache_seq;
+                                next_cache_seq = next_cache_seq.wrapping_add(1).max(1);
+                                frame.generation = 0;
+                                frame.frame_seq = cache_seq;
+                                store_validated_frame(&shared, frame);
+                                on_event(CaptureEvent::CacheSnapshotReady {
                                     window: target.window,
+                                    hwnd: target.hwnd,
+                                    pid: target.pid,
                                     monitor_id: target.monitor_id,
+                                    dpi_x: target.target_dpi,
+                                    width,
+                                    height,
+                                    frame_seq: cache_seq,
                                     dominant_bg_bgra,
                                     edge_bands,
                                     interior_edge_density,
                                     content_hash,
-                                    frame_ns,
-                                    capture_startup_us,
-                                    saw_transient,
-                                    exposed_cells,
-                                    readback_slot,
-                                    frame_seq,
-                                    newest_received_seq,
-                                    client_paint_ms,
-                                    reason,
                                 });
                             }
+                        } else {
+                            if let Some(frame) = captured {
+                                store_validated_frame(&shared, frame);
+                            }
+                            on_event(CaptureEvent::FrameReady {
+                                generation: target.generation,
+                                window: target.window,
+                                monitor_id: target.monitor_id,
+                                dominant_bg_bgra,
+                                edge_bands,
+                                interior_edge_density,
+                                content_hash,
+                                frame_ns,
+                                capture_startup_us,
+                                saw_transient,
+                                exposed_cells,
+                                readback_slot,
+                                frame_seq,
+                                newest_received_seq,
+                                client_paint_ms,
+                                reason,
+                            });
                         }
 
                         // Issue D: For high-risk targets (Chromium/Electron, multi-stage,
@@ -3082,6 +3105,13 @@ mod tests {
         ));
         assert!(!frame_is_invalidating_size(
             1354, 1736, 2729, 1736, 1354, 1736
+        ));
+        // Reshape 1354x1736 -> 2729x858: intermediate oversized 2729x1736 frame MUST be rejected!
+        assert!(frame_is_invalidating_size(
+            2729, 1736, 1354, 1736, 2729, 858
+        ));
+        assert!(!frame_is_invalidating_size(
+            2729, 858, 1354, 1736, 2729, 858
         ));
         // Empty size is always invalidating.
         assert!(frame_is_invalidating_size(0, 1736, 1354, 1736, 2729, 1736));

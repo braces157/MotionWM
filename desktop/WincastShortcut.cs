@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
@@ -40,6 +41,7 @@ sealed class WincastShortcut : IDisposable
     readonly IntPtr hook;
     readonly uint toggle;
     readonly WinTap gesture = new WinTap();
+    readonly HashSet<int> heldKeys = new HashSet<int>();
 
     public WincastShortcut()
     {
@@ -75,23 +77,39 @@ sealed class WincastShortcut : IDisposable
             && GetAsyncKeyState(0x12) >= 0 && GetAsyncKeyState(0x5C) >= 0;
     }
 
+    bool NoOtherKeysHeld()
+    {
+        if (heldKeys.Count == 0) return true;
+        heldKeys.RemoveWhere(k => GetAsyncKeyState(k) >= 0);
+        return heldKeys.Count == 0;
+    }
+
     IntPtr OnKey(int code, IntPtr message, IntPtr data)
     {
         if (code >= 0)
         {
             int key = Marshal.ReadInt32(data);
             int flags = Marshal.ReadInt32(data, 8);
+            bool down = (flags & KeyUp) == 0;
             if ((flags & Injected) != 0)
             {
-                if (key == WinTap.LeftWin && (flags & KeyUp) != 0 && gesture.Held
+                if (key == WinTap.LeftWin && !down && gesture.Held
                     && Marshal.ReadIntPtr(data, 16) == ReleaseTag)
                     return new IntPtr(1);
             }
-            else if (key == WinTap.LeftWin || gesture.Held)
+            else
             {
-                bool eligible = key == WinTap.LeftWin && NoModifiers() && !EngineRunning();
-                if (gesture.ReleaseIsTap(key, (flags & KeyUp) == 0, eligible) && Toggle())
-                    return new IntPtr(1);
+                if (key != WinTap.LeftWin)
+                {
+                    if (down) heldKeys.Add(key);
+                    else heldKeys.Remove(key);
+                }
+                if (key == WinTap.LeftWin || gesture.Held)
+                {
+                    bool eligible = key == WinTap.LeftWin && NoModifiers() && NoOtherKeysHeld() && !EngineRunning();
+                    if (gesture.ReleaseIsTap(key, down, eligible) && Toggle())
+                        return new IntPtr(1);
+                }
             }
         }
         return CallNextHookEx(IntPtr.Zero, code, message, data);

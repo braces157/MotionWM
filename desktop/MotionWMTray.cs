@@ -119,9 +119,26 @@ sealed class MotionWMTray : ApplicationContext
         var stopping = session;
         try
         {
-            await RunEngine("stop");
-            await Task.WhenAny(stopping, Task.Delay(5000));
-            if (!stopping.IsCompleted) throw new TimeoutException("MotionWM is still running. Retry Stop tiling.");
+            var deadline = Stopwatch.StartNew();
+            Exception lastError = null;
+            while (!stopping.IsCompleted && deadline.ElapsedMilliseconds < 5000)
+            {
+                try
+                {
+                    await RunEngine("stop");
+                    lastError = null;
+                }
+                catch (Exception ex)
+                {
+                    // The session may still be initializing its stop endpoints during early startup.
+                    lastError = ex;
+                }
+                if (stopping.IsCompleted) break;
+                int remaining = Math.Max(1, 5000 - (int)deadline.ElapsedMilliseconds);
+                await Task.WhenAny(stopping, Task.Delay(Math.Min(200, remaining)));
+            }
+            if (!stopping.IsCompleted)
+                throw lastError ?? new TimeoutException("MotionWM is still running. Retry Stop tiling.");
         }
         catch (Exception ex)
         {

@@ -118,10 +118,6 @@ impl Default for DiagnosticsRecorder {
 
 impl DiagnosticsRecorder {
     pub fn new(enabled: bool) -> Self {
-        let env_enabled = std::env::var("MOTIONWM_DIAGNOSTICS")
-            .ok()
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-        let enabled = enabled || env_enabled;
         Self {
             enabled,
             capacity: DEFAULT_RING_CAPACITY,

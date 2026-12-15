@@ -120,10 +120,10 @@ pub fn check_native_alignment(
     if ext.is_empty() {
         return NativeAlignment::Unavailable;
     }
-    let aligned = ext.x.abs_diff(expected_rect.x) <= HANDOFF_BOUNDS_TOLERANCE_PX
-        && ext.y.abs_diff(expected_rect.y) <= HANDOFF_BOUNDS_TOLERANCE_PX
-        && ext.width.abs_diff(expected_rect.width) <= HANDOFF_BOUNDS_TOLERANCE_PX
-        && ext.height.abs_diff(expected_rect.height) <= HANDOFF_BOUNDS_TOLERANCE_PX;
+    let aligned = ext.left().abs_diff(expected_rect.left()) <= HANDOFF_BOUNDS_TOLERANCE_PX
+        && ext.top().abs_diff(expected_rect.top()) <= HANDOFF_BOUNDS_TOLERANCE_PX
+        && ext.right().abs_diff(expected_rect.right()) <= HANDOFF_BOUNDS_TOLERANCE_PX
+        && ext.bottom().abs_diff(expected_rect.bottom()) <= HANDOFF_BOUNDS_TOLERANCE_PX;
     if aligned {
         let (pad_l, pad_t) = match observed_raw {
             Some(raw) => ((ext.x - raw.x).max(0), (ext.y - raw.y).max(0)),
@@ -442,6 +442,16 @@ mod tests {
             check_native_alignment(None, None, target),
             NativeAlignment::Unavailable
         );
+        // Edge-by-edge tolerance: x=+2 and width=+2 puts right edge 4 px past target.
+        let box_target = Rect::new(100, 100, 800, 600);
+        assert!(matches!(
+            check_native_alignment(Some(Rect::new(102, 100, 802, 600)), None, box_target),
+            NativeAlignment::NotSettled { .. }
+        ));
+        assert!(matches!(
+            check_native_alignment(Some(Rect::new(102, 100, 800, 600)), None, box_target),
+            NativeAlignment::Aligned { .. }
+        ));
     }
 
     #[test]

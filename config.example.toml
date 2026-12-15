@@ -35,15 +35,16 @@ enabled = true
 # - "legacy": previous DWM/DirectComposition overlay presenter.
 # - "native": no transition overlays (instant native placement).
 renderer = "hybrid"
-# Enable DirectComposition compositor-clock slides on supported Windows 11 builds.
+# DirectComposition compositor-clock slides (controls timing for "legacy", and selects
+# "hybrid" when `renderer` is omitted; explicit `renderer = "hybrid"` always uses compositor timing).
 compositor_slides = true
 # Cache WGC-captured window textures in DirectComposition GPU surfaces across
 # transitions (bounded LRU, falls back cleanly to DWM stills when cold).
 gpu_surface_cache = true
 # Optional hybrid GPU compositor resource & validation tuning:
 # gpu_memory_budget_mb = 160
-# max_cached_surfaces = 16
-# max_variants_per_window = 4
+# max_cached_surfaces = 20
+# max_variants_per_window = 6
 # capture_retention_ms = 8000
 # adaptive_repaint_protection = true
 # diagnostics = false

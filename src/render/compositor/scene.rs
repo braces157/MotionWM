@@ -264,7 +264,7 @@ mod win_scene {
             let gpu = D3d11Context::new().map_err(|_| E_FAIL)?;
             let dcomp: IDCompositionDesktopDevice =
                 unsafe { DCompositionCreateDevice3(gpu.dxgi_device()) }?;
-            let create_shared = load_shared_thumbnail_fn();
+            let create_shared = Some(load_shared_thumbnail_fn().ok_or(E_FAIL)?);
             Ok(Self {
                 gpu,
                 dcomp,
@@ -444,6 +444,10 @@ mod win_scene {
         tiles_layer: IDCompositionVisual2,
         nodes: HashMap<WindowId, WindowNode>,
         departure: Option<Departure>,
+        /// Nodes on this stage that became eligible to reveal native content while a sibling
+        /// still keeps the stage visible. Drained into `retired_handoffs` ONLY when the stage
+        /// actually hides and exposes native windows, keeping pre-handoff monitoring active.
+        pending_reveal_handoffs: Vec<(u64, WindowId)>,
         active_generation: u64,
         is_workspace_slide: bool,
         visible: bool,
@@ -484,6 +488,7 @@ mod win_scene {
                 tiles_layer,
                 nodes: HashMap::with_capacity(8),
                 departure: None,
+                pending_reveal_handoffs: Vec::with_capacity(4),
                 active_generation: 0,
                 is_workspace_slide: false,
                 visible: false,
@@ -569,6 +574,7 @@ mod win_scene {
 
         fn hide_and_idle_all(&mut self) {
             self.departure = None;
+            self.pending_reveal_handoffs.clear();
             self.surface.hide();
             self.visible = false;
             self.is_workspace_slide = false;
@@ -1331,6 +1337,9 @@ mod win_scene {
                                     stage.dpi_x,
                                     DESTINATION_CACHE_MAX_AGE,
                                 )
+                                && (current_title_hash == 0
+                                    || meta.title_hash == 0
+                                    || meta.title_hash == current_title_hash)
                             {
                                 source_backing = Some(StillSource::GpuSurface(lkg));
                                 source_backing_kind = "AspectCache";
@@ -1382,6 +1391,17 @@ mod win_scene {
                     } else {
                         None
                     };
+
+                    // Guard against publishing an empty preview tile when shared-thumbnail
+                    // creation fails on a ConstantSize/PopIn/MonitorLeave move with no backing.
+                    if source_backing.is_none() && live_visual.is_none() {
+                        node.reset_to_idle();
+                        node.sm.apply(NodeEvent::Recover {
+                            reason: RecoveryReason::EmergencyStop,
+                        });
+                        node.sm.apply(NodeEvent::RecoveryComplete);
+                        continue;
+                    }
 
                     // Show animated border overlay on Grow, Shrink, Reshape, Divider, or Enter
                     // so moving right/bottom edges always keep consistent focused/unfocused borders!
@@ -1572,6 +1592,11 @@ mod win_scene {
             let Ok(begin_qpc) =
                 win_sched::begin_qpc_at(&self.dev.dcomp, self.origin, timing.start_ns)
             else {
+                for stage in &mut self.stages {
+                    if stage.is_workspace_slide && stage.has_active_nodes() {
+                        stage.static_fallback = true;
+                    }
+                }
                 return false;
             };
             let deadline_ns = timing.start_ns.saturating_add(timing.duration_ns);
@@ -1608,6 +1633,11 @@ mod win_scene {
                 timeline.commit_slide_timing(timing);
                 true
             } else {
+                for stage in &mut self.stages {
+                    if stage.is_workspace_slide && stage.has_active_nodes() {
+                        stage.static_fallback = true;
+                    }
+                }
                 false
             }
         }
@@ -2240,10 +2270,14 @@ mod win_scene {
                             self.stages
                                 .iter()
                                 .map(|s| {
+                                    let pending_reveal = s.visible
+                                        && s.pending_reveal_handoffs
+                                            .iter()
+                                            .any(|&(g, w)| g == generation && w == window);
                                     let (active, shape) =
                                         s.nodes.get(&window).map_or(
                                             (false, TileTransitionShape::ConstantSize),
-                                            |n| (n.sm.is_active(), n.shape),
+                                            |n| (n.sm.is_active() || pending_reveal, n.shape),
                                         );
                                     (s.monitor_id, s.active_generation, active, shape)
                                 })
@@ -2253,19 +2287,55 @@ mod win_scene {
                     if let Some(stage_idx) = target_stage_idx
                         && let Some(stage) = self.stages.get_mut(stage_idx)
                         && let Some(node) = stage.nodes.get_mut(&window)
-                        && node.sm.is_active()
                     {
-                        // Revoke handoff authorization while keeping the immutable valid
-                        // Layer 4 GPU texture visible on screen!
-                        node.validated_ready_at_ns = None;
-                        node.validated_reason = None;
-                        node.staged_shrink = None;
-                        node.sm.apply(NodeEvent::RevokeReadiness { generation });
-                        if self.config.diagnostics {
-                            eprintln!(
-                                "[hybrid] revoke gen={generation} win={} mon={monitor_id} seq={frame_seq} reason={reason:?}",
-                                window.0
-                            );
+                        let was_pending_reveal = stage
+                            .pending_reveal_handoffs
+                            .iter()
+                            .any(|&(g, w)| g == generation && w == window);
+                        if node.sm.is_active() || was_pending_reveal {
+                            // Revoke handoff authorization while keeping the immutable valid
+                            // Layer 4 GPU texture visible on screen!
+                            node.validated_ready_at_ns = None;
+                            node.validated_reason = None;
+                            node.staged_shrink = None;
+                            if was_pending_reveal {
+                                stage
+                                    .pending_reveal_handoffs
+                                    .retain(|&(g, w)| !(g == generation && w == window));
+                                let (slide_end_ns, hard_deadline_ns, wait_reason) = node
+                                    .plan
+                                    .map_or(
+                                        (
+                                            now_ns,
+                                            now_ns.saturating_add(480_000_000),
+                                            crate::render::compositor::state::WaitReason::ExposedRegionPaint,
+                                        ),
+                                        |p| {
+                                            (
+                                                p.slide_end_ns,
+                                                p.hard_deadline_ns
+                                                    .max(now_ns.saturating_add(64_000_000)),
+                                                p.wait_reason.unwrap_or(
+                                                    crate::render::compositor::state::WaitReason::ExposedRegionPaint,
+                                                ),
+                                            )
+                                        },
+                                    );
+                                node.sm.rearm_wait_after_revoke(
+                                    generation,
+                                    slide_end_ns,
+                                    hard_deadline_ns,
+                                    wait_reason,
+                                );
+                            } else {
+                                node.sm.apply(NodeEvent::RevokeReadiness { generation });
+                            }
+                            if self.config.diagnostics {
+                                eprintln!(
+                                    "[hybrid] revoke gen={generation} win={} mon={monitor_id} seq={frame_seq} reason={reason:?}",
+                                    window.0
+                                );
+                            }
                         }
                     }
                 }
@@ -2277,6 +2347,7 @@ mod win_scene {
                     dpi_x,
                     width,
                     height,
+                    frame_seq: _,
                     dominant_bg_bgra,
                     edge_bands,
                     interior_edge_density,
@@ -2594,8 +2665,14 @@ mod win_scene {
                                         dirty = true;
                                     }
                                     NodeAction::RevealNativeAndIdle { generation, reason } => {
-                                        self.retired_handoffs
-                                            .push((generation, window, monitor_id));
+                                        if !stage
+                                            .pending_reveal_handoffs
+                                            .contains(&(generation, window))
+                                        {
+                                            stage
+                                                .pending_reveal_handoffs
+                                                .push((generation, window));
+                                        }
                                         self.diag.mark_retired_on_monitor(
                                             generation,
                                             window,
@@ -2811,11 +2888,14 @@ mod win_scene {
                                 dirty = true;
                             }
                             NodeAction::RevealNativeAndIdle { generation, reason } => {
-                                self.retired_handoffs.push((
-                                    generation,
-                                    node.window,
-                                    stage.monitor_id,
-                                ));
+                                if !stage
+                                    .pending_reveal_handoffs
+                                    .contains(&(generation, node.window))
+                                {
+                                    stage
+                                        .pending_reveal_handoffs
+                                        .push((generation, node.window));
+                                }
                                 self.diag.mark_retired_on_monitor(
                                     generation,
                                     node.window,
@@ -2941,8 +3021,14 @@ mod win_scene {
                         timeout_fade_ns: 0,
                     }) {
                         NodeAction::RevealNativeAndIdle { generation, reason } => {
-                            self.retired_handoffs
-                                .push((generation, node.window, stage.monitor_id));
+                            if !stage
+                                .pending_reveal_handoffs
+                                .contains(&(generation, node.window))
+                            {
+                                stage
+                                    .pending_reveal_handoffs
+                                    .push((generation, node.window));
+                            }
                             self.diag.mark_retired_on_monitor(
                                 generation,
                                 node.window,
@@ -2981,6 +3067,7 @@ mod win_scene {
 
         fn retire_idle_stages(&mut self) {
             let mut committed_cleanup = false;
+            let mut revealed: Vec<(u64, WindowId, u32)> = Vec::new();
             for stage in &mut self.stages {
                 if stage.visible && !stage.has_active_nodes() {
                     let departure = stage.departure.take().and_then(|mut d| {
@@ -2988,6 +3075,9 @@ mod win_scene {
                         d.thumbnail = Some(node.take_departing_thumbnail()?);
                         Some(d)
                     });
+                    for (gen_id, win_id) in stage.pending_reveal_handoffs.drain(..) {
+                        revealed.push((gen_id, win_id, stage.monitor_id));
+                    }
                     stage.hide_and_idle_all();
                     stage.departure = departure;
                     committed_cleanup = true;
@@ -2995,6 +3085,7 @@ mod win_scene {
             }
             if committed_cleanup {
                 let _ = unsafe { self.dev.dcomp.Commit() };
+                self.retired_handoffs.extend(revealed);
             }
         }
 

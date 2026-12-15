@@ -240,7 +240,7 @@ mod active {
                     wake,
                     compositor,
                     capture,
-                    ..
+                    event_rx,
                 } => {
                     capture.clear();
                     if let Err(err) = compositor.rebuild(displays) {
@@ -249,6 +249,22 @@ mod active {
                         );
                         let (orig, wk) = (*origin, Arc::clone(wake));
                         *self = Self::build_legacy(displays, orig, config, wk);
+                    } else {
+                        // Recreate the capture worker and event channel on the replacement D3D11
+                        // device so capture textures and compositor surfaces never span devices
+                        // and queued frames from the retired device are discarded cleanly.
+                        let (new_tx, new_rx) = mpsc::channel::<CaptureEvent>();
+                        let wake_cb = Arc::clone(wake);
+                        *capture = HybridCaptureManager::spawn(
+                            *origin,
+                            Some(compositor.gpu_context()),
+                            capture_pool_config(config),
+                            move |event| {
+                                let _ = new_tx.send(event);
+                                wake_cb();
+                            },
+                        );
+                        *event_rx = new_rx;
                     }
                 }
             }
@@ -430,17 +446,23 @@ mod active {
                                 window,
                                 generation,
                                 monitor_id,
+                                frame_seq,
                                 ..
                             }
                             | CaptureEvent::ProvisionalFrame {
                                 window,
                                 generation,
                                 monitor_id,
+                                frame_seq,
                                 ..
-                            } => capture.take_validated_frame(window, generation, monitor_id),
+                            } => capture
+                                .take_validated_frame(window, generation, monitor_id, frame_seq),
                             CaptureEvent::CacheSnapshotReady {
-                                window, monitor_id, ..
-                            } => capture.take_validated_frame(window, 0, monitor_id),
+                                window,
+                                monitor_id,
+                                frame_seq,
+                                ..
+                            } => capture.take_validated_frame(window, 0, monitor_id, frame_seq),
                             CaptureEvent::FrameRejected { .. }
                             | CaptureEvent::ReadinessRevoked { .. } => None,
                         };

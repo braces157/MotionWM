@@ -1547,9 +1547,6 @@ mod win_node {
             surface: Rc<IDCompositionSurface>,
             dest_size: (i32, i32),
         ) -> Result<()> {
-            self.has_validated_gpu_surface = true;
-            self.authoritative = AuthoritativeContent::ValidatedDestination;
-            self.source_covers_end = true;
             unsafe {
                 // Attach the complete destination texture opaque (0 ms atomic cut — avoids
                 // double-button crossfade ghosting between incompatible layouts) and detach
@@ -1562,6 +1559,9 @@ mod win_node {
                 self.live_slot.RemoveAllVisuals()?;
                 self.live_slot.SetEffect(None)?;
             }
+            self.has_validated_gpu_surface = true;
+            self.authoritative = AuthoritativeContent::ValidatedDestination;
+            self.source_covers_end = true;
             self.validated_fade = None;
             self.validated_surface = Some(surface);
             self.detach_source();

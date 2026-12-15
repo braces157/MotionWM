@@ -1010,6 +1010,8 @@ pub mod live {
                     let now_tick = unsafe { GetTickCount64() };
                     let inp_tick = last_input_tick_ms();
                     let cur_pos = cursor_position();
+                    let outside_wm_suppression =
+                        now_tick.saturating_sub(last_wm_activity_tick_ms) >= 350;
                     if let Some(fg_hwnd) = foreground
                         && let Some(meta) = by_hwnd.get(&fg_hwnd)
                     {
@@ -1019,13 +1021,15 @@ pub mod live {
                             .insert(wid, th)
                             .is_some_and(|prev| prev != 0 && th != 0 && prev != th);
                         let user_acted_in_app = inp_tick != last_seen_input_tick
-                            && now_tick.saturating_sub(last_wm_activity_tick_ms) >= 350
+                            && outside_wm_suppression
                             && (cur_pos == last_idle_cursor || mouse_pressed());
                         if title_changed || user_acted_in_app {
                             renderer.invalidate_user_content(wid);
                         }
                     }
-                    last_seen_input_tick = inp_tick;
+                    if outside_wm_suppression {
+                        last_seen_input_tick = inp_tick;
+                    }
                     last_idle_cursor = cur_pos;
                     if let ActiveRenderer::Hybrid { compositor, .. } = &mut renderer {
                         compositor.expire_departures();
@@ -1250,7 +1254,12 @@ pub mod live {
             renderer.hide_preview(workspace_area);
             controller.cancel_preview(workspace_area);
         }
-        if renderer.is_visible() && !controller.has_active_previews() {
+        let layout_or_visibility_changed =
+            transition.before != transition.after || !transition.visibility_changes.is_empty();
+        if renderer.is_visible()
+            && !controller.has_active_previews()
+            && (layout_or_visibility_changed || !renderer.has_post_slide_hold())
+        {
             renderer.cancel_and_hide();
             renderer.clear_capture();
         }

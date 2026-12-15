@@ -27,7 +27,10 @@ mod win_scene {
     };
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
-    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows::Win32::UI::HiDpi::{
+        DPI_AWARENESS_SYSTEM_AWARE, DPI_AWARENESS_UNAWARE, GetAwarenessFromDpiAwarenessContext,
+        GetDpiForWindow, GetWindowDpiAwarenessContext,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         FindWindowExW, GWL_EXSTYLE, GetClassNameW, GetShellWindow, GetWindowLongW, GetWindowRect,
         GetWindowTextW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos,
@@ -36,7 +39,7 @@ mod win_scene {
     use windows::core::{HRESULT, IUnknown, Interface, PCSTR, Result, w};
 
     use crate::displays::DisplayInfo;
-    use crate::lab::DisposableSurface;
+    use crate::lab::{DisposableSurface, WATCHDOG_OVERDUE_GRACE_MS};
     use crate::layout::{Rect, WindowId};
     use crate::render::compositor::capture::{
         CaptureEvent, CaptureTarget, PairCapture, ValidatedGpuFrame,
@@ -80,9 +83,6 @@ mod win_scene {
     const DWM_TNP_FREEZE: u32 = 0x0010_0000;
     const DWM_TNP_ENABLE3D: u32 = 0x0400_0000;
 
-    /// Maximum time a fresh cold Grow/Reshape/MonitorEnter transition holds at
-    /// `start_pose` waiting for the resized application's newly painted frame
-    /// before launching the GPU slide atomically.
     pub const MAX_TRANSACTION_WAIT_NS: u64 = 220 * 1_000_000;
 
     /// Selects the unique monitor stage that owns a capture event for `(monitor_id, generation)`,
@@ -439,6 +439,61 @@ mod win_scene {
         assert!(!departure.matches(key));
     }
 
+    fn source_surface_dpi(hwnd: HWND, stage_dpi: u32, same_monitor: bool) -> u32 {
+        let reported = unsafe { GetDpiForWindow(hwnd) };
+        if same_monitor
+            && reported != stage_dpi
+            && matches!(
+                unsafe { GetAwarenessFromDpiAwarenessContext(GetWindowDpiAwarenessContext(hwnd)) },
+                DPI_AWARENESS_UNAWARE | DPI_AWARENESS_SYSTEM_AWARE
+            )
+        {
+            stage_dpi
+        } else {
+            reported
+        }
+    }
+
+    #[test]
+    fn virtualized_window_uses_physical_display_pixels_for_local_resize() {
+        use windows::Win32::UI::HiDpi::{
+            DPI_AWARENESS_CONTEXT_UNAWARE, SetThreadDpiAwarenessContext,
+        };
+        let previous = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE) };
+        let source = DisposableSurface::create(Rect::new(0, 0, 350, 216), true);
+        unsafe { SetThreadDpiAwarenessContext(previous) };
+        let source = source.unwrap();
+        let hwnd = HWND(source.raw_handle() as *mut _);
+        assert_eq!(unsafe { GetDpiForWindow(hwnd) }, 96);
+        assert_eq!(source_surface_dpi(hwnd, 120, true), 120);
+        assert_eq!(source_surface_dpi(hwnd, 168, false), 96);
+    }
+
+    fn needs_painted_growth(
+        kind: TransitionKind,
+        timeline: &MotionTimeline,
+        node: &WindowNode,
+    ) -> bool {
+        if kind != TransitionKind::MoveAndFollow
+            || timeline.track_count() != 1
+            || node.local_path.is_some()
+            || !node.was_uncloaked
+            || (node.source_dpi != 0 && node.source_dpi != node.target_dpi)
+            || !matches!(
+                node.shape,
+                TileTransitionShape::Grow {
+                    cached_dest: false,
+                    is_divider: false
+                }
+            )
+            || node.authoritative != AuthoritativeContent::SourceSnapshot
+        {
+            return false;
+        }
+        let (width, height) = node.effective_source_span();
+        width < node.end_pose.rect.width || height < node.end_pose.rect.height
+    }
+
     fn is_large_chromium_shrink(node: &WindowNode) -> bool {
         let from = node.source_frame;
         let to = node.end_pose.rect;
@@ -579,6 +634,7 @@ mod win_scene {
     struct PendingLaunch {
         generation: u64,
         deadline_ns: u64,
+        require_painted_growth: bool,
         waiting_windows: Vec<WindowId>,
         staged_surfaces: HashMap<(u32, WindowId), StagedSurface>,
         deferred_plans: HashMap<(u32, WindowId), DeferredNodeLaunch>,
@@ -1194,7 +1250,13 @@ mod win_scene {
                         divider,
                         has_destination,
                     );
-                    let source_dpi = unsafe { GetDpiForWindow(HWND(hwnd as *mut _)) };
+                    let source_dpi = source_surface_dpi(
+                        HWND(hwnd as *mut _),
+                        stage.dpi_x,
+                        local_path.is_none()
+                            && stage.area.overlaps(source_frame)
+                            && stage.area.overlaps(end_pose.rect),
+                    );
                     let engine_hint = query_client_engine_hint(hwnd);
                     // A restored sibling can be shrinking too. Preserve its true
                     // shape only for a local, cold Chromium split. Growth, DPI
@@ -1618,6 +1680,16 @@ mod win_scene {
                         continue;
                     }
 
+                    if self.config.gpu_surface_cache
+                        && timeline.is_fresh_start()
+                        && timeline.resize_timing().is_some()
+                        && needs_painted_growth(kind, timeline, node)
+                        && node.preserve_source_edges().is_err()
+                    {
+                        self.diag.record_device_error();
+                        self.cancel_and_hide();
+                        return false;
+                    }
                     let applied_scale = node.applied_source_scale();
                     let render_strategy: &'static str = match shape {
                         TileTransitionShape::ConstantSize
@@ -1846,6 +1918,7 @@ mod win_scene {
             let recent_reversal = is_monitor_transfer && self.last_transition_was_rapid_transfer;
 
             let mut waiting_windows = Vec::new();
+            let mut require_painted_growth = false;
             if self.config.gpu_surface_cache
                 && timeline.is_fresh_start()
                 && !self.last_transition_was_divider
@@ -1873,6 +1946,8 @@ mod win_scene {
                                 | TileTransitionShape::MonitorEnter { cached_dest: false }
                         ) && !waiting_windows.contains(&node.window)
                         {
+                            require_painted_growth |=
+                                needs_painted_growth(self.last_transition_kind, timeline, node);
                             waiting_windows.push(node.window);
                         }
                     }
@@ -1881,7 +1956,16 @@ mod win_scene {
 
             if !waiting_windows.is_empty() {
                 let base_timing = timeline.resize_timing().expect("checked resize_timing");
-                let deadline_ns = now_ns.saturating_add(MAX_TRANSACTION_WAIT_NS);
+                let probe_start_ns = now_ns.saturating_add(MAX_TRANSACTION_WAIT_NS);
+                let deadline_ns = if require_painted_growth {
+                    let grace_ms = WATCHDOG_OVERDUE_GRACE_MS.saturating_sub(50);
+                    base_timing
+                        .start_ns
+                        .saturating_add(base_timing.duration_ns)
+                        .saturating_add(grace_ms * 1_000_000)
+                } else {
+                    probe_start_ns
+                };
                 let mut deferred_plans = HashMap::new();
                 let mut capture_targets = Vec::new();
 
@@ -1968,7 +2052,7 @@ mod win_scene {
 
                         let probe_plan = HandoffPlan::build(
                             effective_shape,
-                            deadline_ns,
+                            probe_start_ns,
                             tile_timing.duration_ns,
                             frame_period_ns,
                             node.source_frame,
@@ -1978,10 +2062,17 @@ mod win_scene {
                             adaptive_extra,
                         );
                         let target_deadline_ns = probe_plan.hard_deadline_ns.max(
-                            deadline_ns
+                            probe_start_ns
                                 .saturating_add(tile_timing.duration_ns)
                                 .saturating_add(adaptive_extra),
                         );
+                        if require_painted_growth {
+                            node.plan = Some(HandoffPlan {
+                                slide_end_ns: deadline_ns,
+                                hard_deadline_ns: deadline_ns,
+                                ..probe_plan
+                            });
+                        }
                         stage_max_hard_deadline_ns =
                             stage_max_hard_deadline_ns.max(target_deadline_ns);
 
@@ -2030,6 +2121,7 @@ mod win_scene {
                 self.pending_launch = Some(PendingLaunch {
                     generation: timeline.generation(),
                     deadline_ns,
+                    require_painted_growth,
                     waiting_windows,
                     staged_surfaces: HashMap::new(),
                     deferred_plans,
@@ -2273,9 +2365,6 @@ mod win_scene {
             }
         }
 
-        /// Launches a deferred resize transaction atomically once all waiting windows have
-        /// painted (or `MAX_TRANSACTION_WAIT_NS` expires). Presents all staged GPU textures
-        /// on Layer 4 and commits GPU slide animations in ONE `dcomp.Commit()`.
         pub fn try_launch_pending(&mut self, timeline: &mut MotionTimeline, now_ns: u64) -> bool {
             let Some(pending) = &self.pending_launch else {
                 return false;
@@ -2288,6 +2377,10 @@ mod win_scene {
                 return false;
             }
 
+            if pending.require_painted_growth && now_ns >= pending.deadline_ns {
+                timeline.cancel();
+                return false;
+            }
             timeline.launch_deferred(now_ns);
             let Some(base_timing) = timeline.resize_timing() else {
                 for stage in &mut self.stages {
@@ -2300,6 +2393,10 @@ mod win_scene {
             let Ok(begin_qpc) =
                 win_sched::begin_qpc_at(&self.dev.dcomp, self.origin, base_timing.start_ns)
             else {
+                if pending.require_painted_growth {
+                    timeline.cancel();
+                    return false;
+                }
                 for stage in &mut self.stages {
                     if stage.visible && !stage.is_workspace_slide {
                         stage.static_fallback = true;
@@ -2336,6 +2433,9 @@ mod win_scene {
                             stage.monitor_id,
                             node.authoritative.as_str(),
                         );
+                    } else if pending.require_painted_growth {
+                        timeline.cancel();
+                        return false;
                     }
 
                     let tile_timing = timeline
@@ -3107,7 +3207,13 @@ mod win_scene {
                                     );
                                 }
                             }
-                            pending.waiting_windows.retain(|&w| w != window);
+                            if !pending.require_painted_growth
+                                || pending
+                                    .staged_surfaces
+                                    .contains_key(&(stage.monitor_id, window))
+                            {
+                                pending.waiting_windows.retain(|&w| w != window);
+                            }
                             node.validated_ready_at_ns = Some(now_ns);
                             node.validated_reason = Some(reason);
                         } else {
@@ -4584,8 +4690,8 @@ mod win_scene {
         comp.cancel_and_hide();
     }
 
-    #[test]
-    fn transaction_wait_launches_at_220ms_deadline_when_app_stalls() {
+    #[cfg(test)]
+    fn cold_growth_fixture(kind: TransitionKind) -> (HybridCompositor, MotionTimeline, u64) {
         let area = Rect::new(0, 0, 2880, 1800);
         let display = super::tests::test_display("primary", true, area, 168, 120);
         let origin = Instant::now();
@@ -4596,11 +4702,13 @@ mod win_scene {
         let w1 = WindowId(1);
         let from = Rect::new(0, 0, 64, 64);
         let to = Rect::new(0, 0, 128, 64);
+        comp.last_transition_kind = kind;
 
         let mut timeline = MotionTimeline::with_capacity(1);
         timeline.set_motion(crate::config::MotionSection {
             compositor_slides: true,
             window_easing: crate::config::Easing::Glide,
+            move_and_follow_ms: 180,
             reflow_or_swap_ms: 200,
             ..crate::config::MotionSection::DEFAULT
         });
@@ -4608,7 +4716,7 @@ mod win_scene {
         timeline.start_or_retarget(
             gen_id,
             t0,
-            TransitionKind::ReflowOrSwap,
+            kind,
             &[TrackTarget {
                 window: w1,
                 start: Pose::opaque(from),
@@ -4644,6 +4752,58 @@ mod win_scene {
         hwnds.insert(w1, 201);
         let _ = comp.after_placement(&mut timeline, &hwnds, &[], |_, _, _, base| base);
         assert!(comp.has_pending_launch());
+        (comp, timeline, t0)
+    }
+
+    #[test]
+    fn late_workspace_frame_gets_the_full_configured_motion() {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
+        };
+
+        let (mut comp, mut timeline, start) = cold_growth_fixture(TransitionKind::MoveAndFollow);
+        let ready = start + 400_000_000;
+        let surface = unsafe {
+            comp.dev.dcomp.CreateSurface(
+                128,
+                64,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                DXGI_ALPHA_MODE_PREMULTIPLIED,
+            )
+        }
+        .unwrap();
+        let pending = comp.pending_launch.as_mut().unwrap();
+        pending
+            .staged_surfaces
+            .insert((0, WindowId(1)), (Rc::new(surface), (128, 64)));
+        pending.waiting_windows.clear();
+        assert!(comp.try_launch_pending(&mut timeline, ready));
+        let mut tracks = Vec::new();
+        timeline.evaluate_frame(ready + 90_000_000, &mut tracks);
+        assert!((65..128).contains(&tracks[0].pose.rect.width));
+        assert!(timeline.is_active());
+        timeline.evaluate_frame(ready + 180_000_000, &mut tracks);
+        assert_eq!(tracks[0].pose.rect.width, 128);
+        assert!(!timeline.is_active());
+    }
+
+    #[test]
+    fn cold_workspace_growth_never_animates_a_missing_frame() {
+        let (mut comp, mut timeline, start) = cold_growth_fixture(TransitionKind::MoveAndFollow);
+        comp.present_frame(&mut timeline, start + 250_000_000, None);
+        assert!(timeline.is_deferred());
+        assert!(comp.is_visible());
+        comp.present_frame(&mut timeline, start + 500_000_000, None);
+        assert!(!timeline.is_active());
+        assert!(!comp.is_visible());
+        assert_eq!(comp.diagnostics_summary().timeout_handoffs, 1);
+        assert_eq!(comp.take_committed_handoffs(), [(12, WindowId(1), 0)]);
+    }
+
+    #[test]
+    fn transaction_wait_launches_at_220ms_deadline_when_app_stalls() {
+        let (mut comp, mut timeline, _) = cold_growth_fixture(TransitionKind::ReflowOrSwap);
+        let w1 = WindowId(1);
         let deadline_ns = comp.pending_launch.as_ref().unwrap().deadline_ns;
 
         // Before the 220ms deadline, present_frame keeps the tile frozen at start_pose.

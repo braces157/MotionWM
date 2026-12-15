@@ -522,14 +522,14 @@ impl MotionTimeline {
         &self,
         now_ns: u64,
     ) -> impl Iterator<Item = (WindowId, Pose, Pose)> + '_ {
-        let sliding = self.sliding && self.can_redirect(now_ns);
+        let sliding = self.sliding && self.is_before_deadline(now_ns);
         self.tracks
             .iter()
             .filter(move |_| sliding)
             .map(|t| (t.window, t.current, t.end))
     }
 
-    fn can_redirect(&self, now_ns: u64) -> bool {
+    pub(crate) fn is_before_deadline(&self, now_ns: u64) -> bool {
         self.active && now_ns.saturating_sub(self.started_ns) < self.duration_ns
     }
 
@@ -646,7 +646,7 @@ impl MotionTimeline {
         targets: &[TrackTarget],
     ) {
         let was_deferred = self.active && self.deferred_launch;
-        let redirecting = !was_deferred && self.can_redirect(now_ns);
+        let redirecting = !was_deferred && self.is_before_deadline(now_ns);
         let preserve_prev = redirecting || was_deferred;
         self.deferred_launch = false;
         self.redirected = preserve_prev;
@@ -765,7 +765,7 @@ impl MotionTimeline {
         {
             return;
         }
-        if self.can_redirect(now_ns) {
+        if self.is_before_deadline(now_ns) {
             self.composed_ns = Some(frame_ns);
         }
         self.sampled_t = ((frame_ns - self.started_ns) as f64 / self.duration_ns as f64).min(1.0);

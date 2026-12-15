@@ -2475,7 +2475,7 @@ mod win_scene {
                     let evictions_before = self.pool.stats().evictions;
                     if reason == HandoffReason::ValidatedFrame
                         && self.config.gpu_surface_cache
-                        && let Some(frame) = captured
+                        && let Some(ref frame) = captured
                         && frame.generation == generation
                         && frame.monitor_id == monitor_id
                         && let Some(stage_idx) = target_stage_idx
@@ -2536,6 +2536,36 @@ mod win_scene {
                                             end_rect.height,
                                         );
                                     }
+                                }
+                            }
+                        }
+                    } else if reason == HandoffReason::StaticQuiescence
+                        && self.config.gpu_surface_cache
+                        && let Some(ref frame) = captured
+                        && frame.generation == generation
+                        && frame.monitor_id == monitor_id
+                        && let Some(stage_idx) = target_stage_idx
+                    {
+                        // Upload a transient surface for StaticQuiescence (never inserting into
+                        // the persistent LRU cache) so static dark-theme apps present their
+                        // settled frame cleanly on Layer 4 before overlay handoff.
+                        let s = &self.stages[stage_idx];
+                        if let Some(n) = s.nodes.get(&window) {
+                            match self.pool.create_provisional_surface(
+                                &self.dev.gpu,
+                                &self.dev.dcomp,
+                                n.end_pose.rect,
+                                &frame.texture,
+                                frame.width,
+                                frame.height,
+                            ) {
+                                Ok(surf) => {
+                                    uploaded_tex_size = (frame.width as i32, frame.height as i32);
+                                    uploaded_surface = Some(surf);
+                                    upload_ok = Some(true);
+                                }
+                                Err(_) => {
+                                    upload_ok = Some(false);
                                 }
                             }
                         }
@@ -3513,11 +3543,16 @@ mod win_scene {
             }
         }
 
-        // Mid-slide FrameReady (t = 80ms): Reshape, Grow, and MonitorEnter cut immediately;
-        // Shrink holds its validated surface in staged_shrink until landing.
-        for &(win, shape, _, to, is_shrink) in &cases {
+        // Mid-slide FrameReady (t = 80ms): Reshape, Grow (including StaticQuiescence via
+        // transient upload), and MonitorEnter cut immediately; Shrink holds in staged_shrink.
+        for (idx, &(win, shape, _, to, is_shrink)) in cases.iter().enumerate() {
             let mut frame = make_frame(&comp.dev.gpu, gen_id, to.width as u32, to.height as u32);
             frame.window = win;
+            let reason = if idx == 1 {
+                HandoffReason::StaticQuiescence
+            } else {
+                HandoffReason::ValidatedFrame
+            };
             comp.on_capture_event(
                 CaptureEvent::FrameReady {
                     generation: gen_id,
@@ -3536,7 +3571,7 @@ mod win_scene {
                     frame_token: 1,
                     newest_received_seq: 1,
                     client_paint_ms: Some(10.0),
-                    reason: HandoffReason::ValidatedFrame,
+                    reason,
                 },
                 Some(frame),
                 80_000_000,

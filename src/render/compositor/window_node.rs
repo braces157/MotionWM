@@ -805,6 +805,10 @@ mod win_node {
             self.authoritative == AuthoritativeContent::CachedDestination
         }
 
+        pub(crate) fn preserve_source_edges(&self) -> Result<()> {
+            unsafe { self.source_layer.SetClip(None) }
+        }
+
         /// Returns the uniform source content scale applied to Layer 2 (`(1.0, 1.0)` on all
         /// same-DPI resizes; uniform `target_dpi / source_backing_dpi` on mixed-DPI transfers).
         pub fn applied_source_scale(&self) -> (f32, f32) {

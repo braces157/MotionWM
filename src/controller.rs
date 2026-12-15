@@ -230,6 +230,12 @@ impl<B: PlatformBackend> Controller<B> {
 
     pub fn poll_watchdogs(&mut self, now_ms: u64, mut hide: impl FnMut(Option<Rect>)) {
         for preview in &mut self.previews {
+            if preview
+                .timeline
+                .is_before_deadline(now_ms.saturating_mul(1_000_000))
+            {
+                continue;
+            }
             if matches!(
                 preview.lifecycle.poll_watchdog(now_ms),
                 LifecycleAction::ForceWatchdogKill { .. }

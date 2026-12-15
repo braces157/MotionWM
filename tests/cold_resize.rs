@@ -1,0 +1,269 @@
+#![cfg(windows)]
+
+use std::collections::HashMap;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use motionwm::config::{Easing, MotionSection};
+use motionwm::displays::{GapConfig, inspect_displays};
+use motionwm::lab::DisposableSurface;
+use motionwm::layout::{Rect, WindowId};
+use motionwm::render::compositor::capture::{CaptureEvent, HybridCaptureManager};
+use motionwm::render::compositor::scene::HybridCompositor;
+use motionwm::timeline::{MotionTimeline, Pose, TrackTarget, TransitionKind};
+use windows::Win32::Foundation::{COLORREF, HWND, RECT};
+use windows::Win32::Graphics::Dwm::DwmFlush;
+use windows::Win32::Graphics::Gdi::{
+    DC_BRUSH, FillRect, GetDC, GetPixel, GetStockObject, HBRUSH, ReleaseDC, SetDCBrushColor,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GWL_EXSTYLE, HWND_NOTOPMOST, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowLongW, SetWindowPos,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+};
+
+fn paint(hwnd: HWND, rect: Rect, painted_width: i32) {
+    unsafe {
+        let dc = GetDC(Some(hwnd));
+        let brush = HBRUSH(GetStockObject(DC_BRUSH).0);
+        for left in (0..rect.width).step_by(12) {
+            let color = if left >= painted_width {
+                0
+            } else if left % 24 == 0 {
+                0x70cc40
+            } else {
+                0x90ee60
+            };
+            SetDCBrushColor(dc, COLORREF(color));
+            let strip = RECT {
+                left,
+                top: 0,
+                right: left + 12,
+                bottom: rect.height,
+            };
+            assert_ne!(FillRect(dc, &strip, brush), 0);
+        }
+        ReleaseDC(Some(hwnd), dc);
+        DwmFlush().unwrap();
+    }
+}
+
+#[test]
+#[ignore = "displays a small nonactivating test window on a Windows 11 x64 build 26300 desktop"]
+fn cold_move_and_follow_waits_for_real_pixels() {
+    let mut display = inspect_displays(GapConfig::default())
+        .unwrap()
+        .displays
+        .into_iter()
+        .find(|display| display.is_primary)
+        .unwrap();
+    let full = Rect::new(display.work_rect.x + 72, display.work_rect.y + 72, 720, 216);
+    let split = Rect::new(full.x, full.y, 350, full.height);
+    display.work_rect = full;
+    let origin = Instant::now();
+    let mut scene = match HybridCompositor::new(&[display], origin, Default::default()) {
+        Ok(scene) => scene,
+        Err(err) => {
+            eprintln!("skipping cold_resize desktop test (HybridCompositor unavailable: {err})");
+            return;
+        }
+    };
+    let source = DisposableSurface::create(split, true).unwrap();
+    let hwnd = HWND(source.raw_handle() as *mut _);
+    unsafe {
+        SetWindowLongW(
+            hwnd,
+            GWL_EXSTYLE,
+            (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE).0 as i32,
+        )
+    };
+    source.show_no_activate();
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            Some(HWND_NOTOPMOST),
+            split.x,
+            split.y,
+            split.width,
+            split.height,
+            SWP_NOACTIVATE,
+        )
+        .unwrap()
+    };
+    paint(hwnd, split, split.width);
+    let (sender, receiver) = mpsc::channel();
+    let capture = HybridCaptureManager::spawn(
+        origin,
+        Some(scene.gpu_context()),
+        Default::default(),
+        move |event| {
+            let _ = sender.send(event);
+        },
+    );
+    let window = WindowId(1);
+    std::thread::sleep(Duration::from_millis(600));
+    let handles = HashMap::from([(window, source.raw_handle())]);
+    let targets = [TrackTarget {
+        window,
+        start: Pose::opaque(split),
+        end: Pose::opaque(full),
+        native_scale: true,
+    }];
+    let mut timeline = MotionTimeline::with_capacity(1);
+    timeline.set_motion(MotionSection {
+        compositor_slides: true,
+        window_easing: Easing::Glide,
+        move_and_follow_ms: 180,
+        ..MotionSection::DEFAULT
+    });
+    let now = || origin.elapsed().as_nanos() as u64;
+    let kind = TransitionKind::MoveAndFollow;
+    assert_eq!(scene.pool_stats().active_entries, 0);
+    timeline.start_or_retarget(1, now(), kind, &targets);
+    assert!(scene.prepare_transition(
+        &mut timeline,
+        now(),
+        None,
+        &targets,
+        &handles,
+        Some(window),
+        kind,
+        false
+    ));
+    let stats = scene.pool_stats();
+    assert_eq!(stats.hits, 0);
+    assert!(stats.misses > 0);
+    eprintln!(
+        "process={} cache_entries={} hits={} misses={}",
+        std::process::id(),
+        stats.active_entries,
+        stats.hits,
+        stats.misses
+    );
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            full.x,
+            full.y,
+            full.width,
+            full.height,
+            SWP_NOACTIVATE | SWP_NOZORDER,
+        )
+        .unwrap();
+    }
+    paint(hwnd, full, split.width);
+    let probes = scene.after_placement(&mut timeline, &handles, &[], |_, _, _, base| base);
+    assert_eq!(probes.len(), 1);
+    let start = Instant::now();
+    capture.track(1, probes);
+    let mut painted_full_ns: Option<u64> = None;
+    let mut captured = false;
+    let mut samples = Vec::new();
+    let mut next_sample = Duration::from_millis(20);
+    while start.elapsed() < Duration::from_millis(850) && scene.is_visible() {
+        unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                DispatchMessageW, PM_REMOVE, PeekMessageW, TranslateMessage,
+            };
+            let mut msg = Default::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        if start.elapsed() >= Duration::from_millis(245) && painted_full_ns.is_none() {
+            let before_paint = now();
+            paint(hwnd, full, full.width);
+            painted_full_ns = Some(before_paint);
+        }
+        if !captured {
+            unsafe {
+                let dc = GetDC(Some(hwnd));
+                windows::Win32::Graphics::Gdi::SetPixel(
+                    dc,
+                    8,
+                    8,
+                    COLORREF(start.elapsed().as_millis() as u32),
+                );
+                ReleaseDC(Some(hwnd), dc);
+            }
+        }
+        for event in receiver.try_iter() {
+            let (frame, event_frame_ns) = match event {
+                CaptureEvent::FrameReady {
+                    frame_token,
+                    frame_ns,
+                    ..
+                }
+                | CaptureEvent::ProvisionalFrame {
+                    frame_token,
+                    frame_ns,
+                    ..
+                } => (capture.take_validated_frame(frame_token), frame_ns),
+                _ => (None, None),
+            };
+            if frame.is_some() && !captured {
+                eprintln!("received pixels after {:?}", start.elapsed());
+                let full_ns = painted_full_ns.expect("accepted a partially painted destination");
+                assert!(
+                    event_frame_ns.is_some_and(|captured_ns| captured_ns >= full_ns),
+                    "launched with a frame captured before full repaint: captured={event_frame_ns:?} full_ns={full_ns}"
+                );
+                captured = true;
+            }
+            scene.on_capture_event(event, frame, now());
+            scene.try_launch_pending(&mut timeline, now());
+        }
+        scene.present_frame(&mut timeline, now(), None);
+        std::thread::sleep(Duration::from_millis(1));
+        if start.elapsed() < next_sample {
+            continue;
+        }
+        next_sample = start.elapsed() + Duration::from_millis(20);
+        unsafe {
+            let dc = GetDC(None);
+            let sample = |offset| GetPixel(dc, full.x + offset, full.y + 90).0;
+            samples.push((
+                start.elapsed().as_millis(),
+                sample(split.width - 4),
+                sample(402),
+                sample(684),
+            ));
+            ReleaseDC(None, dc);
+        }
+    }
+    let retired = !scene.is_visible();
+    assert_eq!(scene.pool_stats().hits, 0);
+    scene.cancel_and_hide();
+    source.hide();
+    assert!(
+        captured && retired,
+        "captured={captured} retired={retired} sessions={}",
+        capture.active_session_count()
+    );
+    let dark = samples
+        .iter()
+        .filter(|(_, edge, middle, right)| {
+            [*edge, *middle, *right]
+                .iter()
+                .any(|&px| px == 0x18161c || px == 0x000000)
+        })
+        .count();
+    assert_eq!(
+        dark, 0,
+        "the growing clip exposed the default dark backdrop or unpainted black fill"
+    );
+    eprintln!("samples={} dark={dark}", samples.len());
+    let painted = |color| matches!(color, 0x70cc40 | 0x90ee60);
+    assert!(samples.iter().any(|&(ms, edge, middle, right)| ms < 245
+        && painted(edge)
+        && !painted(middle)
+        && !painted(right)));
+    assert!(
+        samples
+            .iter()
+            .any(|&(_, _, middle, right)| painted(middle) && !painted(right)),
+        "the painted window must expand through an intermediate width"
+    );
+    assert!(samples.iter().any(|&(_, _, _, right)| painted(right)));
+}

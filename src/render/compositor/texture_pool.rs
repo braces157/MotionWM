@@ -19,9 +19,9 @@ pub const DEFAULT_POOL_MAX_SURFACES: usize = 20;
 pub const DEFAULT_POOL_MAX_BYTES: usize = 160 * 1024 * 1024;
 /// Default maximum size/DPI variants retained per window (full, split-col, split-row, portrait).
 pub const DEFAULT_POOL_MAX_VARIANTS: usize = 6;
-/// Default surface retention TTL (2 minutes to avoid serving stale snapshots).
-pub const DEFAULT_POOL_TTL: Duration = Duration::from_secs(120);
-/// Maximum age for reusing a cached destination surface during Grow/Reshape/Enter.
+/// Default surface retention TTL (5 minutes for pool allocation reuse).
+pub const DEFAULT_POOL_TTL: Duration = Duration::from_secs(300);
+/// Maximum age for reusing a cached destination surface as authoritative during Grow/Reshape/Enter.
 pub const DESTINATION_CACHE_MAX_AGE: Duration = Duration::from_secs(60);
 /// Maximum age before a resting visible window refreshes its background warm snapshot.
 pub const WARM_CACHE_REFRESH_AGE: Duration = Duration::from_secs(30);

@@ -393,6 +393,8 @@ impl SlideTiming {
 pub struct MotionTimeline {
     generation: u64,
     active: bool,
+    deferred_launch: bool,
+    redirected: bool,
     sliding: bool,
     slide_curve: SlideCurve,
     slide_lead_ns: Option<u64>,
@@ -409,6 +411,8 @@ impl MotionTimeline {
         Self {
             generation: 0,
             active: false,
+            deferred_launch: false,
+            redirected: false,
             sliding: false,
             slide_curve: SlideCurve::Preset(Easing::default()),
             slide_lead_ns: None,
@@ -439,6 +443,30 @@ impl MotionTimeline {
 
     pub fn is_active(&self) -> bool {
         self.active
+    }
+
+    pub(crate) fn defer_launch(&mut self) {
+        if self.active {
+            self.deferred_launch = true;
+        }
+    }
+
+    pub(crate) fn launch_deferred(&mut self, launch_ns: u64) {
+        if self.active && self.deferred_launch {
+            self.deferred_launch = false;
+            self.started_ns = launch_ns;
+            self.sampled_t = 0.0;
+            self.composed_ns = None;
+        }
+    }
+
+    pub(crate) fn is_deferred(&self) -> bool {
+        self.active && self.deferred_launch
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn is_fresh_start(&self) -> bool {
+        self.active && !self.redirected && self.composed_ns.is_none()
     }
 
     pub fn track_count(&self) -> usize {
@@ -494,14 +522,14 @@ impl MotionTimeline {
         &self,
         now_ns: u64,
     ) -> impl Iterator<Item = (WindowId, Pose, Pose)> + '_ {
-        let sliding = self.sliding && self.can_redirect(now_ns);
+        let sliding = self.sliding && self.is_before_deadline(now_ns);
         self.tracks
             .iter()
             .filter(move |_| sliding)
             .map(|t| (t.window, t.current, t.end))
     }
 
-    fn can_redirect(&self, now_ns: u64) -> bool {
+    pub(crate) fn is_before_deadline(&self, now_ns: u64) -> bool {
         self.active && now_ns.saturating_sub(self.started_ns) < self.duration_ns
     }
 
@@ -617,7 +645,11 @@ impl MotionTimeline {
         kind: TransitionKind,
         targets: &[TrackTarget],
     ) {
-        let redirecting = self.can_redirect(now_ns);
+        let was_deferred = self.active && self.deferred_launch;
+        let redirecting = !was_deferred && self.is_before_deadline(now_ns);
+        let preserve_prev = redirecting || was_deferred;
+        self.deferred_launch = false;
+        self.redirected = preserve_prev;
         let prev_sliding = self.sliding;
         let prev_duration_ns = self.duration_ns;
         let prev_sampled_t = self.sampled_t;
@@ -673,7 +705,7 @@ impl MotionTimeline {
             native_scale: false,
             curve: SlideCurve::Preset(Easing::EaseOut),
         }; 32];
-        let prev_len = if redirecting {
+        let prev_len = if preserve_prev {
             self.tracks.len().min(prev_tracks.len())
         } else {
             0
@@ -726,10 +758,14 @@ impl MotionTimeline {
     /// time is ahead of the command. Sampling must never retire the previous root.
     #[cfg(windows)]
     pub(crate) fn sync_composed_pose(&mut self, now_ns: u64, frame_ns: u64) {
-        if !self.active || self.duration_ns == 0 || frame_ns < self.started_ns {
+        if !self.active
+            || self.deferred_launch
+            || self.duration_ns == 0
+            || frame_ns < self.started_ns
+        {
             return;
         }
-        if self.can_redirect(now_ns) {
+        if self.is_before_deadline(now_ns) {
             self.composed_ns = Some(frame_ns);
         }
         self.sampled_t = ((frame_ns - self.started_ns) as f64 / self.duration_ns as f64).min(1.0);
@@ -926,6 +962,8 @@ impl MotionTimeline {
         self.tracks.retain(|t| t.window != window);
         if self.tracks.is_empty() {
             self.active = false;
+            self.deferred_launch = false;
+            self.redirected = false;
         }
     }
 
@@ -933,6 +971,8 @@ impl MotionTimeline {
     pub fn cancel(&mut self) {
         self.tracks.clear();
         self.active = false;
+        self.deferred_launch = false;
+        self.redirected = false;
     }
 
     /// Evaluates one frame at shared monotonic timestamp `now_ns` into reusable buffer `out`.
@@ -941,6 +981,26 @@ impl MotionTimeline {
         out.clear();
         if !self.active {
             return FrameStatus::Idle;
+        }
+        if self.deferred_launch {
+            self.sampled_t = 0.0;
+            let mut dirty_count = 0usize;
+            for track in &mut self.tracks {
+                let next_pose = track.start;
+                let dirty = track.last_committed != Some(next_pose);
+                track.current = next_pose;
+                if dirty {
+                    track.last_committed = Some(next_pose);
+                    dirty_count += 1;
+                }
+                out.push(EvaluatedTrack {
+                    window: track.window,
+                    pose: next_pose,
+                    native_scale: track.native_scale,
+                    dirty,
+                });
+            }
+            return FrameStatus::Active { dirty_count };
         }
 
         let elapsed = now_ns.saturating_sub(self.started_ns);
@@ -1541,5 +1601,63 @@ fn sync_composed_pose_at_or_after_deadline_reaches_endpoint_and_ignores_inactive
     // Inactive timelines must remain untouched.
     timeline.cancel();
     timeline.sync_composed_pose(220_000_000, 220_000_000);
+    assert!(!timeline.is_active());
+}
+
+#[test]
+fn deferred_launch_holds_at_start_until_launched_and_rebases_deadline() {
+    let mut timeline = MotionTimeline::with_capacity(2);
+    timeline.set_motion(MotionSection {
+        compositor_slides: true,
+        window_easing: Easing::Linear,
+        reflow_or_swap_ms: 200,
+        ..MotionSection::DEFAULT
+    });
+    let start = Pose::opaque(Rect::new(0, 0, 600, 800));
+    let end = Pose::opaque(Rect::new(0, 0, 1200, 800));
+    timeline.start_or_retarget(
+        1,
+        10_000_000,
+        TransitionKind::ReflowOrSwap,
+        &[TrackTarget {
+            window: WindowId(1),
+            start,
+            end,
+            native_scale: true,
+        }],
+    );
+    assert!(!timeline.is_deferred());
+    timeline.defer_launch();
+    assert!(timeline.is_deferred());
+
+    let mut frame = Vec::with_capacity(2);
+    // Even past the original 200ms duration, deferred launch holds at start and stays Active.
+    let status = timeline.evaluate_frame(300_000_000, &mut frame);
+    assert!(matches!(status, FrameStatus::Active { .. }));
+    assert!(timeline.is_active());
+    assert!(timeline.is_deferred());
+    assert_eq!(frame.len(), 1);
+    assert_eq!(frame[0].pose, start);
+
+    #[cfg(windows)]
+    {
+        timeline.sync_composed_pose(310_000_000, 310_000_000);
+        assert_eq!(timeline.track_progress(WindowId(1)), 0.0);
+    }
+
+    // Launch at t = 150ms: deadline rebases to 150ms + 200ms = 350ms.
+    timeline.launch_deferred(150_000_000);
+    assert!(!timeline.is_deferred());
+    let mid = timeline.evaluate_frame(250_000_000, &mut frame);
+    assert!(matches!(mid, FrameStatus::Active { .. }));
+    assert_eq!(frame[0].pose.rect.width, 900);
+
+    let almost = timeline.evaluate_frame(349_000_000, &mut frame);
+    assert!(matches!(almost, FrameStatus::Active { .. }));
+    assert!(timeline.is_active());
+
+    let done = timeline.evaluate_frame(350_000_000, &mut frame);
+    assert!(matches!(done, FrameStatus::Completed { .. }));
+    assert_eq!(frame[0].pose, end);
     assert!(!timeline.is_active());
 }

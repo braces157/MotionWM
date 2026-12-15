@@ -390,6 +390,7 @@ mod active {
                     let mut capture_targets = compositor.after_placement(
                         timeline,
                         hwnd_by_window,
+                        hidden_windows,
                         |pid, category, engine_hint, base| {
                             capture.set_client_engine_hint(pid, engine_hint);
                             capture.category_adaptive_extra_ns(pid, category, base)
@@ -464,6 +465,13 @@ mod active {
                     }
                     got
                 }
+            }
+        }
+
+        pub fn try_launch_pending(&mut self, timeline: &mut MotionTimeline, now_ns: u64) -> bool {
+            match self {
+                Self::Hybrid { compositor, .. } => compositor.try_launch_pending(timeline, now_ns),
+                Self::Native { .. } | Self::Legacy { .. } => false,
             }
         }
 

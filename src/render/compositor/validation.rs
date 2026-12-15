@@ -176,6 +176,38 @@ pub struct FrameAnalysis {
     pub large_vertical_growth: bool,
 }
 
+impl FrameAnalysis {
+    /// Evidence for a painted dark outer margin on two-tile reflows.
+    /// A painted toolbar above a blank pane cannot satisfy all four quadrants.
+    pub(super) fn painted_margin_preview(&self) -> bool {
+        !self.worst_band_is_seam && self.has_painted_quadrants()
+    }
+
+    pub(super) fn matches_cached_seam(&self, cached_edges: f32) -> bool {
+        self.worst_band_is_seam
+            && self.worst_band_opaque_ratio >= 0.99
+            && self.worst_band_non_black_ratio >= 0.95
+            && self.max_contiguous_dark_px <= self.exposed_span_px / 6
+            && self.exposed_flat_ratio <= 0.65
+            && cached_edges >= 1.0
+            && (self.interior_edge_density - cached_edges).abs() <= cached_edges * 0.10
+            && self.has_painted_quadrants()
+    }
+
+    fn has_painted_quadrants(&self) -> bool {
+        self.exposed_opaque_ratio >= 0.99
+            && self.exposed_non_black_ratio >= 0.95
+            && self.exposed_flat_ratio <= 0.80
+            && self.exposed_edge_density >= 1.0
+            && self.quadrant_edges.iter().all(|&edges| edges >= 0.8)
+            && self.max_contiguous_dark_px <= self.exposed_span_px / 3
+            && self
+                .unexposed_bg_bgr
+                .zip(self.worst_band_dark_bgr)
+                .is_some_and(|(bg, margin)| bgr_matches_close(bg, margin, 8))
+    }
+}
+
 /// Extracts safe uniform background continuation bands from the 16x16 GPU grid.
 ///
 /// Any row or column lacking genuinely uniform, low-edge background cells falls back
@@ -3059,6 +3091,33 @@ mod tests {
             0
         };
         TileCell::from_stats(op, nb, 0, 0, bgra, mn, mx, mx - mn)
+    }
+
+    #[test]
+    fn paired_margin_preview_requires_detail_beyond_the_toolbar() {
+        let grid = make_grid(|_, _| rich_cell([23, 17, 13, 255]));
+        let mut a = analyze_tile_grid(&grid, 1354, 1736, 2729, 858);
+        a.unexposed_bg_bgr = Some([23, 17, 13]);
+        a.worst_band_dark_bgr = a.unexposed_bg_bgr;
+        a.worst_band_is_seam = false;
+        a.exposed_flat_ratio = 0.75;
+        a.max_contiguous_dark_px = a.exposed_span_px / 4;
+        assert!(a.painted_margin_preview());
+        a.quadrant_edges[3] = 0.;
+        assert!(!a.painted_margin_preview());
+        a.quadrant_edges[3] = 1.;
+        a.worst_band_is_seam = true;
+        assert!(!a.painted_margin_preview());
+        assert!(!a.matches_cached_seam(a.interior_edge_density));
+        a.max_contiguous_dark_px = a.exposed_span_px / 8;
+        a.exposed_flat_ratio = 0.50;
+        assert!(a.matches_cached_seam(a.interior_edge_density));
+        assert!(!a.matches_cached_seam(a.interior_edge_density / 2.));
+        a.worst_band_non_black_ratio = 0.;
+        assert!(!a.matches_cached_seam(a.interior_edge_density));
+        a.worst_band_is_seam = false;
+        a.worst_band_dark_bgr = Some([32, 32, 32]);
+        assert!(!a.painted_margin_preview());
     }
 
     #[test]

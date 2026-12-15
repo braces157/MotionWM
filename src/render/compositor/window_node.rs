@@ -476,6 +476,7 @@ mod win_node {
         pub has_validated_gpu_surface: bool,
         pub authoritative: AuthoritativeContent,
         pub last_content_hash: Option<u64>,
+        pub cached_destination_edges: Option<f32>,
         pub attached_to_scene: bool,
 
         // Persistent COM visual hierarchy (reused across commands without churn).
@@ -644,6 +645,7 @@ mod win_node {
                 has_validated_gpu_surface: false,
                 authoritative: AuthoritativeContent::None,
                 last_content_hash: None,
+                cached_destination_edges: None,
                 attached_to_scene: false,
                 group,
                 clip,
@@ -766,6 +768,7 @@ mod win_node {
             self.validated_reason = None;
             self.has_validated_gpu_surface = false;
             self.authoritative = AuthoritativeContent::None;
+            self.cached_destination_edges = None;
             self.source_content_size = (0, 0);
             self.source_covers_end = false;
             self.source_dpi = 0;
@@ -808,6 +811,20 @@ mod win_node {
 
         pub fn is_showing_cached_destination(&self) -> bool {
             self.authoritative == AuthoritativeContent::CachedDestination
+        }
+
+        /// Once native presentation is allowed, a capture timeout or a failed
+        /// cache upload must not leave the incoming layout using a cropped source.
+        pub(crate) fn use_live_layout(&mut self) -> Result<()> {
+            let live = self.live.as_ref().ok_or(E_FAIL)?;
+            unsafe {
+                self.live_slot.AddVisual(&live.visual, false, None)?;
+                self.source_layer.RemoveAllVisuals()?;
+                self.source_gpu_visual.SetContent(None)?;
+            }
+            self.detach_source();
+            self.authoritative = AuthoritativeContent::LiveWindow;
+            Ok(())
         }
 
         /// Returns the uniform source content scale applied to Layer 2 (`(1.0, 1.0)` on all

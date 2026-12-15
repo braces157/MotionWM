@@ -92,6 +92,99 @@ impl LocalTransferPath {
     }
 }
 
+/// Incoming offset for a complete two-tile layout on one monitor. The two
+/// assignments must cover the same inset work area before and after the move.
+#[cfg(windows)]
+pub(crate) fn paired_slide(
+    area: Rect,
+    targets: &[crate::timeline::TrackTarget],
+    focused: Option<crate::layout::WindowId>,
+) -> Option<(i32, i32)> {
+    use crate::layout::ResizeAxis::{Height, Width};
+
+    let mut local = targets
+        .iter()
+        .filter(|t| area.overlaps(t.start.rect) || area.overlaps(t.end.rect));
+    let (a, b) = (local.next()?, local.next()?);
+    if local.next().is_some() || a.window == b.window {
+        return None;
+    }
+    let focus = focused?;
+    let (a, b) = if focus == a.window {
+        (a, b)
+    } else if focus == b.window {
+        (b, a)
+    } else {
+        return None;
+    };
+    for pose in [a.start, a.end, b.start, b.end] {
+        let r = pose.rect;
+        if pose.alpha != 255
+            || r.is_empty()
+            || r.left() < area.left()
+            || r.top() < area.top()
+            || r.right() > area.right()
+            || r.bottom() > area.bottom()
+        {
+            return None;
+        }
+    }
+
+    let bounds = area.inset(a.start.rect.x.min(b.start.rect.x) - area.x);
+    let split = |x: Rect, y: Rect| {
+        let outer = Rect::from_ltrb(
+            x.left().min(y.left()),
+            x.top().min(y.top()),
+            x.right().max(y.right()),
+            x.bottom().max(y.bottom()),
+        );
+        if outer.max_boundary_delta(bounds) > 1 || x.overlaps(y) {
+            return None;
+        }
+        let aligned = |l: i32, r: i32| l.abs_diff(r) <= 1;
+        if aligned(x.top(), y.top())
+            && aligned(x.bottom(), y.bottom())
+            && x.left().max(y.left()) - x.right().min(y.right()) < x.width.min(y.width)
+        {
+            Some(Width)
+        } else if aligned(x.left(), y.left())
+            && aligned(x.right(), y.right())
+            && x.top().max(y.top()) - x.bottom().min(y.bottom()) < x.height.min(y.height)
+        {
+            Some(Height)
+        } else {
+            None
+        }
+    };
+    let before = split(a.start.rect, b.start.rect)?;
+    let after = split(a.end.rect, b.end.rect)?;
+    if before == after {
+        if a.start.rect.max_boundary_delta(b.end.rect) > 1
+            || b.start.rect.max_boundary_delta(a.end.rect) > 1
+            || a.start.rect.width.abs_diff(a.end.rect.width) > 1
+            || a.start.rect.height.abs_diff(a.end.rect.height) > 1
+        {
+            return None;
+        }
+        // Start the incoming focused tile exactly on its old slot. The
+        // opposite tile wraps around the other edge during the push.
+        return Some(match after {
+            Width => (a.start.rect.x - a.end.rect.x, 0),
+            Height => (0, a.start.rect.y - a.end.rect.y),
+        });
+    }
+    if !a.native_scale || !b.native_scale {
+        return None;
+    }
+
+    // Enter with the already-painted left or top edge first. Identical
+    // geometry must travel the same way on a cache hit and a cache miss.
+    Some(match after {
+        Width => (0, area.height),
+        Height => (area.width, 0),
+    })
+}
+
 /// Evaluates one piecewise cubic Hermite segment matching position and derivative
 /// at knots `i / N` and `(i + 1) / N`.
 #[cfg(windows)]
@@ -248,6 +341,72 @@ pub(crate) mod win_sched {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    mod paired {
+        use super::*;
+        use crate::layout::WindowId;
+        use crate::timeline::TrackTarget;
+
+        const AREA: Rect = Rect::new(105, 18, 2757, 1764);
+        const LEFT: Rect = Rect::new(119, 32, 1354, 1736);
+        const RIGHT: Rect = Rect::new(1494, 32, 1354, 1736);
+        const TOP: Rect = Rect::new(119, 32, 2729, 858);
+        const BOTTOM: Rect = Rect::new(119, 911, 2729, 857);
+
+        fn tile(id: u32, from: Rect, to: Rect) -> TrackTarget {
+            TrackTarget {
+                window: WindowId(id),
+                start: Pose::opaque(from),
+                end: Pose::opaque(to),
+                native_scale: from.width != to.width || from.height != to.height,
+            }
+        }
+
+        #[test]
+        fn reorientation_leads_with_the_painted_edge_for_either_focus() {
+            let rows = [tile(2, RIGHT, BOTTOM), tile(1, LEFT, TOP)];
+            let columns = [tile(1, TOP, LEFT), tile(2, BOTTOM, RIGHT)];
+            let (first, second) = (Some(WindowId(1)), Some(WindowId(2)));
+            assert_eq!(paired_slide(AREA, &rows, first), Some((2757, 0)));
+            assert_eq!(paired_slide(AREA, &rows, second), Some((2757, 0)));
+            assert_eq!(paired_slide(AREA, &columns, first), Some((0, 1764)));
+            assert_eq!(paired_slide(AREA, &columns, second), Some((0, 1764)));
+        }
+
+        #[test]
+        fn swaps_push_in_the_direction_of_focus_with_odd_or_even_splits() {
+            let rows = [tile(1, TOP, BOTTOM), tile(2, BOTTOM, TOP)];
+            let columns = [tile(1, LEFT, RIGHT), tile(2, RIGHT, LEFT)];
+            let (first, second) = (Some(WindowId(1)), Some(WindowId(2)));
+            assert_eq!(paired_slide(AREA, &rows, first), Some((0, -879)));
+            assert_eq!(paired_slide(AREA, &rows, second), Some((0, 879)));
+            assert_eq!(paired_slide(AREA, &columns, first), Some((-1375, 0)));
+            assert_eq!(paired_slide(AREA, &columns, second), Some((1375, 0)));
+        }
+
+        #[test]
+        fn rejects_unrelated_geometry_and_partial_transitions() {
+            let a = tile(1, LEFT, TOP);
+            let b = tile(2, RIGHT, BOTTOM);
+            let slide = |tiles: &[TrackTarget]| paired_slide(AREA, tiles, Some(WindowId(1)));
+            let remote = Rect::new(-1012, 20, 992, 1880);
+            assert_eq!(slide(&[a, b, tile(3, remote, remote)]), Some((2757, 0)));
+            assert_eq!(slide(&[a, b, tile(3, remote, LEFT)]), None);
+            assert_eq!(slide(&[a, tile(2, RIGHT, remote)]), None);
+            assert_eq!(slide(&[a, tile(2, RIGHT.inset(100), BOTTOM)]), None);
+            assert_eq!(slide(&[a, tile(2, LEFT, BOTTOM)]), None);
+            assert_eq!(slide(&[tile(1, LEFT, LEFT), tile(2, RIGHT, RIGHT)]), None);
+            let wide = Rect::new(119, 32, 1500, 1736);
+            let narrow = Rect::new(1640, 32, 1208, 1736);
+            assert_eq!(slide(&[tile(1, LEFT, wide), tile(2, RIGHT, narrow)]), None);
+            assert_eq!(slide(&[tile(1, wide, narrow), tile(2, narrow, wide)]), None);
+            assert_eq!(paired_slide(AREA, &[a, b], None), None);
+            let mut fading = b;
+            fading.start.alpha = 128;
+            assert_eq!(slide(&[a, fading]), None);
+        }
+    }
 
     #[test]
     fn dpi_corner_radius_and_frame_period_match_physical_display_targets() {

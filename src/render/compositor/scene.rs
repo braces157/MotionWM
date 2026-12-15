@@ -17,8 +17,8 @@ mod win_scene {
     use windows::Wdk::System::SystemServices::RtlGetVersion;
     use windows::Win32::Foundation::{E_FAIL, HWND, RECT};
     use windows::Win32::Graphics::DirectComposition::{
-        DCompositionCreateDevice3, IDCompositionDesktopDevice, IDCompositionTarget,
-        IDCompositionVisual2,
+        DCompositionCreateDevice3, IDCompositionDesktopDevice, IDCompositionSurface,
+        IDCompositionTarget, IDCompositionVisual2,
     };
     use windows::Win32::Graphics::Dwm::{
         DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_RECTSOURCE,
@@ -436,6 +436,33 @@ mod win_scene {
         assert!(!departure.matches(key));
     }
 
+    fn is_large_chromium_shrink(node: &WindowNode) -> bool {
+        let from = node.source_frame;
+        let to = node.end_pose.rect;
+        node.shape == TileTransitionShape::Shrink
+            && node.engine_hint == ClientEngineHint::ChromiumElectron
+            && (from.width.saturating_sub(to.width) > 300
+                || from.height.saturating_sub(to.height) > 300)
+    }
+
+    fn cached_shrink_surface(
+        pool: &mut GpuTexturePool,
+        node: &WindowNode,
+        dpi: u32,
+    ) -> Option<std::rc::Rc<IDCompositionSurface>> {
+        let end = node.end_pose.rect;
+        pool.lookup_detailed(
+            node.window,
+            end.width,
+            end.height,
+            dpi,
+            DESTINATION_CACHE_MAX_AGE,
+            query_window_title_hash(node.hwnd),
+        )
+        .ok()
+        .map(|(_, surface)| surface)
+    }
+
     #[derive(Clone, Copy)]
     enum TransferMotion {
         Waiting(SlideTiming),
@@ -683,25 +710,41 @@ mod win_scene {
         fn advance_transfer(
             &mut self,
             dev: &SharedCompositorDevice,
+            pool: &mut GpuTexturePool,
             origin: Instant,
             now: u64,
         ) -> Result<bool> {
             let mut timing = match self.transfer_motion {
                 None => return Ok(false),
                 Some(TransferMotion::Moving(t)) => {
-                    if now >= t.start_ns.saturating_add(t.duration_ns) {
-                        self.transfer_motion = None;
+                    if now < t.start_ns.saturating_add(t.duration_ns) {
+                        return Ok(false);
                     }
-                    return Ok(false);
+                    self.transfer_motion = None;
+                    let mut dirty = false;
+                    for node in self.nodes.values_mut().filter(|n| n.attached_to_scene) {
+                        if node.shape == TileTransitionShape::Shrink
+                            && let Some((surface, size)) = node.staged_shrink.take()
+                        {
+                            node.present_validated_gpu_surface(surface, size)?;
+                            dirty = true;
+                        }
+                    }
+                    return Ok(dirty);
                 }
                 Some(TransferMotion::Waiting(t)) => t,
             };
-            if self.nodes.values().any(|n| {
-                n.attached_to_scene
-                    && n.needs_transfer_coverage()
-                    && n.pending_destination.is_none()
-                    && n.sm.is_active()
-            }) {
+            let mut waiting = false;
+            for node in self.nodes.values().filter(|n| n.attached_to_scene) {
+                if node.needs_transfer_coverage() && node.pending_destination.is_none() {
+                    if !node.sm.is_active() {
+                        self.transfer_motion = None;
+                        return Ok(false);
+                    }
+                    waiting = true;
+                }
+            }
+            if waiting {
                 return Ok(false);
             }
             let elapsed = now.saturating_sub(timing.start_ns);
@@ -723,10 +766,18 @@ mod win_scene {
                     timing,
                     qpc,
                 )?;
-                if n.shape == TileTransitionShape::Shrink
-                    && let Some((surf, _)) = n.staged_shrink.take()
-                {
-                    n.schedule_shrink_cut(&dev.dcomp, qpc, timing.duration_ns, Some(surf))?;
+                if n.shape == TileTransitionShape::Shrink {
+                    let staged = n.staged_shrink.take().map(|(s, _)| s);
+                    let landing = shrink_landing(n.shape, staged, || {
+                        if is_large_chromium_shrink(n) {
+                            cached_shrink_surface(pool, n, self.dpi_x)
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some((_, surface)) = landing {
+                        n.schedule_shrink_cut(&dev.dcomp, qpc, timing.duration_ns, Some(surface))?;
+                    }
                 }
             }
             self.transfer_motion = Some(TransferMotion::Moving(timing));
@@ -745,7 +796,7 @@ mod win_scene {
             for node in self.nodes.values_mut().filter(|n| n.attached_to_scene) {
                 match node.reshape_motion {
                     Some(motion @ ReshapeMotion::Closing(mut timing)) => {
-                        let split = ReshapeMotion::progress(timing, now);
+                        let split = ReshapeMotion::progress(timing.with_reshape_axis(true), now);
                         if split < RESHAPE_SWAP_PROGRESS
                             || (node.pending_destination.is_none() && node.sm.is_active())
                         {
@@ -774,7 +825,7 @@ mod win_scene {
                             timing,
                             qpc,
                         )?;
-                        let phase = ReshapeMotion::Opening { timing, split };
+                        let phase = ReshapeMotion::Opening { timing, turn: crop };
                         node.reshape_motion = Some(phase);
                         opening = Some((qpc, timing.duration_ns, phase));
                     }
@@ -2235,38 +2286,15 @@ mod win_scene {
                     // Guard reflow unless a live thumbnail can follow the app directly.
                     let was_uncloaked_resize =
                         !node.was_uncloaked && node.source_frame != node.end_pose.rect;
-                    let is_large_chromium_shrink =
-                        matches!(node.shape, TileTransitionShape::Shrink)
-                            && node.engine_hint == ClientEngineHint::ChromiumElectron
-                            && (node
-                                .source_frame
-                                .width
-                                .saturating_sub(node.end_pose.rect.width)
-                                > 300
-                                || node
-                                    .source_frame
-                                    .height
-                                    .saturating_sub(node.end_pose.rect.height)
-                                    > 300);
+                    let large_shrink = is_large_chromium_shrink(node);
                     let mut live_shrink = false;
-                    if is_large_chromium_shrink
+                    if large_shrink
                         && stage.transfer_motion.is_none()
                         && tile_timing.duration_ns > 0
                         && self.config.gpu_surface_cache
                         && node.has_source_backing()
                     {
-                        let surface = self
-                            .pool
-                            .lookup_detailed(
-                                node.window,
-                                node.end_pose.rect.width,
-                                node.end_pose.rect.height,
-                                stage.dpi_x,
-                                DESTINATION_CACHE_MAX_AGE,
-                                query_window_title_hash(node.hwnd),
-                            )
-                            .ok()
-                            .map(|(_, surface)| surface);
+                        let surface = cached_shrink_surface(&mut self.pool, node, stage.dpi_x);
                         let live_ok = self.last_transition_kind == TransitionKind::MoveAndFollow
                             && node.source_dpi == stage.dpi_x
                             && node.live.is_some();
@@ -2292,8 +2320,7 @@ mod win_scene {
                     }
                     // A live view already follows the native surface. Waiting for a
                     // separate readback cannot improve it. Warm the cache at rest.
-                    let needs_reflow_guard =
-                        (was_uncloaked_resize || is_large_chromium_shrink) && !live_shrink;
+                    let needs_reflow_guard = (was_uncloaked_resize || large_shrink) && !live_shrink;
                     let base_extra = if is_reversed_growth {
                         480 * 1_000_000
                     } else if dpi_changed || (is_monitor_transfer && extreme_growth) {
@@ -2405,7 +2432,9 @@ mod win_scene {
                             pair: if stage.transfer_motion.is_some()
                                 && node.needs_transfer_coverage()
                             {
-                                PairCapture::Transfer
+                                PairCapture::Transfer {
+                                    source_span: node.effective_source_span(),
+                                }
                             } else if !is_reversed_growth
                                 && !dpi_changed
                                 && !is_monitor_transfer
@@ -3601,6 +3630,7 @@ mod win_scene {
                 if stage.visible && stage.transfer_motion.is_some() {
                     match stage.advance_transfer(
                         &self.dev,
+                        &mut self.pool,
                         self.origin,
                         self.origin.elapsed().as_nanos() as u64,
                     ) {
@@ -3739,16 +3769,12 @@ mod win_scene {
         }
     }
 
-    #[test]
-    fn cold_transfer_keeps_the_original_split_until_the_preview_covers_the_growth() {
-        use windows::Win32::Graphics::Dxgi::Common::{
-            DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
-        };
+    #[cfg(test)]
+    fn waiting_transfer() -> (SharedCompositorDevice, MonitorStage, TrackTarget) {
         let area = Rect::new(105, 18, 2757, 1764);
         let display = super::tests::test_display("primary", true, area, 168, 120);
         let dev = SharedCompositorDevice::new().unwrap();
         let mut stage = MonitorStage::new(0, &display, &dev).unwrap();
-        let origin = Instant::now();
         let start = Rect::new(1494, 32, 1354, 1736);
         let end = Rect::new(119, 32, 2729, 1736);
         let id = WindowId(1);
@@ -3802,10 +3828,15 @@ mod win_scene {
         });
         stage.nodes.insert(id, tile);
         stage.transfer_motion = Some(TransferMotion::Waiting(timing));
-        let late = 450_000_000;
-        assert!(!stage.advance_transfer(&dev, origin, late).unwrap());
-        assert_eq!(stage.transfer_motion.unwrap().progress(late), 0.);
-        assert_eq!(stage.nodes[&id].current_pose, target.start);
+        (dev, stage, target)
+    }
+
+    #[cfg(test)]
+    fn stage_growing_preview(dev: &SharedCompositorDevice, node: &mut WindowNode) {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
+        };
+        let end = node.end_pose.rect;
         let surface = unsafe {
             dev.dcomp.CreateSurface(
                 end.width as u32,
@@ -3815,11 +3846,170 @@ mod win_scene {
             )
         }
         .unwrap();
-        stage.nodes.get_mut(&id).unwrap().pending_destination = Some((
+        node.pending_destination = Some((
             AuthoritativeContent::ValidatedDestination,
             std::rc::Rc::new(surface),
         ));
-        assert!(stage.advance_transfer(&dev, origin, late).unwrap());
+    }
+
+    #[test]
+    fn transfer_timeout_keeps_the_frozen_source_without_starting_another_animation() {
+        use crate::render::compositor::state::WaitReason;
+        let (dev, mut stage, target) = waiting_transfer();
+        let node = stage.nodes.get_mut(&target.window).unwrap();
+        node.live = Some(LiveThumbVisual {
+            hwnd: 0,
+            visual: unsafe { dev.dcomp.CreateVisual() }.unwrap(),
+            _thumb: SharedThumbHandle(0),
+            origin: (0, 0),
+        });
+        node.sm.apply(NodeEvent::CommitMotion {
+            generation: 1,
+            started_ns: 0,
+            deadline_ns: 320_000_000,
+        });
+        node.sm.apply(NodeEvent::MotionDeadlineReached {
+            generation: 1,
+            now_ns: 320_000_000,
+            wait_if_unready: Some((580_000_000, WaitReason::ExposedRegionPaint)),
+            handoff_fade_ns: 0,
+        });
+        let now = 580_000_000;
+        assert!(matches!(
+            node.sm.apply(NodeEvent::Tick {
+                now_ns: now,
+                timeout_fade_ns: 0
+            }),
+            NodeAction::RevealNativeAndIdle {
+                reason: HandoffReason::BoundedTimeout,
+                ..
+            }
+        ));
+        let mut pool = GpuTexturePool::new(TexturePoolConfig::default());
+        assert!(
+            !stage
+                .advance_transfer(&dev, &mut pool, Instant::now(), now)
+                .unwrap()
+        );
+        assert!(stage.transfer_motion.is_none());
+        assert_eq!(
+            stage.nodes[&target.window].authoritative,
+            AuthoritativeContent::SourceSnapshot
+        );
+        assert!(!stage.has_post_slide_hold());
+    }
+
+    #[test]
+    fn deferred_shrink_uses_a_cached_cut_then_presents_a_late_frame_at_landing() {
+        use windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC;
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+        };
+        let (dev, mut stage, target) = waiting_transfer();
+        let mut pool = GpuTexturePool::new(TexturePoolConfig::default());
+        let id = WindowId(2);
+        let mut shrink = WindowNode::new(id, &dev.gpu, &dev.dcomp, 0., [0; 4]).unwrap();
+        shrink.attached_to_scene = true;
+        shrink.shape = TileTransitionShape::Shrink;
+        shrink.engine_hint = ClientEngineHint::ChromiumElectron;
+        let end = Rect::new(119, 32, 64, 64);
+        shrink.start_pose = Pose::opaque(Rect::new(119, 32, 640, 64));
+        shrink.source_frame = shrink.start_pose.rect;
+        shrink.end_pose = Pose::opaque(end);
+        stage.nodes.insert(id, shrink);
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: 64,
+            Height: 64,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            ..Default::default()
+        };
+        let mut tex = None;
+        unsafe {
+            dev.gpu
+                .device()
+                .CreateTexture2D(&desc, None, Some(&mut tex))
+        }
+        .unwrap();
+        let tex = tex.unwrap();
+        pool.upload_validated(
+            &dev.gpu,
+            &dev.dcomp,
+            id,
+            0,
+            1,
+            0,
+            stage.dpi_x,
+            end,
+            end,
+            &tex,
+            64,
+            64,
+            1,
+            1,
+            None,
+            None,
+            None,
+            None,
+            1,
+            0,
+        )
+        .unwrap();
+        let now = 450_000_000;
+        let origin = Instant::now();
+        let grow = stage.nodes.get_mut(&target.window).unwrap();
+        stage_growing_preview(&dev, grow);
+        assert!(
+            stage
+                .advance_transfer(&dev, &mut pool, origin, now)
+                .unwrap()
+        );
+        assert!(stage.nodes[&id].is_showing_cached_destination());
+        let late = pool
+            .create_provisional_surface(&dev.gpu, &dev.dcomp, end, &tex, 64, 64)
+            .unwrap();
+        stage.nodes.get_mut(&id).unwrap().staged_shrink = Some((late, (64, 64)));
+        assert!(
+            !stage
+                .advance_transfer(&dev, &mut pool, origin, now + 70_000_000)
+                .unwrap()
+        );
+        assert!(stage.nodes[&id].is_showing_cached_destination());
+        assert!(
+            stage
+                .advance_transfer(&dev, &mut pool, origin, now + 140_000_000)
+                .unwrap()
+        );
+        assert!(stage.nodes[&id].staged_shrink.is_none());
+        assert!(stage.nodes[&id].has_validated_gpu_surface);
+        assert!(stage.nodes[&id].validated_ready_at_ns.is_none());
+    }
+
+    #[test]
+    fn cold_transfer_keeps_the_original_split_until_the_preview_covers_the_growth() {
+        let (dev, mut stage, target) = waiting_transfer();
+        let origin = Instant::now();
+        let id = target.window;
+        let late = 450_000_000;
+        let mut pool = GpuTexturePool::new(TexturePoolConfig::default());
+        assert!(
+            !stage
+                .advance_transfer(&dev, &mut pool, origin, late)
+                .unwrap()
+        );
+        assert_eq!(stage.transfer_motion.unwrap().progress(late), 0.);
+        assert_eq!(stage.nodes[&id].current_pose, target.start);
+        stage_growing_preview(&dev, stage.nodes.get_mut(&id).unwrap());
+        assert!(
+            stage
+                .advance_transfer(&dev, &mut pool, origin, late)
+                .unwrap()
+        );
         assert!(stage.nodes[&id].has_validated_gpu_surface);
         assert!(stage.nodes[&id].validated_ready_at_ns.is_none());
         let motion = stage.transfer_motion.unwrap();
@@ -3829,10 +4019,55 @@ mod win_scene {
         assert_eq!(motion.progress(late + 140_000_000), 1.);
         assert!(
             !stage
-                .advance_transfer(&dev, origin, late + 140_000_000)
+                .advance_transfer(&dev, &mut pool, origin, late + 140_000_000)
                 .unwrap()
         );
         assert!(stage.transfer_motion.is_none());
+    }
+
+    #[test]
+    fn interrupted_reshape_matches_gpu_axis_curves_before_and_after_turn() {
+        use crate::config::Easing;
+        for easing in [Easing::Smooth, Easing::Glide] {
+            let mut timeline = MotionTimeline::with_capacity(1);
+            timeline.set_motion(crate::config::MotionSection {
+                compositor_slides: true,
+                window_easing: easing,
+                reflow_or_swap_ms: 320,
+                ..crate::config::MotionSection::DEFAULT
+            });
+            let from = Pose::opaque(Rect::new(800, 0, 800, 1000));
+            let to = Pose::opaque(Rect::new(0, 500, 1600, 500));
+            let target = TrackTarget {
+                window: WindowId(1),
+                start: from,
+                end: to,
+                native_scale: true,
+            };
+            timeline.start_or_retarget(1, 0, TransitionKind::ReflowOrSwap, &[target]);
+            let mut timing = timeline.resize_timing().unwrap();
+            let mid = timing.start_ns + timing.duration_ns / 2;
+            let close = ReshapeMotion::Closing(timing);
+            let turn = close.sample(from, to, mid);
+            let shrink = timing.with_reshape_axis(true).sample(0.5);
+            assert_eq!(
+                turn,
+                Pose::interpolate(from, reshape_crop(from.rect, to.rect), shrink)
+            );
+            timing.start_ns = mid;
+            let open = ReshapeMotion::Opening { timing, turn };
+            assert_eq!(open.sample(from, to, mid), turn);
+            let next = open.sample(from, to, mid + timing.duration_ns / 2);
+            let grow = timing.with_reshape_axis(false).sample(0.5);
+            assert_eq!(
+                next.rect.left(),
+                Pose::interpolate(turn, to, grow).rect.left()
+            );
+            assert_eq!(
+                next.rect.top(),
+                Pose::interpolate(turn, to, shrink).rect.top()
+            );
+        }
     }
 
     #[test]
@@ -3863,11 +4098,10 @@ mod win_scene {
                 let mut timing = timeline.resize_timing().unwrap();
                 let closing = ReshapeMotion::Closing(timing);
                 let turn = timing.start_ns + timing.duration_ns * 2 / 3;
-                let split = ReshapeMotion::progress(timing, turn);
                 let last = closing.sample(from, to, turn);
                 timing.start_ns = turn;
                 timing.duration_ns /= 3;
-                let opening = ReshapeMotion::Opening { timing, split };
+                let opening = ReshapeMotion::Opening { timing, turn: last };
                 assert_eq!(last, opening.sample(from, to, turn));
                 let mut prev = start;
                 for now in (0..=turn + timing.duration_ns + 1_000_000).step_by(1_000_000) {

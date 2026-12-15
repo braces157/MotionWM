@@ -27,7 +27,9 @@ pub const SETTLE_TOLERANCE_PX: i32 = 2;
 pub enum PairCapture {
     None,
     Cold,
-    Transfer,
+    Transfer {
+        source_span: (i32, i32),
+    },
     Cached {
         edge_density_bits: u32,
         dark_cols: u16,
@@ -64,6 +66,13 @@ pub struct CaptureTarget {
 
 #[cfg(windows)]
 impl CaptureTarget {
+    fn validation_span(&self) -> (i32, i32) {
+        match self.pair {
+            PairCapture::Transfer { source_span } => source_span,
+            _ => (self.old_width, self.old_height),
+        }
+    }
+
     fn is_shrink(&self) -> bool {
         self.target_width <= self.old_width && self.target_height <= self.old_height
     }
@@ -1322,8 +1331,9 @@ mod win_worker {
                 return Err((seq, RejectReason::DimensionsUnsettled));
             }
 
-            let old_w = target.old_width.max(0) as u32;
-            let old_h = target.old_height.max(0) as u32;
+            let (width, height) = target.validation_span();
+            let old_w = width.max(0) as u32;
+            let old_h = height.max(0) as u32;
             if let Some(ticket) = ctx
                 .validator
                 .dispatch_for_resize(&texture, old_w, old_h, valid_w, valid_h)
@@ -1720,10 +1730,11 @@ mod win_worker {
             monitoring: bool,
             confirmed_via_quiescence: bool,
         ) -> PollResult {
+            let (width, height) = target.validation_span();
             let analysis = analyze_resize_grid(
                 grid_buf,
-                target.old_width,
-                target.old_height,
+                width,
+                height,
                 target.target_width,
                 target.target_height,
             );
@@ -1764,7 +1775,7 @@ mod win_worker {
             if matched_seam && verdict == FrameVerdict::Rejected(RejectReason::DarkBlankFill) {
                 verdict = FrameVerdict::SuspectFlat(RejectReason::DarkBlankFill);
             }
-            let horizontal_transfer = target.pair == PairCapture::Transfer
+            let horizontal_transfer = matches!(target.pair, PairCapture::Transfer { .. })
                 && !target.cache_only
                 && exact_size
                 && !is_transparent
@@ -3532,6 +3543,60 @@ mod tests {
             false,
             Some(first)
         ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn transfer_validates_exposed_strips_even_when_native_size_shrinks() {
+        use crate::render::compositor::validation::{
+            FrameVerdict, GRID_CELLS, ResizeGridResult, STRIP_CELLS, TileCell, analyze_resize_grid,
+            evaluate_frame_analysis,
+        };
+        let mut target = CaptureTarget {
+            generation: 1,
+            window: WindowId(1),
+            hwnd: 1,
+            pid: 20,
+            old_width: 1200,
+            old_height: 1000,
+            target_width: 900,
+            target_height: 750,
+            not_before_ns: 0,
+            is_reversed_growth: false,
+            previous_content_hash: None,
+            deadline_ns: 590_000_000,
+            monitor_deadline_ns: 0,
+            adaptive_protection: true,
+            was_uncloaked_resize: false,
+            source_dpi: 192,
+            target_dpi: 96,
+            monitor_id: 0,
+            cache_only: false,
+            pair: PairCapture::Transfer {
+                source_span: (600, 500),
+            },
+            category: TransitionCategory::MonitorDpiTransfer,
+            engine_hint: ClientEngineHint::ChromiumElectron,
+        };
+        let rich = TileCell::from_stats(36, 36, 12, 48, [70, 90, 110, 255], 20, 180, 40);
+        let black = TileCell::from_stats(36, 0, 0, 0, [0, 0, 0, 255], 0, 0, 0);
+        let grid = ResizeGridResult {
+            full: [rich; GRID_CELLS],
+            has_right_strip: true,
+            right_strip: [black; STRIP_CELLS],
+            ..Default::default()
+        };
+        assert!(target.is_shrink());
+        let (w, h) = target.validation_span();
+        assert_eq!((w, h), (600, 500));
+        let analysis = analyze_resize_grid(&grid, w, h, target.target_width, target.target_height);
+        assert_eq!(analysis.worst_band_non_black_ratio, 0.);
+        assert!(matches!(
+            evaluate_frame_analysis(&analysis, 4., false),
+            FrameVerdict::Rejected(_)
+        ));
+        target.pair = PairCapture::None;
+        assert_eq!(target.validation_span(), (1200, 1000));
     }
 
     #[cfg(windows)]

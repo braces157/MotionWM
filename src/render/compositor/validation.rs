@@ -198,6 +198,8 @@ impl FrameAnalysis {
             && self
                 .worst_band_dark_bgr
                 .is_some_and(|bg| bg.iter().all(|&c| c <= 6))
+            && self.seam_dark_cols == 0
+            && self.seam_dark_rows == 0
             && !self.worst_band_is_seam
             && self.max_contiguous_dark_px <= self.exposed_span_px / 6
             && self.exposed_non_black_ratio >= 0.05
@@ -210,6 +212,8 @@ impl FrameAnalysis {
         let [tl, tr, bl, br] = self.quadrant_edges;
         self.large_horizontal_growth
             && !self.large_vertical_growth
+            && self.seam_dark_cols == 0
+            && self.seam_dark_rows == 0
             && !self.worst_band_is_seam
             && self.worst_band_opaque_ratio >= 0.99
             && self.worst_band_non_black_ratio >= 0.95
@@ -3184,6 +3188,39 @@ mod tests {
             0
         };
         TileCell::from_stats(op, nb, 0, 0, bgra, mn, mx, mx - mn)
+    }
+
+    #[test]
+    fn transfer_preview_rejects_a_dark_seam_tied_with_the_outer_margin() {
+        for bg in [[0, 0, 0, 255], [23, 17, 13, 255]] {
+            let mut grid = ResizeGridResult {
+                full: make_grid(|x, y| {
+                    if x < 7 && y == 5 {
+                        flat_cell(bg)
+                    } else {
+                        rich_cell(bg)
+                    }
+                }),
+                has_right_strip: true,
+                right_strip: [flat_cell(bg); STRIP_CELLS],
+                has_right_seam: true,
+                right_seam_strip: [rich_cell(bg); STRIP_CELLS],
+                ..Default::default()
+            };
+            let outer = analyze_resize_grid(&grid, 1354, 1736, 2729, 1736);
+            assert_eq!(outer.seam_dark_cols, 0);
+            if bg[0] == 0 {
+                assert!(outer.painted_oled_preview(), "{outer:?}");
+            } else {
+                assert!(outer.painted_horizontal_preview(), "{outer:?}");
+            }
+            grid.right_seam_strip = grid.right_strip;
+            let tied = analyze_resize_grid(&grid, 1354, 1736, 2729, 1736);
+            assert!(!tied.worst_band_is_seam);
+            assert_ne!(tied.seam_dark_cols, 0);
+            assert!(!tied.painted_oled_preview());
+            assert!(!tied.painted_horizontal_preview());
+        }
     }
 
     #[test]

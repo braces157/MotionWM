@@ -850,7 +850,7 @@ mod win_node {
 
         /// Effective physical pixel span occupied by Layer 2 (`source_layer`) in target-stage
         /// coordinates after uniform DPI compensation (never stretched non-uniformly).
-        fn effective_source_span(&self) -> (i32, i32) {
+        pub(crate) fn effective_source_span(&self) -> (i32, i32) {
             let (sx, sy) = self.applied_source_scale();
             let sw = if self.source_content_size.0 > 0 {
                 self.source_content_size.0
@@ -1283,10 +1283,7 @@ mod win_node {
         ) -> Result<()> {
             let (x_timing, y_timing) = if matches!(self.shape, TileTransitionShape::Reshape { .. })
             {
-                (
-                    timing.with_reshape_axis(from.rect.width > to.rect.width),
-                    timing.with_reshape_axis(from.rect.height > to.rect.height),
-                )
+                ReshapeMotion::axis_timings(timing, from, to)
             } else {
                 (timing, timing)
             };

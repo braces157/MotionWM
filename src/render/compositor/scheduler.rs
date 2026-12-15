@@ -103,7 +103,7 @@ pub(crate) fn reshape_crop(from: Rect, to: Rect) -> Pose {
 #[derive(Clone, Copy)]
 pub(crate) enum ReshapeMotion {
     Closing(SlideTiming),
-    Opening { timing: SlideTiming, split: f64 },
+    Opening { timing: SlideTiming, turn: Pose },
 }
 
 #[cfg(windows)]
@@ -113,15 +113,31 @@ impl ReshapeMotion {
         timing.sample(t.min(1.))
     }
 
+    pub(crate) fn axis_timings(
+        timing: SlideTiming,
+        from: Pose,
+        to: Pose,
+    ) -> (SlideTiming, SlideTiming) {
+        (
+            timing.with_reshape_axis(from.rect.width > to.rect.width),
+            timing.with_reshape_axis(from.rect.height > to.rect.height),
+        )
+    }
+
     pub(crate) fn sample(self, from: Pose, to: Pose, now: u64) -> Pose {
-        let crop = reshape_crop(from.rect, to.rect);
-        match self {
-            Self::Closing(t) => Pose::interpolate(from, crop, Self::progress(t, now)),
-            Self::Opening { timing, split } => {
-                let turn = Pose::interpolate(from, crop, split);
-                Pose::interpolate(turn, to, Self::progress(timing, now))
-            }
-        }
+        let (start, end, timing) = match self {
+            Self::Closing(t) => (from, reshape_crop(from.rect, to.rect), t),
+            Self::Opening { timing, turn } => (turn, to, timing),
+        };
+        let (x, y) = Self::axis_timings(timing, start, end);
+        let horizontal = Pose::interpolate(start, end, Self::progress(x, now)).rect;
+        let vertical = Pose::interpolate(start, end, Self::progress(y, now)).rect;
+        Pose::opaque(Rect::new(
+            horizontal.x,
+            vertical.y,
+            horizontal.width,
+            vertical.height,
+        ))
     }
 }
 

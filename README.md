@@ -30,7 +30,23 @@ cargo build --release --locked --bin motionwm
 
 A successful replay reports seven steps and zero errors.
 
-## Start a live session
+## Install the Windows tray app
+
+Build the release above, then exit any running MotionWM session. Disable competing window managers and shortcut helpers at sign-in.
+
+```powershell
+.\desktop\install.ps1 -StartWithWindows
+```
+
+Open **MotionWM** from Start. You can close the terminal and your editor. Right-click the MotionWM icon in the system tray to pause tiling, edit or reload the configuration, or exit. Clear **Start with Windows** to disable automatic launch at sign-in. To install without enabling automatic launch, omit `-StartWithWindows`.
+
+The installer copies the app to `%LOCALAPPDATA%\Programs\MotionWM`. It creates `%APPDATA%\MotionWM\config.toml` from the example on first install. Updates preserve this file.
+
+Choose **Stop tiling** to restore your windows while keeping Left Win available for Wincast. Choose **Start tiling** or reopen MotionWM from Start to resume. Choose **Exit** to close the tray and release the shortcut.
+
+You can build the Rust engine while the installed copy runs. To update only the engine, choose **Stop tiling**, run `.\desktop\install.ps1 -EngineOnly`, then choose **Start tiling**. For a full tray update, choose **Exit** and run the original install command.
+
+## Start a live session in a terminal
 
 Exit other tiling managers and any helpers that handle the same shortcuts. Copy the [example configuration](config.example.toml) once, then edit your local copy.
 
@@ -56,7 +72,7 @@ Use the **left** Windows key for MotionWM. Right Win keeps its Windows behavior.
 | Alt + Shift + E | Enter resize mode. Use arrows, then Escape to finish |
 | Alt + P | Pause or resume tiling |
 | Alt + Shift + O | Reload the configuration |
-| Alt + Shift + Q | Exit MotionWM |
+| Alt + Shift + Q | Stop tiling and restore windows |
 
 **Alt + Tab** follows the selected app to its workspace. **Win + V** and **Win + Tab** stay available to Windows. A bare Left Win tap targets the optional Wincast launcher. Use Right Win to open Start.
 

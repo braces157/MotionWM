@@ -1,6 +1,8 @@
 pub mod events;
 pub mod hooks;
 #[cfg(windows)]
+pub(crate) mod launcher_border;
+#[cfg(windows)]
 mod shell;
 
 use std::fmt;

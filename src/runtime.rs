@@ -29,6 +29,7 @@ pub mod live {
     use crate::rules::{RuleEngine, WindowRuleAction};
     use crate::win32::events::{SystemEvent, SystemEventWindow, WinEventWatcher};
     use crate::win32::hooks::KeyboardHookGuard;
+    use crate::win32::launcher_border::LauncherBorder;
     use crate::win32::{PlatformBackend, Win32Backend};
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::System::SystemInformation::GetTickCount64;
@@ -93,6 +94,78 @@ pub mod live {
     // events from cloaked windows or another monitor cannot hijack focus back.
     const FOCUS_GRACE_MS: u64 = 160;
     const FOCUS_RETRY_MS: u64 = 25;
+
+    fn wincast_pid() -> Option<u32> {
+        let receiver = crate::input::wincast_receiver().ok()?;
+        Win32Backend::current_pid(receiver.0 as isize)
+    }
+
+    // Electron may reset its DWM border for a compositor frame on both
+    // activation and deactivation. Cover only that outline, never the client.
+    struct LauncherFocus {
+        border: LauncherBorder,
+        owner: HandleFingerprint,
+        bounds: Rect,
+        launcher_pid: u32,
+        // No expiry while Wincast has focus. Bound both failed opens and returns.
+        expires_ms: Option<u64>,
+    }
+
+    impl LauncherFocus {
+        fn begin(
+            controller: &Controller<Win32Backend>,
+            meta: &ManagedMeta,
+            config: &MotionConfig,
+            launcher_pid: u32,
+            now_ms: u64,
+        ) -> Option<Self> {
+            let owner = meta.fingerprint;
+            if controller.model().is_paused()
+                || controller.model().focused_window() != Some(meta.window_id)
+                || !controller.backend().is_revealed(owner)
+            {
+                return None;
+            }
+            let bounds = controller.backend().extended_frame_bounds(owner.hwnd)?;
+            let color =
+                crate::win32::parse_hex_color_colorref(&config.appearance.focused_border_hex)?;
+            let border =
+                LauncherBorder::show(owner.hwnd, bounds, color, config.appearance.rounded_corners)?;
+            Some(Self {
+                border,
+                owner,
+                bounds,
+                launcher_pid,
+                expires_ms: Some(now_ms.saturating_add(FOCUS_GRACE_MS)),
+            })
+        }
+
+        fn keep(&mut self, backend: &Win32Backend, foreground: Option<isize>, now_ms: u64) -> bool {
+            if !backend.is_revealed(self.owner)
+                || backend.extended_frame_bounds(self.owner.hwnd) != Some(self.bounds)
+            {
+                return false;
+            }
+            if let Some(hwnd) = foreground
+                && Win32Backend::current_pid(hwnd) == Some(self.launcher_pid)
+            {
+                if self.expires_ms.is_some() && !self.border.below_launcher(hwnd) {
+                    return false;
+                }
+                self.expires_ms = None;
+            } else if foreground.is_some() && foreground != Some(self.owner.hwnd) {
+                return false;
+            } else if self.expires_ms.is_none() {
+                // Activation raises the owner in the Z order. Keep the outline
+                // above it until the 35 and 110 ms decoration passes have run.
+                if !self.border.cover_return() {
+                    return false;
+                }
+                self.expires_ms = Some(now_ms.saturating_add(FOCUS_GRACE_MS));
+            }
+            self.expires_ms.is_none_or(|deadline| now_ms < deadline)
+        }
+    }
 
     #[derive(Copy, Clone, Eq, PartialEq, Debug)]
     enum FocusPollAction {
@@ -452,6 +525,7 @@ pub mod live {
 
         let mut last_resize_mode = false;
         let mut last_foreground = None;
+        let mut launcher_focus: Option<LauncherFocus> = None;
         let mut pending_focus: Option<PendingFocus> = None;
         let mut last_settle_poll = Instant::now();
         let mut last_wm_activity_tick_ms: u64 = unsafe { GetTickCount64() };
@@ -480,6 +554,25 @@ pub mod live {
             // Alt+Tab can reveal a shell-cloaked HWND before the workspace changes.
             // Ignore stale foreground handles during our own focus transition grace window.
             let foreground = controller.backend().foreground_hwnd();
+            // Wincast may also be opened by its own shortcut or tray icon.
+            if foreground != last_foreground
+                && let Some(hwnd) = foreground
+                && !by_hwnd.contains_key(&hwnd)
+                && let Some(pid) = wincast_pid()
+                && Win32Backend::current_pid(hwnd) == Some(pid)
+            {
+                pending_focus = None;
+                if launcher_focus.is_none()
+                    && let Some(meta) = last_foreground.and_then(|h| by_hwnd.get(&h))
+                {
+                    launcher_focus = LauncherFocus::begin(&controller, meta, &config, pid, now_ms);
+                }
+            }
+            if let Some(guard) = &mut launcher_focus
+                && !guard.keep(controller.backend(), foreground, now_ms)
+            {
+                launcher_focus = None;
+            }
             let run_os_focus_sync = if let Some(mut pf) = pending_focus {
                 match pf.poll(foreground, now_ms, mouse_pressed()) {
                     FocusPollAction::Resolved => {
@@ -583,7 +676,10 @@ pub mod live {
                 }
                 match action {
                     InputAction::ToggleWincast => {
-                        if config.input.route_launcher_to_cursor_monitor
+                        let Some(pid) = wincast_pid() else { continue };
+                        let opening = foreground.and_then(Win32Backend::current_pid) != Some(pid);
+                        if opening
+                            && config.input.route_launcher_to_cursor_monitor
                             && let Some((cx, cy)) = cursor_position()
                             && let Some(mon_idx) = monitor_for_point(controller.model(), cx, cy)
                             && mon_idx != controller.model().focused_monitor()
@@ -608,7 +704,19 @@ pub mod live {
                                 &mut last_foreground,
                             );
                         }
-                        let _ = broadcast_wincast_toggle(&config.input.bare_win_message);
+                        if opening
+                            && !renderer.is_visible()
+                            && let Some(meta) = controller
+                                .backend()
+                                .foreground_hwnd()
+                                .and_then(|h| by_hwnd.get(&h))
+                        {
+                            launcher_focus =
+                                LauncherFocus::begin(&controller, meta, &config, pid, now_ms);
+                        }
+                        if broadcast_wincast_toggle(&config.input.bare_win_message).is_err() {
+                            launcher_focus = None;
+                        }
                     }
                     InputAction::Command(cmd) => {
                         execute_and_animate(
@@ -919,6 +1027,17 @@ pub mod live {
                     }
                     last_seen_input_tick = inp_tick;
                     last_idle_cursor = cur_pos;
+                    if let ActiveRenderer::Hybrid { compositor, .. } = &mut renderer {
+                        compositor.expire_departures();
+                        if compositor.shrink_cache_due(now_ns) {
+                            warm_visible_cache(
+                                controller.model(),
+                                &hwnd_by_win,
+                                &mut renderer,
+                                now_ns,
+                            );
+                        }
+                    }
                 }
             }
 
@@ -934,6 +1053,15 @@ pub mod live {
                 250
             };
             let now_wait_ms = origin.elapsed().as_millis() as u64;
+            if controller.model().is_paused() || renderer.is_visible() || reset_previews {
+                launcher_focus = None;
+            }
+            let wait_ms = launcher_focus
+                .as_ref()
+                .and_then(|g| g.expires_ms)
+                .map_or(wait_ms, |end| {
+                    end.saturating_sub(now_wait_ms).min(u64::from(wait_ms)) as u32
+                });
             let wait_ms = pending_hides.wait_ms(now_wait_ms, wait_ms);
             let wait_ms = pending_decorations.wait_ms(now_wait_ms, wait_ms);
             unsafe {

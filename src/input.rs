@@ -453,15 +453,27 @@ fn vk_arrow_direction(key: u16) -> Option<Direction> {
     }
 }
 
-/// Wincast listens on a message-only window, which HWND_BROADCAST does not reach.
-/// Only invoked during an explicitly opt-in MotionWM session after WorkspaceHotkeys has yielded.
+/// The launcher and its hidden message receiver belong to the same process.
+#[cfg(windows)]
+pub(crate) fn wincast_receiver() -> Result<windows::Win32::Foundation::HWND, String> {
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, HWND_MESSAGE};
+    use windows::core::w;
+    unsafe {
+        FindWindowExW(
+            Some(HWND_MESSAGE),
+            None,
+            w!("WincastMessageWindow"),
+            w!("Wincast"),
+        )
+    }
+    .map_err(|err| format!("Wincast message window unavailable: {err}"))
+}
+
 #[cfg(windows)]
 pub fn broadcast_wincast_toggle(message_name: &str) -> Result<(), String> {
     use windows::Win32::Foundation::{LPARAM, WPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowExW, HWND_MESSAGE, PostMessageW, RegisterWindowMessageW,
-    };
-    use windows::core::{PCWSTR, w};
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, RegisterWindowMessageW};
+    use windows::core::PCWSTR;
 
     let wide: Vec<u16> = message_name
         .encode_utf16()
@@ -471,15 +483,7 @@ pub fn broadcast_wincast_toggle(message_name: &str) -> Result<(), String> {
     if msg == 0 {
         return Err(format!("RegisterWindowMessageW('{message_name}') failed"));
     }
-    let hwnd = unsafe {
-        FindWindowExW(
-            Some(HWND_MESSAGE),
-            None,
-            w!("WincastMessageWindow"),
-            w!("Wincast"),
-        )
-    }
-    .map_err(|err| format!("Wincast message window unavailable: {err}"))?;
+    let hwnd = wincast_receiver()?;
     unsafe { PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0)) }
         .map_err(|e| format!("Wincast toggle failed: {e}"))
 }

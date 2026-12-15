@@ -195,6 +195,21 @@ pub mod live {
         }
     }
 
+    /// Detects genuine in-app keyboard or click input while idle and ALWAYS absorbs
+    /// `inp_tick` into `last_seen_input_tick`, even during the post-WM suppression
+    /// window so MotionWM's own hotkey presses/releases never trigger a delayed cache
+    /// invalidation 350 ms later.
+    fn poll_idle_user_input(
+        last_seen_input_tick: &mut u32,
+        inp_tick: u32,
+        outside_wm_suppression: bool,
+        cursor_unchanged_or_pressed: bool,
+    ) -> bool {
+        let changed = inp_tick != *last_seen_input_tick;
+        *last_seen_input_tick = inp_tick;
+        changed && outside_wm_suppression && cursor_unchanged_or_pressed
+    }
+
     enum IpcCommand {
         Request {
             req: IpcRequest,
@@ -885,6 +900,9 @@ pub mod live {
             let mut reload_requested = false;
             // 1. Drain keyboard actions (highest priority: immediate response).
             while let Ok(action) = input_rx.try_recv() {
+                if !matches!(action, InputAction::PassThrough) {
+                    last_seen_input_tick = last_input_tick_ms();
+                }
                 if !matches!(action, InputAction::PassThrough | InputAction::Consume) {
                     last_wm_activity_tick_ms = unsafe { GetTickCount64() };
                 }
@@ -1252,6 +1270,7 @@ pub mod live {
                     pacer.set_active(false);
                     renderer.finish_capture();
                     last_wm_activity_tick_ms = unsafe { GetTickCount64() };
+                    last_seen_input_tick = last_input_tick_ms();
                     warm_visible_cache(
                         controller.model(),
                         &hwnd_by_win,
@@ -1278,6 +1297,7 @@ pub mod live {
                     pacer.set_active(false);
                     renderer.finish_capture();
                     last_wm_activity_tick_ms = unsafe { GetTickCount64() };
+                    last_seen_input_tick = last_input_tick_ms();
                     warm_visible_cache(
                         controller.model(),
                         &hwnd_by_win,
@@ -1321,6 +1341,7 @@ pub mod live {
                         pacer.set_active(false);
                         renderer.finish_capture();
                         last_wm_activity_tick_ms = unsafe { GetTickCount64() };
+                        last_seen_input_tick = last_input_tick_ms();
                         warm_visible_cache(
                             controller.model(),
                             &hwnd_by_win,
@@ -1331,6 +1352,7 @@ pub mod live {
                 }
                 if renderer.is_visible() {
                     last_wm_activity_tick_ms = unsafe { GetTickCount64() };
+                    last_seen_input_tick = last_input_tick_ms();
                     controller.poll_watchdogs(now_ms, |area| renderer.hide_preview(area));
                     if !renderer.is_visible() {
                         pacer.set_active(false);
@@ -1344,6 +1366,12 @@ pub mod live {
                     let cur_pos = cursor_position();
                     let outside_wm_suppression =
                         now_tick.saturating_sub(last_wm_activity_tick_ms) >= 350;
+                    let user_acted_in_app = poll_idle_user_input(
+                        &mut last_seen_input_tick,
+                        inp_tick,
+                        outside_wm_suppression,
+                        cur_pos == last_idle_cursor || mouse_pressed(),
+                    );
                     if let Some(fg_hwnd) = foreground
                         && let Some(wid) = by_hwnd.get(&fg_hwnd).map(|meta| meta.window_id)
                     {
@@ -1377,17 +1405,9 @@ pub mod live {
                                 &mut hover,
                                 &mut last_foreground,
                             );
-                        } else {
-                            let user_acted_in_app = inp_tick != last_seen_input_tick
-                                && outside_wm_suppression
-                                && (cur_pos == last_idle_cursor || mouse_pressed());
-                            if !title_refreshed && user_acted_in_app {
-                                renderer.invalidate_user_content(wid);
-                            }
+                        } else if !title_refreshed && user_acted_in_app {
+                            renderer.invalidate_user_content(wid);
                         }
-                    }
-                    if outside_wm_suppression {
-                        last_seen_input_tick = inp_tick;
                     }
                     last_idle_cursor = cur_pos;
                     if let ActiveRenderer::Hybrid { compositor, .. } = &mut renderer {
@@ -2838,6 +2858,27 @@ pub mod live {
             // Removing an unmanaged window cancels pending work immediately.
             pending.remove(WindowId(3));
             assert_eq!(pending.wait_ms(1_200, 250), 250);
+        }
+
+        #[test]
+        fn hotkey_input_during_suppression_does_not_invalidate_cache_after_window_ends() {
+            let mut last_seen = 1_000u32;
+
+            // WM hotkey press + release happen during the 350ms suppression window.
+            assert!(!poll_idle_user_input(&mut last_seen, 1_100, false, true));
+            assert!(!poll_idle_user_input(&mut last_seen, 1_160, false, true));
+            assert_eq!(last_seen, 1_160);
+
+            // Once the suppression window ends with no new input, cache MUST remain valid!
+            assert!(!poll_idle_user_input(&mut last_seen, 1_160, true, true));
+
+            // Plain pointer hover without click must NOT invalidate.
+            assert!(!poll_idle_user_input(&mut last_seen, 1_800, true, false));
+            assert_eq!(last_seen, 1_800);
+
+            // Real in-app keystroke or click outside suppression DOES invalidate once.
+            assert!(poll_idle_user_input(&mut last_seen, 2_000, true, true));
+            assert!(!poll_idle_user_input(&mut last_seen, 2_000, true, true));
         }
     }
 }

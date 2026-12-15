@@ -442,27 +442,11 @@ mod active {
                     while let Ok(event) = event_rx.try_recv() {
                         got = true;
                         let captured = match event {
-                            CaptureEvent::FrameReady {
-                                window,
-                                generation,
-                                monitor_id,
-                                frame_seq,
-                                ..
+                            CaptureEvent::FrameReady { frame_token, .. }
+                            | CaptureEvent::ProvisionalFrame { frame_token, .. }
+                            | CaptureEvent::CacheSnapshotReady { frame_token, .. } => {
+                                capture.take_validated_frame(frame_token)
                             }
-                            | CaptureEvent::ProvisionalFrame {
-                                window,
-                                generation,
-                                monitor_id,
-                                frame_seq,
-                                ..
-                            } => capture
-                                .take_validated_frame(window, generation, monitor_id, frame_seq),
-                            CaptureEvent::CacheSnapshotReady {
-                                window,
-                                monitor_id,
-                                frame_seq,
-                                ..
-                            } => capture.take_validated_frame(window, 0, monitor_id, frame_seq),
                             CaptureEvent::FrameRejected { .. }
                             | CaptureEvent::ReadinessRevoked { .. } => None,
                         };

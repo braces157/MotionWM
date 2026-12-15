@@ -2093,6 +2093,7 @@ mod win_scene {
                     content_hash,
                     frame_ns: _,
                     frame_seq,
+                    frame_token: _,
                     exposed_cells,
                     readback_slot,
                 } => {
@@ -2348,6 +2349,7 @@ mod win_scene {
                     width,
                     height,
                     frame_seq: _,
+                    frame_token: _,
                     dominant_bg_bgra,
                     edge_bands,
                     interior_edge_density,
@@ -2418,6 +2420,7 @@ mod win_scene {
                     exposed_cells,
                     readback_slot,
                     frame_seq,
+                    frame_token: _,
                     newest_received_seq,
                     client_paint_ms,
                     reason,
@@ -2988,11 +2991,14 @@ mod win_scene {
                                     dirty = true;
                                 }
                                 NodeAction::RevealNativeAndIdle { generation, reason } => {
-                                    self.retired_handoffs.push((
-                                        generation,
-                                        node.window,
-                                        stage.monitor_id,
-                                    ));
+                                    if !stage
+                                        .pending_reveal_handoffs
+                                        .contains(&(generation, node.window))
+                                    {
+                                        stage
+                                            .pending_reveal_handoffs
+                                            .push((generation, node.window));
+                                    }
                                     self.diag.mark_retired_on_monitor(
                                         generation,
                                         node.window,
@@ -3157,6 +3163,141 @@ mod win_scene {
             self.cancel_and_hide();
             self.pool.clear();
         }
+    }
+
+    #[test]
+    fn sibling_stage_defers_handoff_commit_and_rearms_on_revoke_until_stage_hides() {
+        use crate::render::compositor::diagnostics::RejectReason;
+        use crate::render::compositor::state::WaitReason;
+
+        let work = Rect::new(0, 0, 2880, 1800);
+        let display = DisplayInfo {
+            device_name: "DISPLAY1".to_owned(),
+            stable_id: "DISPLAY1".to_owned(),
+            friendly_name: "Primary".to_owned(),
+            is_primary: true,
+            monitor_rect: work,
+            work_rect: work,
+            dpi_x: 168,
+            dpi_y: 168,
+            scale_percent: 175,
+            refresh_hz: Some(120),
+            inner_gap_px: 12,
+            outer_gap_px: 8,
+            usable_rect_from_work_area: work,
+            local_workspaces: [5, 6, 7, 8],
+        };
+        let mut comp = HybridCompositor::new(
+            &[display],
+            Instant::now(),
+            HybridCompositorConfig::default(),
+        )
+        .expect("compositor");
+        let gen_id = 42u64;
+        let win_a = WindowId(1);
+        let win_b = WindowId(2);
+        let plan = HandoffPlan::build(
+            TileTransitionShape::Grow {
+                cached_dest: true,
+                is_divider: false,
+            },
+            0,
+            200_000_000,
+            8_333_333,
+            Rect::new(0, 0, 1400, 1800),
+            Rect::new(0, 0, 2880, 1800),
+            false,
+            true,
+            500_000_000,
+        );
+        {
+            let stage = &mut comp.stages[0];
+            stage.visible = true;
+            stage.active_generation = gen_id;
+            for w in [win_a, win_b] {
+                let mut node =
+                    WindowNode::new(w, &comp.dev.gpu, &comp.dev.dcomp, 0.0, [0; 4]).expect("node");
+                node.plan = Some(plan);
+                node.sm.apply(NodeEvent::BeginPrepare {
+                    generation: gen_id,
+                    now_ns: 0,
+                });
+                node.sm.apply(NodeEvent::CommitMotion {
+                    generation: gen_id,
+                    started_ns: 0,
+                    deadline_ns: plan.slide_end_ns,
+                });
+                node.sm.apply(NodeEvent::MotionDeadlineReached {
+                    generation: gen_id,
+                    now_ns: plan.slide_end_ns,
+                    wait_if_unready: Some((plan.hard_deadline_ns, WaitReason::ReversalStability)),
+                    handoff_fade_ns: 0,
+                });
+                stage.nodes.insert(w, node);
+            }
+            // Tile A validates and passes its presentation grace while sibling B still waits!
+            let node_a = stage.nodes.get_mut(&win_a).unwrap();
+            node_a.validated_ready_at_ns = Some(210_000_000);
+            node_a.validated_reason = Some(HandoffReason::ValidatedFrame);
+        }
+
+        // Poll holds at 250ms: tile A becomes Idle (pending reveal) while sibling B stays waiting.
+        comp.tick_post_slide_hold(250_000_000);
+        assert!(
+            comp.take_committed_handoffs().is_empty(),
+            "committed handoff must NOT be reported to capture while sibling B holds the stage"
+        );
+        assert!(comp.stages[0].visible);
+        assert!(
+            comp.stages[0]
+                .pending_reveal_handoffs
+                .contains(&(gen_id, win_a))
+        );
+
+        // Now capture revokes readiness on tile A BEFORE native reveal!
+        comp.on_capture_event(
+            CaptureEvent::ReadinessRevoked {
+                generation: gen_id,
+                window: win_a,
+                monitor_id: 0,
+                frame_seq: 9,
+                reason: RejectReason::DarkBlankFill,
+            },
+            None,
+            260_000_000,
+        );
+        assert!(
+            !comp.stages[0]
+                .pending_reveal_handoffs
+                .contains(&(gen_id, win_a)),
+            "revoked pending-reveal tile must be removed from pending_reveal_handoffs"
+        );
+        assert!(
+            comp.stages[0].nodes[&win_a].sm.is_active(),
+            "revoked tile A must re-arm WaitingForNativeFrame so stage cannot hide prematurely"
+        );
+
+        // Sibling B finishes at 280ms; stage MUST remain visible because A was re-armed!
+        {
+            let node_b = comp.stages[0].nodes.get_mut(&win_b).unwrap();
+            node_b.validated_ready_at_ns = Some(270_000_000);
+            node_b.validated_reason = Some(HandoffReason::ValidatedFrame);
+        }
+        comp.tick_post_slide_hold(280_000_000);
+        assert!(comp.stages[0].visible);
+        assert!(comp.take_committed_handoffs().is_empty());
+
+        // Tile A re-validates at 300ms: stage now hides and commits BOTH handoffs together!
+        {
+            let node_a = comp.stages[0].nodes.get_mut(&win_a).unwrap();
+            node_a.validated_ready_at_ns = Some(295_000_000);
+            node_a.validated_reason = Some(HandoffReason::ValidatedFrame);
+        }
+        comp.tick_post_slide_hold(300_000_000);
+        assert!(!comp.stages[0].visible);
+        let committed = comp.take_committed_handoffs();
+        assert!(committed.contains(&(gen_id, win_a, 0)));
+        assert!(committed.contains(&(gen_id, win_b, 0)));
     }
 }
 

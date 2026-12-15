@@ -61,6 +61,7 @@ pub struct ValidatedGpuFrame {
     pub window: WindowId,
     pub monitor_id: u32,
     pub frame_seq: u64,
+    pub frame_token: u64,
     pub texture: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
     pub width: u32,
     pub height: u32,
@@ -96,6 +97,7 @@ pub enum CaptureEvent {
         content_hash: u64,
         frame_ns: Option<u64>,
         frame_seq: u64,
+        frame_token: u64,
         exposed_cells: Option<usize>,
         readback_slot: Option<(usize, u64)>,
     },
@@ -123,6 +125,7 @@ pub enum CaptureEvent {
         exposed_cells: Option<usize>,
         readback_slot: Option<(usize, u64)>,
         frame_seq: u64,
+        frame_token: u64,
         newest_received_seq: u64,
         client_paint_ms: Option<f64>,
         reason: HandoffReason,
@@ -136,6 +139,7 @@ pub enum CaptureEvent {
         width: u32,
         height: u32,
         frame_seq: u64,
+        frame_token: u64,
         dominant_bg_bgra: Option<[u8; 4]>,
         edge_bands: Option<SafeEdgeBands>,
         interior_edge_density: f32,
@@ -566,26 +570,19 @@ impl HybridCaptureManager {
         self.shared.wake.notify_one();
     }
 
-    /// Takes the validated GPU frame matching the exact `(window, generation, monitor_id, frame_seq)` token.
+    /// Takes the validated GPU frame matching the exact per-event `frame_token`.
+    /// Returns `None` when `frame_token == 0` (event had no attached texture).
     #[cfg(windows)]
-    pub fn take_validated_frame(
-        &self,
-        window: WindowId,
-        generation: u64,
-        monitor_id: u32,
-        frame_seq: u64,
-    ) -> Option<ValidatedGpuFrame> {
+    pub fn take_validated_frame(&self, frame_token: u64) -> Option<ValidatedGpuFrame> {
+        if frame_token == 0 {
+            return None;
+        }
         let mut frames = self
             .shared
             .validated_frames
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let idx = frames.iter().position(|f| {
-            f.window == window
-                && f.generation == generation
-                && f.monitor_id == monitor_id
-                && f.frame_seq == frame_seq
-        })?;
+        let idx = frames.iter().position(|f| f.frame_token == frame_token)?;
         Some(frames.swap_remove(idx))
     }
 
@@ -908,6 +905,7 @@ mod win_worker {
                 window,
                 monitor_id,
                 frame_seq,
+                frame_token: 0,
                 texture: dst,
                 width,
                 height,
@@ -2255,6 +2253,7 @@ mod win_worker {
 
         let mut active_batch_seq = 0u64;
         let mut next_cache_seq = 1u64;
+        let mut next_frame_token = 1u64;
         let mut active: Vec<ActiveEntry> = Vec::new();
         let mut warm = WarmPool::new(init_cfg);
         let mut grid_buf = ResizeGridResult::default();
@@ -2264,23 +2263,19 @@ mod win_worker {
                 s.pending_frame = None;
             }
         };
-        let store_validated_frame = |shared: &CaptureShared, frame: ValidatedGpuFrame| {
-            if let Ok(mut frames) = shared.validated_frames.lock() {
-                if let Some(slot) = frames.iter_mut().find(|f| {
-                    f.window == frame.window
-                        && f.generation == frame.generation
-                        && f.monitor_id == frame.monitor_id
-                        && f.frame_seq == frame.frame_seq
-                }) {
-                    *slot = frame;
-                } else {
+        let store_validated_frame =
+            |shared: &CaptureShared, token_gen: &mut u64, mut frame: ValidatedGpuFrame| -> u64 {
+                let token = *token_gen;
+                *token_gen = token.wrapping_add(1).max(1);
+                frame.frame_token = token;
+                if let Ok(mut frames) = shared.validated_frames.lock() {
                     if frames.len() >= 16 {
                         frames.remove(0);
                     }
                     frames.push(frame);
                 }
-            }
-        };
+                token
+            };
 
         loop {
             warm.expire(Instant::now());
@@ -2622,7 +2617,11 @@ mod win_worker {
                                     if !shared.shutdown.load(Ordering::Acquire)
                                         && is_current_batch(&shared, active_batch_seq)
                                     {
-                                        store_validated_frame(&shared, frame);
+                                        let frame_token = store_validated_frame(
+                                            &shared,
+                                            &mut next_frame_token,
+                                            frame,
+                                        );
                                         on_event(CaptureEvent::CacheSnapshotReady {
                                             window: t.window,
                                             hwnd: t.hwnd,
@@ -2632,6 +2631,7 @@ mod win_worker {
                                             width: w,
                                             height: h,
                                             frame_seq: cache_seq,
+                                            frame_token,
                                             dominant_bg_bgra: conf
                                                 .last_analysis
                                                 .dominant_interior_bgra,
@@ -2809,7 +2809,11 @@ mod win_worker {
                                     if !shared.shutdown.load(Ordering::Acquire)
                                         && is_current_batch(&shared, active_batch_seq)
                                     {
-                                        store_validated_frame(&shared, frame);
+                                        let frame_token = store_validated_frame(
+                                            &shared,
+                                            &mut next_frame_token,
+                                            frame,
+                                        );
                                         on_event(CaptureEvent::CacheSnapshotReady {
                                             window: target.window,
                                             hwnd: target.hwnd,
@@ -2819,6 +2823,7 @@ mod win_worker {
                                             width: w,
                                             height: h,
                                             frame_seq: cache_seq,
+                                            frame_token,
                                             dominant_bg_bgra,
                                             edge_bands,
                                             interior_edge_density,
@@ -2847,9 +2852,13 @@ mod win_worker {
                                     if !shared.shutdown.load(Ordering::Acquire)
                                         && is_current_batch(&shared, active_batch_seq)
                                     {
-                                        if let Some(frame) = captured {
-                                            store_validated_frame(&shared, frame);
-                                        }
+                                        let frame_token = captured.map_or(0, |frame| {
+                                            store_validated_frame(
+                                                &shared,
+                                                &mut next_frame_token,
+                                                frame,
+                                            )
+                                        });
                                         on_event(CaptureEvent::ProvisionalFrame {
                                             generation: target.generation,
                                             window: target.window,
@@ -2860,6 +2869,7 @@ mod win_worker {
                                             content_hash,
                                             frame_ns,
                                             frame_seq,
+                                            frame_token,
                                             exposed_cells,
                                             readback_slot,
                                         });
@@ -2981,7 +2991,8 @@ mod win_worker {
                                 next_cache_seq = next_cache_seq.wrapping_add(1).max(1);
                                 frame.generation = 0;
                                 frame.frame_seq = cache_seq;
-                                store_validated_frame(&shared, frame);
+                                let frame_token =
+                                    store_validated_frame(&shared, &mut next_frame_token, frame);
                                 on_event(CaptureEvent::CacheSnapshotReady {
                                     window: target.window,
                                     hwnd: target.hwnd,
@@ -2991,6 +3002,7 @@ mod win_worker {
                                     width,
                                     height,
                                     frame_seq: cache_seq,
+                                    frame_token,
                                     dominant_bg_bgra,
                                     edge_bands,
                                     interior_edge_density,
@@ -2998,9 +3010,9 @@ mod win_worker {
                                 });
                             }
                         } else {
-                            if let Some(frame) = captured {
-                                store_validated_frame(&shared, frame);
-                            }
+                            let frame_token = captured.map_or(0, |frame| {
+                                store_validated_frame(&shared, &mut next_frame_token, frame)
+                            });
                             on_event(CaptureEvent::FrameReady {
                                 generation: target.generation,
                                 window: target.window,
@@ -3015,6 +3027,7 @@ mod win_worker {
                                 exposed_cells,
                                 readback_slot,
                                 frame_seq,
+                                frame_token,
                                 newest_received_seq,
                                 client_paint_ms,
                                 reason,
@@ -3328,5 +3341,86 @@ mod tests {
         target.engine_hint = ClientEngineHint::NativeFast;
         target.target_dpi = 120;
         assert!(should_monitor_until_handoff(&target, false));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn same_frame_seq_provisional_and_ready_each_receive_own_texture() {
+        use windows::Win32::Graphics::Direct3D11::{D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT};
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+        };
+
+        let gpu = crate::render::d3d11::D3d11Context::new().expect("D3D11 device");
+        let make_tex = |w: u32| {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: 64,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: 0,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut tex = None;
+            unsafe { gpu.device().CreateTexture2D(&desc, None, Some(&mut tex)) }.expect("tex");
+            tex.unwrap()
+        };
+
+        let mgr = HybridCaptureManager::spawn(
+            Instant::now(),
+            Some(gpu.clone()),
+            CapturePoolConfig::default(),
+            |_| {},
+        );
+        // Simulate ProvisionalFrame and FrameReady sharing the EXACT same (window, gen, mon, seq)
+        // both queued before the UI drains either event.
+        {
+            let mut frames = mgr.shared.validated_frames.lock().unwrap();
+            frames.push(ValidatedGpuFrame {
+                generation: 7,
+                window: WindowId(3),
+                monitor_id: 1,
+                frame_seq: 5,
+                frame_token: 101,
+                texture: make_tex(100),
+                width: 100,
+                height: 64,
+                frame_qpc_100ns: 1000,
+                dominant_bg_bgra: None,
+                interior_edge_density: 1.0,
+                content_hash: 0xAA,
+            });
+            frames.push(ValidatedGpuFrame {
+                generation: 7,
+                window: WindowId(3),
+                monitor_id: 1,
+                frame_seq: 5,
+                frame_token: 102,
+                texture: make_tex(200),
+                width: 200,
+                height: 64,
+                frame_qpc_100ns: 2000,
+                dominant_bg_bgra: None,
+                interior_edge_density: 1.5,
+                content_hash: 0xBB,
+            });
+        }
+
+        // Token 0 (no attached texture) must NOT steal either queued texture!
+        assert!(mgr.take_validated_frame(0).is_none());
+        let prov = mgr.take_validated_frame(101).expect("provisional texture");
+        assert_eq!(prov.width, 100);
+        assert_eq!(prov.content_hash, 0xAA);
+        let ready = mgr.take_validated_frame(102).expect("ready texture");
+        assert_eq!(ready.width, 200);
+        assert_eq!(ready.content_hash, 0xBB);
+        assert!(mgr.take_validated_frame(102).is_none());
     }
 }

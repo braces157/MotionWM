@@ -1,3 +1,146 @@
+use crate::layout::WindowId;
+
+const HOVER_POLL_INTERVAL_MS: u64 = 16;
+
+/// Tracks which unfocused managed window currently receives the visual border
+/// highlight on mouse hover without changing OS or WM keyboard focus.
+#[derive(Copy, Clone, Default, Eq, PartialEq, Debug)]
+pub struct HoverHighlight {
+    hovered: Option<WindowId>,
+    last_cursor: Option<(i32, i32)>,
+    last_poll_ms: Option<u64>,
+}
+
+impl HoverHighlight {
+    pub fn hovered(&self) -> Option<WindowId> {
+        self.hovered
+    }
+
+    pub fn highlighted(&self, focused: Option<WindowId>, enabled: bool) -> Option<WindowId> {
+        if enabled {
+            self.hovered.or(focused)
+        } else {
+            focused
+        }
+    }
+
+    pub fn clear(&mut self) -> Option<WindowId> {
+        self.last_cursor = None;
+        self.hovered.take()
+    }
+
+    pub fn can_poll(&self, now_ms: u64) -> bool {
+        self.last_poll_ms
+            .is_none_or(|prev| now_ms.saturating_sub(prev) >= HOVER_POLL_INTERVAL_MS)
+    }
+
+    pub fn wait_ms(&self, now_ms: u64, idle_wait: u32) -> u32 {
+        match self.last_poll_ms {
+            Some(prev) => prev
+                .saturating_add(HOVER_POLL_INTERVAL_MS)
+                .saturating_sub(now_ms)
+                .min(u64::from(idle_wait)) as u32,
+            None => 0,
+        }
+    }
+
+    pub fn update(
+        &mut self,
+        cursor: (i32, i32),
+        hit: Option<WindowId>,
+        focused: Option<WindowId>,
+        now_ms: u64,
+    ) -> Option<(Option<WindowId>, Option<WindowId>)> {
+        if !self.can_poll(now_ms) || self.last_cursor == Some(cursor) {
+            return None;
+        }
+        self.last_poll_ms = Some(now_ms);
+        self.last_cursor = Some(cursor);
+
+        let prev_highlight = self.highlighted(focused, true);
+        self.hovered = hit.filter(|&id| Some(id) != focused);
+        let next_highlight = self.highlighted(focused, true);
+        (prev_highlight != next_highlight).then_some((prev_highlight, next_highlight))
+    }
+}
+
+#[cfg(test)]
+mod hover_tests {
+    use super::*;
+
+    #[test]
+    fn hover_highlight_moves_border_without_changing_focus_and_throttles() {
+        let mut hover = HoverHighlight::default();
+        let focused = Some(WindowId(1));
+
+        // Initial highlight is the focused window.
+        assert_eq!(hover.highlighted(focused, true), Some(WindowId(1)));
+        assert_eq!(hover.highlighted(focused, false), Some(WindowId(1)));
+
+        // Hovering unfocused window B moves highlight from A to B.
+        assert_eq!(
+            hover.update((200, 150), Some(WindowId(2)), focused, 10),
+            Some((Some(WindowId(1)), Some(WindowId(2))))
+        );
+        assert_eq!(hover.highlighted(focused, true), Some(WindowId(2)));
+        // Disabling hover_highlight immediately falls back to focused window A.
+        assert_eq!(hover.highlighted(focused, false), Some(WindowId(1)));
+
+        // Within 16 ms throttle window, update is ignored without discarding cursor change.
+        assert_eq!(
+            hover.update((400, 150), Some(WindowId(3)), focused, 20),
+            None
+        );
+        assert_eq!(hover.wait_ms(20, 250), 6);
+        assert_eq!(hover.highlighted(focused, true), Some(WindowId(2)));
+
+        // At >= 16 ms, moving to window C moves highlight from B to C.
+        assert_eq!(
+            hover.update((400, 150), Some(WindowId(3)), focused, 26),
+            Some((Some(WindowId(2)), Some(WindowId(3))))
+        );
+        assert_eq!(hover.highlighted(focused, true), Some(WindowId(3)));
+
+        // Unchanged cursor produces no redundant decoration update.
+        assert_eq!(
+            hover.update((400, 150), Some(WindowId(3)), focused, 60),
+            None
+        );
+
+        // Moving onto focused window A returns highlight from C back to A.
+        assert_eq!(
+            hover.update((50, 150), Some(WindowId(1)), focused, 80),
+            Some((Some(WindowId(3)), Some(WindowId(1))))
+        );
+        assert_eq!(hover.hovered(), None);
+        assert_eq!(hover.highlighted(focused, true), Some(WindowId(1)));
+
+        // Hovering B then moving to empty space (None) returns highlight to focused A.
+        assert_eq!(
+            hover.update((220, 150), Some(WindowId(2)), focused, 100),
+            Some((Some(WindowId(1)), Some(WindowId(2))))
+        );
+        assert_eq!(
+            hover.update((0, 0), None, focused, 120),
+            Some((Some(WindowId(2)), Some(WindowId(1))))
+        );
+
+        // Clearing on keyboard focus change drops hover and cached cursor cleanly without mutating focus.
+        assert_eq!(
+            hover.update((225, 150), Some(WindowId(2)), focused, 140),
+            Some((Some(WindowId(1)), Some(WindowId(2))))
+        );
+        assert_eq!(hover.clear(), Some(WindowId(2)));
+        assert_eq!(hover.clear(), None);
+        assert_eq!(hover.highlighted(focused, true), Some(WindowId(1)));
+        // Returning to the same pixel after clear() re-highlights once the throttle expires.
+        assert_eq!(
+            hover.update((225, 150), Some(WindowId(2)), focused, 160),
+            Some((Some(WindowId(1)), Some(WindowId(2))))
+        );
+    }
+}
+
 #[cfg(windows)]
 pub mod live {
     use std::collections::HashMap;
@@ -10,6 +153,7 @@ pub mod live {
 
     use serde_json::json;
 
+    use super::HoverHighlight;
     use crate::commands::ManagerCommand;
     use crate::compat_ws::{BarStateSnapshot, BarWindowMeta, CompatCommand, CompatWsServer};
     use crate::config::MotionConfig;
@@ -20,13 +164,13 @@ pub mod live {
         DEFAULT_INSTANCE_MUTEX, DEFAULT_IPC_PIPE, IpcRequest, IpcResponse, SingleInstanceGuard,
         serve_one_request,
     };
-    use crate::layout::{LOCAL_WORKSPACES, Rect, WindowId};
+    use crate::layout::{Rect, WindowId};
     use crate::model::{HandleFingerprint, WindowMode, WorkspaceModel};
     use crate::recovery::{EMERGENCY_STOP_EVENT_NAME, RecoveryJournal};
     use crate::render::clock::CompositorPacer;
     use crate::render::compositor::ActiveRenderer;
-    use crate::rules::{RuleEngine, WindowRuleAction};
-    use crate::win32::events::{SystemEvent, SystemEventWindow, WinEventWatcher};
+    use crate::rules::{RuleEngine, WindowIdentity, WindowRuleAction};
+    use crate::win32::events::{SystemEvent, SystemEventWindow, WinEventWatcher, take_mouse_moved};
     use crate::win32::hooks::KeyboardHookGuard;
     use crate::win32::launcher_border::LauncherBorder;
     use crate::win32::{PlatformBackend, Win32Backend};
@@ -62,7 +206,27 @@ pub mod live {
         window_id: WindowId,
         fingerprint: HandleFingerprint,
         drag_pointer: Option<(i32, i32)>,
+        had_caption: bool,
         bar_meta: BarWindowMeta,
+    }
+
+    impl ManagedMeta {
+        fn identity(&self) -> WindowIdentity {
+            WindowIdentity {
+                process_name: self.bar_meta.process_name.clone(),
+                class_name: self.bar_meta.class_name.clone(),
+                title: self.bar_meta.title.clone(),
+                is_tool_window: false,
+                is_popup: false,
+                is_resizable: true,
+                process_inaccessible: false,
+            }
+        }
+    }
+
+    struct IpcDrainOutcome {
+        reset_previews: bool,
+        reloaded: bool,
     }
 
     // A resize repeat can arrive while the previous preview is being prepared.
@@ -428,19 +592,41 @@ pub mod live {
                 _ => None,
             };
             let now_ns = origin.elapsed().as_nanos() as u64;
-            if controller
-                .execute_command(
-                    ManagerCommand::OpenWindow {
-                        window: win_id,
-                        handle: Some(win.fingerprint),
-                        monitor: Some(mon_idx),
-                        workspace: Some(1),
-                        floating: floating_rect,
-                    },
-                    now_ns,
-                )
-                .is_ok()
-            {
+            let already_fullscreen =
+                is_managed_window_fullscreen(&controller, win.fingerprint.hwnd, mon_idx);
+            let opened = if already_fullscreen {
+                if controller
+                    .model_mut()
+                    .open_window(
+                        win_id,
+                        Some(win.fingerprint),
+                        Some(mon_idx),
+                        Some(1),
+                        floating_rect,
+                    )
+                    .is_ok()
+                {
+                    let _ = controller.model_mut().set_native_fullscreen(win_id, true);
+                    let _ = controller.model_mut().bump_generation();
+                    true
+                } else {
+                    false
+                }
+            } else {
+                controller
+                    .execute_command(
+                        ManagerCommand::OpenWindow {
+                            window: win_id,
+                            handle: Some(win.fingerprint),
+                            monitor: Some(mon_idx),
+                            workspace: Some(1),
+                            floating: floating_rect,
+                        },
+                        now_ns,
+                    )
+                    .is_ok()
+            };
+            if opened {
                 hwnd_by_win.insert(win_id, win.fingerprint.hwnd);
                 by_hwnd.insert(
                     win.fingerprint.hwnd,
@@ -448,6 +634,7 @@ pub mod live {
                         window_id: win_id,
                         fingerprint: win.fingerprint,
                         drag_pointer: None,
+                        had_caption: Win32Backend::window_has_caption(win.fingerprint.hwnd),
                         bar_meta: BarWindowMeta {
                             process_name: win.identity.process_name,
                             class_name: win.identity.class_name,
@@ -455,12 +642,17 @@ pub mod live {
                         },
                     },
                 );
+                if already_fullscreen {
+                    let highlighted = controller.model().focused_window();
+                    reapply_visible_bounds(&mut controller, &by_hwnd, highlighted, &config);
+                }
             }
         }
         // Discovery has no presenter. Do not retarget the first live command from a fictitious opening pose.
         controller.cancel_previews();
         sync_visible_windows(controller.model(), &mut renderer);
-        apply_all_decorations(&mut controller, &by_hwnd, &config);
+        let initial_highlighted = controller.model().focused_window();
+        apply_all_decorations(&mut controller, &by_hwnd, initial_highlighted, &config);
 
         // Start GlazeWM-compatible WebSocket server for YASB / Caelestia / Zebar / custom bars.
         let initial_snap = build_bar_snapshot(controller.model(), false, &by_hwnd);
@@ -533,6 +725,8 @@ pub mod live {
         let mut pending_hides = PendingHides::default();
         let mut pending_decorations = PendingDecorations::default();
         let mut due_decorations: Vec<WindowId> = Vec::new();
+        let mut hover = HoverHighlight::default();
+        let mut hover_dirty = false;
         let startup_ms = origin.elapsed().as_millis() as u64;
         for &id in hwnd_by_win.keys() {
             pending_decorations.schedule(id, startup_ms);
@@ -576,10 +770,14 @@ pub mod live {
                     FocusPollAction::Resolved => {
                         pending_focus = None;
                         if let Some(id) = pf.expected_window {
+                            let highlighted = hover.highlighted(
+                                controller.model().focused_window(),
+                                config.appearance.hover_highlight,
+                            );
                             if let Some(meta) =
                                 hwnd_by_win.get(&id).and_then(|hwnd| by_hwnd.get(hwnd))
                             {
-                                decorate(&mut controller, meta, &config);
+                                decorate(&mut controller, meta, highlighted, &config);
                             }
                             pending_decorations.schedule(id, now_ms);
                         }
@@ -594,10 +792,14 @@ pub mod live {
                                     controller.model().window(id).and_then(|w| w.handle)
                             {
                                 let _ = controller.backend_mut().focus_window(fp);
+                                let highlighted = hover.highlighted(
+                                    controller.model().focused_window(),
+                                    config.appearance.hover_highlight,
+                                );
                                 if let Some(meta) =
                                     hwnd_by_win.get(&id).and_then(|hwnd| by_hwnd.get(hwnd))
                                 {
-                                    decorate(&mut controller, meta, &config);
+                                    decorate(&mut controller, meta, highlighted, &config);
                                 }
                                 pending_decorations.schedule(id, now_ms);
                             }
@@ -644,6 +846,7 @@ pub mod live {
                         now_ns,
                         &mut pending_focus,
                         &mut pending_decorations,
+                        &mut hover,
                         &mut last_foreground,
                     );
                 } else {
@@ -652,12 +855,25 @@ pub mod live {
                     // but Electron/coding apps still reset DWMWA_BORDER_COLOR on
                     // WM_ACTIVATE. Re-apply and schedule bounded re-assertion.
                     if foreground != last_foreground && !controller.model().is_paused() {
+                        clear_hover_highlight(
+                            &mut hover,
+                            &mut controller,
+                            &hwnd_by_win,
+                            &by_hwnd,
+                            &config,
+                            &mut pending_decorations,
+                            now_ms,
+                        );
+                        let highlighted = hover.highlighted(
+                            controller.model().focused_window(),
+                            config.appearance.hover_highlight,
+                        );
                         for maybe_hwnd in [last_foreground, foreground] {
                             if let Some(hwnd) = maybe_hwnd
                                 && let Some(meta) = by_hwnd.get(&hwnd)
                                 && controller.backend().is_revealed(meta.fingerprint)
                             {
-                                decorate(&mut controller, meta, &config);
+                                decorate(&mut controller, meta, highlighted, &config);
                                 pending_decorations.schedule(meta.window_id, now_ms);
                             }
                         }
@@ -674,6 +890,15 @@ pub mod live {
                 }
                 match action {
                     InputAction::ToggleWincast => {
+                        clear_hover_highlight(
+                            &mut hover,
+                            &mut controller,
+                            &hwnd_by_win,
+                            &by_hwnd,
+                            &config,
+                            &mut pending_decorations,
+                            now_ms,
+                        );
                         let Some(pid) = wincast_pid() else { continue };
                         let opening = foreground.and_then(Win32Backend::current_pid) != Some(pid);
                         if opening
@@ -699,6 +924,7 @@ pub mod live {
                                 now_ns,
                                 &mut pending_focus,
                                 &mut pending_decorations,
+                                &mut hover,
                                 &mut last_foreground,
                             );
                         }
@@ -730,11 +956,16 @@ pub mod live {
                             command_start_ns(cmd, now_ns, origin),
                             &mut pending_focus,
                             &mut pending_decorations,
+                            &mut hover,
                             &mut last_foreground,
                         );
                     }
                     InputAction::Redraw => {
-                        reapply_visible_bounds(&mut controller, &by_hwnd, &config);
+                        let highlighted = hover.highlighted(
+                            controller.model().focused_window(),
+                            config.appearance.hover_highlight,
+                        );
+                        reapply_visible_bounds(&mut controller, &by_hwnd, highlighted, &config);
                     }
                     InputAction::ReloadConfig => reload_requested = true,
                     InputAction::ExitManager => {
@@ -783,7 +1014,7 @@ pub mod live {
                         }
                     }
                     CompatCommand::FocusNextWorkspace | CompatCommand::FocusPrevWorkspace => {
-                        let count = LOCAL_WORKSPACES as u8;
+                        let count = (model.open_workspace_count(monitor) as u8).max(1);
                         let steps = if matches!(action, CompatCommand::FocusPrevWorkspace) {
                             count - 1
                         } else {
@@ -825,7 +1056,11 @@ pub mod live {
                         continue;
                     }
                     CompatCommand::Redraw => {
-                        reapply_visible_bounds(&mut controller, &by_hwnd, &config);
+                        let highlighted = hover.highlighted(
+                            controller.model().focused_window(),
+                            config.appearance.hover_highlight,
+                        );
+                        reapply_visible_bounds(&mut controller, &by_hwnd, highlighted, &config);
                         continue;
                     }
                     CompatCommand::Exit => {
@@ -846,6 +1081,7 @@ pub mod live {
                     command_start_ns(command, now_ns, origin),
                     &mut pending_focus,
                     &mut pending_decorations,
+                    &mut hover,
                     &mut last_foreground,
                 );
             }
@@ -868,15 +1104,16 @@ pub mod live {
                     now_ns,
                     &mut pending_focus,
                     &mut pending_decorations,
+                    &mut hover,
                     &mut last_foreground,
                 );
             }
 
             // 4. Drain named-pipe CLI IPC requests.
-            let previous_modes = config.layout.modes();
+            let previous_layout = config.layout.clone();
             let previous_motion = config.motion;
             let previous_appearance = config.appearance.clone();
-            let reset_previews = drain_ipc_requests(
+            let ipc_outcome = drain_ipc_requests(
                 &ipc_rx,
                 reload_requested,
                 &mut controller,
@@ -888,8 +1125,52 @@ pub mod live {
                 config_path.as_deref(),
                 &shutdown_flag,
             );
+            let reset_previews = ipc_outcome.reset_previews;
 
-            let layout_changed = previous_modes != config.layout.modes();
+            if ipc_outcome.reloaded {
+                if !config.appearance.hover_highlight {
+                    hover.clear();
+                    hover_dirty = false;
+                }
+                let ignored_hwnds: Vec<isize> = by_hwnd
+                    .iter()
+                    .filter(|(_, meta)| {
+                        matches!(rules.evaluate(&meta.identity()), WindowRuleAction::Ignore)
+                    })
+                    .map(|(&hwnd, _)| hwnd)
+                    .collect();
+                for hwnd in ignored_hwnds {
+                    unmanage_window(
+                        hwnd,
+                        true,
+                        &mut controller,
+                        &mut renderer,
+                        &pacer,
+                        &mut by_hwnd,
+                        &mut hwnd_by_win,
+                        &config,
+                        bar_ws.as_ref(),
+                        in_resize,
+                        now_ns,
+                        &mut pending_focus,
+                        &mut pending_decorations,
+                        &mut hover,
+                        &mut last_foreground,
+                    );
+                }
+                let highlighted = hover.highlighted(
+                    controller.model().focused_window(),
+                    config.appearance.hover_highlight,
+                );
+                apply_all_decorations(&mut controller, &by_hwnd, highlighted, &config);
+            }
+
+            let layout_changed = previous_layout.modes() != config.layout.modes()
+                || previous_layout.default_mode != config.layout.default_mode
+                || previous_layout.local_workspaces_per_monitor
+                    != config.layout.local_workspaces_per_monitor
+                || previous_layout.max_workspaces_per_monitor
+                    != config.layout.max_workspaces_per_monitor;
             if reset_previews
                 || layout_changed
                 || (renderer.is_visible()
@@ -906,11 +1187,60 @@ pub mod live {
                 sync_visible_windows(controller.model(), &mut renderer);
             }
             if layout_changed {
-                apply_layout_defaults(controller.model_mut(), Some(previous_modes), &config);
-                reapply_visible_bounds(&mut controller, &by_hwnd, &config);
+                apply_layout_defaults(controller.model_mut(), Some(&previous_layout), &config);
+                let highlighted = hover.highlighted(
+                    controller.model().focused_window(),
+                    config.appearance.hover_highlight,
+                );
+                reapply_visible_bounds(&mut controller, &by_hwnd, highlighted, &config);
                 if let Some(ws) = &bar_ws {
                     ws.update_snapshot(build_bar_snapshot(controller.model(), in_resize, &by_hwnd));
                     ws.publish_event("workspace_updated", json!({}));
+                }
+            }
+
+            // 4b. Mouse hover border highlight (throttled to 16 ms; never changes focus).
+            if take_mouse_moved() {
+                hover_dirty = true;
+            }
+            if !config.appearance.hover_highlight {
+                hover_dirty = false;
+            }
+            let hover_poll_eligible = config.appearance.hover_highlight
+                && !controller.model().is_paused()
+                && controller.model().dragging_window().is_none()
+                && !renderer.is_visible()
+                && launcher_focus.is_none();
+            if hover_dirty && hover_poll_eligible && hover.can_poll(now_ms) {
+                hover_dirty = false;
+                let fg_allows_hover = foreground.is_none_or(|fg| {
+                    by_hwnd.contains_key(&fg)
+                        || !is_managed_window_fullscreen(
+                            &controller,
+                            fg,
+                            controller.model().focused_monitor(),
+                        )
+                });
+                if fg_allows_hover && let Some(cursor) = cursor_position() {
+                    let hit = Win32Backend::window_at_point(cursor.0, cursor.1)
+                        .and_then(|hwnd| by_hwnd.get(&hwnd))
+                        .filter(|meta| {
+                            controller.backend().is_revealed(meta.fingerprint)
+                                && !matches!(
+                                    controller.model().window(meta.window_id).map(|w| w.mode),
+                                    Some(WindowMode::NativeFullscreen { .. })
+                                )
+                        })
+                        .map(|meta| meta.window_id);
+                    let focused = controller.model().focused_window();
+                    if let Some((old_hi, new_hi)) = hover.update(cursor, hit, focused, now_ms) {
+                        for id in [old_hi, new_hi].into_iter().flatten() {
+                            if let Some(meta) = hwnd_by_win.get(&id).and_then(|h| by_hwnd.get(h)) {
+                                decorate(&mut controller, meta, new_hi, &config);
+                                pending_decorations.schedule(id, now_ms);
+                            }
+                        }
+                    }
                 }
             }
 
@@ -961,9 +1291,13 @@ pub mod live {
             if !controller.model().is_paused() {
                 pending_decorations
                     .drain_due(origin.elapsed().as_millis() as u64, &mut due_decorations);
+                let highlighted = hover.highlighted(
+                    controller.model().focused_window(),
+                    config.appearance.hover_highlight,
+                );
                 for &id in &due_decorations {
                     if let Some(meta) = hwnd_by_win.get(&id).and_then(|hwnd| by_hwnd.get(hwnd)) {
-                        decorate(&mut controller, meta, &config);
+                        decorate(&mut controller, meta, highlighted, &config);
                     }
                 }
             }
@@ -1021,11 +1355,35 @@ pub mod live {
                             bar_ws.as_ref(),
                             in_resize,
                         );
-                        let user_acted_in_app = inp_tick != last_seen_input_tick
-                            && outside_wm_suppression
-                            && (cur_pos == last_idle_cursor || mouse_pressed());
-                        if !title_refreshed && user_acted_in_app {
-                            renderer.invalidate_user_content(wid);
+                        if title_refreshed
+                            && by_hwnd.get(&fg_hwnd).is_some_and(|meta| {
+                                matches!(rules.evaluate(&meta.identity()), WindowRuleAction::Ignore)
+                            })
+                        {
+                            unmanage_window(
+                                fg_hwnd,
+                                true,
+                                &mut controller,
+                                &mut renderer,
+                                &pacer,
+                                &mut by_hwnd,
+                                &mut hwnd_by_win,
+                                &config,
+                                bar_ws.as_ref(),
+                                in_resize,
+                                now_ns,
+                                &mut pending_focus,
+                                &mut pending_decorations,
+                                &mut hover,
+                                &mut last_foreground,
+                            );
+                        } else {
+                            let user_acted_in_app = inp_tick != last_seen_input_tick
+                                && outside_wm_suppression
+                                && (cur_pos == last_idle_cursor || mouse_pressed());
+                            if !title_refreshed && user_acted_in_app {
+                                renderer.invalidate_user_content(wid);
+                            }
                         }
                     }
                     if outside_wm_suppression {
@@ -1069,6 +1427,17 @@ pub mod live {
                 });
             let wait_ms = pending_hides.wait_ms(now_wait_ms, wait_ms);
             let wait_ms = pending_decorations.wait_ms(now_wait_ms, wait_ms);
+            let hover_wait_eligible = hover_dirty
+                && config.appearance.hover_highlight
+                && !controller.model().is_paused()
+                && controller.model().dragging_window().is_none()
+                && !renderer.is_visible()
+                && launcher_focus.is_none();
+            let wait_ms = if hover_wait_eligible {
+                hover.wait_ms(now_wait_ms, wait_ms)
+            } else {
+                wait_ms
+            };
             unsafe {
                 MsgWaitForMultipleObjectsEx(None, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             }
@@ -1107,6 +1476,12 @@ pub mod live {
         model.collect_visible_placements(&mut placements);
         let visible: Vec<(WindowId, isize, Rect)> = placements
             .into_iter()
+            .filter(|p| {
+                !matches!(
+                    model.window(p.window).map(|w| w.mode),
+                    Some(WindowMode::NativeFullscreen { .. })
+                )
+            })
             .filter_map(|p| {
                 hwnd_by_win
                     .get(&p.window)
@@ -1114,6 +1489,28 @@ pub mod live {
             })
             .collect();
         renderer.warm_visible_windows(&visible, now_ns);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn clear_hover_highlight(
+        hover: &mut HoverHighlight,
+        controller: &mut Controller<Win32Backend>,
+        hwnd_by_win: &HashMap<WindowId, isize>,
+        by_hwnd: &HashMap<isize, ManagedMeta>,
+        config: &MotionConfig,
+        pending_decorations: &mut PendingDecorations,
+        now_ms: u64,
+    ) {
+        if let Some(prev_hovered) = hover.clear() {
+            let focused = controller.model().focused_window();
+            let highlighted = hover.highlighted(focused, config.appearance.hover_highlight);
+            for id in [Some(prev_hovered), focused].into_iter().flatten() {
+                if let Some(meta) = hwnd_by_win.get(&id).and_then(|h| by_hwnd.get(h)) {
+                    decorate(controller, meta, highlighted, config);
+                    pending_decorations.schedule(id, now_ms);
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1130,9 +1527,19 @@ pub mod live {
         now_ns: u64,
         pending_focus: &mut Option<PendingFocus>,
         pending_decorations: &mut PendingDecorations,
+        hover: &mut HoverHighlight,
         last_foreground: &mut Option<isize>,
     ) {
         if matches!(command, ManagerCommand::ToggleMinimized) {
+            clear_hover_highlight(
+                hover,
+                controller,
+                hwnd_by_win,
+                by_hwnd,
+                config,
+                pending_decorations,
+                now_ns / 1_000_000,
+            );
             // Keep minimized apps in the taskbar. Workspace hiding would make them unreachable.
             use windows::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, ShowWindowAsync};
             if !controller.model().is_paused()
@@ -1147,6 +1554,15 @@ pub mod live {
             return;
         }
         if matches!(command, ManagerCommand::CloseWindow { window: None }) {
+            clear_hover_highlight(
+                hover,
+                controller,
+                hwnd_by_win,
+                by_hwnd,
+                config,
+                pending_decorations,
+                now_ns / 1_000_000,
+            );
             // A close request can be declined, e.g. by an unsaved document.
             if !controller.model().is_paused()
                 && let Some(hwnd) = controller.backend().foreground_hwnd()
@@ -1159,6 +1575,7 @@ pub mod live {
             }
             return;
         }
+        let prev_hovered = hover.clear();
         let workspace_area = command
             .workspace_switch(controller.model())
             .and_then(|(monitor, _)| controller.model().monitor_spec(monitor))
@@ -1202,6 +1619,17 @@ pub mod live {
                 controller.cancel_previews();
                 pacer.set_active(false);
                 renderer.clear_capture();
+                if let Some(prev_hov) = prev_hovered {
+                    let focused = controller.model().focused_window();
+                    let highlighted = hover.highlighted(focused, config.appearance.hover_highlight);
+                    let err_ms = now_ns / 1_000_000;
+                    for id in [Some(prev_hov), focused].into_iter().flatten() {
+                        if let Some(meta) = hwnd_by_win.get(&id).and_then(|h| by_hwnd.get(h)) {
+                            decorate(controller, meta, highlighted, config);
+                            pending_decorations.schedule(id, err_ms);
+                        }
+                    }
+                }
                 return;
             }
         };
@@ -1269,12 +1697,22 @@ pub mod live {
             renderer.finish_capture();
         }
         let now_ms = now_ns / 1_000_000;
+        let highlighted = hover.highlighted(
+            transition.focused_window_after,
+            config.appearance.hover_highlight,
+        );
         let mut schedule_decorate = |id: WindowId, controller: &mut Controller<Win32Backend>| {
             if let Some(meta) = hwnd_by_win.get(&id).and_then(|hwnd| by_hwnd.get(hwnd)) {
-                decorate(controller, meta, config);
+                decorate(controller, meta, highlighted, config);
                 pending_decorations.schedule(id, now_ms);
             }
         };
+        if let Some(prev_hov) = prev_hovered {
+            schedule_decorate(prev_hov, controller);
+            if let Some(after) = transition.focused_window_after {
+                schedule_decorate(after, controller);
+            }
+        }
         if transition.focused_window_before != transition.focused_window_after {
             for id in [
                 transition.focused_window_before,
@@ -1299,6 +1737,9 @@ pub mod live {
         if let ManagerCommand::OpenWindow { window, .. } = command
             && Some(window) != transition.focused_window_after
         {
+            schedule_decorate(window, controller);
+        }
+        if let ManagerCommand::SetNativeFullscreen { window, .. } = command {
             schedule_decorate(window, controller);
         }
 
@@ -1427,6 +1868,56 @@ pub mod live {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn unmanage_window(
+        hwnd: isize,
+        restore_decorations: bool,
+        controller: &mut Controller<Win32Backend>,
+        renderer: &mut ActiveRenderer,
+        pacer: &CompositorPacer,
+        by_hwnd: &mut HashMap<isize, ManagedMeta>,
+        hwnd_by_win: &mut HashMap<WindowId, isize>,
+        config: &MotionConfig,
+        bar_ws: Option<&CompatWsServer>,
+        in_resize_mode: bool,
+        now_ns: u64,
+        pending_focus: &mut Option<PendingFocus>,
+        pending_decorations: &mut PendingDecorations,
+        hover: &mut HoverHighlight,
+        last_foreground: &mut Option<isize>,
+    ) {
+        let Some(meta) = by_hwnd.remove(&hwnd) else {
+            return;
+        };
+        let id = meta.window_id;
+        let fp = meta.fingerprint;
+        hwnd_by_win.remove(&id);
+        pending_decorations.remove(id);
+        renderer.remove_source(id, |area| controller.cancel_preview(Some(area)));
+        if restore_decorations && controller.backend().is_window_valid(fp) {
+            let _ = controller.backend_mut().reset_decorations(fp);
+        }
+        execute_and_animate(
+            controller,
+            renderer,
+            pacer,
+            hwnd_by_win,
+            by_hwnd,
+            config,
+            bar_ws,
+            in_resize_mode,
+            ManagerCommand::CloseWindow { window: Some(id) },
+            now_ns,
+            pending_focus,
+            pending_decorations,
+            hover,
+            last_foreground,
+        );
+        if let Some(ws) = bar_ws {
+            ws.publish_event("window_unmanaged", json!({ "handle": hwnd }));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn handle_system_event(
         ev: SystemEvent,
         controller: &mut Controller<Win32Backend>,
@@ -1443,6 +1934,7 @@ pub mod live {
         now_ns: u64,
         pending_focus: &mut Option<PendingFocus>,
         pending_decorations: &mut PendingDecorations,
+        hover: &mut HoverHighlight,
         last_foreground: &mut Option<isize>,
     ) {
         let now_ms = now_ns / 1_000_000;
@@ -1460,29 +1952,23 @@ pub mod live {
                 || (matches!(ev, SystemEvent::WindowHidden { .. })
                     && controller.should_unmanage_hidden(fp))
             {
-                let id = meta.window_id;
-                by_hwnd.remove(&hwnd);
-                hwnd_by_win.remove(&id);
-                pending_decorations.remove(id);
-                renderer.remove_source(id, |area| controller.cancel_preview(Some(area)));
-                execute_and_animate(
+                unmanage_window(
+                    hwnd,
+                    false,
                     controller,
                     renderer,
                     pacer,
-                    hwnd_by_win,
                     by_hwnd,
+                    hwnd_by_win,
                     config,
                     bar_ws,
                     in_resize_mode,
-                    ManagerCommand::CloseWindow { window: Some(id) },
                     now_ns,
                     pending_focus,
                     pending_decorations,
+                    hover,
                     last_foreground,
                 );
-                if let Some(ws) = bar_ws {
-                    ws.publish_event("window_unmanaged", json!({ "handle": hwnd }));
-                }
             }
         }
         match ev {
@@ -1511,6 +1997,7 @@ pub mod live {
                             now_ns,
                             pending_focus,
                             pending_decorations,
+                            hover,
                             last_foreground,
                         );
                     }
@@ -1534,13 +2021,10 @@ pub mod live {
                     if win.is_minimized || controller.model().is_paused() {
                         return;
                     }
-                    let command = ManagerCommand::OpenWindow {
-                        window: win_id,
-                        handle: Some(win.fingerprint),
-                        monitor: mon_idx,
-                        workspace: None,
-                        floating,
-                    };
+                    let resolved_mon =
+                        mon_idx.unwrap_or_else(|| controller.model().focused_monitor());
+                    let already_fullscreen =
+                        is_managed_window_fullscreen(controller, hwnd, resolved_mon);
                     hwnd_by_win.insert(win_id, hwnd);
                     by_hwnd.insert(
                         hwnd,
@@ -1548,6 +2032,7 @@ pub mod live {
                             window_id: win_id,
                             fingerprint: win.fingerprint,
                             drag_pointer: None,
+                            had_caption: Win32Backend::window_has_caption(hwnd),
                             bar_meta: BarWindowMeta {
                                 process_name: win.identity.process_name,
                                 class_name: win.identity.class_name,
@@ -1555,21 +2040,68 @@ pub mod live {
                             },
                         },
                     );
-                    execute_and_animate(
-                        controller,
-                        renderer,
-                        pacer,
-                        hwnd_by_win,
-                        by_hwnd,
-                        config,
-                        bar_ws,
-                        in_resize_mode,
-                        command,
-                        now_ns,
-                        pending_focus,
-                        pending_decorations,
-                        last_foreground,
-                    );
+                    if already_fullscreen {
+                        renderer.hide_preview(None);
+                        controller.cancel_preview(None);
+                        if let Some(area) = controller
+                            .model()
+                            .monitor_spec(resolved_mon)
+                            .map(|s| s.work_rect)
+                        {
+                            renderer.hide_preview(Some(area));
+                            controller.cancel_preview(Some(area));
+                        }
+                        if !renderer.is_visible() {
+                            pacer.set_active(false);
+                            renderer.clear_capture();
+                        }
+                        if controller
+                            .model_mut()
+                            .open_window(win_id, Some(win.fingerprint), mon_idx, None, floating)
+                            .is_ok()
+                        {
+                            let _ = controller.model_mut().set_native_fullscreen(win_id, true);
+                            let _ = controller.model_mut().bump_generation();
+                            hover.clear();
+                            let highlighted = hover.highlighted(
+                                controller.model().focused_window(),
+                                config.appearance.hover_highlight,
+                            );
+                            reapply_visible_bounds(controller, by_hwnd, highlighted, config);
+                            sync_visible_windows(controller.model(), renderer);
+                            if let Some(ws) = bar_ws {
+                                ws.update_snapshot(build_bar_snapshot(
+                                    controller.model(),
+                                    in_resize_mode,
+                                    by_hwnd,
+                                ));
+                            }
+                        }
+                    } else {
+                        let command = ManagerCommand::OpenWindow {
+                            window: win_id,
+                            handle: Some(win.fingerprint),
+                            monitor: mon_idx,
+                            workspace: None,
+                            floating,
+                        };
+                        execute_and_animate(
+                            controller,
+                            renderer,
+                            pacer,
+                            hwnd_by_win,
+                            by_hwnd,
+                            config,
+                            bar_ws,
+                            in_resize_mode,
+                            command,
+                            now_ns,
+                            pending_focus,
+                            pending_decorations,
+                            hover,
+                            last_foreground,
+                        );
+                    }
                     if controller.model().window(win_id).is_none() {
                         hwnd_by_win.remove(&win_id);
                         by_hwnd.remove(&hwnd);
@@ -1579,7 +2111,29 @@ pub mod live {
                 }
             }
             SystemEvent::WindowTitleChanged { hwnd } => {
-                refresh_window_title(hwnd, controller, renderer, by_hwnd, bar_ws, in_resize_mode);
+                if refresh_window_title(hwnd, controller, renderer, by_hwnd, bar_ws, in_resize_mode)
+                    && by_hwnd.get(&hwnd).is_some_and(|meta| {
+                        matches!(rules.evaluate(&meta.identity()), WindowRuleAction::Ignore)
+                    })
+                {
+                    unmanage_window(
+                        hwnd,
+                        true,
+                        controller,
+                        renderer,
+                        pacer,
+                        by_hwnd,
+                        hwnd_by_win,
+                        config,
+                        bar_ws,
+                        in_resize_mode,
+                        now_ns,
+                        pending_focus,
+                        pending_decorations,
+                        hover,
+                        last_foreground,
+                    );
+                }
             }
             SystemEvent::Minimized { hwnd } => {
                 if let Some(meta) = by_hwnd.get(&hwnd)
@@ -1603,6 +2157,7 @@ pub mod live {
                         now_ns,
                         pending_focus,
                         pending_decorations,
+                        hover,
                         last_foreground,
                     );
                 }
@@ -1615,6 +2170,15 @@ pub mod live {
                 }
             }
             SystemEvent::MoveSizeStart { hwnd } => {
+                clear_hover_highlight(
+                    hover,
+                    controller,
+                    hwnd_by_win,
+                    by_hwnd,
+                    config,
+                    pending_decorations,
+                    now_ms,
+                );
                 if let Some(meta) = by_hwnd.get_mut(&hwnd)
                     && !controller.model().is_paused()
                     && controller.backend().is_revealed(meta.fingerprint)
@@ -1670,21 +2234,73 @@ pub mod live {
                         now_ns,
                         pending_focus,
                         pending_decorations,
+                        hover,
                         last_foreground,
                     );
                 }
             }
             SystemEvent::LocationChanged { hwnd } => {
-                if let Some(meta) = by_hwnd.get(&hwnd)
+                if let Some(meta) = by_hwnd.get_mut(&hwnd)
                     && controller.model().dragging_window() != Some(meta.window_id)
                     && controller.backend().is_revealed(meta.fingerprint)
                 {
-                    controller.handle_external_event(
-                        ExternalWindowEvent::LateAppResize {
-                            window: meta.window_id,
-                        },
-                        now_ms,
-                    );
+                    let win_id = meta.window_id;
+                    if !meta.had_caption && Win32Backend::window_has_caption(hwnd) {
+                        meta.had_caption = true;
+                    }
+                    let had_caption = meta.had_caption;
+                    let Some(managed) = controller.model().window(win_id).copied() else {
+                        return;
+                    };
+                    if matches!(managed.mode, WindowMode::Fullscreen { .. }) {
+                        return;
+                    }
+                    let was_fs = matches!(managed.mode, WindowMode::NativeFullscreen { .. });
+                    let mon_idx = managed.monitor;
+                    let mut is_fs = is_managed_window_fullscreen(controller, hwnd, mon_idx);
+                    if is_fs
+                        && !was_fs
+                        && matches!(managed.mode, WindowMode::Tiling)
+                        && !had_caption
+                        && tile_covers_monitor(controller.model(), win_id, mon_idx)
+                    {
+                        is_fs = false;
+                    }
+                    if is_fs != was_fs {
+                        renderer.hide_preview(None);
+                        if let Some(area) = controller
+                            .model()
+                            .monitor_spec(mon_idx)
+                            .map(|s| s.work_rect)
+                        {
+                            renderer.hide_preview(Some(area));
+                            controller.cancel_preview(Some(area));
+                        }
+                        execute_and_animate(
+                            controller,
+                            renderer,
+                            pacer,
+                            hwnd_by_win,
+                            by_hwnd,
+                            config,
+                            bar_ws,
+                            in_resize_mode,
+                            ManagerCommand::SetNativeFullscreen {
+                                window: win_id,
+                                active: is_fs,
+                            },
+                            now_ns,
+                            pending_focus,
+                            pending_decorations,
+                            hover,
+                            last_foreground,
+                        );
+                    } else if !is_fs && !was_fs {
+                        controller.handle_external_event(
+                            ExternalWindowEvent::LateAppResize { window: win_id },
+                            now_ms,
+                        );
+                    }
                 }
             }
             SystemEvent::DisplayChanged => {
@@ -1728,8 +2344,9 @@ pub mod live {
         by_hwnd: &HashMap<isize, ManagedMeta>,
         config_path: Option<&Path>,
         shutdown_flag: &Arc<AtomicBool>,
-    ) -> bool {
+    ) -> IpcDrainOutcome {
         let mut reset_previews = false;
+        let mut reloaded = false;
         let requests = reload_requested
             .then_some((IpcRequest::Reload, None))
             .into_iter()
@@ -1769,7 +2386,7 @@ pub mod live {
                             controller.set_motion(new_cfg.motion);
                             *config = new_cfg;
                             *rules = new_rules;
-                            apply_all_decorations(controller, by_hwnd, config);
+                            reloaded = true;
                             IpcResponse::ok("reloaded configuration")
                         }
                         Err(err) => IpcResponse::err(format!("reload rule error: {err}")),
@@ -1795,7 +2412,10 @@ pub mod live {
                 eprintln!("MotionWM reload failed: {}", resp.message);
             }
         }
-        reset_previews
+        IpcDrainOutcome {
+            reset_previews,
+            reloaded,
+        }
     }
 
     fn active_layout(model: &WorkspaceModel) -> crate::model::LayoutMode {
@@ -1808,17 +2428,24 @@ pub mod live {
 
     fn apply_layout_defaults(
         model: &mut WorkspaceModel,
-        previous: Option<[crate::model::LayoutMode; LOCAL_WORKSPACES]>,
+        previous: Option<&crate::config::LayoutSection>,
         config: &MotionConfig,
     ) {
-        for (index, mode) in config.layout.modes().into_iter().enumerate() {
-            if previous.is_some_and(|old| old[index] == mode) {
-                continue;
-            }
-            for monitor in 0..model.monitor_count() {
-                model
-                    .set_workspace_layout_mode(monitor, (index + 1) as u8, mode)
-                    .expect("valid workspace");
+        let configured_modes = config.layout.modes();
+        model.configure_workspaces(
+            config.layout.local_workspaces_per_monitor,
+            config.layout.max_workspaces_per_monitor,
+            config.layout.default_mode,
+            &configured_modes,
+        );
+        for monitor in 0..model.monitor_count() {
+            let open = model.open_workspace_count(monitor);
+            for ws_num in 1..=(open as u8) {
+                let mode = config.layout.mode_for_workspace(ws_num);
+                if previous.is_some_and(|old| old.mode_for_workspace(ws_num) == mode) {
+                    continue;
+                }
+                let _ = model.set_workspace_layout_mode(monitor, ws_num, mode);
             }
         }
     }
@@ -1826,19 +2453,65 @@ pub mod live {
     fn apply_all_decorations(
         controller: &mut Controller<Win32Backend>,
         by_hwnd: &HashMap<isize, ManagedMeta>,
+        highlighted: Option<WindowId>,
         config: &MotionConfig,
     ) {
         for meta in by_hwnd.values() {
-            decorate(controller, meta, config);
+            decorate(controller, meta, highlighted, config);
         }
+    }
+
+    fn tile_covers_monitor(model: &WorkspaceModel, window: WindowId, monitor: usize) -> bool {
+        let Some(mon_rect) = model.monitor_spec(monitor).map(|s| s.monitor_rect) else {
+            return false;
+        };
+        let mut placements = Vec::with_capacity(8);
+        model.collect_visible_placements(&mut placements);
+        placements
+            .into_iter()
+            .find(|p| p.window == window)
+            .is_some_and(|p| {
+                p.rect.left() <= mon_rect.left() + 2
+                    && p.rect.top() <= mon_rect.top() + 2
+                    && p.rect.right() >= mon_rect.right() - 2
+                    && p.rect.bottom() >= mon_rect.bottom() - 2
+            })
+    }
+
+    fn is_managed_window_fullscreen(
+        controller: &Controller<Win32Backend>,
+        hwnd: isize,
+        fallback_monitor: usize,
+    ) -> bool {
+        let mon_idx = Win32Backend::raw_window_rect(hwnd)
+            .and_then(|r| monitor_for_rect(controller.model(), r))
+            .unwrap_or(fallback_monitor);
+        controller
+            .model()
+            .monitor_spec(mon_idx)
+            .is_some_and(|spec| {
+                controller
+                    .backend()
+                    .is_window_fullscreen(hwnd, spec.monitor_rect, spec.work_rect)
+            })
     }
 
     fn decorate(
         controller: &mut Controller<Win32Backend>,
         meta: &ManagedMeta,
+        highlighted: Option<WindowId>,
         config: &MotionConfig,
     ) {
-        let color = if controller.model().focused_window() == Some(meta.window_id) {
+        if matches!(
+            controller.model().window(meta.window_id).map(|w| w.mode),
+            Some(WindowMode::NativeFullscreen { .. })
+        ) {
+            let _ = controller
+                .backend_mut()
+                .apply_decorations(meta.fingerprint, None, false);
+            return;
+        }
+        let color = if highlighted == Some(meta.window_id) {
             &config.appearance.focused_border_hex
         } else {
             &config.appearance.unfocused_border_hex
@@ -1853,18 +2526,20 @@ pub mod live {
     fn reapply_visible_bounds(
         controller: &mut Controller<Win32Backend>,
         by_hwnd: &HashMap<isize, ManagedMeta>,
+        highlighted: Option<WindowId>,
         config: &MotionConfig,
     ) {
         let mut visible = Vec::new();
         controller.model().collect_visible_placements(&mut visible);
         for p in visible {
             if let Some(managed) = controller.model().window(p.window)
+                && !matches!(managed.mode, WindowMode::NativeFullscreen { .. })
                 && let Some(fp) = managed.handle
             {
                 let _ = controller.backend_mut().set_bounds(fp, p.rect);
             }
         }
-        apply_all_decorations(controller, by_hwnd, config);
+        apply_all_decorations(controller, by_hwnd, highlighted, config);
     }
 
     fn build_bar_snapshot(
@@ -2008,6 +2683,7 @@ pub mod live {
                 window_id: WindowId(window),
                 fingerprint: HandleFingerprint { hwnd: 42, pid: 7 },
                 drag_pointer: None,
+                had_caption: true,
                 bar_meta: BarWindowMeta {
                     process_name: String::new(),
                     class_name: String::new(),

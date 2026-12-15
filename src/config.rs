@@ -6,7 +6,10 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::displays::GapConfig;
-use crate::layout::{DEFAULT_INNER_GAP_LOGICAL_PX, DEFAULT_OUTER_GAP_LOGICAL_PX, LOCAL_WORKSPACES};
+use crate::layout::{
+    DEFAULT_INNER_GAP_LOGICAL_PX, DEFAULT_OUTER_GAP_LOGICAL_PX, LOCAL_WORKSPACES,
+    MAX_LOCAL_WORKSPACES,
+};
 use crate::model::LayoutMode;
 use crate::rules::{RuleEngine, RuleError, WindowRule};
 
@@ -43,6 +46,8 @@ pub struct AppearanceSection {
     pub unfocused_border_hex: String,
     #[serde(default = "default_true")]
     pub rounded_corners: bool,
+    #[serde(default = "default_true")]
+    pub hover_highlight: bool,
 }
 
 fn default_focused_border() -> String {
@@ -63,6 +68,7 @@ impl Default for AppearanceSection {
             focused_border_hex: default_focused_border(),
             unfocused_border_hex: default_unfocused_border(),
             rounded_corners: true,
+            hover_highlight: true,
         }
     }
 }
@@ -211,9 +217,11 @@ pub struct LayoutSection {
     #[serde(default)]
     pub default_mode: LayoutMode,
     #[serde(default)]
-    pub workspace_modes: Option<[LayoutMode; LOCAL_WORKSPACES]>,
+    pub workspace_modes: Option<Vec<LayoutMode>>,
     #[serde(default = "default_workspaces")]
     pub local_workspaces_per_monitor: usize,
+    #[serde(default = "default_max_workspaces")]
+    pub max_workspaces_per_monitor: usize,
     #[serde(default = "default_true")]
     pub persistent_empty_workspaces: bool,
     #[serde(default)]
@@ -224,10 +232,23 @@ const fn default_workspaces() -> usize {
     LOCAL_WORKSPACES
 }
 
+const fn default_max_workspaces() -> usize {
+    MAX_LOCAL_WORKSPACES
+}
+
 impl LayoutSection {
-    pub fn modes(&self) -> [LayoutMode; LOCAL_WORKSPACES] {
+    pub fn modes(&self) -> Vec<LayoutMode> {
         self.workspace_modes
-            .unwrap_or([self.default_mode; LOCAL_WORKSPACES])
+            .clone()
+            .unwrap_or_else(|| vec![self.default_mode; self.local_workspaces_per_monitor])
+    }
+
+    pub fn mode_for_workspace(&self, workspace: u8) -> LayoutMode {
+        let idx = usize::from(workspace.saturating_sub(1));
+        self.workspace_modes
+            .as_ref()
+            .and_then(|modes| modes.get(idx).copied())
+            .unwrap_or(self.default_mode)
     }
 }
 
@@ -237,6 +258,7 @@ impl Default for LayoutSection {
             default_mode: LayoutMode::EqualColumns,
             workspace_modes: None,
             local_workspaces_per_monitor: LOCAL_WORKSPACES,
+            max_workspaces_per_monitor: MAX_LOCAL_WORKSPACES,
             persistent_empty_workspaces: true,
             focus_follows_cursor: false,
         }
@@ -327,10 +349,29 @@ impl MotionConfig {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
-        if self.layout.local_workspaces_per_monitor != LOCAL_WORKSPACES {
+        if !(1..=MAX_LOCAL_WORKSPACES).contains(&self.layout.local_workspaces_per_monitor) {
             return Err(ConfigError::Validation(format!(
-                "local_workspaces_per_monitor must be {LOCAL_WORKSPACES} (got {})",
+                "local_workspaces_per_monitor must be in 1..={MAX_LOCAL_WORKSPACES} (got {})",
                 self.layout.local_workspaces_per_monitor
+            )));
+        }
+        if !(self.layout.local_workspaces_per_monitor..=MAX_LOCAL_WORKSPACES)
+            .contains(&self.layout.max_workspaces_per_monitor)
+        {
+            return Err(ConfigError::Validation(format!(
+                "max_workspaces_per_monitor must be in {}..={MAX_LOCAL_WORKSPACES} (got {})",
+                self.layout.local_workspaces_per_monitor, self.layout.max_workspaces_per_monitor
+            )));
+        }
+        if let Some(ref modes) = self.layout.workspace_modes
+            && !(self.layout.local_workspaces_per_monitor..=self.layout.max_workspaces_per_monitor)
+                .contains(&modes.len())
+        {
+            return Err(ConfigError::Validation(format!(
+                "layout.workspace_modes length must be in {}..={} (got {})",
+                self.layout.local_workspaces_per_monitor,
+                self.layout.max_workspaces_per_monitor,
+                modes.len()
             )));
         }
         if self.gaps.inner_logical_px > 128 || self.gaps.outer_logical_px > 128 {

@@ -46,6 +46,10 @@ pub enum ManagerCommand {
     },
     ToggleFloating,
     ToggleFullscreen,
+    SetNativeFullscreen {
+        window: WindowId,
+        active: bool,
+    },
     ToggleMinimized,
     MinimizeWindow {
         window: WindowId,
@@ -112,6 +116,7 @@ impl CommandDispatcher {
                 command,
                 ManagerCommand::TogglePause
                     | ManagerCommand::CloseWindow { window: Some(_) }
+                    | ManagerCommand::SetNativeFullscreen { .. }
                     | ManagerCommand::EndUserDrag
                     | ManagerCommand::DropTile { .. }
             )
@@ -197,6 +202,9 @@ impl CommandDispatcher {
             }
             ManagerCommand::ToggleFullscreen => {
                 model.toggle_fullscreen()?;
+            }
+            ManagerCommand::SetNativeFullscreen { window, active } => {
+                let _ = model.set_native_fullscreen(window, active)?;
             }
             ManagerCommand::MinimizeWindow { window } => model.minimize_window(window)?,
             ManagerCommand::ToggleMinimized => {

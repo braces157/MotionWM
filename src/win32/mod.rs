@@ -101,6 +101,9 @@ pub trait PlatformBackend {
         false
     }
     fn is_window_maximized(&self, hwnd: isize) -> bool;
+    fn is_window_fullscreen(&self, _hwnd: isize, _monitor_rect: Rect, _work_rect: Rect) -> bool {
+        false
+    }
     fn extended_frame_bounds(&self, hwnd: isize) -> Option<Rect>;
     fn set_bounds(
         &mut self,
@@ -187,6 +190,27 @@ impl Win32Backend {
         Some(Rect::from_ltrb(r.left, r.top, r.right, r.bottom))
     }
 
+    pub fn window_has_caption(hwnd: isize) -> bool {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongW, WS_CAPTION};
+
+        let style = unsafe { GetWindowLongW(HWND(hwnd as *mut _), GWL_STYLE) } as u32;
+        (style & WS_CAPTION.0) == WS_CAPTION.0
+    }
+
+    pub fn window_at_point(x: i32, y: i32) -> Option<isize> {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, WindowFromPoint};
+
+        let hit = unsafe { WindowFromPoint(POINT { x, y }) };
+        if hit.0.is_null() {
+            return None;
+        }
+        let root = unsafe { GetAncestor(hit, GA_ROOT) };
+        let target = if root.0.is_null() { hit } else { root };
+        (!target.0.is_null()).then_some(target.0 as isize)
+    }
+
     pub fn window_title(hwnd: isize) -> Option<String> {
         use windows::Win32::Foundation::{ERROR_SUCCESS, GetLastError, HWND, SetLastError};
         use windows::Win32::UI::WindowsAndMessaging::GetWindowTextW;
@@ -198,6 +222,75 @@ impl Win32Backend {
             return None;
         }
         Some(String::from_utf16_lossy(&buf[..len as usize]))
+    }
+
+    fn process_name_from_toolhelp(pid: u32) -> Option<String> {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+            TH32CS_SNAPPROCESS,
+        };
+
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.ok()?;
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut found = None;
+        if unsafe { Process32FirstW(snap, &mut entry) }.is_ok() {
+            loop {
+                if entry.th32ProcessID == pid {
+                    let len = entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len());
+                    let exe = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                    found = std::path::Path::new(&exe)
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .filter(|s| !s.is_empty());
+                    break;
+                }
+                if unsafe { Process32NextW(snap, &mut entry) }.is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = unsafe { CloseHandle(snap) };
+        found
+    }
+
+    pub fn reset_decorations(&mut self, fp: HandleFingerprint) -> Result<(), PlatformError> {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Graphics::Dwm::{
+            DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_COLOR_DEFAULT,
+            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT, DwmSetWindowAttribute,
+        };
+
+        if !self.is_window_valid(fp) {
+            return Err(PlatformError::HandleInvalidOrReused(fp));
+        }
+        let h = HWND(fp.hwnd as *mut _);
+        let default_color = DWMWA_COLOR_DEFAULT;
+        let _ = unsafe {
+            DwmSetWindowAttribute(
+                h,
+                DWMWA_BORDER_COLOR,
+                (&default_color as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        };
+        let corner_pref: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_DEFAULT;
+        let _ = unsafe {
+            DwmSetWindowAttribute(
+                h,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&corner_pref as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
+                std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+            )
+        };
+        Ok(())
     }
 
     /// Inspects a single native `HWND` to gather its fingerprint, process/class/title metadata,
@@ -246,7 +339,7 @@ impl Win32Backend {
 
         let title = Self::window_title(hwnd).unwrap_or_default();
 
-        let process_name = unsafe {
+        let (process_name, process_inaccessible) = unsafe {
             match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
                 Ok(proc_h) => {
                     let mut path_buf = [0u16; 512];
@@ -265,12 +358,15 @@ impl Win32Backend {
                             .map(|s| s.to_string_lossy().into_owned())
                             .unwrap_or_default()
                     } else {
-                        String::new()
+                        Self::process_name_from_toolhelp(pid).unwrap_or_default()
                     };
                     let _ = CloseHandle(proc_h);
-                    name
+                    (name, false)
                 }
-                Err(_) => String::new(),
+                Err(_) => (
+                    Self::process_name_from_toolhelp(pid).unwrap_or_default(),
+                    true,
+                ),
             }
         };
 
@@ -290,6 +386,7 @@ impl Win32Backend {
                 is_tool_window,
                 is_popup,
                 is_resizable,
+                process_inaccessible,
             },
             rect,
             is_minimized: self.is_window_minimized(hwnd),
@@ -473,6 +570,41 @@ impl PlatformBackend for Win32Backend {
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::IsZoomed;
         unsafe { IsZoomed(HWND(hwnd as *mut _)).as_bool() }
+    }
+
+    fn is_window_fullscreen(&self, hwnd: isize, monitor_rect: Rect, work_rect: Rect) -> bool {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWL_STYLE, GetClassNameW, GetWindowLongW, WS_CAPTION,
+        };
+
+        if monitor_rect.is_empty() {
+            return false;
+        }
+        let h = HWND(hwnd as *mut _);
+        let mut class_buf = [0u16; 64];
+        let class_len = unsafe { GetClassNameW(h, &mut class_buf) } as usize;
+        if class_len > 0 {
+            let class_name = String::from_utf16_lossy(&class_buf[..class_len]);
+            if class_name.eq_ignore_ascii_case("Progman")
+                || class_name.eq_ignore_ascii_case("WorkerW")
+            {
+                return false;
+            }
+        }
+        let Some(raw) = Self::raw_window_rect(hwnd) else {
+            return false;
+        };
+        let covers_monitor = raw.left() <= monitor_rect.left() + 2
+            && raw.top() <= monitor_rect.top() + 2
+            && raw.right() >= monitor_rect.right() - 2
+            && raw.bottom() >= monitor_rect.bottom() - 2;
+        if !covers_monitor {
+            return false;
+        }
+        let style = unsafe { GetWindowLongW(h, GWL_STYLE) } as u32;
+        let borderless = (style & WS_CAPTION.0) != WS_CAPTION.0;
+        borderless || (!self.is_window_maximized(hwnd) && monitor_rect != work_rect)
     }
 
     fn extended_frame_bounds(&self, hwnd: isize) -> Option<Rect> {
@@ -685,8 +817,8 @@ impl PlatformBackend for Win32Backend {
     ) -> Result<(), PlatformError> {
         use windows::Win32::Foundation::HWND;
         use windows::Win32::Graphics::Dwm::{
-            DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE,
-            DWMWCP_DONOTROUND, DWMWCP_ROUND, DwmSetWindowAttribute,
+            DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
+            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND, DwmSetWindowAttribute,
         };
 
         if !self.is_window_valid(fp) {
@@ -694,18 +826,17 @@ impl PlatformBackend for Win32Backend {
         }
         let h = HWND(fp.hwnd as *mut _);
 
-        if let Some(hex) = border_hex
-            && let Some(colorref) = parse_hex_color_colorref(hex)
-        {
-            let _ = unsafe {
-                DwmSetWindowAttribute(
-                    h,
-                    DWMWA_BORDER_COLOR,
-                    (&colorref as *const u32).cast(),
-                    std::mem::size_of::<u32>() as u32,
-                )
-            };
-        }
+        let colorref = border_hex
+            .and_then(parse_hex_color_colorref)
+            .unwrap_or(DWMWA_COLOR_NONE);
+        let _ = unsafe {
+            DwmSetWindowAttribute(
+                h,
+                DWMWA_BORDER_COLOR,
+                (&colorref as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        };
 
         let corner_pref: DWM_WINDOW_CORNER_PREFERENCE = if rounded_corners {
             DWMWCP_ROUND

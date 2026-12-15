@@ -7,9 +7,10 @@
 # Choose equal_columns, rows, grid, vertical_stack, horizontal_stack,
 # right_main_vertical_stack, bottom_main_horizontal_stack or dwindle.
 default_mode = "equal_columns"
-# Optional starting profiles for local workspaces 1 through 4 on each monitor.
+# Optional starting profiles for local workspaces (length between local and max workspaces).
 # workspace_modes = ["equal_columns", "grid", "vertical_stack", "dwindle"]
 local_workspaces_per_monitor = 4
+max_workspaces_per_monitor = 10
 persistent_empty_workspaces = true
 focus_follows_cursor = false
 
@@ -24,6 +25,7 @@ outer_logical_px = 8
 focused_border_hex = "#ceb8f8"
 unfocused_border_hex = "#47434f"
 rounded_corners = true
+hover_highlight = true
 
 [motion]
 # Set enabled to false for instant placement everywhere, or set any duration
@@ -74,8 +76,11 @@ resize_step_percent = 2
 enabled = true
 bind_addr = "127.0.0.1:6123"
 
-# Example application rules (Caelestia, Wincast, and MotionWM lab surfaces
-# are already excluded by built-in safety rules).
+# Example application rules (Caelestia, Wincast, League of Legends / Riot, and MotionWM lab
+# surfaces are already excluded by built-in safety rules).
+# Available matchers (case-insensitive; trailing ".exe" is stripped automatically):
+#   process_equals, process_prefix, process_contains,
+#   class_equals, class_prefix, title_equals, title_contains
 [[rules]]
 name = "float-task-manager"
 process_equals = "Taskmgr"
@@ -87,3 +92,8 @@ topmost = true
 name = "ignore-snipping-overlay"
 process_equals = "ScreenClippingHost"
 action = "ignore"
+
+# [[rules]]
+# name = "ignore-valorant"
+# process_prefix = "VALORANT-Win64"
+# action = "ignore"

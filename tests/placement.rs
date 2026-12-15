@@ -2054,3 +2054,141 @@ fn cross_monitor_transfer_corrects_dpi_drift_promptly_on_late_resize_and_recheck
     ));
     assert_eq!(ctrl.backend().windows[&1].bounds, portrait);
 }
+
+#[test]
+fn native_fullscreen_preserves_tile_slot_skips_bounds_keeps_siblings_and_restores_on_exit() {
+    use motionwm::layout::ResizeAxis;
+    use motionwm::model::{LayoutMode, WindowMode};
+
+    let mut ctrl = controller();
+    let initial_ws = ctrl.model().active_workspace(1).unwrap();
+    // Open two windows on primary monitor (monitor 1) in Dwindle layout and resize W1.
+    ctrl.execute_command(
+        ManagerCommand::SetLayoutMode {
+            monitor: 1,
+            workspace: initial_ws,
+            mode: LayoutMode::Dwindle,
+        },
+        10,
+    )
+    .unwrap();
+    open(&mut ctrl, 1, 1, 20);
+    open(&mut ctrl, 2, 1, 30);
+    ctrl.execute_command(
+        ManagerCommand::FocusWindow {
+            window: WindowId(1),
+        },
+        40,
+    )
+    .unwrap();
+    ctrl.execute_command(
+        ManagerCommand::Resize {
+            axis: ResizeAxis::Width,
+            delta_percent: 10,
+        },
+        50,
+    )
+    .unwrap();
+
+    let w1_tile_before = ctrl.backend().windows[&1].bounds;
+    let w2_tile_before = ctrl.backend().windows[&2].bounds;
+    assert_ne!(w1_tile_before, w2_tile_before);
+
+    // Chrome (W1) enters native fullscreen (e.g. YouTube fullscreen / F11).
+    let monitor_rect = ctrl.model().monitor_spec(1).unwrap().monitor_rect;
+    ctrl.backend_mut().windows.get_mut(&1).unwrap().bounds = monitor_rect;
+    let w1_calls_before = ctrl.backend().windows[&1].set_bounds_calls;
+    let w2_calls_before = ctrl.backend().windows[&2].set_bounds_calls;
+
+    let t_enter = ctrl
+        .execute_command(
+            ManagerCommand::SetNativeFullscreen {
+                window: WindowId(1),
+                active: true,
+            },
+            100_000_000,
+        )
+        .unwrap();
+
+    // Entering native fullscreen must not call set_bounds on W1, must not cloak W2, and must not animate.
+    assert!(matches!(
+        ctrl.model().window(WindowId(1)).unwrap().mode,
+        WindowMode::NativeFullscreen { .. }
+    ));
+    assert_eq!(ctrl.backend().windows[&1].set_bounds_calls, w1_calls_before);
+    assert_eq!(ctrl.backend().windows[&2].set_bounds_calls, w2_calls_before);
+    assert!(!ctrl.backend().windows[&2].shell_cloaked);
+    assert!(t_enter.visibility_changes.is_empty());
+    assert!(!ctrl.has_active_previews());
+
+    // LateAppResize and poll_settle_checks must never shrink a NativeFullscreen window.
+    ctrl.handle_external_event(
+        ExternalWindowEvent::LateAppResize {
+            window: WindowId(1),
+        },
+        150,
+    );
+    let actions = ctrl.poll_settle_checks(150 + NORMAL_SETTLE_DELAY_MS + 10);
+    assert!(
+        !actions.iter().any(|a| matches!(
+            a,
+            SettleAction::Corrected {
+                window: WindowId(1),
+                ..
+            } | SettleAction::Matched {
+                window: WindowId(1)
+            } | SettleAction::SkippedMode {
+                window: WindowId(1)
+            }
+        )),
+        "native fullscreen window must not remain in settle_queue: {actions:?}"
+    );
+    assert_eq!(ctrl.backend().windows[&1].set_bounds_calls, w1_calls_before);
+    assert_eq!(ctrl.backend().windows[&1].bounds, monitor_rect);
+
+    // Switching to workspace 2 cloaks W1 and W2 cleanly; switching back uncloaks without calling set_bounds on W1.
+    ctrl.execute_command(
+        ManagerCommand::SwitchWorkspace {
+            monitor: Some(1),
+            workspace: 2,
+        },
+        200_000_000,
+    )
+    .unwrap();
+    assert!(ctrl.backend().windows[&1].shell_cloaked);
+    assert!(ctrl.backend().windows[&2].shell_cloaked);
+
+    ctrl.execute_command(
+        ManagerCommand::SwitchWorkspace {
+            monitor: Some(1),
+            workspace: initial_ws,
+        },
+        300_000_000,
+    )
+    .unwrap();
+    assert!(!ctrl.backend().windows[&1].shell_cloaked);
+    assert!(!ctrl.backend().windows[&2].shell_cloaked);
+    assert_eq!(ctrl.backend().windows[&1].set_bounds_calls, w1_calls_before);
+    assert_eq!(ctrl.backend().windows[&1].bounds, monitor_rect);
+
+    // Exiting native fullscreen restores W1's exact resized Dwindle tile slot without disturbing W2.
+    ctrl.execute_command(
+        ManagerCommand::SetNativeFullscreen {
+            window: WindowId(1),
+            active: false,
+        },
+        400_000_000,
+    )
+    .unwrap();
+    assert_eq!(
+        ctrl.model().window(WindowId(1)).unwrap().mode,
+        WindowMode::Tiling
+    );
+    assert_eq!(ctrl.backend().windows[&1].bounds, w1_tile_before);
+    assert_eq!(ctrl.backend().windows[&2].bounds, w2_tile_before);
+    assert_eq!(
+        ctrl.backend().windows[&1].set_bounds_calls,
+        w1_calls_before + 1
+    );
+    assert!(!ctrl.has_active_previews());
+}

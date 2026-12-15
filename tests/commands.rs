@@ -247,12 +247,225 @@ fn rules_engine_excludes_shell_wincast_lab_and_validates_user_rules() {
     let bad = WindowRule {
         name: "empty".to_owned(),
         process_equals: None,
+        process_prefix: None,
+        process_contains: None,
         class_equals: None,
         class_prefix: None,
+        title_equals: None,
         title_contains: None,
         action: WindowRuleAction::Ignore,
     };
     assert!(RuleEngine::with_builtin_defaults(vec![bad]).is_err());
+}
+
+#[test]
+fn game_ignore_rules_exe_normalization_extra_matchers_and_inaccessible_fallback() {
+    // Built-in Riot / League of Legends exclusions match canonical process stems and class.
+    let engine = RuleEngine::default();
+    for proc_name in [
+        "League of Legends",
+        "LeagueClientUx",
+        "LeagueClient",
+        "RiotClientUx",
+    ] {
+        assert_eq!(
+            engine.evaluate(&WindowIdentity {
+                process_name: proc_name.to_owned(),
+                is_resizable: true,
+                ..Default::default()
+            }),
+            WindowRuleAction::Ignore,
+            "{proc_name} should be ignored by built-in rules"
+        );
+    }
+    assert_eq!(
+        engine.evaluate(&WindowIdentity {
+            process_name: "unknown".to_owned(),
+            class_name: "RiotWindowClass".to_owned(),
+            is_resizable: true,
+            ..Default::default()
+        }),
+        WindowRuleAction::Ignore
+    );
+
+    // Elevated / anti-cheat inaccessible processes default to Ignore.
+    assert_eq!(
+        engine.evaluate(&WindowIdentity {
+            process_name: "ElevatedGame".to_owned(),
+            is_resizable: true,
+            process_inaccessible: true,
+            ..Default::default()
+        }),
+        WindowRuleAction::Ignore
+    );
+
+    // Explicit user rules still take effect even when process_inaccessible is true,
+    // and support .exe stripping, process_prefix, process_contains, and title_equals.
+    let user_rules = vec![
+        WindowRule {
+            name: "float-elevated-tool".to_owned(),
+            process_equals: Some("ElevatedTool.exe".to_owned()),
+            process_prefix: None,
+            process_contains: None,
+            class_equals: None,
+            class_prefix: None,
+            title_equals: None,
+            title_contains: None,
+            action: WindowRuleAction::Float {
+                centered: true,
+                topmost: false,
+            },
+        },
+        WindowRule {
+            name: "ignore-unreal-prefix".to_owned(),
+            process_equals: None,
+            process_prefix: Some("VALORANT-Win64".to_owned()),
+            process_contains: None,
+            class_equals: None,
+            class_prefix: None,
+            title_equals: None,
+            title_contains: None,
+            action: WindowRuleAction::Ignore,
+        },
+        WindowRule {
+            name: "ignore-shipping-contains".to_owned(),
+            process_equals: None,
+            process_prefix: None,
+            process_contains: Some("Shipping.exe".to_owned()),
+            class_equals: None,
+            class_prefix: None,
+            title_equals: None,
+            title_contains: None,
+            action: WindowRuleAction::Ignore,
+        },
+        WindowRule {
+            name: "ignore-exact-title".to_owned(),
+            process_equals: None,
+            process_prefix: None,
+            process_contains: None,
+            class_equals: None,
+            class_prefix: None,
+            title_equals: Some("Game Launcher".to_owned()),
+            title_contains: None,
+            action: WindowRuleAction::Ignore,
+        },
+    ];
+    let custom = RuleEngine::with_builtin_defaults(user_rules).unwrap();
+
+    assert_eq!(
+        custom.evaluate(&WindowIdentity {
+            process_name: "ElevatedTool".to_owned(),
+            process_inaccessible: true,
+            is_resizable: true,
+            ..Default::default()
+        }),
+        WindowRuleAction::Float {
+            centered: true,
+            topmost: false,
+        }
+    );
+    assert_eq!(
+        custom.evaluate(&WindowIdentity {
+            process_name: "VALORANT-Win64-Shipping".to_owned(),
+            is_resizable: true,
+            ..Default::default()
+        }),
+        WindowRuleAction::Ignore
+    );
+    // Double-extension stem (`tool.exe` from `tool.exe.exe`) is not double-stripped to `tool`.
+    let tool_rules = RuleEngine::with_builtin_defaults(vec![WindowRule {
+        name: "ignore-tool".to_owned(),
+        process_equals: Some("tool.exe".to_owned()),
+        process_prefix: None,
+        process_contains: None,
+        class_equals: None,
+        class_prefix: None,
+        title_equals: None,
+        title_contains: None,
+        action: WindowRuleAction::Ignore,
+    }])
+    .unwrap();
+    assert_eq!(
+        tool_rules.evaluate(&WindowIdentity {
+            process_name: "tool".to_owned(),
+            is_resizable: true,
+            ..Default::default()
+        }),
+        WindowRuleAction::Ignore
+    );
+    assert_eq!(
+        tool_rules.evaluate(&WindowIdentity {
+            process_name: "tool.exe".to_owned(),
+            is_resizable: true,
+            ..Default::default()
+        }),
+        WindowRuleAction::Tile
+    );
+
+    // Process matchers that become empty after `.exe` normalization must be rejected.
+    for bad_rule in [
+        WindowRule {
+            name: "empty-eq".to_owned(),
+            process_equals: Some(".exe".to_owned()),
+            process_prefix: None,
+            process_contains: None,
+            class_equals: None,
+            class_prefix: None,
+            title_equals: None,
+            title_contains: None,
+            action: WindowRuleAction::Ignore,
+        },
+        WindowRule {
+            name: "empty-prefix".to_owned(),
+            process_equals: None,
+            process_prefix: Some(".EXE".to_owned()),
+            process_contains: None,
+            class_equals: None,
+            class_prefix: None,
+            title_equals: None,
+            title_contains: None,
+            action: WindowRuleAction::Ignore,
+        },
+        WindowRule {
+            name: "empty-contains".to_owned(),
+            process_equals: None,
+            process_prefix: None,
+            process_contains: Some(" .exe ".to_owned()),
+            class_equals: None,
+            class_prefix: None,
+            title_equals: None,
+            title_contains: None,
+            action: WindowRuleAction::Ignore,
+        },
+    ] {
+        assert!(RuleEngine::with_builtin_defaults(vec![bad_rule]).is_err());
+    }
+    assert_eq!(
+        custom.evaluate(&WindowIdentity {
+            process_name: "MyGame-Win64-Shipping".to_owned(),
+            is_resizable: true,
+            ..Default::default()
+        }),
+        WindowRuleAction::Ignore
+    );
+    assert_eq!(
+        custom.evaluate(&WindowIdentity {
+            process_name: "CustomApp".to_owned(),
+            title: "game launcher".to_owned(),
+            is_resizable: true,
+            ..Default::default()
+        }),
+        WindowRuleAction::Ignore
+    );
+    assert_eq!(
+        custom.evaluate(&WindowIdentity {
+            process_name: "CustomApp".to_owned(),
+            title: "Game Launcher Settings".to_owned(),
+            is_resizable: true,
+            ..Default::default()
+        }),
+        WindowRuleAction::Tile
+    );
 }
 
 #[test]

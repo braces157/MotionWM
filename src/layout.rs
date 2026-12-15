@@ -5,8 +5,11 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-/// Number of persistent local workspaces per monitor (1..=4).
+/// Number of default persistent local workspaces per monitor (1..=4).
 pub const LOCAL_WORKSPACES: usize = 4;
+
+/// Maximum dynamic local workspaces per monitor (1..=10, Win+1..9 and Win+0).
+pub const MAX_LOCAL_WORKSPACES: usize = 10;
 
 /// Default weight per tile in basis points (10,000 = 1.0 share).
 pub const DEFAULT_TILE_WEIGHT: u32 = 10_000;
@@ -359,7 +362,7 @@ impl fmt::Display for LayoutError {
             Self::InvalidWorkspace(ws) => {
                 write!(
                     f,
-                    "local workspace {ws} out of range (expected 1..={LOCAL_WORKSPACES})"
+                    "local workspace {ws} out of range (expected 1..={MAX_LOCAL_WORKSPACES})"
                 )
             }
             Self::DuplicateWindow(id) => write!(f, "window {id} is already managed"),
@@ -465,7 +468,28 @@ struct MonitorState {
     inner_gap_px: i32,
     outer_gap_px: i32,
     active_workspace: usize,
-    workspaces: [WorkspaceState; LOCAL_WORKSPACES],
+    workspaces: Vec<WorkspaceState>,
+}
+
+impl MonitorState {
+    fn ensure_workspace(&mut self, workspace: u8) -> Result<usize, LayoutError> {
+        let idx = workspace_to_index(workspace)?;
+        if self.workspaces.len() <= idx {
+            self.workspaces
+                .resize_with(idx + 1, WorkspaceState::default);
+        }
+        Ok(idx)
+    }
+
+    fn collapse_trailing_empty(&mut self) {
+        while self.workspaces.len() > LOCAL_WORKSPACES {
+            let idx = self.workspaces.len() - 1;
+            if self.active_workspace == idx || !self.workspaces[idx].tiles.is_empty() {
+                break;
+            }
+            self.workspaces.pop();
+        }
+    }
 }
 
 /// Pure, deterministic, multi-monitor tiling layout engine.
@@ -490,12 +514,13 @@ impl LayoutEngine {
 
         let mut monitors = Vec::with_capacity(specs.len());
         for spec in specs {
-            if !(1..=LOCAL_WORKSPACES as u8).contains(&spec.initial_workspace) {
+            if !(1..=MAX_LOCAL_WORKSPACES as u8).contains(&spec.initial_workspace) {
                 return Err(LayoutError::InvalidWorkspace(spec.initial_workspace));
             }
             let inner_gap_px = spec.inner_gap_px();
             let outer_gap_px = spec.outer_gap_px();
             let usable_rect = spec.usable_rect();
+            let ws_count = LOCAL_WORKSPACES.max(spec.initial_workspace as usize);
             monitors.push(MonitorState {
                 id: spec.id,
                 monitor_rect: spec.monitor_rect,
@@ -505,7 +530,7 @@ impl LayoutEngine {
                 inner_gap_px,
                 outer_gap_px,
                 active_workspace: (spec.initial_workspace - 1) as usize,
-                workspaces: std::array::from_fn(|_| WorkspaceState::default()),
+                workspaces: vec![WorkspaceState::default(); ws_count],
             });
         }
 
@@ -563,18 +588,24 @@ impl LayoutEngine {
         mon.workspaces[mon.active_workspace].focused_window
     }
 
+    pub fn open_workspace_count(&self, monitor: usize) -> usize {
+        self.monitors.get(monitor).map_or(0, |m| m.workspaces.len())
+    }
+
     pub fn workspace_focused_window(&self, monitor: usize, workspace: u8) -> Option<WindowId> {
         let ws_idx = workspace_to_index(workspace).ok()?;
         self.monitors
             .get(monitor)
-            .and_then(|m| m.workspaces[ws_idx].focused_window)
+            .and_then(|m| m.workspaces.get(ws_idx))
+            .and_then(|ws| ws.focused_window)
     }
 
     pub fn workspace_window_count(&self, monitor: usize, workspace: u8) -> Option<usize> {
         let ws_idx = workspace_to_index(workspace).ok()?;
         self.monitors
             .get(monitor)
-            .map(|m| m.workspaces[ws_idx].tiles.len())
+            .and_then(|m| m.workspaces.get(ws_idx))
+            .map(|ws| ws.tiles.len())
     }
 
     pub fn locate_window(&self, window: WindowId) -> Option<(usize, u8, usize)> {
@@ -704,14 +735,15 @@ impl LayoutEngine {
         }
         let target_mon = monitor.unwrap_or(self.focused_monitor);
         self.validate_monitor(target_mon)?;
+        let mon = &mut self.monitors[target_mon];
         let target_ws = match workspace {
-            Some(ws) => workspace_to_index(ws)?,
-            None => self.monitors[target_mon].active_workspace,
+            Some(ws) => mon.ensure_workspace(ws)?,
+            None => mon.active_workspace,
         };
 
-        let mon = &mut self.monitors[target_mon];
         mon.active_workspace = target_ws;
         mon.workspaces[target_ws].insert_after_focus(window);
+        mon.collapse_trailing_empty();
         self.focused_monitor = target_mon;
         Ok(())
     }
@@ -726,6 +758,7 @@ impl LayoutEngine {
             .ok_or(LayoutError::WindowNotFound(target))?;
         let ws_idx = (ws_num - 1) as usize;
         self.monitors[m_idx].workspaces[ws_idx].remove_at(t_idx);
+        self.monitors[m_idx].collapse_trailing_empty();
         Ok(())
     }
 
@@ -737,6 +770,7 @@ impl LayoutEngine {
         let mon = &mut self.monitors[m_idx];
         mon.active_workspace = ws_idx;
         mon.workspaces[ws_idx].focused_window = Some(window);
+        mon.collapse_trailing_empty();
         self.focused_monitor = m_idx;
         Ok(())
     }
@@ -834,6 +868,7 @@ impl LayoutEngine {
                 },
             );
             dst_ws.focused_window = Some(focused);
+            self.monitors[m_idx].collapse_trailing_empty();
             self.focused_monitor = adj_mon;
         }
         Ok(())
@@ -967,11 +1002,12 @@ impl LayoutEngine {
     ) -> Result<(), LayoutError> {
         let target_mon = monitor.unwrap_or(self.focused_monitor);
         self.validate_monitor(target_mon)?;
-        let ws_idx = workspace_to_index(workspace)?;
 
         let mon = &mut self.monitors[target_mon];
+        let ws_idx = mon.ensure_workspace(workspace)?;
         mon.active_workspace = ws_idx;
         mon.workspaces[ws_idx].ensure_valid_focus();
+        mon.collapse_trailing_empty();
         self.focused_monitor = target_mon;
         Ok(())
     }
@@ -999,6 +1035,7 @@ impl LayoutEngine {
             let mon = &mut self.monitors[dst_mon];
             mon.active_workspace = target_ws_idx;
             mon.workspaces[target_ws_idx].focused_window = Some(win_id);
+            mon.collapse_trailing_empty();
             self.focused_monitor = dst_mon;
             return Ok(());
         }
@@ -1006,8 +1043,13 @@ impl LayoutEngine {
         // Atomic move + follow: remove from source, insert into destination, activate & focus destination.
         self.monitors[src_mon].workspaces[src_ws_idx].remove_at(src_t_idx);
         let dst = &mut self.monitors[dst_mon];
+        let target_ws_idx = dst.ensure_workspace(workspace)?;
         dst.workspaces[target_ws_idx].insert_after_focus(win_id);
         dst.active_workspace = target_ws_idx;
+        self.monitors[src_mon].collapse_trailing_empty();
+        if src_mon != dst_mon {
+            self.monitors[dst_mon].collapse_trailing_empty();
+        }
         self.focused_monitor = dst_mon;
         Ok(())
     }
@@ -1053,7 +1095,7 @@ impl LayoutEngine {
 
 #[inline]
 fn workspace_to_index(workspace: u8) -> Result<usize, LayoutError> {
-    if (1..=LOCAL_WORKSPACES as u8).contains(&workspace) {
+    if (1..=MAX_LOCAL_WORKSPACES as u8).contains(&workspace) {
         Ok((workspace - 1) as usize)
     } else {
         Err(LayoutError::InvalidWorkspace(workspace))

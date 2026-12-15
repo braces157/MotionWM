@@ -62,6 +62,25 @@ impl fmt::Display for PlatformError {
 
 impl std::error::Error for PlatformError {}
 
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+pub struct CloakState {
+    pub app: bool,
+    pub shell: bool,
+    pub inherited: bool,
+}
+
+impl CloakState {
+    pub const NONE: Self = Self {
+        app: false,
+        shell: false,
+        inherited: false,
+    };
+
+    pub fn is_uncloaked(self) -> bool {
+        !self.app && !self.shell && !self.inherited
+    }
+}
+
 /// Platform abstraction over native Win32 window placement, cloaking, bounds queries,
 /// decorations, and handle identity verification.
 pub trait PlatformBackend {
@@ -72,8 +91,14 @@ pub trait PlatformBackend {
     fn is_window_hidden(&self, _hwnd: isize) -> bool {
         false
     }
-    fn is_uncloaked(&self, _hwnd: isize) -> bool {
-        true
+    fn cloak_state(&self, _hwnd: isize) -> Option<CloakState> {
+        Some(CloakState::NONE)
+    }
+    fn is_uncloaked(&self, hwnd: isize) -> bool {
+        self.cloak_state(hwnd).is_some_and(CloakState::is_uncloaked)
+    }
+    fn owns_shell_cloak(&self, _fp: HandleFingerprint) -> bool {
+        false
     }
     fn is_window_maximized(&self, hwnd: isize) -> bool;
     fn extended_frame_bounds(&self, hwnd: isize) -> Option<Rect>;
@@ -162,6 +187,19 @@ impl Win32Backend {
         Some(Rect::from_ltrb(r.left, r.top, r.right, r.bottom))
     }
 
+    pub fn window_title(hwnd: isize) -> Option<String> {
+        use windows::Win32::Foundation::{ERROR_SUCCESS, GetLastError, HWND, SetLastError};
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowTextW;
+
+        let mut buf = [0u16; 512];
+        unsafe { SetLastError(ERROR_SUCCESS) };
+        let len = unsafe { GetWindowTextW(HWND(hwnd as *mut _), &mut buf) };
+        if len < 0 || (len == 0 && unsafe { GetLastError() } != ERROR_SUCCESS) {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&buf[..len as usize]))
+    }
+
     /// Inspects a single native `HWND` to gather its fingerprint, process/class/title metadata,
     /// style flags, and visible frame bounds.
     pub fn inspect_window(&self, hwnd: isize) -> Option<DiscoveredWindow> {
@@ -172,8 +210,7 @@ impl Win32Backend {
         };
         use windows::Win32::UI::WindowsAndMessaging::{
             GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetWindow, GetWindowLongW,
-            GetWindowTextW, IsWindowVisible, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-            WS_POPUP, WS_THICKFRAME,
+            IsWindowVisible, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_THICKFRAME,
         };
         use windows::core::PWSTR;
 
@@ -207,9 +244,7 @@ impl Win32Backend {
         let class_len = unsafe { GetClassNameW(h, &mut class_buf) } as usize;
         let class_name = String::from_utf16_lossy(&class_buf[..class_len]);
 
-        let mut title_buf = [0u16; 512];
-        let title_len = unsafe { GetWindowTextW(h, &mut title_buf) } as usize;
-        let title = String::from_utf16_lossy(&title_buf[..title_len]);
+        let title = Self::window_title(hwnd).unwrap_or_default();
 
         let process_name = unsafe {
             match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
@@ -400,9 +435,22 @@ fn activate_hwnd(hwnd: windows::Win32::Foundation::HWND) -> bool {
 
 #[cfg(windows)]
 impl PlatformBackend for Win32Backend {
-    fn is_uncloaked(&self, hwnd: isize) -> bool {
+    fn cloak_state(&self, hwnd: isize) -> Option<CloakState> {
         use windows::Win32::Foundation::HWND;
-        shell::cloak_state(HWND(hwnd as *mut _)) == Ok(0)
+        use windows::Win32::Graphics::Dwm::{
+            DWM_CLOAKED_APP, DWM_CLOAKED_INHERITED, DWM_CLOAKED_SHELL,
+        };
+
+        let flags = shell::cloak_state(HWND(hwnd as *mut _)).ok()?;
+        Some(CloakState {
+            app: (flags & DWM_CLOAKED_APP) != 0,
+            shell: (flags & DWM_CLOAKED_SHELL) != 0,
+            inherited: (flags & DWM_CLOAKED_INHERITED) != 0,
+        })
+    }
+
+    fn owns_shell_cloak(&self, fp: HandleFingerprint) -> bool {
+        shell::owns_cloak(fp)
     }
 
     fn is_window_hidden(&self, hwnd: isize) -> bool {
@@ -506,7 +554,9 @@ impl PlatformBackend for Win32Backend {
 
     fn set_cloaked(&mut self, fp: HandleFingerprint, cloaked: bool) -> Result<(), PlatformError> {
         use windows::Win32::Foundation::HWND;
-        use windows::Win32::Graphics::Dwm::{DWM_CLOAKED_APP, DWMWA_CLOAK, DwmSetWindowAttribute};
+        use windows::Win32::Graphics::Dwm::{
+            DWM_CLOAKED_APP, DWM_CLOAKED_SHELL, DWMWA_CLOAK, DwmSetWindowAttribute,
+        };
         use windows::Win32::UI::WindowsAndMessaging::{
             IsWindowVisible, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
             SWP_SHOWWINDOW, SetWindowPos,
@@ -529,7 +579,16 @@ impl PlatformBackend for Win32Backend {
                 return Ok(());
             }
         } else if reveal_shell {
-            self.set_shell_cloak(fp, false)?;
+            if (state & DWM_CLOAKED_SHELL) != 0 {
+                self.set_shell_cloak(fp, false)?;
+                if (shell::cloak_state(hwnd)? & DWM_CLOAKED_SHELL) != 0 {
+                    return Err(PlatformError::AccessDenied(fp.hwnd));
+                }
+            }
+            if !self.preserve_cloak_marker {
+                shell::clear_marker(hwnd);
+            }
+            return Ok(());
         } else if state != 0 && !(local && state == DWM_CLOAKED_APP) {
             // For example, the user moved the app to a different virtual desktop.
             return Err(PlatformError::AccessDenied(fp.hwnd));
@@ -580,9 +639,6 @@ impl PlatformBackend for Win32Backend {
         let hidden = !unsafe { IsWindowVisible(hwnd) }.as_bool() || shell::cloak_state(hwnd)? != 0;
         if hidden != cloaked {
             return Err(PlatformError::AccessDenied(fp.hwnd));
-        }
-        if reveal_shell && !self.preserve_cloak_marker {
-            shell::clear_marker(hwnd);
         }
         Ok(())
     }

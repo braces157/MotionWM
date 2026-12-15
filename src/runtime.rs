@@ -25,7 +25,6 @@ pub mod live {
     use crate::recovery::{EMERGENCY_STOP_EVENT_NAME, RecoveryJournal};
     use crate::render::clock::CompositorPacer;
     use crate::render::compositor::ActiveRenderer;
-    use crate::render::compositor::scene::query_window_title_hash;
     use crate::rules::{RuleEngine, WindowRuleAction};
     use crate::win32::events::{SystemEvent, SystemEventWindow, WinEventWatcher};
     use crate::win32::hooks::KeyboardHookGuard;
@@ -531,7 +530,6 @@ pub mod live {
         let mut last_wm_activity_tick_ms: u64 = unsafe { GetTickCount64() };
         let mut last_seen_input_tick: u32 = last_input_tick_ms();
         let mut last_idle_cursor = cursor_position();
-        let mut last_title_hashes: HashMap<WindowId, u64> = HashMap::with_capacity(16);
         let mut pending_hides = PendingHides::default();
         let mut pending_decorations = PendingDecorations::default();
         let mut due_decorations: Vec<WindowId> = Vec::new();
@@ -1013,17 +1011,20 @@ pub mod live {
                     let outside_wm_suppression =
                         now_tick.saturating_sub(last_wm_activity_tick_ms) >= 350;
                     if let Some(fg_hwnd) = foreground
-                        && let Some(meta) = by_hwnd.get(&fg_hwnd)
+                        && let Some(wid) = by_hwnd.get(&fg_hwnd).map(|meta| meta.window_id)
                     {
-                        let wid = meta.window_id;
-                        let th = query_window_title_hash(fg_hwnd);
-                        let title_changed = last_title_hashes
-                            .insert(wid, th)
-                            .is_some_and(|prev| prev != 0 && th != 0 && prev != th);
+                        let title_refreshed = refresh_window_title(
+                            fg_hwnd,
+                            &controller,
+                            &mut renderer,
+                            &mut by_hwnd,
+                            bar_ws.as_ref(),
+                            in_resize,
+                        );
                         let user_acted_in_app = inp_tick != last_seen_input_tick
                             && outside_wm_suppression
                             && (cur_pos == last_idle_cursor || mouse_pressed());
-                        if title_changed || user_acted_in_app {
+                        if !title_refreshed && user_acted_in_app {
                             renderer.invalidate_user_content(wid);
                         }
                     }
@@ -1386,6 +1387,45 @@ pub mod live {
         *last_foreground = controller.backend().foreground_hwnd();
     }
 
+    fn refresh_window_title(
+        hwnd: isize,
+        controller: &Controller<Win32Backend>,
+        renderer: &mut ActiveRenderer,
+        by_hwnd: &mut HashMap<isize, ManagedMeta>,
+        bar_ws: Option<&CompatWsServer>,
+        in_resize_mode: bool,
+    ) -> bool {
+        let Some(meta) = by_hwnd.get_mut(&hwnd) else {
+            return false;
+        };
+        if !controller.backend().is_window_valid(meta.fingerprint) {
+            return false;
+        }
+        let Some(new_title) = Win32Backend::window_title(hwnd) else {
+            return false;
+        };
+        if new_title == meta.bar_meta.title {
+            return false;
+        }
+        let wid = meta.window_id;
+        meta.bar_meta.title = new_title;
+        renderer.invalidate_user_content(wid);
+        if let Some(ws) = bar_ws {
+            ws.update_snapshot(build_bar_snapshot(
+                controller.model(),
+                in_resize_mode,
+                by_hwnd,
+            ));
+            let event = if controller.model().focused_window() == Some(wid) {
+                "focus_changed"
+            } else {
+                "workspace_updated"
+            };
+            ws.publish_event(event, json!({}));
+        }
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn handle_system_event(
         ev: SystemEvent,
@@ -1411,6 +1451,7 @@ pub mod live {
         if let SystemEvent::WindowHidden { hwnd }
         | SystemEvent::WindowDestroyed { hwnd }
         | SystemEvent::WindowShown { hwnd }
+        | SystemEvent::WindowUncloaked { hwnd }
         | SystemEvent::Unminimized { hwnd } = ev
             && let Some(meta) = by_hwnd.get(&hwnd)
         {
@@ -1445,7 +1486,9 @@ pub mod live {
             }
         }
         match ev {
-            SystemEvent::WindowShown { hwnd } | SystemEvent::Unminimized { hwnd } => {
+            SystemEvent::WindowShown { hwnd }
+            | SystemEvent::WindowUncloaked { hwnd }
+            | SystemEvent::Unminimized { hwnd } => {
                 if let Some(meta) = by_hwnd.get(&hwnd) {
                     if controller
                         .model()
@@ -1470,6 +1513,9 @@ pub mod live {
                             pending_decorations,
                             last_foreground,
                         );
+                    }
+                    if matches!(ev, SystemEvent::WindowUncloaked { .. }) && !renderer.is_visible() {
+                        warm_visible_cache(controller.model(), hwnd_by_win, renderer, now_ns);
                     }
                     return;
                 }
@@ -1531,6 +1577,9 @@ pub mod live {
                         ws.publish_event("window_managed", json!({ "handle": hwnd }));
                     }
                 }
+            }
+            SystemEvent::WindowTitleChanged { hwnd } => {
+                refresh_window_title(hwnd, controller, renderer, by_hwnd, bar_ws, in_resize_mode);
             }
             SystemEvent::Minimized { hwnd } => {
                 if let Some(meta) = by_hwnd.get(&hwnd)
@@ -1974,10 +2023,18 @@ pub mod live {
             let mut pending = PendingHides::default();
             let hide = SystemEvent::WindowHidden { hwnd: 42 };
             let show = SystemEvent::WindowShown { hwnd: 42 };
-            for event in [SystemEvent::WindowHidden { hwnd: 17 }, hide, hide, show] {
+            let uncloak = SystemEvent::WindowUncloaked { hwnd: 42 };
+            for event in [
+                SystemEvent::WindowHidden { hwnd: 17 },
+                hide,
+                hide,
+                show,
+                uncloak,
+            ] {
                 tx.send(event).unwrap();
             }
             assert_eq!(pending.next_event(&rx, &managed, 0), Some(show));
+            assert_eq!(pending.next_event(&rx, &managed, 0), Some(uncloak));
             assert_eq!(pending.next_event(&rx, &managed, HIDE_GRACE_MS - 1), None);
             assert_eq!(pending.wait_ms(HIDE_GRACE_MS - 1, 250), 1);
             assert_eq!(pending.next_event(&rx, &managed, HIDE_GRACE_MS), Some(hide));

@@ -269,18 +269,24 @@ impl<B: PlatformBackend> Controller<B> {
         &self.recovery
     }
 
-    // A real application hide may precede its WinEvent. Only a hide we own
-    // (including SWP_HIDEWINDOW fallback) is eligible for automatic reveal.
     fn hidden_by_app(&self, fp: HandleFingerprint) -> bool {
-        self.backend.is_window_hidden(fp.hwnd) && !self.recovery.contains(fp)
+        let owned_fallback_hide = self.recovery.contains(fp) && !self.backend.owns_shell_cloak(fp);
+        if owned_fallback_hide {
+            return false;
+        }
+        self.backend.is_window_hidden(fp.hwnd)
+            || self.backend.cloak_state(fp.hwnd).is_some_and(|c| c.app)
     }
 
-    /// Decide from current native state after a hide has settled. Other virtual
-    /// desktops and minimized windows retain their workspace membership.
+    /// Decide from current native state after a hide or cloak has settled.
+    /// Foreign virtual-desktop cloaks and taskbar-minimized windows (which keep
+    /// WS_VISIBLE) retain their workspace membership.
     pub fn should_unmanage_hidden(&self, fp: HandleFingerprint) -> bool {
-        self.hidden_by_app(fp)
-            && !self.backend.is_window_minimized(fp.hwnd)
-            && self.backend.is_uncloaked(fp.hwnd)
+        let foreign_shell_cloak = self
+            .backend
+            .cloak_state(fp.hwnd)
+            .is_none_or(|c| c.shell && !self.backend.owns_shell_cloak(fp));
+        self.hidden_by_app(fp) && !foreign_shell_cloak
     }
 
     /// Executes a manager-initiated command:
@@ -389,12 +395,9 @@ impl<B: PlatformBackend> Controller<B> {
             self.remove_source(closed.id);
             if let Some(fp) = closed.handle
                 && self.recovery.contains(fp)
+                && (!self.backend.is_window_valid(fp)
+                    || self.backend.set_cloaked(fp, false).is_ok())
             {
-                // Minimize can race a switch. Only discard the record once the
-                // window is gone or has actually been released to Windows.
-                if self.backend.is_window_valid(fp) {
-                    self.backend.set_cloaked(fp, false)?;
-                }
                 self.recovery.record_visible(fp);
             }
         }
@@ -403,8 +406,10 @@ impl<B: PlatformBackend> Controller<B> {
         {
             self.settle_queue.remove(&window);
             self.remove_source(window);
-            if self.recovery.contains(fp) && self.backend.is_window_valid(fp) {
-                self.backend.set_cloaked(fp, false)?;
+            if self.recovery.contains(fp)
+                && self.backend.is_window_valid(fp)
+                && self.backend.set_cloaked(fp, false).is_ok()
+            {
                 self.recovery.record_visible(fp);
             }
         }

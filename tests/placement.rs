@@ -8,13 +8,15 @@ use motionwm::layout::{MonitorSpec, Rect, WindowId};
 use motionwm::model::{HandleFingerprint, WorkspaceModel};
 use motionwm::recovery::RecoveryJournal;
 use motionwm::timeline::{EvaluatedTrack, Pose};
-use motionwm::win32::{PlatformBackend, PlatformError};
+use motionwm::win32::{CloakState, PlatformBackend, PlatformError};
 
 #[derive(Clone, Debug)]
 struct MockWindow {
     pid: u32,
     bounds: Rect,
-    cloaked: bool,
+    app_cloaked: bool,
+    shell_cloaked: bool,
+    owns_shell_cloak: bool,
     hidden: bool,
     minimized: bool,
     maximized: bool,
@@ -42,7 +44,9 @@ impl MockBackend {
             MockWindow {
                 pid: fp.pid,
                 bounds: initial,
-                cloaked: false,
+                app_cloaked: false,
+                shell_cloaked: false,
+                owns_shell_cloak: false,
                 hidden: false,
                 minimized: false,
                 maximized: false,
@@ -66,8 +70,18 @@ impl PlatformBackend for MockBackend {
         self.windows.get(&hwnd).is_some_and(|w| w.hidden)
     }
 
-    fn is_uncloaked(&self, hwnd: isize) -> bool {
-        self.windows.get(&hwnd).is_some_and(|w| !w.cloaked)
+    fn cloak_state(&self, hwnd: isize) -> Option<CloakState> {
+        self.windows.get(&hwnd).map(|w| CloakState {
+            app: w.app_cloaked,
+            shell: w.shell_cloaked,
+            inherited: false,
+        })
+    }
+
+    fn owns_shell_cloak(&self, fp: HandleFingerprint) -> bool {
+        self.windows
+            .get(&fp.hwnd)
+            .is_some_and(|w| w.pid == fp.pid && w.owns_shell_cloak)
     }
 
     fn is_window_maximized(&self, hwnd: isize) -> bool {
@@ -112,8 +126,14 @@ impl PlatformBackend for MockBackend {
         if w.pid != fp.pid {
             return Err(PlatformError::HandleInvalidOrReused(fp));
         }
-        w.cloaked = cloaked;
-        if !cloaked {
+        if cloaked {
+            w.shell_cloaked = true;
+            w.owns_shell_cloak = true;
+        } else if w.owns_shell_cloak {
+            w.shell_cloaked = false;
+            w.owns_shell_cloak = false;
+        } else {
+            w.shell_cloaked = false;
             w.hidden = false;
         }
         Ok(())
@@ -354,7 +374,7 @@ fn slide_to_empty_and_reverse_keeps_the_visible_pose_on_one_monitor() {
         prepared = true;
     })
     .unwrap();
-    assert!(prepared && ctrl.backend().windows[&1].cloaked);
+    assert!(prepared && ctrl.backend().windows[&1].shell_cloaked);
     ctrl.timeline_mut()
         .evaluate_frame(1_100_000_000, &mut frame);
     let halfway = frame[0].pose;
@@ -366,7 +386,7 @@ fn slide_to_empty_and_reverse_keeps_the_visible_pose_on_one_monitor() {
     ctrl.timeline_mut()
         .evaluate_frame(1_600_000_000, &mut frame);
     assert_eq!(frame[0].pose, origin);
-    assert!(!ctrl.backend().windows[&1].cloaked);
+    assert!(!ctrl.backend().windows[&1].shell_cloaked);
     ctrl.execute_with_preview(switch(4), 1_700_000_000, |_, _| {
         panic!("unchanged workspace")
     })
@@ -661,7 +681,7 @@ fn canceled_or_resized_drag_cannot_swap_with_an_unrelated_pointer_target() {
             "resize" => app.bounds.width += 200,
             "maximized" => app.maximized = true,
             "hidden" => app.hidden = true,
-            "cloaked" => app.cloaked = true,
+            "cloaked" => app.shell_cloaked = true,
             "paused" => ctrl.model_mut().set_paused(true),
             _ => {}
         }
@@ -893,8 +913,10 @@ fn workspace_fallback_must_still_reveal_a_natively_hidden_tile() {
     open(&mut ctrl, 1, 1, 0);
     let fp = ctrl.model().window(WindowId(1)).unwrap().handle.unwrap();
     ctrl.execute_command(switch(3), 500_000_000).unwrap();
-    ctrl.backend_mut().windows.get_mut(&1).unwrap().hidden = true;
-    ctrl.backend_mut().windows.get_mut(&1).unwrap().cloaked = false;
+    let app = ctrl.backend_mut().windows.get_mut(&1).unwrap();
+    app.hidden = true;
+    app.shell_cloaked = false;
+    app.owns_shell_cloak = false;
     assert!(!ctrl.should_unmanage_hidden(fp));
     ctrl.execute_command(switch(4), 1_000_000_000).unwrap();
     assert!(!ctrl.backend().windows[&1].hidden);
@@ -907,17 +929,169 @@ fn minimize_and_virtual_desktop_hides_preserve_membership() {
     let mut ctrl = controller();
     open(&mut ctrl, 1, 1, 0);
     let fp = ctrl.model().window(WindowId(1)).unwrap().handle.unwrap();
-    for (hidden, minimized, cloaked) in [
-        (true, true, false),
-        (true, false, true),
-        (false, false, true),
-        (false, false, false),
+    for (hidden, minimized, app_cloaked, shell_cloaked) in [
+        (false, true, false, false),
+        (true, false, false, true),
+        (false, false, false, true),
+        (false, false, true, true),
+        (false, false, false, false),
     ] {
         let app = ctrl.backend_mut().windows.get_mut(&1).unwrap();
         app.hidden = hidden;
         app.minimized = minimized;
-        app.cloaked = cloaked;
-        assert!(!ctrl.should_unmanage_hidden(fp));
+        app.app_cloaked = app_cloaked;
+        app.shell_cloaked = shell_cloaked;
+        app.owns_shell_cloak = false;
+        assert!(
+            !ctrl.should_unmanage_hidden(fp),
+            "case hidden={hidden} minimized={minimized} app_cloaked={app_cloaked} shell_cloaked={shell_cloaked}"
+        );
+    }
+}
+
+#[test]
+fn app_cloaked_and_cloak_only_tray_hides_unmanage_and_reflow_siblings() {
+    for (hidden, app_cloaked) in [(true, true), (false, true)] {
+        let mut ctrl = controller();
+        open(&mut ctrl, 1, 1, 0);
+        open(&mut ctrl, 2, 1, 500_000_000);
+        let fp = ctrl.model().window(WindowId(2)).unwrap().handle.unwrap();
+        let app = ctrl.backend_mut().windows.get_mut(&2).unwrap();
+        app.hidden = hidden;
+        app.app_cloaked = app_cloaked;
+        assert!(
+            ctrl.should_unmanage_hidden(fp),
+            "expected tray hide unmanage for hidden={hidden} app_cloaked={app_cloaked}"
+        );
+        ctrl.execute_command(
+            ManagerCommand::CloseWindow {
+                window: Some(WindowId(2)),
+            },
+            1_000_000_000,
+        )
+        .unwrap();
+        assert!(ctrl.model().window(WindowId(2)).is_none());
+        assert_eq!(ctrl.backend().windows[&1].bounds.width, 2729);
+    }
+}
+
+#[test]
+fn minimize_to_tray_hides_unmanage_unlike_taskbar_minimize() {
+    let mut ctrl = controller();
+    open(&mut ctrl, 1, 1, 0);
+    let fp = ctrl.model().window(WindowId(1)).unwrap().handle.unwrap();
+
+    let app = ctrl.backend_mut().windows.get_mut(&1).unwrap();
+    app.hidden = false;
+    app.minimized = true;
+    app.app_cloaked = false;
+    assert!(!ctrl.should_unmanage_hidden(fp));
+
+    ctrl.backend_mut().windows.get_mut(&1).unwrap().hidden = true;
+    assert!(ctrl.should_unmanage_hidden(fp));
+}
+
+#[test]
+fn inactive_workspace_tray_hide_releases_shell_cloak_without_unhiding_app() {
+    let mut ctrl = controller();
+    open(&mut ctrl, 1, 1, 0);
+    open(&mut ctrl, 2, 1, 500_000_000);
+    let fp2 = ctrl.model().window(WindowId(2)).unwrap().handle.unwrap();
+
+    ctrl.execute_command(switch(2), 1_000_000_000).unwrap();
+    assert!(ctrl.recovery().contains(fp2));
+    assert!(ctrl.backend().owns_shell_cloak(fp2));
+    assert!(ctrl.backend().windows[&2].shell_cloaked);
+
+    let app = ctrl.backend_mut().windows.get_mut(&2).unwrap();
+    app.hidden = true;
+    app.app_cloaked = true;
+    assert!(ctrl.should_unmanage_hidden(fp2));
+
+    ctrl.execute_command(
+        ManagerCommand::CloseWindow {
+            window: Some(WindowId(2)),
+        },
+        1_500_000_000,
+    )
+    .unwrap();
+    assert!(ctrl.model().window(WindowId(2)).is_none());
+    assert!(!ctrl.recovery().contains(fp2));
+    assert!(!ctrl.backend().owns_shell_cloak(fp2));
+    assert!(!ctrl.backend().windows[&2].shell_cloaked);
+    assert!(
+        ctrl.backend().windows[&2].hidden,
+        "releasing shell cloak must not unhide an app-hidden tray window"
+    );
+    assert!(ctrl.backend().windows[&2].app_cloaked);
+    assert_eq!(ctrl.backend().windows[&1].bounds.width, 2729);
+}
+
+#[test]
+fn failed_cloak_release_on_close_or_minimize_still_reflows_and_keeps_recovery_record() {
+    let mut ctrl = controller();
+    open(&mut ctrl, 1, 1, 0);
+    open(&mut ctrl, 2, 1, 500_000_000);
+    let fp2 = ctrl.model().window(WindowId(2)).unwrap().handle.unwrap();
+    ctrl.execute_command(switch(2), 1_000_000_000).unwrap();
+    assert!(ctrl.recovery().contains(fp2));
+    ctrl.backend_mut().denied_handles.push(2);
+
+    ctrl.execute_command(
+        ManagerCommand::CloseWindow {
+            window: Some(WindowId(2)),
+        },
+        1_500_000_000,
+    )
+    .unwrap();
+    assert!(ctrl.model().window(WindowId(2)).is_none());
+    assert!(ctrl.recovery().contains(fp2));
+    assert_eq!(ctrl.backend().windows[&1].bounds.width, 2729);
+
+    let mut min_ctrl = controller();
+    open(&mut min_ctrl, 1, 1, 0);
+    open(&mut min_ctrl, 2, 1, 500_000_000);
+    let min_fp2 = min_ctrl
+        .model()
+        .window(WindowId(2))
+        .unwrap()
+        .handle
+        .unwrap();
+    min_ctrl.execute_command(switch(2), 1_000_000_000).unwrap();
+    assert!(min_ctrl.recovery().contains(min_fp2));
+    min_ctrl.backend_mut().denied_handles.push(2);
+
+    min_ctrl
+        .execute_command(
+            ManagerCommand::MinimizeWindow {
+                window: WindowId(2),
+            },
+            1_500_000_000,
+        )
+        .unwrap();
+    assert!(matches!(
+        min_ctrl.model().window(WindowId(2)).unwrap().mode,
+        motionwm::model::WindowMode::Minimized { .. }
+    ));
+    assert!(min_ctrl.recovery().contains(min_fp2));
+    assert_eq!(min_ctrl.backend().windows[&1].bounds.width, 2729);
+}
+
+#[test]
+fn foreign_virtual_desktop_cloak_preserves_membership_even_when_hidden_or_app_cloaked() {
+    let mut ctrl = controller();
+    open(&mut ctrl, 1, 1, 0);
+    let fp = ctrl.model().window(WindowId(1)).unwrap().handle.unwrap();
+    for (hidden, app_cloaked) in [(true, false), (false, true), (true, true)] {
+        let app = ctrl.backend_mut().windows.get_mut(&1).unwrap();
+        app.shell_cloaked = true;
+        app.owns_shell_cloak = false;
+        app.hidden = hidden;
+        app.app_cloaked = app_cloaked;
+        assert!(
+            !ctrl.should_unmanage_hidden(fp),
+            "foreign shell cloak must preserve membership for hidden={hidden} app_cloaked={app_cloaked}"
+        );
     }
 }
 
@@ -1121,8 +1295,8 @@ fn handle_reuse_stale_events_lost_source_and_double_crash_recovery() {
         2_000_000,
     )
     .unwrap();
-    assert!(ctrl.backend().windows[&fp1.hwnd].cloaked);
-    assert!(ctrl.backend().windows[&fp2.hwnd].cloaked);
+    assert!(ctrl.backend().windows[&fp1.hwnd].shell_cloaked);
+    assert!(ctrl.backend().windows[&fp2.hwnd].shell_cloaked);
     assert_eq!(ctrl.recovery().hidden_count(), 2);
 
     // Simulate OS reusing fp2's HWND for an unrelated process PID 9999!
@@ -1144,7 +1318,7 @@ fn handle_reuse_stale_events_lost_source_and_double_crash_recovery() {
     // W1 restored cleanly; reused fp2 skipped without writing to PID 9999!
     assert_eq!(rep1.restored, 1);
     assert_eq!(rep1.skipped_stale, 1);
-    assert!(!ctrl.backend().windows[&fp1.hwnd].cloaked);
+    assert!(!ctrl.backend().windows[&fp1.hwnd].shell_cloaked);
 
     // Double recovery is idempotent and leaves zero errors.
     let rep2 = external_journal.restore_all(ctrl.backend_mut());
@@ -1238,7 +1412,7 @@ fn workspace_batch_records_every_hide_before_mutating_and_retires_after_reveals(
     let disk = RecoveryJournal::with_file(path.clone());
     assert_eq!(disk.hidden_count(), 5);
     assert!(disk.contains(finger(2)));
-    assert!(ctrl.backend().windows[&6].cloaked);
+    assert!(ctrl.backend().windows[&6].shell_cloaked);
     let report = disk.restore_all(ctrl.backend_mut());
     assert_eq!((report.restored, report.skipped_stale), (4, 1));
     assert_eq!(RecoveryJournal::with_file(path.clone()).hidden_count(), 0);
@@ -1293,7 +1467,7 @@ fn cannot_hide_if_recovery_record_cannot_be_written() {
     open(&mut ctrl, 3, 1, 0);
     let result = ctrl.execute_command(switch(2), 1_000_000_000);
     assert!(
-        ctrl.backend().windows.values().all(|w| !w.cloaked),
+        ctrl.backend().windows.values().all(|w| !w.shell_cloaked),
         "unrecorded window was hidden"
     );
     assert!(result.is_err());
@@ -1314,7 +1488,7 @@ fn a_minimized_window_leaving_management_must_remain_reachable() {
     )
     .unwrap();
     assert!(
-        !ctrl.backend().windows[&1].cloaked,
+        !ctrl.backend().windows[&1].shell_cloaked,
         "minimized window remained cloaked"
     );
     assert_eq!(ctrl.recovery().hidden_count(), 0);
@@ -1384,7 +1558,7 @@ fn watchdog_reveal_does_not_consume_a_hide_in_progress() {
     assert_eq!(journal.hidden_count(), 1);
     backend.set_cloaked(fp, true).unwrap();
     assert_eq!(journal.restore_all(&mut backend).restored, 1);
-    assert!(!backend.windows[&fp.hwnd].cloaked);
+    assert!(!backend.windows[&fp.hwnd].shell_cloaked);
     assert_eq!(journal.hidden_count(), 0);
 }
 
@@ -1397,7 +1571,11 @@ fn selecting_a_hidden_app_activates_its_workspace_and_exact_tile() {
     ctrl.execute_command(switch(2), 1_500_000_000).unwrap();
     open(&mut ctrl, 4, 1, 2_100_000_000);
     // Windows has already revealed the selected app, but its sibling is still cloaked.
-    ctrl.backend_mut().windows.get_mut(&2).unwrap().cloaked = false;
+    ctrl.backend_mut()
+        .windows
+        .get_mut(&2)
+        .unwrap()
+        .shell_cloaked = false;
     ctrl.backend_mut().foreground = Some(2);
     let mut preview = false;
     ctrl.execute_with_preview(
@@ -1420,9 +1598,9 @@ fn selecting_a_hidden_app_activates_its_workspace_and_exact_tile() {
     assert_eq!(ctrl.model().focused_window(), Some(WindowId(2)));
     assert_eq!(ctrl.model().active_workspace(1), Some(4));
     assert_eq!(ctrl.model().active_workspace(0), Some(4));
-    assert!(ctrl.backend().windows[&4].cloaked);
+    assert!(ctrl.backend().windows[&4].shell_cloaked);
     for hwnd in [1, 2, 3] {
-        assert!(!ctrl.backend().windows[&hwnd].cloaked);
+        assert!(!ctrl.backend().windows[&hwnd].shell_cloaked);
     }
     assert_eq!(ctrl.recovery().hidden_count(), 1);
 }
@@ -1439,7 +1617,7 @@ fn minimized_tile_returns_to_its_original_workspace_without_being_cloaked() {
         1_000_000_000,
     )
     .unwrap();
-    assert!(!ctrl.backend().windows[&1].cloaked);
+    assert!(!ctrl.backend().windows[&1].shell_cloaked);
     assert_eq!(ctrl.recovery().hidden_count(), 0);
     ctrl.execute_command(switch(2), 1_500_000_000).unwrap();
     assert_eq!(ctrl.recovery().hidden_count(), 1);
@@ -1573,7 +1751,7 @@ fn instant_commands_and_disabled_reloads_release_active_previews_and_keep_placem
     })
     .unwrap();
     assert!(!ctrl.timeline().is_active() && !ctrl.lifecycle().is_visible());
-    assert!(ctrl.backend().windows[&1].cloaked);
+    assert!(ctrl.backend().windows[&1].shell_cloaked);
     open(&mut ctrl, 2, 1, 100_000_000);
     ctrl.set_motion(motion);
     assert!(
@@ -1668,12 +1846,12 @@ fn move_and_follow_resizes_hidden_workspace_survivor_immediately_so_switch_back_
         1_000_000_000,
     )
     .unwrap();
-    assert!(ctrl.backend().windows[&1].cloaked);
+    assert!(ctrl.backend().windows[&1].shell_cloaked);
     assert_eq!(ctrl.backend().windows[&1].bounds.width, 2729);
     let calls_before_switch_back = ctrl.backend().windows[&1].set_bounds_calls;
 
     ctrl.execute_command(switch(2), 2_000_000_000).unwrap();
-    assert!(!ctrl.backend().windows[&1].cloaked);
+    assert!(!ctrl.backend().windows[&1].shell_cloaked);
     assert_eq!(ctrl.backend().windows[&1].bounds.width, 2729);
     assert_eq!(
         ctrl.backend().windows[&1].set_bounds_calls,

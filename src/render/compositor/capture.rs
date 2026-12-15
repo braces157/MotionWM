@@ -41,6 +41,7 @@ pub enum PairCapture {
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct CaptureTarget {
     pub generation: u64,
+    pub content_epoch: u64,
     pub window: WindowId,
     pub hwnd: isize,
     pub pid: u32,
@@ -162,6 +163,7 @@ pub enum CaptureEvent {
     },
     CacheSnapshotReady {
         window: WindowId,
+        content_epoch: u64,
         hwnd: isize,
         pid: u32,
         monitor_id: u32,
@@ -449,8 +451,8 @@ pub struct CapturePoolConfig {
 impl Default for CapturePoolConfig {
     fn default() -> Self {
         Self {
-            max_warm_sessions: 6,
-            warm_retention_ms: 8_000,
+            max_warm_sessions: 8,
+            warm_retention_ms: 45_000,
         }
     }
 }
@@ -641,9 +643,8 @@ impl HybridCaptureManager {
         self.submit(targets, false);
     }
 
-    /// Queues low-priority background resting-window snapshots (`cache_only = true`)
-    /// that run ONLY when no transition validation is active and immediately release
-    /// their WGC sessions upon capture so idle session count stays zero.
+    /// Queues background snapshots when no transition targets are pending.
+    /// The warm pool can retain their capture sessions for reuse.
     pub fn warm_cache(&self, targets: Vec<CaptureTarget>) {
         if targets.is_empty() {
             return;
@@ -1226,10 +1227,11 @@ mod win_worker {
             mut self,
             ctx: &mut CaptureContext,
             target: &CaptureTarget,
-            submitted: i64,
+            submitted: Option<i64>,
         ) -> Option<Self> {
             self.release_in_flight(&mut ctx.validator);
             self.pending_frame = None;
+            while self.pool.TryGetNextFrame().is_ok() {}
             if !Win32Backend::new().is_window_valid(self.source) {
                 return None;
             }
@@ -1237,24 +1239,28 @@ mod win_worker {
             if size.Width <= 0 || size.Height <= 0 {
                 return None;
             }
-            let w = target.target_width.max(size.Width);
-            let h = target.target_height.max(size.Height);
-            if w > self.pool_size.Width || h > self.pool_size.Height {
-                self.pool_size = SizeInt32 {
-                    Width: w,
-                    Height: h,
-                };
-                self.pool
-                    .Recreate(
-                        &ctx.winrt_device,
-                        DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                        2,
-                        self.pool_size,
-                    )
-                    .ok()?;
-            }
-            self.submitted_100ns = Some(submitted);
-            self.opened_qpc_100ns = Some(submitted);
+            let w = target
+                .target_width
+                .max(size.Width)
+                .max(self.pool_size.Width);
+            let h = target
+                .target_height
+                .max(size.Height)
+                .max(self.pool_size.Height);
+            self.pool_size = SizeInt32 {
+                Width: w,
+                Height: h,
+            };
+            self.pool
+                .Recreate(
+                    &ctx.winrt_device,
+                    DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                    2,
+                    self.pool_size,
+                )
+                .ok()?;
+            self.submitted_100ns = if target.cache_only { None } else { submitted };
+            self.opened_qpc_100ns = submitted.or_else(qpc_100ns);
             self.first_valid_qpc_100ns = None;
             self.last_seen_frame_qpc_100ns = None;
             self.last_invalidation_qpc_100ns = None;
@@ -2535,18 +2541,12 @@ mod win_worker {
                         };
                     } else {
                         let done = active.swap_remove(idx);
-                        if !done.target.cache_only
-                            && let Tracker::Wgc(s) = done.tracker
-                        {
+                        if let Tracker::Wgc(s) = done.tracker {
                             warm.park(
                                 done.target,
                                 *s,
                                 capture_ctx.as_mut().map(|c| &mut c.validator),
                             );
-                        } else if let Tracker::Wgc(mut s) = done.tracker
-                            && let Some(c) = capture_ctx.as_mut()
-                        {
-                            s.release_in_flight(&mut c.validator);
                         }
                     }
                 }
@@ -2611,18 +2611,12 @@ mod win_worker {
                                 EntryPhase::PostHandoffWatch { .. } => {}
                             }
                             retained_post_watch.push(leftover);
-                        } else if !leftover.target.cache_only
-                            && let Tracker::Wgc(s) = leftover.tracker
-                        {
+                        } else if let Tracker::Wgc(s) = leftover.tracker {
                             warm.park(
                                 leftover.target,
                                 *s,
                                 capture_ctx.as_mut().map(|c| &mut c.validator),
                             );
-                        } else if let Tracker::Wgc(mut s) = leftover.tracker
-                            && let Some(c) = capture_ctx.as_mut()
-                        {
-                            s.release_in_flight(&mut c.validator);
                         }
                     }
                     active = retained_post_watch;
@@ -2636,9 +2630,10 @@ mod win_worker {
                     active.retain(|e| e.target.window != w);
                     warm.remove_window(w);
                 }
-                let has_live_validation = active
-                    .iter()
-                    .any(|e| !matches!(e.phase, EntryPhase::PostHandoffWatch { .. }));
+                let has_live_validation = active.iter().any(|entry| {
+                    !entry.target.cache_only
+                        && !matches!(entry.phase, EntryPhase::PostHandoffWatch { .. })
+                });
                 if !new_targets.is_empty() || invalidate {
                     let mut previous = std::mem::take(&mut active);
                     for target in new_targets {
@@ -2660,13 +2655,9 @@ mod win_worker {
                         let tracker = capture_ctx
                             .as_mut()
                             .and_then(|ctx| {
-                                let reused = if target.cache_only {
-                                    None
-                                } else {
-                                    submitted.and_then(|t| {
-                                        warm.take(&mut previous, &target)?.retarget(ctx, &target, t)
-                                    })
-                                };
+                                let reused = warm
+                                    .take(&mut previous, &target)
+                                    .and_then(|s| s.retarget(ctx, &target, submitted));
                                 reused
                                     .or_else(|| WgcSession::open(ctx, &target, submitted, &shared))
                             })
@@ -2684,18 +2675,12 @@ mod win_worker {
                         });
                     }
                     for leftover in previous {
-                        if !leftover.target.cache_only
-                            && let Tracker::Wgc(s) = leftover.tracker
-                        {
+                        if let Tracker::Wgc(s) = leftover.tracker {
                             warm.park(
                                 leftover.target,
                                 *s,
                                 capture_ctx.as_mut().map(|c| &mut c.validator),
                             );
-                        } else if let Tracker::Wgc(mut s) = leftover.tracker
-                            && let Some(c) = capture_ctx.as_mut()
-                        {
-                            s.release_in_flight(&mut c.validator);
                         }
                     }
                 } else if !has_live_validation && !warm_targets.is_empty() {
@@ -2710,14 +2695,18 @@ mod win_worker {
                         if origin.elapsed().as_nanos() as u64 >= target.deadline_ns {
                             continue;
                         }
-                        if let Some(existing) = active.iter_mut().find(|e| {
-                            e.target.window == target.window
-                                && e.target.monitor_id == target.monitor_id
-                                && (e.target.target_width - target.target_width).abs()
-                                    <= SETTLE_TOLERANCE_PX
-                                && (e.target.target_height - target.target_height).abs()
-                                    <= SETTLE_TOLERANCE_PX
-                                && e.target.target_dpi == target.target_dpi
+                        if let Some(existing) = active.iter_mut().find(|entry| {
+                            entry.target.window == target.window
+                                && entry.target.content_epoch == target.content_epoch
+                                && entry.target.hwnd == target.hwnd
+                                && entry.target.monitor_id == target.monitor_id
+                                && entry.target.target_dpi == target.target_dpi
+                                && bounds_settled(
+                                    entry.target.target_width,
+                                    entry.target.target_height,
+                                    target.target_width,
+                                    target.target_height,
+                                )
                         }) {
                             if let EntryPhase::PostHandoffWatch {
                                 refresh_cache_on_valid,
@@ -2728,13 +2717,16 @@ mod win_worker {
                             }
                             continue;
                         }
-                        if active.iter().any(|e| e.target.window == target.window) {
+                        if active.iter().any(|entry| {
+                            entry.target.window == target.window && entry.target.hwnd != target.hwnd
+                        }) {
                             continue;
                         }
-                        if let Some(session) = capture_ctx
-                            .as_mut()
-                            .and_then(|ctx| WgcSession::open(ctx, &target, None, &shared))
-                        {
+                        if let Some(session) = capture_ctx.as_mut().and_then(|ctx| {
+                            warm.take(&mut active, &target)
+                                .and_then(|s| s.retarget(ctx, &target, None))
+                                .or_else(|| WgcSession::open(ctx, &target, None, &shared))
+                        }) {
                             active.push(ActiveEntry {
                                 target,
                                 started_at: Instant::now(),
@@ -2797,6 +2789,7 @@ mod win_worker {
                                         );
                                         on_event(CaptureEvent::CacheSnapshotReady {
                                             window: t.window,
+                                            content_epoch: t.content_epoch,
                                             hwnd: t.hwnd,
                                             pid: t.pid,
                                             monitor_id: t.monitor_id,
@@ -2989,6 +2982,7 @@ mod win_worker {
                                         );
                                         on_event(CaptureEvent::CacheSnapshotReady {
                                             window: target.window,
+                                            content_epoch: target.content_epoch,
                                             hwnd: target.hwnd,
                                             pid: target.pid,
                                             monitor_id: target.monitor_id,
@@ -3168,6 +3162,7 @@ mod win_worker {
                                     store_validated_frame(&shared, &mut next_frame_token, frame);
                                 on_event(CaptureEvent::CacheSnapshotReady {
                                     window: target.window,
+                                    content_epoch: target.content_epoch,
                                     hwnd: target.hwnd,
                                     pid: target.pid,
                                     monitor_id: target.monitor_id,
@@ -3223,18 +3218,12 @@ mod win_worker {
                             i += 1;
                         } else {
                             let done = active.swap_remove(i);
-                            if !target.cache_only
-                                && let Tracker::Wgc(s) = done.tracker
-                            {
+                            if let Tracker::Wgc(s) = done.tracker {
                                 warm.park(
                                     target,
                                     *s,
                                     capture_ctx.as_mut().map(|c| &mut c.validator),
                                 );
-                            } else if let Tracker::Wgc(mut s) = done.tracker
-                                && let Some(c) = capture_ctx.as_mut()
-                            {
-                                s.release_in_flight(&mut c.validator);
                             }
                         }
                     }
@@ -3488,6 +3477,7 @@ mod tests {
         // High-risk monitoring stays enabled for Chromium/DPI/reversals and off for fast native.
         let mut target = CaptureTarget {
             generation: 1,
+            content_epoch: 0,
             window: WindowId(1),
             hwnd: 1,
             pid: 20,
@@ -3555,6 +3545,7 @@ mod tests {
         };
         let mut target = CaptureTarget {
             generation: 1,
+            content_epoch: 0,
             window: WindowId(1),
             hwnd: 1,
             pid: 20,
@@ -3605,6 +3596,7 @@ mod tests {
     fn monitor_deadline_honors_paired_reveal_tail_with_bounded_fallback() {
         let mut target = CaptureTarget {
             generation: 1,
+            content_epoch: 0,
             window: WindowId(1),
             hwnd: 1,
             pid: 20,

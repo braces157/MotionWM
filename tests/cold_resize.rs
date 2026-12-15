@@ -267,3 +267,180 @@ fn cold_move_and_follow_waits_for_real_pixels() {
     );
     assert!(samples.iter().any(|&(_, _, _, right)| painted(right)));
 }
+
+#[test]
+#[ignore = "displays a small nonactivating test window on a Windows 11 x64 desktop"]
+fn warm_wgc_session_retargets_after_cache_warm_with_zero_startup() {
+    let mut display = inspect_displays(GapConfig::default())
+        .unwrap()
+        .displays
+        .into_iter()
+        .find(|display| display.is_primary)
+        .unwrap();
+    let full = Rect::new(display.work_rect.x + 72, display.work_rect.y + 72, 720, 216);
+    let split = Rect::new(full.x, full.y, 350, full.height);
+    display.work_rect = full;
+    let origin = Instant::now();
+    let mut scene = match HybridCompositor::new(&[display], origin, Default::default()) {
+        Ok(scene) => scene,
+        Err(err) => {
+            eprintln!("skipping warm_wgc_retarget test (HybridCompositor unavailable: {err})");
+            return;
+        }
+    };
+    let source = DisposableSurface::create(split, true).unwrap();
+    let hwnd = HWND(source.raw_handle() as *mut _);
+    unsafe {
+        SetWindowLongW(
+            hwnd,
+            GWL_EXSTYLE,
+            (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE).0 as i32,
+        )
+    };
+    source.show_no_activate();
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            Some(HWND_NOTOPMOST),
+            split.x,
+            split.y,
+            split.width,
+            split.height,
+            SWP_NOACTIVATE,
+        )
+        .unwrap()
+    };
+    paint(hwnd, split, split.width);
+    let (sender, receiver) = mpsc::channel();
+    let capture = HybridCaptureManager::spawn(
+        origin,
+        Some(scene.gpu_context()),
+        Default::default(),
+        move |event| {
+            let _ = sender.send(event);
+        },
+    );
+    let window = WindowId(1);
+    std::thread::sleep(Duration::from_millis(250));
+    let now = || origin.elapsed().as_nanos() as u64;
+
+    // 1. Idle cache warm should capture a snapshot AND park the WGC session warm.
+    let warm_targets =
+        scene.build_warm_cache_targets(&[(window, source.raw_handle(), split)], now());
+    assert_eq!(warm_targets.len(), 1);
+    capture.warm_cache(warm_targets);
+    let warm_t0 = Instant::now();
+    let mut got_warm_snapshot = false;
+    while warm_t0.elapsed() < Duration::from_millis(800) && !got_warm_snapshot {
+        for event in receiver.try_iter() {
+            let frame = match event {
+                CaptureEvent::CacheSnapshotReady { frame_token, .. } => {
+                    got_warm_snapshot = true;
+                    capture.take_validated_frame(frame_token)
+                }
+                _ => None,
+            };
+            scene.on_capture_event(event, frame, now());
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        got_warm_snapshot,
+        "idle warm_cache failed to deliver CacheSnapshotReady"
+    );
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(
+        capture.active_session_count(),
+        1,
+        "cache_only WGC session must park in WarmPool after completing"
+    );
+
+    // 2. User edits content (cold destination) and fast app paints full size immediately.
+    scene.invalidate_user_content(window);
+    let handles = HashMap::from([(window, source.raw_handle())]);
+    let targets = [TrackTarget {
+        window,
+        start: Pose::opaque(split),
+        end: Pose::opaque(full),
+        native_scale: true,
+    }];
+    let mut timeline = MotionTimeline::with_capacity(1);
+    timeline.set_motion(MotionSection {
+        compositor_slides: true,
+        window_easing: Easing::Glide,
+        move_and_follow_ms: 180,
+        ..MotionSection::DEFAULT
+    });
+    let kind = TransitionKind::MoveAndFollow;
+    timeline.start_or_retarget(1, now(), kind, &targets);
+    assert!(scene.prepare_transition(
+        &mut timeline,
+        now(),
+        None,
+        &targets,
+        &handles,
+        Some(window),
+        kind,
+        false
+    ));
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            full.x,
+            full.y,
+            full.width,
+            full.height,
+            SWP_NOACTIVATE | SWP_NOZORDER,
+        )
+        .unwrap();
+    }
+    // Paint completely BEFORE capture.track() to verify retarget + Recreate never stalls fast apps.
+    paint(hwnd, full, full.width);
+    let probes = scene.after_placement(&mut timeline, &handles, &[], |_, _, _, base| base);
+    assert_eq!(probes.len(), 1);
+    let start = Instant::now();
+    capture.track(1, probes);
+
+    let mut startup_us: Option<u64> = None;
+    let mut ready_elapsed_ms: Option<u128> = None;
+    while start.elapsed() < Duration::from_millis(650) && scene.is_visible() {
+        for event in receiver.try_iter() {
+            let frame = match event {
+                CaptureEvent::FrameReady {
+                    frame_token,
+                    capture_startup_us,
+                    ..
+                } => {
+                    startup_us = capture_startup_us;
+                    ready_elapsed_ms.get_or_insert(start.elapsed().as_millis());
+                    capture.take_validated_frame(frame_token)
+                }
+                CaptureEvent::ProvisionalFrame { frame_token, .. } => {
+                    capture.take_validated_frame(frame_token)
+                }
+                _ => None,
+            };
+            scene.on_capture_event(event, frame, now());
+            scene.try_launch_pending(&mut timeline, now());
+        }
+        scene.present_frame(&mut timeline, now(), None);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let retired = !scene.is_visible();
+    scene.cancel_and_hide();
+    source.hide();
+    eprintln!(
+        "warm_retarget: startup_us={startup_us:?} ready_ms={ready_elapsed_ms:?} retired={retired}"
+    );
+    assert_eq!(
+        startup_us,
+        Some(0),
+        "expected warm WGC session reuse (startup_us=0), got {startup_us:?}"
+    );
+    assert!(
+        ready_elapsed_ms.is_some_and(|ms| ms < 120),
+        "fast already-painted app should validate promptly via warm retarget, got {ready_elapsed_ms:?} ms"
+    );
+    assert!(retired, "transition did not retire cleanly");
+}

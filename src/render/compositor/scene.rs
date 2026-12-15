@@ -129,6 +129,30 @@ mod win_scene {
             )
     }
 
+    /// Returns `true` when any resized target reverses a window's width or height
+    /// direction relative to the previous recent resize transition (e.g. rapid same-monitor
+    /// `Split -> Full -> Split` or `Columns -> Rows -> Columns`).
+    pub(crate) fn detect_same_monitor_reversal(
+        prev_resizes: &[(WindowId, Rect, Rect)],
+        targets: &[TrackTarget],
+    ) -> bool {
+        targets.iter().any(|t| {
+            let cur_dw = t.end.rect.width - t.start.rect.width;
+            let cur_dh = t.end.rect.height - t.start.rect.height;
+            prev_resizes.iter().any(|&(win, prev_start, prev_end)| {
+                if win != t.window {
+                    return false;
+                }
+                let prev_dw = prev_end.width - prev_start.width;
+                let prev_dh = prev_end.height - prev_start.height;
+                (prev_dw > 2 && cur_dw < -2)
+                    || (prev_dw < -2 && cur_dw > 2)
+                    || (prev_dh > 2 && cur_dh < -2)
+                    || (prev_dh < -2 && cur_dh > 2)
+            })
+        })
+    }
+
     /// Computes whether a growing/entering transition requires rapid-reversal protection,
     /// decoupled from destination-cache hit/miss state so cache eviction never weakens protection.
     pub(crate) fn should_guard_reversed_growth(
@@ -343,7 +367,7 @@ mod win_scene {
             ..Default::default()
         };
         unsafe { RtlGetVersion(&mut version) }.ok().ok()?;
-        if !cfg!(target_arch = "x86_64") || version.dwBuildNumber != 26300 {
+        if !cfg!(target_arch = "x86_64") || version.dwBuildNumber < 22000 {
             return None;
         }
         let dwm = unsafe { GetModuleHandleW(w!("dwmapi.dll")) }.ok()?;
@@ -826,6 +850,9 @@ mod win_scene {
         frame_buf: Vec<EvaluatedTrack>,
         last_transfer_at: Option<Instant>,
         last_transition_was_rapid_transfer: bool,
+        last_resize_at: Option<Instant>,
+        last_resize_windows: Vec<(WindowId, Rect, Rect)>,
+        last_transition_was_rapid_reversal: bool,
         last_transition_was_divider: bool,
         last_transition_kind: TransitionKind,
         pending_launch: Option<PendingLaunch>,
@@ -833,6 +860,7 @@ mod win_scene {
         /// brand-new dimension (e.g. split -> full) is never locked out by an earlier size!
         last_warm_attempt: HashMap<(WindowId, i32, i32, u32), Instant>,
         warm_after_shrink_ns: Option<u64>,
+        warm_after_content_change_ns: Option<u64>,
         retired_handoffs: Vec<(u64, WindowId, u32)>,
     }
 
@@ -864,11 +892,15 @@ mod win_scene {
                 frame_buf: Vec::with_capacity(32),
                 last_transfer_at: None,
                 last_transition_was_rapid_transfer: false,
+                last_resize_at: None,
+                last_resize_windows: Vec::new(),
+                last_transition_was_rapid_reversal: false,
                 last_transition_was_divider: false,
                 last_transition_kind: TransitionKind::ReflowOrSwap,
                 pending_launch: None,
                 last_warm_attempt: HashMap::with_capacity(16),
                 warm_after_shrink_ns: None,
+                warm_after_content_change_ns: None,
                 retired_handoffs: Vec::with_capacity(8),
             })
         }
@@ -904,6 +936,7 @@ mod win_scene {
             let rounded_changed = self.config.rounded_corners != config.rounded_corners;
             if !config.gpu_surface_cache {
                 self.pool.clear();
+                self.warm_after_content_change_ns = None;
             } else {
                 self.pool.reconfigure(config.pool);
             }
@@ -925,6 +958,10 @@ mod win_scene {
 
         pub fn invalidate_user_content(&mut self, window: WindowId) {
             self.pool.invalidate_user_content(window);
+            if self.config.gpu_surface_cache {
+                let now_ns = self.origin.elapsed().as_nanos() as u64;
+                self.warm_after_content_change_ns = Some(now_ns.saturating_add(800_000_000));
+            }
             self.forget_departure(window);
             self.last_warm_attempt
                 .retain(|(w, _, _, _), _| *w != window);
@@ -1059,6 +1096,27 @@ mod win_scene {
             self.last_transition_was_rapid_transfer = recent_transfer;
             if is_monitor_transfer {
                 self.last_transfer_at = Some(Instant::now());
+            }
+            let recent_same_monitor_reversal = workspace_area.is_none()
+                && !divider
+                && self
+                    .last_resize_at
+                    .is_some_and(|at| at.elapsed() < Duration::from_millis(750))
+                && detect_same_monitor_reversal(&self.last_resize_windows, targets);
+            self.last_transition_was_rapid_reversal = recent_same_monitor_reversal;
+            if workspace_area.is_none() && !divider {
+                let resized: Vec<(WindowId, Rect, Rect)> = targets
+                    .iter()
+                    .filter(|t| {
+                        (t.end.rect.width - t.start.rect.width).abs() > 2
+                            || (t.end.rect.height - t.start.rect.height).abs() > 2
+                    })
+                    .map(|t| (t.window, t.start.rect, t.end.rect))
+                    .collect();
+                if !resized.is_empty() {
+                    self.last_resize_at = Some(Instant::now());
+                    self.last_resize_windows = resized;
+                }
             }
 
             let mut any_prepared = false;
@@ -1920,7 +1978,8 @@ mod win_scene {
             }
 
             let is_monitor_transfer = self.last_transition_kind == TransitionKind::MonitorTransfer;
-            let recent_reversal = is_monitor_transfer && self.last_transition_was_rapid_transfer;
+            let recent_reversal = (is_monitor_transfer && self.last_transition_was_rapid_transfer)
+                || self.last_transition_was_rapid_reversal;
 
             let mut waiting_windows = Vec::new();
             let mut require_painted_growth = false;
@@ -2091,6 +2150,7 @@ mod win_scene {
                         {
                             capture_targets.push(CaptureTarget {
                                 generation: stage.active_generation,
+                                content_epoch: self.pool.content_epoch(node.window),
                                 window: node.window,
                                 hwnd,
                                 pid: node.pid,
@@ -2150,7 +2210,8 @@ mod win_scene {
                         && !s.is_workspace_slide
                         && s.nodes.values().any(|n| {
                             n.sm.is_active()
-                                && (n.shape.exposes_new_pixels()
+                                && ((!n.is_showing_cached_destination()
+                                    && n.shape.exposes_new_pixels())
                                     || (fresh_start && n.needs_snapshot_sync))
                         })
                 })
@@ -2330,6 +2391,7 @@ mod win_scene {
                     {
                         capture_targets.push(CaptureTarget {
                             generation: stage.active_generation,
+                            content_epoch: self.pool.content_epoch(node.window),
                             window: node.window,
                             hwnd,
                             pid: node.pid,
@@ -2547,8 +2609,10 @@ mod win_scene {
             }
         }
 
-        pub(crate) fn shrink_cache_due(&self, now_ns: u64) -> bool {
-            self.warm_after_shrink_ns.is_some_and(|at| now_ns >= at)
+        pub(crate) fn cache_warm_due(&self, now_ns: u64) -> bool {
+            self.warm_after_shrink_ns
+                .or(self.warm_after_content_change_ns)
+                .is_some_and(|at| now_ns >= at)
         }
 
         /// Builds low-priority background `cache_only` capture targets for currently resting
@@ -2564,6 +2628,12 @@ mod win_scene {
                 return Vec::new();
             }
             self.warm_after_shrink_ns = None;
+            if self
+                .warm_after_content_change_ns
+                .is_some_and(|at| now_ns >= at)
+            {
+                self.warm_after_content_change_ns = None;
+            }
             if !self.config.gpu_surface_cache {
                 return Vec::new();
             }
@@ -2611,6 +2681,7 @@ mod win_scene {
                 self.last_warm_attempt.insert(warm_key, now);
                 targets.push(CaptureTarget {
                     generation: 0,
+                    content_epoch: self.pool.content_epoch(window),
                     window,
                     hwnd,
                     pid,
@@ -2941,6 +3012,7 @@ mod win_scene {
                 }
                 CaptureEvent::CacheSnapshotReady {
                     window,
+                    content_epoch,
                     hwnd,
                     pid,
                     monitor_id,
@@ -2954,7 +3026,10 @@ mod win_scene {
                     interior_edge_density,
                     content_hash,
                 } => {
-                    if !self.config.gpu_surface_cache || self.is_visible() {
+                    if !self.config.gpu_surface_cache
+                        || self.is_visible()
+                        || content_epoch != self.pool.content_epoch(window)
+                    {
                         return;
                     }
                     let Some(frame) = captured else {
@@ -4450,53 +4525,109 @@ mod win_scene {
         assert!(committed.contains(&(gen_id, win_b, 0)));
     }
 
-    #[test]
-    fn cold_grow_enters_transaction_wait_stages_painted_frames_and_launches_atomically_when_ready()
-    {
-        use crate::render::compositor::validation::SafeEdgeBands;
+    #[cfg(test)]
+    fn make_frame(
+        gpu: &D3d11Context,
+        gen_id: u64,
+        win: WindowId,
+        w: u32,
+        h: u32,
+    ) -> ValidatedGpuFrame {
         use windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC;
         use windows::Win32::Graphics::Dxgi::Common::{
             DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
         };
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            ..Default::default()
+        };
+        let mut tex = None;
+        unsafe { gpu.device().CreateTexture2D(&desc, None, Some(&mut tex)) }.unwrap();
+        ValidatedGpuFrame {
+            generation: gen_id,
+            window: win,
+            monitor_id: 0,
+            frame_seq: 1,
+            frame_token: 1,
+            texture: tex.unwrap(),
+            width: w,
+            height: h,
+            frame_qpc_100ns: 1,
+            dominant_bg_bgra: None,
+            interior_edge_density: 1.0,
+            dark_band_mask: (0, 0),
+            content_hash: u64::from(win.0),
+        }
+    }
 
+    #[test]
+    fn invalidation_rejects_inflight_warm_snapshot_and_accepts_fresh_capture() {
+        let area = Rect::new(0, 0, 320, 192);
+        let display = super::tests::test_display("primary", true, area, 96, 60);
+        let mut comp =
+            HybridCompositor::new(&[display], Instant::now(), Default::default()).unwrap();
+        let source = DisposableSurface::create(area, true).unwrap();
+        let window = WindowId(1);
+        let visible = [(window, source.raw_handle(), area)];
+        let finish = |comp: &mut HybridCompositor, target: CaptureTarget| {
+            let width = target.target_width as u32;
+            let height = target.target_height as u32;
+            let frame = make_frame(&comp.dev.gpu, 0, window, width, height);
+            comp.on_capture_event(
+                CaptureEvent::CacheSnapshotReady {
+                    window,
+                    content_epoch: target.content_epoch,
+                    hwnd: target.hwnd,
+                    pid: target.pid,
+                    monitor_id: target.monitor_id,
+                    dpi_x: target.target_dpi,
+                    width,
+                    height,
+                    frame_seq: frame.frame_seq,
+                    frame_token: frame.frame_token,
+                    dominant_bg_bgra: Some([45, 46, 47, 255]),
+                    edge_bands: None,
+                    interior_edge_density: 1.0,
+                    content_hash: frame.content_hash,
+                },
+                Some(frame),
+                0,
+            );
+        };
+        let old = comp.build_warm_cache_targets(&visible, 0).pop().unwrap();
+        comp.invalidate_user_content(window);
+        finish(&mut comp, old);
+        assert_eq!(comp.pool_stats().uploads, 0);
+        assert!(comp.pool.window_appearance_hint(window).0.is_none());
+        let fresh = comp.build_warm_cache_targets(&visible, 1).pop().unwrap();
+        finish(&mut comp, fresh);
+        assert_eq!(comp.pool_stats().uploads, 1);
+        assert!(comp.pool.has_fresh_snapshot(
+            window,
+            fresh.target_width,
+            fresh.target_height,
+            fresh.target_dpi,
+            WARM_CACHE_REFRESH_AGE
+        ));
+    }
+
+    #[test]
+    fn cold_grow_enters_transaction_wait_stages_painted_frames_and_launches_atomically_when_ready()
+    {
+        use crate::render::compositor::validation::SafeEdgeBands;
         let area = Rect::new(0, 0, 2880, 1800);
         let display = super::tests::test_display("primary", true, area, 168, 120);
         let origin = Instant::now();
         let mut comp = HybridCompositor::new(&[display], origin, HybridCompositorConfig::default())
             .expect("compositor");
-
-        let make_frame =
-            |gpu: &D3d11Context, gen_id: u64, win: WindowId, w: u32, h: u32| -> ValidatedGpuFrame {
-                let desc = D3D11_TEXTURE2D_DESC {
-                    Width: w,
-                    Height: h,
-                    MipLevels: 1,
-                    ArraySize: 1,
-                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    SampleDesc: DXGI_SAMPLE_DESC {
-                        Count: 1,
-                        Quality: 0,
-                    },
-                    ..Default::default()
-                };
-                let mut tex = None;
-                unsafe { gpu.device().CreateTexture2D(&desc, None, Some(&mut tex)) }.unwrap();
-                ValidatedGpuFrame {
-                    generation: gen_id,
-                    window: win,
-                    monitor_id: 0,
-                    frame_seq: 1,
-                    frame_token: 1,
-                    texture: tex.unwrap(),
-                    width: w,
-                    height: h,
-                    frame_qpc_100ns: 1,
-                    dominant_bg_bgra: None,
-                    interior_edge_density: 1.0,
-                    dark_band_mask: (0, 0),
-                    content_hash: u64::from(win.0),
-                }
-            };
 
         let gen_id = 11u64;
         let w1 = WindowId(1);
@@ -5085,6 +5216,11 @@ mod win_scene {
         let _ = comp.after_placement(&mut timeline, &hwnds, &[], |_, _, _, base| base);
         assert!(!comp.has_pending_launch());
         assert!(!timeline.is_deferred());
+        // Warm cached_dest hits must not pay a redundant 1-refresh wait_for_resize_frame delay.
+        assert_eq!(
+            timeline.resize_timing().expect("timing").duration_ns,
+            200_000_000
+        );
         assert!(matches!(
             comp.stages[0].nodes[&w1].sm.state(),
             WindowCompositorState::Compositing { .. }
@@ -5250,6 +5386,20 @@ mod tests {
     }
 
     #[test]
+    fn content_invalidation_schedules_one_idle_warm_without_followup_input() {
+        let origin = Instant::now();
+        let display = test_display("primary", true, Rect::new(0, 0, 640, 480), 96, 60);
+        let mut compositor =
+            HybridCompositor::new(&[display], origin, HybridCompositorConfig::default()).unwrap();
+        compositor.invalidate_user_content(WindowId(1));
+        let now = origin.elapsed().as_nanos() as u64;
+        assert!(!compositor.cache_warm_due(now));
+        assert!(compositor.cache_warm_due(now + 800_000_000));
+        compositor.build_warm_cache_targets(&[], now + 800_000_000);
+        assert!(!compositor.cache_warm_due(now + 900_000_000));
+    }
+
+    #[test]
     fn cross_monitor_capture_event_routes_to_entering_stage_in_both_display_orders() {
         use crate::render::compositor::handoff::TileTransitionShape;
 
@@ -5412,6 +5562,56 @@ mod tests {
         assert!(!win_scene::should_guard_reversed_growth(
             false,
             TileTransitionShape::MonitorEnter { cached_dest: true }
+        ));
+    }
+
+    #[test]
+    fn same_monitor_reversal_detects_opposite_resize_directions() {
+        use crate::timeline::{Pose, TrackTarget};
+
+        let split = Rect::new(0, 0, 1354, 1736);
+        let full = Rect::new(0, 0, 2729, 1736);
+        let row = Rect::new(0, 0, 2729, 858);
+        let prev = vec![(WindowId(1), split, full)];
+
+        // Full -> Split reverses Split -> Full.
+        assert!(win_scene::detect_same_monitor_reversal(
+            &prev,
+            &[TrackTarget {
+                window: WindowId(1),
+                start: Pose::opaque(full),
+                end: Pose::opaque(split),
+                native_scale: true,
+            }]
+        ));
+        // Columns -> Rows -> Columns reverses both axes.
+        assert!(win_scene::detect_same_monitor_reversal(
+            &[(WindowId(1), split, row)],
+            &[TrackTarget {
+                window: WindowId(1),
+                start: Pose::opaque(row),
+                end: Pose::opaque(split),
+                native_scale: true,
+            }]
+        ));
+        // Constant-size move or unrelated window is not a reversal.
+        assert!(!win_scene::detect_same_monitor_reversal(
+            &prev,
+            &[TrackTarget {
+                window: WindowId(1),
+                start: Pose::opaque(full),
+                end: Pose::opaque(full),
+                native_scale: true,
+            }]
+        ));
+        assert!(!win_scene::detect_same_monitor_reversal(
+            &prev,
+            &[TrackTarget {
+                window: WindowId(2),
+                start: Pose::opaque(full),
+                end: Pose::opaque(split),
+                native_scale: true,
+            }]
         ));
     }
 }

@@ -1273,11 +1273,13 @@ pub mod live {
 
             // 5. Apply redraw-readiness notifications and render compositor-clock-paced frames.
             let got_ready = renderer.drain_capture_events();
-            if got_ready {
-                renderer.try_launch_pending(
+            if got_ready
+                && renderer.try_launch_pending(
                     controller.timeline_mut(),
                     origin.elapsed().as_nanos() as u64,
-                );
+                )
+            {
+                controller.sync_preview_watchdogs();
             }
             if got_ready && !controller.has_active_previews() && renderer.has_post_slide_hold() {
                 renderer.tick_post_slide_hold(origin.elapsed().as_nanos() as u64);
@@ -1430,7 +1432,7 @@ pub mod live {
                     last_idle_cursor = cur_pos;
                     if let ActiveRenderer::Hybrid { compositor, .. } = &mut renderer {
                         compositor.expire_departures();
-                        if compositor.shrink_cache_due(now_ns) {
+                        if compositor.cache_warm_due(now_ns) {
                             warm_visible_cache(
                                 controller.model(),
                                 &hwnd_by_win,
@@ -1620,8 +1622,11 @@ pub mod live {
             .map(|spec| spec.work_rect);
         if config.motion.uses_compositor_slides() {
             controller.for_each_preview(|preview_area, timeline| {
-                if preview_area == workspace_area {
-                    renderer.sync_composed(workspace_area, timeline, now_ns);
+                if preview_area == workspace_area
+                    || workspace_area.is_none()
+                    || preview_area.is_none()
+                {
+                    renderer.sync_composed(preview_area, timeline, now_ns);
                 }
             });
         }

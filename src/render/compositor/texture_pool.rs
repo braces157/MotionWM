@@ -413,8 +413,9 @@ impl<T> TexturePoolCore<T> {
                 st.last_known_good_idx = newest_valid_index(&st.variants);
             }
         }
-        self.windows
-            .retain(|_, st| !st.variants.is_empty() || st.dominant_bg_bgra.is_some());
+        self.windows.retain(|_, st| {
+            st.content_epoch != 0 || !st.variants.is_empty() || st.dominant_bg_bgra.is_some()
+        });
         removed_total
     }
 
@@ -1318,6 +1319,18 @@ mod tests {
             content_epoch: 0,
             last_used: at,
         }
+    }
+
+    #[test]
+    fn expiring_an_empty_pool_preserves_inflight_content_invalidation() {
+        let mut pool = TexturePoolCore::<()>::default();
+        let window = WindowId(7);
+        let pending_epoch = pool.content_epoch(window);
+        pool.invalidate_user_content(window);
+        pool.expire(Instant::now(), |_| true);
+        assert_ne!(pool.content_epoch(window), pending_epoch);
+        pool.remove_window(window);
+        assert_eq!(pool.content_epoch(window), 0);
     }
 
     #[test]

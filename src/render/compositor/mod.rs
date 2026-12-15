@@ -70,7 +70,7 @@ mod active {
 
     fn capture_pool_config(config: &MotionConfig) -> CapturePoolConfig {
         CapturePoolConfig {
-            max_warm_sessions: 6,
+            max_warm_sessions: 8,
             warm_retention_ms: config.motion.capture_retention_ms,
         }
     }

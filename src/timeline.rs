@@ -464,6 +464,14 @@ impl MotionTimeline {
         self.active && self.deferred_launch
     }
 
+    pub(crate) fn scheduled_end_ms(&self) -> Option<u64> {
+        if self.active && !self.deferred_launch {
+            Some(self.started_ns.saturating_add(self.duration_ns) / 1_000_000)
+        } else {
+            None
+        }
+    }
+
     #[cfg(windows)]
     pub(crate) fn is_fresh_start(&self) -> bool {
         self.active && !self.redirected && self.composed_ns.is_none()

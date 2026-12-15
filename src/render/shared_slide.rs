@@ -1662,7 +1662,7 @@ impl SlideDevice {
             ..Default::default()
         };
         unsafe { RtlGetVersion(&mut version) }.ok()?;
-        if !cfg!(target_arch = "x86_64") || version.dwBuildNumber != 26300 {
+        if !cfg!(target_arch = "x86_64") || version.dwBuildNumber < 22000 {
             return Err(E_FAIL.into());
         }
         // dwmapi is already imported by the regular thumbnail renderer.

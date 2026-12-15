@@ -143,6 +143,21 @@ impl PreviewLifecycle {
         }
     }
 
+    /// Extends the active preview's scheduled end and watchdog deadline when a
+    /// deferred transition launches after waiting for initial destination pixels.
+    pub fn extend_deadline(&mut self, scheduled_end_ms: u64) {
+        if let LabLifecycleState::Active {
+            scheduled_end_ms: cur_end,
+            watchdog_deadline_ms,
+            ..
+        } = &mut self.state
+            && scheduled_end_ms > *cur_end
+        {
+            *cur_end = scheduled_end_ms;
+            *watchdog_deadline_ms = scheduled_end_ms.saturating_add(WATCHDOG_OVERDUE_GRACE_MS);
+        }
+    }
+
     /// Processes a normal completion callback tagged with `callback_generation`.
     /// Obsolete callbacks (`callback_generation != current`) are strictly ignored.
     pub fn on_complete_callback(&mut self, callback_generation: u64) -> LifecycleAction {
@@ -572,4 +587,24 @@ pub fn spawn_visibility_observer(
         }
         VisibilitySummary::from_samples(samples)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extend_deadline_prevents_premature_watchdog_kill_after_deferred_launch() {
+        let mut lifecycle = PreviewLifecycle::new();
+        let _ = lifecycle.start_or_retarget(0, 180, &[1]);
+        // Without extending, 530 ms (= 180 + 350 grace) would trigger ForceWatchdogKill.
+        // Deferred launch at 360 ms shifts scheduled_end_ms to 540 ms -> watchdog to 890 ms.
+        lifecycle.extend_deadline(540);
+        assert_eq!(lifecycle.poll_watchdog(530), LifecycleAction::NoOp);
+        assert_eq!(lifecycle.poll_watchdog(560), LifecycleAction::NoOp);
+        assert!(matches!(
+            lifecycle.poll_watchdog(890),
+            LifecycleAction::ForceWatchdogKill { .. }
+        ));
+    }
 }

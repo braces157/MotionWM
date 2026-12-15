@@ -449,8 +449,8 @@ pub struct CapturePoolConfig {
 impl Default for CapturePoolConfig {
     fn default() -> Self {
         Self {
-            max_warm_sessions: 6,
-            warm_retention_ms: 8_000,
+            max_warm_sessions: 8,
+            warm_retention_ms: 45_000,
         }
     }
 }
@@ -1226,10 +1226,11 @@ mod win_worker {
             mut self,
             ctx: &mut CaptureContext,
             target: &CaptureTarget,
-            submitted: i64,
+            submitted: Option<i64>,
         ) -> Option<Self> {
             self.release_in_flight(&mut ctx.validator);
             self.pending_frame = None;
+            while self.pool.TryGetNextFrame().is_ok() {}
             if !Win32Backend::new().is_window_valid(self.source) {
                 return None;
             }
@@ -1237,24 +1238,31 @@ mod win_worker {
             if size.Width <= 0 || size.Height <= 0 {
                 return None;
             }
-            let w = target.target_width.max(size.Width);
-            let h = target.target_height.max(size.Height);
-            if w > self.pool_size.Width || h > self.pool_size.Height {
-                self.pool_size = SizeInt32 {
-                    Width: w,
-                    Height: h,
-                };
-                self.pool
-                    .Recreate(
-                        &ctx.winrt_device,
-                        DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                        2,
-                        self.pool_size,
-                    )
-                    .ok()?;
-            }
-            self.submitted_100ns = Some(submitted);
-            self.opened_qpc_100ns = Some(submitted);
+            let w = target
+                .target_width
+                .max(size.Width)
+                .max(self.pool_size.Width);
+            let h = target
+                .target_height
+                .max(size.Height)
+                .max(self.pool_size.Height);
+            self.pool_size = SizeInt32 {
+                Width: w,
+                Height: h,
+            };
+            // Always recreate the 2-frame pool on retarget so stale parked buffers are
+            // flushed and WGC immediately emits a fresh frame even if a fast app already
+            // finished painting or a resting window is being cache-warmed.
+            self.pool
+                .Recreate(
+                    &ctx.winrt_device,
+                    DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                    2,
+                    self.pool_size,
+                )
+                .ok()?;
+            self.submitted_100ns = if target.cache_only { None } else { submitted };
+            self.opened_qpc_100ns = submitted.or_else(qpc_100ns);
             self.first_valid_qpc_100ns = None;
             self.last_seen_frame_qpc_100ns = None;
             self.last_invalidation_qpc_100ns = None;
@@ -2373,6 +2381,17 @@ mod win_worker {
             }
         }
 
+        fn take_parked(&mut self, target: &CaptureTarget) -> Option<WgcSession> {
+            self.expire(Instant::now());
+            let idx = self.sessions.iter().position(|(_, e)| {
+                e.target.window == target.window && e.target.hwnd == target.hwnd
+            })?;
+            match self.sessions.remove(idx)?.1.tracker {
+                Tracker::Wgc(s) => Some(*s),
+                Tracker::Fallback { .. } => None,
+            }
+        }
+
         fn len(&self) -> usize {
             self.sessions.len()
         }
@@ -2535,18 +2554,12 @@ mod win_worker {
                         };
                     } else {
                         let done = active.swap_remove(idx);
-                        if !done.target.cache_only
-                            && let Tracker::Wgc(s) = done.tracker
-                        {
+                        if let Tracker::Wgc(s) = done.tracker {
                             warm.park(
                                 done.target,
                                 *s,
                                 capture_ctx.as_mut().map(|c| &mut c.validator),
                             );
-                        } else if let Tracker::Wgc(mut s) = done.tracker
-                            && let Some(c) = capture_ctx.as_mut()
-                        {
-                            s.release_in_flight(&mut c.validator);
                         }
                     }
                 }
@@ -2611,18 +2624,12 @@ mod win_worker {
                                 EntryPhase::PostHandoffWatch { .. } => {}
                             }
                             retained_post_watch.push(leftover);
-                        } else if !leftover.target.cache_only
-                            && let Tracker::Wgc(s) = leftover.tracker
-                        {
+                        } else if let Tracker::Wgc(s) = leftover.tracker {
                             warm.park(
                                 leftover.target,
                                 *s,
                                 capture_ctx.as_mut().map(|c| &mut c.validator),
                             );
-                        } else if let Tracker::Wgc(mut s) = leftover.tracker
-                            && let Some(c) = capture_ctx.as_mut()
-                        {
-                            s.release_in_flight(&mut c.validator);
                         }
                     }
                     active = retained_post_watch;
@@ -2660,13 +2667,9 @@ mod win_worker {
                         let tracker = capture_ctx
                             .as_mut()
                             .and_then(|ctx| {
-                                let reused = if target.cache_only {
-                                    None
-                                } else {
-                                    submitted.and_then(|t| {
-                                        warm.take(&mut previous, &target)?.retarget(ctx, &target, t)
-                                    })
-                                };
+                                let reused = warm
+                                    .take(&mut previous, &target)
+                                    .and_then(|s| s.retarget(ctx, &target, submitted));
                                 reused
                                     .or_else(|| WgcSession::open(ctx, &target, submitted, &shared))
                             })
@@ -2684,18 +2687,12 @@ mod win_worker {
                         });
                     }
                     for leftover in previous {
-                        if !leftover.target.cache_only
-                            && let Tracker::Wgc(s) = leftover.tracker
-                        {
+                        if let Tracker::Wgc(s) = leftover.tracker {
                             warm.park(
                                 leftover.target,
                                 *s,
                                 capture_ctx.as_mut().map(|c| &mut c.validator),
                             );
-                        } else if let Tracker::Wgc(mut s) = leftover.tracker
-                            && let Some(c) = capture_ctx.as_mut()
-                        {
-                            s.release_in_flight(&mut c.validator);
                         }
                     }
                 } else if !has_live_validation && !warm_targets.is_empty() {
@@ -2731,10 +2728,11 @@ mod win_worker {
                         if active.iter().any(|e| e.target.window == target.window) {
                             continue;
                         }
-                        if let Some(session) = capture_ctx
-                            .as_mut()
-                            .and_then(|ctx| WgcSession::open(ctx, &target, None, &shared))
-                        {
+                        if let Some(session) = capture_ctx.as_mut().and_then(|ctx| {
+                            warm.take_parked(&target)
+                                .and_then(|s| s.retarget(ctx, &target, None))
+                                .or_else(|| WgcSession::open(ctx, &target, None, &shared))
+                        }) {
                             active.push(ActiveEntry {
                                 target,
                                 started_at: Instant::now(),
@@ -3223,18 +3221,12 @@ mod win_worker {
                             i += 1;
                         } else {
                             let done = active.swap_remove(i);
-                            if !target.cache_only
-                                && let Tracker::Wgc(s) = done.tracker
-                            {
+                            if let Tracker::Wgc(s) = done.tracker {
                                 warm.park(
                                     target,
                                     *s,
                                     capture_ctx.as_mut().map(|c| &mut c.validator),
                                 );
-                            } else if let Tracker::Wgc(mut s) = done.tracker
-                                && let Some(c) = capture_ctx.as_mut()
-                            {
-                                s.release_in_flight(&mut c.validator);
                             }
                         }
                     }

@@ -9,7 +9,7 @@ Edit the existing `[motion]` section in the [configuration](../config.example.to
 | `gpu_memory_budget_mb` | `160` | Maximum VRAM budget (MiB, `16..=1024`) for cached GPU window surfaces |
 | `max_cached_surfaces` | `20` | Maximum cached GPU surfaces (`2..=64`) before priority LRU eviction |
 | `max_variants_per_window` | `6` | Maximum cached size/DPI variants per window (`1..=8`) |
-| `capture_retention_ms` | `8000` | Warm WGC session retention after a transition before decaying to zero idle sessions (`0..=60000`) |
+| `capture_retention_ms` | `45000` | Warm WGC session retention after a transition before decaying to zero idle sessions (`0..=60000`) |
 | `adaptive_repaint_protection` | `true` | Enables per-process adaptive repaint profiling, reversal stale-frame guards, and multi-stage stability confirmation |
 | `diagnostics` | `false` | Optional transition telemetry ring buffer and stderr logging (also toggleable via `MOTIONWM_DIAGNOSTICS=1`) |
 | `workspace_switch_ms` | 500 | Workspace shortcuts, bar switches, and Alt + Tab to an app on another workspace |

@@ -214,11 +214,26 @@ impl<B: PlatformBackend> Controller<B> {
             && self.model.dragging_window().is_none()
     }
 
+    /// Extends active preview watchdog deadlines whenever a deferred timeline
+    /// launches after waiting for initial destination pixels.
+    pub fn sync_preview_watchdogs(&mut self) {
+        for preview in &mut self.previews {
+            if preview.lifecycle.is_visible()
+                && let Some(end_ms) = preview.timeline.scheduled_end_ms()
+            {
+                preview.lifecycle.extend_deadline(end_ms);
+            }
+        }
+    }
+
     /// Each active preview samples the same compositor tick. None denotes a desktop reflow.
     pub fn for_each_preview(&mut self, mut render: impl FnMut(Option<Rect>, &mut MotionTimeline)) {
         for preview in &mut self.previews {
             if preview.lifecycle.is_visible() {
                 render(preview.workspace_area, &mut preview.timeline);
+                if let Some(end_ms) = preview.timeline.scheduled_end_ms() {
+                    preview.lifecycle.extend_deadline(end_ms);
+                }
                 if !preview.timeline.is_active() {
                     preview
                         .lifecycle
@@ -230,6 +245,9 @@ impl<B: PlatformBackend> Controller<B> {
 
     pub fn poll_watchdogs(&mut self, now_ms: u64, mut hide: impl FnMut(Option<Rect>)) {
         for preview in &mut self.previews {
+            if let Some(end_ms) = preview.timeline.scheduled_end_ms() {
+                preview.lifecycle.extend_deadline(end_ms);
+            }
             if preview
                 .timeline
                 .is_before_deadline(now_ms.saturating_mul(1_000_000))

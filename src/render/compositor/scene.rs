@@ -129,6 +129,30 @@ mod win_scene {
             )
     }
 
+    /// Returns `true` when any resized target reverses a window's width or height
+    /// direction relative to the previous recent resize transition (e.g. rapid same-monitor
+    /// `Split -> Full -> Split` or `Columns -> Rows -> Columns`).
+    pub(crate) fn detect_same_monitor_reversal(
+        prev_resizes: &[(WindowId, Rect, Rect)],
+        targets: &[TrackTarget],
+    ) -> bool {
+        targets.iter().any(|t| {
+            let cur_dw = t.end.rect.width - t.start.rect.width;
+            let cur_dh = t.end.rect.height - t.start.rect.height;
+            prev_resizes.iter().any(|&(win, prev_start, prev_end)| {
+                if win != t.window {
+                    return false;
+                }
+                let prev_dw = prev_end.width - prev_start.width;
+                let prev_dh = prev_end.height - prev_start.height;
+                (prev_dw > 2 && cur_dw < -2)
+                    || (prev_dw < -2 && cur_dw > 2)
+                    || (prev_dh > 2 && cur_dh < -2)
+                    || (prev_dh < -2 && cur_dh > 2)
+            })
+        })
+    }
+
     /// Computes whether a growing/entering transition requires rapid-reversal protection,
     /// decoupled from destination-cache hit/miss state so cache eviction never weakens protection.
     pub(crate) fn should_guard_reversed_growth(
@@ -343,7 +367,7 @@ mod win_scene {
             ..Default::default()
         };
         unsafe { RtlGetVersion(&mut version) }.ok().ok()?;
-        if !cfg!(target_arch = "x86_64") || version.dwBuildNumber != 26300 {
+        if !cfg!(target_arch = "x86_64") || version.dwBuildNumber < 22000 {
             return None;
         }
         let dwm = unsafe { GetModuleHandleW(w!("dwmapi.dll")) }.ok()?;
@@ -826,6 +850,9 @@ mod win_scene {
         frame_buf: Vec<EvaluatedTrack>,
         last_transfer_at: Option<Instant>,
         last_transition_was_rapid_transfer: bool,
+        last_resize_at: Option<Instant>,
+        last_resize_windows: Vec<(WindowId, Rect, Rect)>,
+        last_transition_was_rapid_reversal: bool,
         last_transition_was_divider: bool,
         last_transition_kind: TransitionKind,
         pending_launch: Option<PendingLaunch>,
@@ -864,6 +891,9 @@ mod win_scene {
                 frame_buf: Vec::with_capacity(32),
                 last_transfer_at: None,
                 last_transition_was_rapid_transfer: false,
+                last_resize_at: None,
+                last_resize_windows: Vec::new(),
+                last_transition_was_rapid_reversal: false,
                 last_transition_was_divider: false,
                 last_transition_kind: TransitionKind::ReflowOrSwap,
                 pending_launch: None,
@@ -1059,6 +1089,27 @@ mod win_scene {
             self.last_transition_was_rapid_transfer = recent_transfer;
             if is_monitor_transfer {
                 self.last_transfer_at = Some(Instant::now());
+            }
+            let recent_same_monitor_reversal = workspace_area.is_none()
+                && !divider
+                && self
+                    .last_resize_at
+                    .is_some_and(|at| at.elapsed() < Duration::from_millis(750))
+                && detect_same_monitor_reversal(&self.last_resize_windows, targets);
+            self.last_transition_was_rapid_reversal = recent_same_monitor_reversal;
+            if workspace_area.is_none() && !divider {
+                let resized: Vec<(WindowId, Rect, Rect)> = targets
+                    .iter()
+                    .filter(|t| {
+                        (t.end.rect.width - t.start.rect.width).abs() > 2
+                            || (t.end.rect.height - t.start.rect.height).abs() > 2
+                    })
+                    .map(|t| (t.window, t.start.rect, t.end.rect))
+                    .collect();
+                if !resized.is_empty() {
+                    self.last_resize_at = Some(Instant::now());
+                    self.last_resize_windows = resized;
+                }
             }
 
             let mut any_prepared = false;
@@ -1920,7 +1971,8 @@ mod win_scene {
             }
 
             let is_monitor_transfer = self.last_transition_kind == TransitionKind::MonitorTransfer;
-            let recent_reversal = is_monitor_transfer && self.last_transition_was_rapid_transfer;
+            let recent_reversal = (is_monitor_transfer && self.last_transition_was_rapid_transfer)
+                || self.last_transition_was_rapid_reversal;
 
             let mut waiting_windows = Vec::new();
             let mut require_painted_growth = false;
@@ -2150,7 +2202,8 @@ mod win_scene {
                         && !s.is_workspace_slide
                         && s.nodes.values().any(|n| {
                             n.sm.is_active()
-                                && (n.shape.exposes_new_pixels()
+                                && ((!n.is_showing_cached_destination()
+                                    && n.shape.exposes_new_pixels())
                                     || (fresh_start && n.needs_snapshot_sync))
                         })
                 })
@@ -5085,6 +5138,11 @@ mod win_scene {
         let _ = comp.after_placement(&mut timeline, &hwnds, &[], |_, _, _, base| base);
         assert!(!comp.has_pending_launch());
         assert!(!timeline.is_deferred());
+        // Warm cached_dest hits must not pay a redundant 1-refresh wait_for_resize_frame delay.
+        assert_eq!(
+            timeline.resize_timing().expect("timing").duration_ns,
+            200_000_000
+        );
         assert!(matches!(
             comp.stages[0].nodes[&w1].sm.state(),
             WindowCompositorState::Compositing { .. }
@@ -5412,6 +5470,56 @@ mod tests {
         assert!(!win_scene::should_guard_reversed_growth(
             false,
             TileTransitionShape::MonitorEnter { cached_dest: true }
+        ));
+    }
+
+    #[test]
+    fn same_monitor_reversal_detects_opposite_resize_directions() {
+        use crate::timeline::{Pose, TrackTarget};
+
+        let split = Rect::new(0, 0, 1354, 1736);
+        let full = Rect::new(0, 0, 2729, 1736);
+        let row = Rect::new(0, 0, 2729, 858);
+        let prev = vec![(WindowId(1), split, full)];
+
+        // Full -> Split reverses Split -> Full.
+        assert!(win_scene::detect_same_monitor_reversal(
+            &prev,
+            &[TrackTarget {
+                window: WindowId(1),
+                start: Pose::opaque(full),
+                end: Pose::opaque(split),
+                native_scale: true,
+            }]
+        ));
+        // Columns -> Rows -> Columns reverses both axes.
+        assert!(win_scene::detect_same_monitor_reversal(
+            &[(WindowId(1), split, row)],
+            &[TrackTarget {
+                window: WindowId(1),
+                start: Pose::opaque(row),
+                end: Pose::opaque(split),
+                native_scale: true,
+            }]
+        ));
+        // Constant-size move or unrelated window is not a reversal.
+        assert!(!win_scene::detect_same_monitor_reversal(
+            &prev,
+            &[TrackTarget {
+                window: WindowId(1),
+                start: Pose::opaque(full),
+                end: Pose::opaque(full),
+                native_scale: true,
+            }]
+        ));
+        assert!(!win_scene::detect_same_monitor_reversal(
+            &prev,
+            &[TrackTarget {
+                window: WindowId(2),
+                start: Pose::opaque(full),
+                end: Pose::opaque(split),
+                native_scale: true,
+            }]
         ));
     }
 }

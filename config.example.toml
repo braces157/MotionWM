@@ -75,8 +75,11 @@ resize_step_percent = 2
 enabled = true
 bind_addr = "127.0.0.1:6123"
 
-# Example application rules (Caelestia, Wincast, and MotionWM lab surfaces
-# are already excluded by built-in safety rules).
+# Example application rules (Caelestia, Wincast, League of Legends / Riot, and MotionWM lab
+# surfaces are already excluded by built-in safety rules).
+# Available matchers (case-insensitive; trailing ".exe" is stripped automatically):
+#   process_equals, process_prefix, process_contains,
+#   class_equals, class_prefix, title_equals, title_contains
 [[rules]]
 name = "float-task-manager"
 process_equals = "Taskmgr"
@@ -88,3 +91,8 @@ topmost = true
 name = "ignore-snipping-overlay"
 process_equals = "ScreenClippingHost"
 action = "ignore"
+
+# [[rules]]
+# name = "ignore-valorant"
+# process_prefix = "VALORANT-Win64"
+# action = "ignore"

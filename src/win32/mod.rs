@@ -200,6 +200,75 @@ impl Win32Backend {
         Some(String::from_utf16_lossy(&buf[..len as usize]))
     }
 
+    fn process_name_from_toolhelp(pid: u32) -> Option<String> {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+            TH32CS_SNAPPROCESS,
+        };
+
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.ok()?;
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut found = None;
+        if unsafe { Process32FirstW(snap, &mut entry) }.is_ok() {
+            loop {
+                if entry.th32ProcessID == pid {
+                    let len = entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len());
+                    let exe = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                    found = std::path::Path::new(&exe)
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .filter(|s| !s.is_empty());
+                    break;
+                }
+                if unsafe { Process32NextW(snap, &mut entry) }.is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = unsafe { CloseHandle(snap) };
+        found
+    }
+
+    pub fn reset_decorations(&mut self, fp: HandleFingerprint) -> Result<(), PlatformError> {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Graphics::Dwm::{
+            DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_COLOR_DEFAULT,
+            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT, DwmSetWindowAttribute,
+        };
+
+        if !self.is_window_valid(fp) {
+            return Err(PlatformError::HandleInvalidOrReused(fp));
+        }
+        let h = HWND(fp.hwnd as *mut _);
+        let default_color = DWMWA_COLOR_DEFAULT;
+        let _ = unsafe {
+            DwmSetWindowAttribute(
+                h,
+                DWMWA_BORDER_COLOR,
+                (&default_color as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        };
+        let corner_pref: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_DEFAULT;
+        let _ = unsafe {
+            DwmSetWindowAttribute(
+                h,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&corner_pref as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
+                std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+            )
+        };
+        Ok(())
+    }
+
     /// Inspects a single native `HWND` to gather its fingerprint, process/class/title metadata,
     /// style flags, and visible frame bounds.
     pub fn inspect_window(&self, hwnd: isize) -> Option<DiscoveredWindow> {
@@ -246,7 +315,7 @@ impl Win32Backend {
 
         let title = Self::window_title(hwnd).unwrap_or_default();
 
-        let process_name = unsafe {
+        let (process_name, process_inaccessible) = unsafe {
             match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
                 Ok(proc_h) => {
                     let mut path_buf = [0u16; 512];
@@ -265,12 +334,15 @@ impl Win32Backend {
                             .map(|s| s.to_string_lossy().into_owned())
                             .unwrap_or_default()
                     } else {
-                        String::new()
+                        Self::process_name_from_toolhelp(pid).unwrap_or_default()
                     };
                     let _ = CloseHandle(proc_h);
-                    name
+                    (name, false)
                 }
-                Err(_) => String::new(),
+                Err(_) => (
+                    Self::process_name_from_toolhelp(pid).unwrap_or_default(),
+                    true,
+                ),
             }
         };
 
@@ -290,6 +362,7 @@ impl Win32Backend {
                 is_tool_window,
                 is_popup,
                 is_resizable,
+                process_inaccessible,
             },
             rect,
             is_minimized: self.is_window_minimized(hwnd),

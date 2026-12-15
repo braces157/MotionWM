@@ -25,7 +25,7 @@ pub mod live {
     use crate::recovery::{EMERGENCY_STOP_EVENT_NAME, RecoveryJournal};
     use crate::render::clock::CompositorPacer;
     use crate::render::compositor::ActiveRenderer;
-    use crate::rules::{RuleEngine, WindowRuleAction};
+    use crate::rules::{RuleEngine, WindowIdentity, WindowRuleAction};
     use crate::win32::events::{SystemEvent, SystemEventWindow, WinEventWatcher};
     use crate::win32::hooks::KeyboardHookGuard;
     use crate::win32::launcher_border::LauncherBorder;
@@ -63,6 +63,25 @@ pub mod live {
         fingerprint: HandleFingerprint,
         drag_pointer: Option<(i32, i32)>,
         bar_meta: BarWindowMeta,
+    }
+
+    impl ManagedMeta {
+        fn identity(&self) -> WindowIdentity {
+            WindowIdentity {
+                process_name: self.bar_meta.process_name.clone(),
+                class_name: self.bar_meta.class_name.clone(),
+                title: self.bar_meta.title.clone(),
+                is_tool_window: false,
+                is_popup: false,
+                is_resizable: true,
+                process_inaccessible: false,
+            }
+        }
+    }
+
+    struct IpcDrainOutcome {
+        reset_previews: bool,
+        reloaded: bool,
     }
 
     // A resize repeat can arrive while the previous preview is being prepared.
@@ -876,7 +895,7 @@ pub mod live {
             let previous_layout = config.layout.clone();
             let previous_motion = config.motion;
             let previous_appearance = config.appearance.clone();
-            let reset_previews = drain_ipc_requests(
+            let ipc_outcome = drain_ipc_requests(
                 &ipc_rx,
                 reload_requested,
                 &mut controller,
@@ -888,6 +907,36 @@ pub mod live {
                 config_path.as_deref(),
                 &shutdown_flag,
             );
+            let reset_previews = ipc_outcome.reset_previews;
+
+            if ipc_outcome.reloaded {
+                let ignored_hwnds: Vec<isize> = by_hwnd
+                    .iter()
+                    .filter(|(_, meta)| {
+                        matches!(rules.evaluate(&meta.identity()), WindowRuleAction::Ignore)
+                    })
+                    .map(|(&hwnd, _)| hwnd)
+                    .collect();
+                for hwnd in ignored_hwnds {
+                    unmanage_window(
+                        hwnd,
+                        true,
+                        &mut controller,
+                        &mut renderer,
+                        &pacer,
+                        &mut by_hwnd,
+                        &mut hwnd_by_win,
+                        &config,
+                        bar_ws.as_ref(),
+                        in_resize,
+                        now_ns,
+                        &mut pending_focus,
+                        &mut pending_decorations,
+                        &mut last_foreground,
+                    );
+                }
+                apply_all_decorations(&mut controller, &by_hwnd, &config);
+            }
 
             let layout_changed = previous_layout.modes() != config.layout.modes()
                 || previous_layout.default_mode != config.layout.default_mode
@@ -1026,11 +1075,34 @@ pub mod live {
                             bar_ws.as_ref(),
                             in_resize,
                         );
-                        let user_acted_in_app = inp_tick != last_seen_input_tick
-                            && outside_wm_suppression
-                            && (cur_pos == last_idle_cursor || mouse_pressed());
-                        if !title_refreshed && user_acted_in_app {
-                            renderer.invalidate_user_content(wid);
+                        if title_refreshed
+                            && by_hwnd.get(&fg_hwnd).is_some_and(|meta| {
+                                matches!(rules.evaluate(&meta.identity()), WindowRuleAction::Ignore)
+                            })
+                        {
+                            unmanage_window(
+                                fg_hwnd,
+                                true,
+                                &mut controller,
+                                &mut renderer,
+                                &pacer,
+                                &mut by_hwnd,
+                                &mut hwnd_by_win,
+                                &config,
+                                bar_ws.as_ref(),
+                                in_resize,
+                                now_ns,
+                                &mut pending_focus,
+                                &mut pending_decorations,
+                                &mut last_foreground,
+                            );
+                        } else {
+                            let user_acted_in_app = inp_tick != last_seen_input_tick
+                                && outside_wm_suppression
+                                && (cur_pos == last_idle_cursor || mouse_pressed());
+                            if !title_refreshed && user_acted_in_app {
+                                renderer.invalidate_user_content(wid);
+                            }
                         }
                     }
                     if outside_wm_suppression {
@@ -1432,6 +1504,54 @@ pub mod live {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn unmanage_window(
+        hwnd: isize,
+        restore_decorations: bool,
+        controller: &mut Controller<Win32Backend>,
+        renderer: &mut ActiveRenderer,
+        pacer: &CompositorPacer,
+        by_hwnd: &mut HashMap<isize, ManagedMeta>,
+        hwnd_by_win: &mut HashMap<WindowId, isize>,
+        config: &MotionConfig,
+        bar_ws: Option<&CompatWsServer>,
+        in_resize_mode: bool,
+        now_ns: u64,
+        pending_focus: &mut Option<PendingFocus>,
+        pending_decorations: &mut PendingDecorations,
+        last_foreground: &mut Option<isize>,
+    ) {
+        let Some(meta) = by_hwnd.remove(&hwnd) else {
+            return;
+        };
+        let id = meta.window_id;
+        let fp = meta.fingerprint;
+        hwnd_by_win.remove(&id);
+        pending_decorations.remove(id);
+        renderer.remove_source(id, |area| controller.cancel_preview(Some(area)));
+        if restore_decorations && controller.backend().is_window_valid(fp) {
+            let _ = controller.backend_mut().reset_decorations(fp);
+        }
+        execute_and_animate(
+            controller,
+            renderer,
+            pacer,
+            hwnd_by_win,
+            by_hwnd,
+            config,
+            bar_ws,
+            in_resize_mode,
+            ManagerCommand::CloseWindow { window: Some(id) },
+            now_ns,
+            pending_focus,
+            pending_decorations,
+            last_foreground,
+        );
+        if let Some(ws) = bar_ws {
+            ws.publish_event("window_unmanaged", json!({ "handle": hwnd }));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn handle_system_event(
         ev: SystemEvent,
         controller: &mut Controller<Win32Backend>,
@@ -1465,29 +1585,22 @@ pub mod live {
                 || (matches!(ev, SystemEvent::WindowHidden { .. })
                     && controller.should_unmanage_hidden(fp))
             {
-                let id = meta.window_id;
-                by_hwnd.remove(&hwnd);
-                hwnd_by_win.remove(&id);
-                pending_decorations.remove(id);
-                renderer.remove_source(id, |area| controller.cancel_preview(Some(area)));
-                execute_and_animate(
+                unmanage_window(
+                    hwnd,
+                    false,
                     controller,
                     renderer,
                     pacer,
-                    hwnd_by_win,
                     by_hwnd,
+                    hwnd_by_win,
                     config,
                     bar_ws,
                     in_resize_mode,
-                    ManagerCommand::CloseWindow { window: Some(id) },
                     now_ns,
                     pending_focus,
                     pending_decorations,
                     last_foreground,
                 );
-                if let Some(ws) = bar_ws {
-                    ws.publish_event("window_unmanaged", json!({ "handle": hwnd }));
-                }
             }
         }
         match ev {
@@ -1584,7 +1697,33 @@ pub mod live {
                 }
             }
             SystemEvent::WindowTitleChanged { hwnd } => {
-                refresh_window_title(hwnd, controller, renderer, by_hwnd, bar_ws, in_resize_mode);
+                if refresh_window_title(
+                    hwnd,
+                    controller,
+                    renderer,
+                    by_hwnd,
+                    bar_ws,
+                    in_resize_mode,
+                ) && by_hwnd.get(&hwnd).is_some_and(|meta| {
+                    matches!(rules.evaluate(&meta.identity()), WindowRuleAction::Ignore)
+                }) {
+                    unmanage_window(
+                        hwnd,
+                        true,
+                        controller,
+                        renderer,
+                        pacer,
+                        by_hwnd,
+                        hwnd_by_win,
+                        config,
+                        bar_ws,
+                        in_resize_mode,
+                        now_ns,
+                        pending_focus,
+                        pending_decorations,
+                        last_foreground,
+                    );
+                }
             }
             SystemEvent::Minimized { hwnd } => {
                 if let Some(meta) = by_hwnd.get(&hwnd)
@@ -1733,8 +1872,9 @@ pub mod live {
         by_hwnd: &HashMap<isize, ManagedMeta>,
         config_path: Option<&Path>,
         shutdown_flag: &Arc<AtomicBool>,
-    ) -> bool {
+    ) -> IpcDrainOutcome {
         let mut reset_previews = false;
+        let mut reloaded = false;
         let requests = reload_requested
             .then_some((IpcRequest::Reload, None))
             .into_iter()
@@ -1774,7 +1914,7 @@ pub mod live {
                             controller.set_motion(new_cfg.motion);
                             *config = new_cfg;
                             *rules = new_rules;
-                            apply_all_decorations(controller, by_hwnd, config);
+                            reloaded = true;
                             IpcResponse::ok("reloaded configuration")
                         }
                         Err(err) => IpcResponse::err(format!("reload rule error: {err}")),
@@ -1800,7 +1940,10 @@ pub mod live {
                 eprintln!("MotionWM reload failed: {}", resp.message);
             }
         }
-        reset_previews
+        IpcDrainOutcome {
+            reset_previews,
+            reloaded,
+        }
     }
 
     fn active_layout(model: &WorkspaceModel) -> crate::model::LayoutMode {

@@ -726,10 +726,12 @@ impl MotionTimeline {
     /// time is ahead of the command. Sampling must never retire the previous root.
     #[cfg(windows)]
     pub(crate) fn sync_composed_pose(&mut self, now_ns: u64, frame_ns: u64) {
-        if !self.can_redirect(now_ns) || frame_ns < self.started_ns {
+        if !self.active || self.duration_ns == 0 || frame_ns < self.started_ns {
             return;
         }
-        self.composed_ns = Some(frame_ns);
+        if self.can_redirect(now_ns) {
+            self.composed_ns = Some(frame_ns);
+        }
         self.sampled_t = ((frame_ns - self.started_ns) as f64 / self.duration_ns as f64).min(1.0);
         for track in &mut self.tracks {
             let progress = track.curve.sample(self.sampled_t);
@@ -1502,4 +1504,42 @@ fn multi_window_interruption_preserves_independent_per_track_velocity() {
         t3.derivative(0.0) <= 0.05,
         "newly moving W3 must not jump with W1's speed"
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn sync_composed_pose_at_or_after_deadline_reaches_endpoint_and_ignores_inactive() {
+    let mut timeline = MotionTimeline::with_capacity(1);
+    timeline.set_motion(MotionSection {
+        compositor_slides: true,
+        window_easing: Easing::Glide,
+        reflow_or_swap_ms: 200,
+        ..MotionSection::DEFAULT
+    });
+    let start = Pose::opaque(Rect::new(0, 0, 500, 800));
+    let end = Pose::opaque(Rect::new(500, 0, 1000, 800));
+    timeline.start_or_retarget(
+        1,
+        0,
+        TransitionKind::ReflowOrSwap,
+        &[TrackTarget {
+            window: WindowId(1),
+            start,
+            end,
+            native_scale: true,
+        }],
+    );
+
+    // Pre-deadline frame sample leaves sampled_t < 1.0.
+    timeline.sync_composed_pose(180_000_000, 180_000_000);
+    assert!(timeline.track_progress(WindowId(1)) < 1.0);
+
+    // Command arrives after the 200ms deadline while DComp already composed the endpoint.
+    timeline.sync_composed_pose(210_000_000, 205_000_000);
+    assert!((timeline.track_progress(WindowId(1)) - 1.0).abs() < 1e-6);
+
+    // Inactive timelines must remain untouched.
+    timeline.cancel();
+    timeline.sync_composed_pose(220_000_000, 220_000_000);
+    assert!(!timeline.is_active());
 }

@@ -1587,7 +1587,11 @@ mod win_scene {
                     .iter()
                     .any(|s| !s.visible && s.nodes.values().any(|n| n.attached_to_scene))
             {
-                let _ = unsafe { self.dev.dcomp.WaitForCommitCompletion() };
+                if unsafe { self.dev.dcomp.WaitForCommitCompletion() }.is_err() {
+                    self.diag.record_device_error();
+                    self.cancel_and_hide();
+                    return false;
+                }
                 any_needs_snapshot_sync = false;
             }
 
@@ -1751,6 +1755,8 @@ mod win_scene {
                 }
                 let frame_period_ns = monitor_frame_period_ns(stage.refresh_hz);
                 let dest_hwnd = HWND(stage.surface.raw_handle() as *mut _);
+                let stage_targets_start = capture_targets.len();
+                let mut stage_max_hard_deadline_ns = 0u64;
 
                 for node in stage.nodes.values_mut() {
                     if !node.sm.is_active() {
@@ -1913,6 +1919,8 @@ mod win_scene {
                     );
 
                     node.plan = Some(plan);
+                    stage_max_hard_deadline_ns =
+                        stage_max_hard_deadline_ns.max(plan.hard_deadline_ns);
                     if live_shrink {
                         // Bounds settle before Chromium repaints. A cache-only
                         // capture at slide end can save the crop as a valid layout.
@@ -1960,6 +1968,10 @@ mod win_scene {
                             engine_hint: node.engine_hint,
                         });
                     }
+                }
+                let stage_monitor_deadline = stage_max_hard_deadline_ns.saturating_add(200_000_000);
+                for target in &mut capture_targets[stage_targets_start..] {
+                    target.monitor_deadline_ns = stage_monitor_deadline;
                 }
             }
             if commit_ok && unsafe { self.dev.dcomp.Commit() }.is_ok() {
@@ -2544,6 +2556,7 @@ mod win_scene {
                         && let Some(ref frame) = captured
                         && frame.generation == generation
                         && frame.monitor_id == monitor_id
+                        && frame.frame_seq == frame_seq
                         && let Some(stage_idx) = target_stage_idx
                     {
                         // Upload a transient surface for StaticQuiescence (never inserting into
@@ -3543,11 +3556,51 @@ mod win_scene {
             }
         }
 
-        // Mid-slide FrameReady (t = 80ms): Reshape, Grow (including StaticQuiescence via
+        // Mid-slide FrameReady (t = 80ms):
+        // First verify a mismatched StaticQuiescence texture sequence is NOT uploaded to Layer 4.
+        {
+            let (win, _, _, to, _) = cases[1];
+            let mut stale_frame =
+                make_frame(&comp.dev.gpu, gen_id, to.width as u32, to.height as u32);
+            stale_frame.window = win;
+            stale_frame.frame_seq = 1;
+            comp.on_capture_event(
+                CaptureEvent::FrameReady {
+                    generation: gen_id,
+                    window: win,
+                    monitor_id: 0,
+                    dominant_bg_bgra: None,
+                    edge_bands: None::<SafeEdgeBands>,
+                    interior_edge_density: 1.0,
+                    content_hash: 777,
+                    frame_ns: Some(70_000_000),
+                    capture_startup_us: Some(100),
+                    saw_transient: false,
+                    exposed_cells: Some(0),
+                    readback_slot: None,
+                    frame_seq: 2,
+                    frame_token: 2,
+                    newest_received_seq: 2,
+                    client_paint_ms: Some(10.0),
+                    reason: HandoffReason::StaticQuiescence,
+                },
+                Some(stale_frame),
+                70_000_000,
+            );
+            let node = &comp.stages[0].nodes[&win];
+            assert!(
+                !node.has_validated_gpu_surface,
+                "StaticQuiescence must not upload a texture whose frame_seq differs from frame_seq"
+            );
+            assert_eq!(node.authoritative, AuthoritativeContent::SourceSnapshot);
+        }
+
+        // Now verify matching sequences: Reshape, Grow (including StaticQuiescence via
         // transient upload), and MonitorEnter cut immediately; Shrink holds in staged_shrink.
         for (idx, &(win, shape, _, to, is_shrink)) in cases.iter().enumerate() {
             let mut frame = make_frame(&comp.dev.gpu, gen_id, to.width as u32, to.height as u32);
             frame.window = win;
+            frame.frame_seq = 3;
             let reason = if idx == 1 {
                 HandoffReason::StaticQuiescence
             } else {
@@ -3567,9 +3620,9 @@ mod win_scene {
                     saw_transient: false,
                     exposed_cells: Some(0),
                     readback_slot: None,
-                    frame_seq: 1,
-                    frame_token: 1,
-                    newest_received_seq: 1,
+                    frame_seq: 3,
+                    frame_token: 3,
+                    newest_received_seq: 3,
                     client_paint_ms: Some(10.0),
                     reason,
                 },

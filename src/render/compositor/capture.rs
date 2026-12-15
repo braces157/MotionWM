@@ -1876,12 +1876,7 @@ mod win_worker {
                             .then_some(previous.unwrap_or(inflight.frame_qpc));
                     let wide_preview = reason == RejectReason::DarkBlankFill
                         && ((horizontal_transfer && analysis.painted_horizontal_preview())
-                            || (opaque_browser
-                                && matches!(
-                                    target.pair,
-                                    PairCapture::Transfer { .. } | PairCapture::Cold
-                                )
-                                && analysis.painted_wide_browser_preview()));
+                            || (opaque_browser && analysis.painted_wide_browser_preview()));
                     let emitted_preview =
                         prev_emitted && (painted_margin_since.is_some() || wide_preview);
                     let needs_preview = super::cold_pair_needs_preview(

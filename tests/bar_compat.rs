@@ -228,3 +228,178 @@ fn recording_controls_are_not_workspace_tiles() {
         );
     }
 }
+
+#[test]
+fn websocket_server_delivers_live_window_title_updates_to_bar_clients() {
+    let mut model = WorkspaceModel::new(dual_specs(), 1).unwrap();
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::OpenWindow {
+            window: WindowId(1),
+            handle: Some(HandleFingerprint {
+                hwnd: 0x5101,
+                pid: 201,
+            }),
+            monitor: Some(1),
+            workspace: Some(4),
+            floating: None,
+        },
+        1,
+    )
+    .unwrap();
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::OpenWindow {
+            window: WindowId(2),
+            handle: Some(HandleFingerprint {
+                hwnd: 0x5102,
+                pid: 202,
+            }),
+            monitor: Some(1),
+            workspace: Some(4),
+            floating: None,
+        },
+        2,
+    )
+    .unwrap();
+
+    let snapshot_with_titles = |t1: &str, t2: &str| {
+        BarStateSnapshot::from_model(&model, false, &|id| match id {
+            WindowId(1) => Some(BarWindowMeta {
+                process_name: "chrome".to_owned(),
+                class_name: "Chrome_WidgetWin_1".to_owned(),
+                title: t1.to_owned(),
+            }),
+            WindowId(2) => Some(BarWindowMeta {
+                process_name: "Spotify".to_owned(),
+                class_name: "Chrome_WidgetWin_1".to_owned(),
+                title: t2.to_owned(),
+            }),
+            _ => None,
+        })
+    };
+
+    let server = CompatWsServer::start(
+        "127.0.0.1:0",
+        snapshot_with_titles("New Tab - Google Chrome", "Spotify"),
+        None,
+    )
+    .expect("start compat ws server");
+    let url = format!("ws://{}", server.local_addr());
+    let (mut client, _) = connect(&url).expect("connect bar client");
+
+    let sub_resp = ws_roundtrip(&mut client, "sub -e focus_changed workspace_updated");
+    assert_eq!(sub_resp["success"], true);
+
+    let focused_before = ws_roundtrip(&mut client, "query focused");
+    assert_eq!(focused_before["data"]["focused"]["title"], "Spotify");
+
+    server.update_snapshot(snapshot_with_titles(
+        "New Tab - Google Chrome",
+        "Artist - New Track",
+    ));
+    server.publish_event("focus_changed", json!({}));
+
+    let push1: Value = serde_json::from_str(
+        &client
+            .read()
+            .expect("read focus_changed")
+            .into_text()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(push1["messageType"], "event_subscription");
+    assert_eq!(push1["data"]["eventType"], "focus_changed");
+
+    let focused_after = ws_roundtrip(&mut client, "query focused");
+    assert_eq!(
+        focused_after["data"]["focused"]["title"],
+        "Artist - New Track"
+    );
+
+    server.update_snapshot(snapshot_with_titles(
+        "MotionWM PR - Google Chrome",
+        "Artist - New Track",
+    ));
+    server.publish_event("workspace_updated", json!({}));
+
+    let push2: Value = serde_json::from_str(
+        &client
+            .read()
+            .expect("read workspace_updated")
+            .into_text()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(push2["messageType"], "event_subscription");
+    assert_eq!(push2["data"]["eventType"], "workspace_updated");
+
+    let windows = ws_roundtrip(&mut client, "query windows");
+    let win_list = windows["data"]["windows"].as_array().unwrap();
+    assert_eq!(win_list.len(), 2);
+    assert_eq!(win_list[0]["title"], "MotionWM PR - Google Chrome");
+    assert_eq!(win_list[1]["title"], "Artist - New Track");
+}
+
+#[cfg(windows)]
+#[test]
+fn live_win32_window_title_and_cloak_state_reflect_real_hwnd_changes() {
+    use motionwm::win32::{CloakState, PlatformBackend, Win32Backend};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+    use windows::Win32::UI::WindowsAndMessaging::SetWindowTextW;
+    use windows::core::PCWSTR;
+
+    let dummy = motionwm::win32::events::SystemEventWindow::create()
+        .expect("create hidden dummy popup hwnd");
+    let raw = dummy.raw_handle();
+    let hwnd = HWND(raw as *mut _);
+    let backend = Win32Backend::new();
+
+    assert_eq!(Win32Backend::window_title(0), None);
+    assert_eq!(backend.cloak_state(0), None);
+
+    assert_eq!(Win32Backend::window_title(raw), Some(String::new()));
+
+    for expected in ["Initial Tab - Chrome", "Updated Track — Spotify", ""] {
+        let wide: Vec<u16> = expected.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe { SetWindowTextW(hwnd, PCWSTR(wide.as_ptr())) }.expect("SetWindowTextW");
+        assert_eq!(Win32Backend::window_title(raw).as_deref(), Some(expected));
+    }
+
+    assert_eq!(backend.cloak_state(raw), Some(CloakState::NONE));
+    assert!(backend.is_uncloaked(raw));
+
+    let cloak_on: u32 = 1;
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK,
+            (&cloak_on as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    }
+    .expect("enable DWMWA_CLOAK");
+    assert_eq!(
+        backend.cloak_state(raw),
+        Some(CloakState {
+            app: true,
+            shell: false,
+            inherited: false,
+        })
+    );
+    assert!(!backend.is_uncloaked(raw));
+
+    let cloak_off: u32 = 0;
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK,
+            (&cloak_off as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    }
+    .expect("disable DWMWA_CLOAK");
+    assert_eq!(backend.cloak_state(raw), Some(CloakState::NONE));
+    assert!(backend.is_uncloaked(raw));
+}

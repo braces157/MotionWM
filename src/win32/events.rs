@@ -5,8 +5,10 @@ use std::sync::mpsc::Sender;
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum SystemEvent {
     WindowShown { hwnd: isize },
+    WindowUncloaked { hwnd: isize },
     WindowHidden { hwnd: isize },
     WindowDestroyed { hwnd: isize },
+    WindowTitleChanged { hwnd: isize },
     ForegroundChanged { hwnd: isize },
     MoveSizeStart { hwnd: isize },
     MoveSizeEnd { hwnd: isize },
@@ -32,11 +34,11 @@ impl WinEventWatcher {
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
         use windows::Win32::UI::WindowsAndMessaging::{
-            EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
-            EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
-            EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND,
-            EVENT_SYSTEM_MOVESIZESTART, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT,
-            WINEVENT_SKIPOWNPROCESS,
+            EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
+            EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW,
+            EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+            EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART,
+            OBJID_WINDOW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
         };
 
         *EVENT_TX.lock().expect("event tx lock") = Some(tx);
@@ -56,14 +58,14 @@ impl WinEventWatcher {
             let raw = hwnd.0 as isize;
             let mapped = match event {
                 EVENT_OBJECT_SHOW => SystemEvent::WindowShown { hwnd: raw },
-                EVENT_OBJECT_HIDE => SystemEvent::WindowHidden { hwnd: raw },
+                EVENT_OBJECT_HIDE | EVENT_OBJECT_CLOAKED => SystemEvent::WindowHidden { hwnd: raw },
+                EVENT_OBJECT_UNCLOAKED => SystemEvent::WindowUncloaked { hwnd: raw },
                 EVENT_OBJECT_DESTROY => SystemEvent::WindowDestroyed { hwnd: raw },
-                EVENT_SYSTEM_FOREGROUND | EVENT_OBJECT_UNCLOAKED => {
-                    SystemEvent::ForegroundChanged { hwnd: raw }
-                }
+                EVENT_SYSTEM_FOREGROUND => SystemEvent::ForegroundChanged { hwnd: raw },
                 EVENT_SYSTEM_MOVESIZESTART => SystemEvent::MoveSizeStart { hwnd: raw },
                 EVENT_SYSTEM_MOVESIZEEND => SystemEvent::MoveSizeEnd { hwnd: raw },
                 EVENT_OBJECT_LOCATIONCHANGE => SystemEvent::LocationChanged { hwnd: raw },
+                EVENT_OBJECT_NAMECHANGE => SystemEvent::WindowTitleChanged { hwnd: raw },
                 EVENT_SYSTEM_MINIMIZESTART => SystemEvent::Minimized { hwnd: raw },
                 EVENT_SYSTEM_MINIMIZEEND => SystemEvent::Unminimized { hwnd: raw },
                 _ => return,
@@ -78,11 +80,11 @@ impl WinEventWatcher {
         let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
         let ranges = [
             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
-            (EVENT_OBJECT_UNCLOAKED, EVENT_OBJECT_UNCLOAKED),
+            (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
             (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
             (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
             (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
-            (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
+            (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE),
         ];
 
         let mut hooks = Vec::with_capacity(ranges.len());

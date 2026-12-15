@@ -218,9 +218,9 @@ impl SystemEventWindow {
             dwFlags: RIDEV_INPUTSINK,
             hwndTarget: hwnd,
         };
-        if let Err(err) = unsafe {
-            RegisterRawInputDevices(&[rid], std::mem::size_of::<RAWINPUTDEVICE>() as u32)
-        } {
+        if let Err(err) =
+            unsafe { RegisterRawInputDevices(&[rid], std::mem::size_of::<RAWINPUTDEVICE>() as u32) }
+        {
             eprintln!("warning: raw mouse input registration failed: {err}");
         }
 

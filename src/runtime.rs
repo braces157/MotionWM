@@ -147,6 +147,7 @@ pub mod live {
 
     use serde_json::json;
 
+    use super::HoverHighlight;
     use crate::commands::ManagerCommand;
     use crate::compat_ws::{BarStateSnapshot, BarWindowMeta, CompatCommand, CompatWsServer};
     use crate::config::MotionConfig;
@@ -163,7 +164,6 @@ pub mod live {
     use crate::render::clock::CompositorPacer;
     use crate::render::compositor::ActiveRenderer;
     use crate::rules::{RuleEngine, WindowIdentity, WindowRuleAction};
-    use super::HoverHighlight;
     use crate::win32::events::{SystemEvent, SystemEventWindow, WinEventWatcher, take_mouse_moved};
     use crate::win32::hooks::KeyboardHookGuard;
     use crate::win32::launcher_border::LauncherBorder;
@@ -1515,8 +1515,16 @@ pub mod live {
         hover: &mut HoverHighlight,
         last_foreground: &mut Option<isize>,
     ) {
-        let prev_hovered = hover.clear();
         if matches!(command, ManagerCommand::ToggleMinimized) {
+            clear_hover_highlight(
+                hover,
+                controller,
+                hwnd_by_win,
+                by_hwnd,
+                config,
+                pending_decorations,
+                now_ns / 1_000_000,
+            );
             // Keep minimized apps in the taskbar. Workspace hiding would make them unreachable.
             use windows::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, ShowWindowAsync};
             if !controller.model().is_paused()
@@ -1531,6 +1539,15 @@ pub mod live {
             return;
         }
         if matches!(command, ManagerCommand::CloseWindow { window: None }) {
+            clear_hover_highlight(
+                hover,
+                controller,
+                hwnd_by_win,
+                by_hwnd,
+                config,
+                pending_decorations,
+                now_ns / 1_000_000,
+            );
             // A close request can be declined, e.g. by an unsaved document.
             if !controller.model().is_paused()
                 && let Some(hwnd) = controller.backend().foreground_hwnd()
@@ -1543,6 +1560,7 @@ pub mod live {
             }
             return;
         }
+        let prev_hovered = hover.clear();
         let workspace_area = command
             .workspace_switch(controller.model())
             .and_then(|(monitor, _)| controller.model().monitor_spec(monitor))
@@ -1848,9 +1866,6 @@ pub mod live {
         let fp = meta.fingerprint;
         hwnd_by_win.remove(&id);
         pending_decorations.remove(id);
-        if hover.hovered() == Some(id) {
-            hover.clear();
-        }
         renderer.remove_source(id, |area| controller.cancel_preview(Some(area)));
         if restore_decorations && controller.backend().is_window_valid(fp) {
             let _ = controller.backend_mut().reset_decorations(fp);
@@ -1980,7 +1995,8 @@ pub mod live {
                     if win.is_minimized || controller.model().is_paused() {
                         return;
                     }
-                    let resolved_mon = mon_idx.unwrap_or_else(|| controller.model().focused_monitor());
+                    let resolved_mon =
+                        mon_idx.unwrap_or_else(|| controller.model().focused_monitor());
                     let already_fullscreen =
                         is_managed_window_fullscreen(controller, hwnd, resolved_mon);
                     hwnd_by_win.insert(win_id, hwnd);
@@ -2054,16 +2070,11 @@ pub mod live {
                 }
             }
             SystemEvent::WindowTitleChanged { hwnd } => {
-                if refresh_window_title(
-                    hwnd,
-                    controller,
-                    renderer,
-                    by_hwnd,
-                    bar_ws,
-                    in_resize_mode,
-                ) && by_hwnd.get(&hwnd).is_some_and(|meta| {
-                    matches!(rules.evaluate(&meta.identity()), WindowRuleAction::Ignore)
-                }) {
+                if refresh_window_title(hwnd, controller, renderer, by_hwnd, bar_ws, in_resize_mode)
+                    && by_hwnd.get(&hwnd).is_some_and(|meta| {
+                        matches!(rules.evaluate(&meta.identity()), WindowRuleAction::Ignore)
+                    })
+                {
                     unmanage_window(
                         hwnd,
                         true,

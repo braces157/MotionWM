@@ -475,7 +475,8 @@ impl MonitorState {
     fn ensure_workspace(&mut self, workspace: u8) -> Result<usize, LayoutError> {
         let idx = workspace_to_index(workspace)?;
         if self.workspaces.len() <= idx {
-            self.workspaces.resize_with(idx + 1, WorkspaceState::default);
+            self.workspaces
+                .resize_with(idx + 1, WorkspaceState::default);
         }
         Ok(idx)
     }
@@ -588,9 +589,7 @@ impl LayoutEngine {
     }
 
     pub fn open_workspace_count(&self, monitor: usize) -> usize {
-        self.monitors
-            .get(monitor)
-            .map_or(0, |m| m.workspaces.len())
+        self.monitors.get(monitor).map_or(0, |m| m.workspaces.len())
     }
 
     pub fn workspace_focused_window(&self, monitor: usize, workspace: u8) -> Option<WindowId> {

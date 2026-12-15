@@ -380,7 +380,8 @@ impl AuthoritativeMonitor {
         let idx = usize::from(workspace - 1);
         while self.workspaces.len() <= idx {
             let mode = self.default_mode_for(self.workspaces.len());
-            self.workspaces.push(AuthoritativeWorkspace::with_mode(mode));
+            self.workspaces
+                .push(AuthoritativeWorkspace::with_mode(mode));
         }
         Ok(idx)
     }
@@ -598,15 +599,11 @@ impl WorkspaceModel {
     }
 
     pub fn open_workspace_count(&self, monitor: usize) -> usize {
-        self.monitors
-            .get(monitor)
-            .map_or(0, |m| m.workspaces.len())
+        self.monitors.get(monitor).map_or(0, |m| m.workspaces.len())
     }
 
     pub fn max_workspaces(&self, monitor: usize) -> usize {
-        self.monitors
-            .get(monitor)
-            .map_or(0, |m| m.max_workspaces)
+        self.monitors.get(monitor).map_or(0, |m| m.max_workspaces)
     }
 
     pub fn configure_workspaces(

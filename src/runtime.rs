@@ -1264,6 +1264,12 @@ pub mod live {
 
             // 5. Apply redraw-readiness notifications and render compositor-clock-paced frames.
             let got_ready = renderer.drain_capture_events();
+            if got_ready {
+                renderer.try_launch_pending(
+                    controller.timeline_mut(),
+                    origin.elapsed().as_nanos() as u64,
+                );
+            }
             if got_ready && !controller.has_active_previews() && renderer.has_post_slide_hold() {
                 renderer.tick_post_slide_hold(origin.elapsed().as_nanos() as u64);
                 if !renderer.is_visible() {

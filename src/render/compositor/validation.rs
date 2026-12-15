@@ -208,6 +208,13 @@ impl FrameAnalysis {
             && self.quadrant_edges.iter().all(|&q| q >= 2.)
     }
 
+    pub(super) fn painted_wide_browser_preview(&self) -> bool {
+        self.painted_oled_preview()
+            && self.worst_band_non_black_ratio > 0.05
+            && self.dark_cols & (1 << (GRID_DIM - 1)) == 0
+            && self.exposed_edge_density >= 4.
+    }
+
     pub(super) fn painted_horizontal_preview(&self) -> bool {
         let [tl, tr, bl, br] = self.quadrant_edges;
         self.large_horizontal_growth
@@ -3248,6 +3255,42 @@ mod tests {
         a.worst_band_is_seam = false;
         a.max_contiguous_dark_px = 682;
         assert!(!a.painted_oled_preview());
+    }
+
+    #[test]
+    fn mixed_dpi_grid_preview_accepts_painted_margins_but_not_the_unpainted_pane() {
+        let grid = make_grid(|_, _| rich_cell([23, 17, 13, 255]));
+        let mut a = analyze_tile_grid(&grid, 685, 2632, 2729, 858);
+        a.unexposed_bg_bgr = Some([0; 3]);
+        a.worst_band_dark_bgr = Some([0; 3]);
+        a.worst_band_non_black_ratio = 0.07;
+        a.worst_band_dark_flat_ratio = 0.92;
+        a.exposed_non_black_ratio = 0.07;
+        a.exposed_flat_ratio = 0.92;
+        a.exposed_edge_density = 1.3;
+        a.quadrant_edges = [6.1, 2.8, 4.9, 0.];
+        a.max_contiguous_dark_px = 1876;
+        a.dark_cols = 0xfff0;
+        a.seam_dark_cols = 1 << 5;
+        assert!(!a.painted_wide_browser_preview());
+        a.exposed_non_black_ratio = 0.14;
+        a.exposed_flat_ratio = 0.42;
+        a.exposed_edge_density = 6.19;
+        a.quadrant_edges = [9.9, 7.7, 10., 4.5];
+        a.max_contiguous_dark_px = 171;
+        a.dark_cols = 0x4003;
+        assert!(!a.painted_wide_browser_preview());
+        a.seam_dark_cols = 0;
+        assert!(a.painted_wide_browser_preview());
+        assert_eq!(
+            evaluate_frame_analysis(&a, 4., false),
+            FrameVerdict::SuspectFlat(RejectReason::DarkBlankFill)
+        );
+        a.dark_cols |= 1 << 15;
+        assert!(!a.painted_wide_browser_preview());
+        a.dark_cols = 0x4003;
+        a.worst_band_non_black_ratio = 0.;
+        assert!(!a.painted_wide_browser_preview());
     }
 
     #[test]

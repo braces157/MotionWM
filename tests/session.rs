@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use motionwm::commands::ManagerCommand;
-use motionwm::config::MotionConfig;
+use motionwm::config::{MotionConfig, RendererMode};
 use motionwm::input::{HotkeyRouter, InputAction, KeyEvent, StartMask, vk};
 use motionwm::ipc::{
     IpcError, IpcRequest, IpcResponse, SingleInstanceGuard, send_request, serve_one_request,
@@ -19,8 +19,117 @@ fn example_toml_config_parses_and_validates() {
     assert_eq!(cfg.input.bare_win_message, "Wincast_Toggle");
     assert_eq!(cfg.appearance.focused_border_hex, "#ceb8f8");
     assert_eq!(cfg.appearance.unfocused_border_hex, "#47434f");
+    assert_eq!(cfg.motion.effective_renderer(), RendererMode::Hybrid);
+    assert!(cfg.motion.uses_compositor_slides());
     let engine = cfg.build_rule_engine().expect("build rule engine");
     assert!(engine.rules().len() >= 7);
+}
+
+#[test]
+fn renderer_mode_selection_validation_and_backward_compatibility() {
+    // Omitted renderer + default compositor_slides=false -> legacy (non-compositor)
+    let bare = MotionConfig::from_toml_str("[motion]").expect("bare motion");
+    assert_eq!(bare.motion.effective_renderer(), RendererMode::Legacy);
+    assert!(!bare.motion.uses_compositor_slides());
+
+    // Omitted renderer + compositor_slides=true -> seamless upgrade to hybrid
+    let legacy_slides =
+        MotionConfig::from_toml_str("[motion]\ncompositor_slides = true").expect("slides");
+    assert_eq!(
+        legacy_slides.motion.effective_renderer(),
+        RendererMode::Hybrid
+    );
+    assert!(legacy_slides.motion.uses_compositor_slides());
+
+    // Explicit legacy selection stays legacy with compositor_slides honored
+    let explicit_legacy =
+        MotionConfig::from_toml_str("[motion]\nrenderer = \"legacy\"\ncompositor_slides = true")
+            .expect("explicit legacy");
+    assert_eq!(
+        explicit_legacy.motion.effective_renderer(),
+        RendererMode::Legacy
+    );
+    assert!(explicit_legacy.motion.uses_compositor_slides());
+
+    // Explicit hybrid enables compositor_slides automatically even when omitted
+    let explicit_hybrid =
+        MotionConfig::from_toml_str("[motion]\nrenderer = \"hybrid\"\ngpu_memory_budget_mb = 256\nmax_cached_surfaces = 20\nmax_variants_per_window = 4\ncapture_retention_ms = 5000\nadaptive_repaint_protection = true\ndiagnostics = true")
+            .expect("explicit hybrid");
+    assert_eq!(
+        explicit_hybrid.motion.effective_renderer(),
+        RendererMode::Hybrid
+    );
+    assert!(explicit_hybrid.motion.uses_compositor_slides());
+    assert_eq!(explicit_hybrid.motion.gpu_memory_budget_mb, 256);
+    assert!(explicit_hybrid.motion.diagnostics);
+
+    // Explicit native or enabled=false -> native with compositor slides disabled
+    let native = MotionConfig::from_toml_str("[motion]\nrenderer = \"native\"").expect("native");
+    assert_eq!(native.motion.effective_renderer(), RendererMode::Native);
+    assert!(!native.motion.uses_compositor_slides());
+    let disabled = MotionConfig::from_toml_str("[motion]\nenabled = false\nrenderer = \"hybrid\"")
+        .expect("disabled");
+    assert_eq!(disabled.motion.effective_renderer(), RendererMode::Native);
+    assert!(!disabled.motion.uses_compositor_slides());
+
+    // Invalid hybrid settings rejected cleanly
+    for bad in [
+        "renderer = \"unknown\"",
+        "gpu_memory_budget_mb = 8",
+        "gpu_memory_budget_mb = 2048",
+        "max_cached_surfaces = 1",
+        "max_cached_surfaces = 65",
+        "max_variants_per_window = 0",
+        "max_variants_per_window = 9",
+        "capture_retention_ms = 60001",
+    ] {
+        assert!(
+            MotionConfig::from_toml_str(&format!("[motion]\n{bad}")).is_err(),
+            "expected error for {bad}"
+        );
+    }
+}
+
+#[test]
+fn win_up_and_win_down_chords_remain_reliable_across_repeated_presses() {
+    let mut r = HotkeyRouter::new(2);
+    for expected_dir in [
+        (vk::UP, Direction::Up),
+        (vk::DOWN, Direction::Down),
+        (vk::UP, Direction::Up),
+        (vk::DOWN, Direction::Down),
+    ] {
+        assert_eq!(
+            r.on_key(KeyEvent {
+                vk: vk::LWIN,
+                is_key_down: true
+            }),
+            InputAction::PassThrough
+        );
+        assert_eq!(
+            r.on_key(KeyEvent {
+                vk: expected_dir.0,
+                is_key_down: true
+            }),
+            InputAction::Command(ManagerCommand::MoveDirection {
+                direction: expected_dir.1
+            })
+        );
+        assert_eq!(
+            r.on_key(KeyEvent {
+                vk: expected_dir.0,
+                is_key_down: false
+            }),
+            InputAction::Consume
+        );
+        assert_eq!(
+            r.on_key(KeyEvent {
+                vk: vk::LWIN,
+                is_key_down: false
+            }),
+            InputAction::PassThrough
+        );
+    }
 }
 
 #[test]

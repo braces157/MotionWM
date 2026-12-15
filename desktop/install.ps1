@@ -1,0 +1,76 @@
+param(
+    [Parameter(ParameterSetName='Full')][switch]$StartWithWindows,
+    [Parameter(Mandatory,ParameterSetName='Engine')][switch]$EngineOnly
+)
+
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+$engine = Join-Path $root 'target\release\motionwm.exe'
+$compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+$icon = Join-Path $root 'assets\brand\icons\favicon.ico'
+$installDir = Join-Path $env:LOCALAPPDATA 'Programs\MotionWM'
+$tray = Join-Path $installDir 'MotionWMTray.exe'
+$configDir = Join-Path $env:APPDATA 'MotionWM'
+$config = Join-Path $configDir 'config.toml'
+
+if (-not (Test-Path -LiteralPath $engine -PathType Leaf)) {
+    throw "Missing $engine. Run cargo build --release --bin motionwm first."
+}
+if (!$EngineOnly -and -not (Test-Path -LiteralPath $compiler -PathType Leaf)) {
+    throw "Missing .NET Framework compiler at $compiler."
+}
+if (Get-Process -Name motionwm -ErrorAction SilentlyContinue) {
+    throw 'Stop tiling with Alt+Shift+Q before updating MotionWM.'
+}
+if ($EngineOnly -and !(Test-Path -LiteralPath $tray -PathType Leaf)) {
+    throw 'Install the MotionWM tray app before using -EngineOnly.'
+}
+if (!$EngineOnly -and (Get-Process -Name MotionWMTray -ErrorAction SilentlyContinue)) {
+    throw 'Choose Exit in the tray to replace the tray app, or use -EngineOnly to update tiling.'
+}
+
+[void][IO.Directory]::CreateDirectory($configDir)
+if (-not (Test-Path -LiteralPath $config)) {
+    [IO.File]::Copy((Join-Path $root 'config.example.toml'), $config)
+}
+& $engine config-check $config
+if ($LASTEXITCODE -ne 0) {
+    throw "MotionWM could not validate $config."
+}
+
+[void][IO.Directory]::CreateDirectory($installDir)
+if ($EngineOnly) {
+    Copy-Item -LiteralPath $engine -Destination (Join-Path $installDir 'motionwm.exe') -Force
+    Write-Host 'Updated MotionWM. Choose Start tiling in the tray or open MotionWM from Start.'
+    return
+}
+$options = @(
+    '/nologo', '/target:winexe', '/platform:x64', '/langversion:5', '/optimize+'
+    '/reference:System.Windows.Forms.dll', '/reference:System.Drawing.dll'
+    "/out:$(Join-Path $installDir 'MotionWMTray.new.exe')"
+)
+if (Test-Path -LiteralPath $icon -PathType Leaf) {
+    $options += "/win32icon:$icon"
+}
+& $compiler @options (Join-Path $PSScriptRoot 'MotionWMTray.cs') (Join-Path $PSScriptRoot 'WincastShortcut.cs')
+if ($LASTEXITCODE -ne 0) {
+    throw 'Tray compilation failed.'
+}
+Copy-Item -LiteralPath $engine -Destination (Join-Path $installDir 'motionwm.exe') -Force
+Move-Item -LiteralPath (Join-Path $installDir 'MotionWMTray.new.exe') -Destination $tray -Force
+
+$programs = [Environment]::GetFolderPath('Programs', 'Create')
+$startMenuLink = Join-Path $programs 'MotionWM.lnk'
+$shell = New-Object -ComObject WScript.Shell
+$shortcut = $shell.CreateShortcut($startMenuLink)
+$shortcut.TargetPath = $tray
+$shortcut.Arguments = ''
+$shortcut.WorkingDirectory = $installDir
+$shortcut.IconLocation = "$tray,0"
+$shortcut.Save()
+
+if ($StartWithWindows) {
+    $startupLink = Join-Path ([Environment]::GetFolderPath('Startup', 'Create')) 'MotionWM.lnk'
+    Copy-Item -LiteralPath $startMenuLink -Destination $startupLink -Force
+}
+Write-Host "Installed MotionWM at $installDir. Launch MotionWM from the Start menu."

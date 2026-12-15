@@ -2312,6 +2312,7 @@ mod tests {
             swap_chain: &IDXGISwapChain1,
             color: [f32; 4],
         ) {
+            let _guard = d3d11.lock_context();
             unsafe {
                 let back_buf: ID3D11Texture2D =
                     swap_chain.GetBuffer(0).expect("swapchain backbuffer");

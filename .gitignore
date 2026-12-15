@@ -30,3 +30,6 @@
 /assets/brand/svg/*
 !/assets/brand/svg/motionwm-horizontal-color.svg
 !/assets/brand/svg/motionwm-horizontal-dark.svg
+!/assets/brand/icons/
+/assets/brand/icons/*
+!/assets/brand/icons/favicon.ico

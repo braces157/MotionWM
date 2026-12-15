@@ -4,7 +4,11 @@
 
 Save your work. Exit any other window manager and any helper that owns the same shortcuts. If you use GlazeWM, also stop GlazeMotion or WorkspaceHotkeys if you run them. Confirm that your windows are accessible before starting MotionWM.
 
-Keep a second PowerShell window open in the project directory. Use the same Windows account that started the session.
+Use the same Windows account that started the session. The commands below assume you built MotionWM in the project directory. For the installed app, replace `.\target\release\motionwm.exe` with `& "$env:LOCALAPPDATA\Programs\MotionWM\motionwm.exe"`.
+
+## Disable automatic startup
+
+Right-click the MotionWM tray icon and clear **Start with Windows**. If the app won't open, press **Win + R**, enter `shell:startup`, and remove the **MotionWM** shortcut. This leaves the installed app and your configuration in place.
 
 ## Stop a running session
 
@@ -14,7 +18,7 @@ Press **Alt + Shift + Q** or run the following command.
 .\target\release\motionwm.exe stop
 ```
 
-Wait for the session terminal to return to its prompt. Check the session from PowerShell if you’re unsure whether it exited.
+The installed tray stays open to handle Left Win for Wincast. To release that shortcut too, right-click the tray icon and choose **Exit**. Check the tiling session from PowerShell if you’re unsure whether it exited.
 
 ```powershell
 .\target\release\motionwm.exe status

@@ -7,9 +7,10 @@
 # Choose equal_columns, rows, grid, vertical_stack, horizontal_stack,
 # right_main_vertical_stack, bottom_main_horizontal_stack or dwindle.
 default_mode = "equal_columns"
-# Optional starting profiles for local workspaces 1 through 4 on each monitor.
+# Optional starting profiles for local workspaces (length between local and max workspaces).
 # workspace_modes = ["equal_columns", "grid", "vertical_stack", "dwindle"]
 local_workspaces_per_monitor = 4
+max_workspaces_per_monitor = 10
 persistent_empty_workspaces = true
 focus_follows_cursor = false
 

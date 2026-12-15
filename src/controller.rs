@@ -632,7 +632,8 @@ impl<B: PlatformBackend> Controller<B> {
         }
         if let ManagerCommand::RemoveMonitor { monitor } = command {
             let fallback_idx = if monitor == 0 { 0 } else { monitor - 1 };
-            for ws in 1..=(crate::layout::LOCAL_WORKSPACES as u8) {
+            let open = self.model.open_workspace_count(fallback_idx) as u8;
+            for ws in 1..=open {
                 if self.model.active_workspace(fallback_idx) != Some(ws) {
                     bg_workspaces.push((fallback_idx, ws));
                 }

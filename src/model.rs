@@ -8,8 +8,9 @@ use crate::layout::dwindle::{
     directional_score, split_rect,
 };
 use crate::layout::{
-    DEFAULT_TILE_WEIGHT, Direction, LOCAL_WORKSPACES, LayoutError, MIN_TILE_WEIGHT, MonitorSpec,
-    Rect, ResizeAxis, SplitAxis, TilePlacement, Visibility, VisibilityChange, WindowId,
+    DEFAULT_TILE_WEIGHT, Direction, LOCAL_WORKSPACES, LayoutError, MAX_LOCAL_WORKSPACES,
+    MIN_TILE_WEIGHT, MonitorSpec, Rect, ResizeAxis, SplitAxis, TilePlacement, Visibility,
+    VisibilityChange, WindowId,
 };
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Default, Serialize, Deserialize)]
@@ -150,6 +151,13 @@ enum SlotChange {
 }
 
 impl AuthoritativeWorkspace {
+    fn with_mode(mode: LayoutMode) -> Self {
+        Self {
+            mode,
+            ..Self::default()
+        }
+    }
+
     fn tiling_contains(&self, id: WindowId) -> bool {
         self.equal_tiles.iter().any(|t| t.id == id)
     }
@@ -336,11 +344,34 @@ struct AuthoritativeMonitor {
     spec: MonitorSpec,
     usable_rect: Rect,
     inner_gap_px: i32,
+    default_workspaces: usize,
+    max_workspaces: usize,
+    default_mode: LayoutMode,
+    workspace_modes: Vec<LayoutMode>,
     active_workspace: usize,
-    workspaces: [AuthoritativeWorkspace; LOCAL_WORKSPACES],
+    workspaces: Vec<AuthoritativeWorkspace>,
 }
 
 impl AuthoritativeMonitor {
+    fn default_mode_for(&self, ws_idx: usize) -> LayoutMode {
+        self.workspace_modes
+            .get(ws_idx)
+            .copied()
+            .unwrap_or(self.default_mode)
+    }
+
+    fn ensure_workspace(&mut self, workspace: u8) -> Result<usize, LayoutError> {
+        if workspace == 0 || usize::from(workspace) > self.max_workspaces {
+            return Err(LayoutError::InvalidWorkspace(workspace));
+        }
+        let idx = usize::from(workspace - 1);
+        while self.workspaces.len() <= idx {
+            let mode = self.default_mode_for(self.workspaces.len());
+            self.workspaces.push(AuthoritativeWorkspace::with_mode(mode));
+        }
+        Ok(idx)
+    }
+
     fn slots(&self, index: usize) -> Vec<TilePlacement> {
         let ws = &self.workspaces[self.active_workspace];
         let mut tiles = Vec::with_capacity(ws.equal_tiles.len());
@@ -458,18 +489,25 @@ impl WorkspaceModel {
         }
         let mut monitors = Vec::with_capacity(specs.len());
         for spec in specs {
-            if !(1..=LOCAL_WORKSPACES as u8).contains(&spec.initial_workspace) {
+            if !(1..=MAX_LOCAL_WORKSPACES as u8).contains(&spec.initial_workspace) {
                 return Err(LayoutError::InvalidWorkspace(spec.initial_workspace).into());
             }
             let usable_rect = spec.usable_rect();
             let inner_gap_px = spec.inner_gap_px();
             let active_workspace = (spec.initial_workspace - 1) as usize;
+            let ws_count = LOCAL_WORKSPACES.max(spec.initial_workspace as usize);
             monitors.push(AuthoritativeMonitor {
                 spec,
                 usable_rect,
                 inner_gap_px,
+                default_workspaces: LOCAL_WORKSPACES,
+                max_workspaces: MAX_LOCAL_WORKSPACES,
+                default_mode: LayoutMode::EqualColumns,
+                workspace_modes: Vec::new(),
                 active_workspace,
-                workspaces: std::array::from_fn(|_| AuthoritativeWorkspace::default()),
+                workspaces: (0..ws_count)
+                    .map(|_| AuthoritativeWorkspace::default())
+                    .collect(),
             });
         }
 
@@ -546,11 +584,78 @@ impl WorkspaceModel {
         self.windows.values()
     }
 
+    pub fn open_workspace_count(&self, monitor: usize) -> usize {
+        self.monitors
+            .get(monitor)
+            .map_or(0, |m| m.workspaces.len())
+    }
+
+    pub fn max_workspaces(&self, monitor: usize) -> usize {
+        self.monitors
+            .get(monitor)
+            .map_or(0, |m| m.max_workspaces)
+    }
+
+    pub fn configure_workspaces(
+        &mut self,
+        default_workspaces: usize,
+        max_workspaces: usize,
+        default_mode: LayoutMode,
+        workspace_modes: &[LayoutMode],
+    ) {
+        let max_ws = max_workspaces.clamp(1, MAX_LOCAL_WORKSPACES);
+        let def_ws = default_workspaces.clamp(1, max_ws);
+        for m_idx in 0..self.monitors.len() {
+            let highest_occupied = self
+                .windows
+                .values()
+                .filter(|w| w.monitor == m_idx)
+                .map(|w| usize::from(w.workspace))
+                .max()
+                .unwrap_or(0);
+            let mon = &mut self.monitors[m_idx];
+            let effective_max = max_ws.max(highest_occupied).max(mon.active_workspace + 1);
+            mon.default_workspaces = def_ws;
+            mon.max_workspaces = effective_max;
+            mon.default_mode = default_mode;
+            mon.workspace_modes = workspace_modes.to_vec();
+            while mon.workspaces.len() < def_ws {
+                let mode = mon.default_mode_for(mon.workspaces.len());
+                mon.workspaces.push(AuthoritativeWorkspace::with_mode(mode));
+            }
+            self.collapse_trailing_empty(m_idx);
+        }
+    }
+
+    fn collapse_trailing_empty(&mut self, monitor: usize) {
+        let Some(mon) = self.monitors.get(monitor) else {
+            return;
+        };
+        let mut len = mon.workspaces.len();
+        let default_ws = mon.default_workspaces;
+        let active_ws = mon.active_workspace;
+        while len > default_ws {
+            let idx = len - 1;
+            let ws_num = (idx + 1) as u8;
+            let occupied = active_ws == idx
+                || self
+                    .windows
+                    .values()
+                    .any(|w| w.monitor == monitor && w.workspace == ws_num);
+            if occupied {
+                break;
+            }
+            len -= 1;
+        }
+        self.monitors[monitor].workspaces.truncate(len);
+    }
+
     pub fn workspace_layout_mode(&self, monitor: usize, workspace: u8) -> Option<LayoutMode> {
         let ws_idx = ws_index(workspace).ok()?;
         self.monitors
             .get(monitor)
-            .map(|m| m.workspaces[ws_idx].mode)
+            .and_then(|m| m.workspaces.get(ws_idx))
+            .map(|ws| ws.mode)
     }
 
     pub fn set_workspace_layout_mode(
@@ -559,11 +664,11 @@ impl WorkspaceModel {
         workspace: u8,
         mode: LayoutMode,
     ) -> Result<(), ModelError> {
-        let ws_idx = ws_index(workspace)?;
         let mon = self
             .monitors
             .get_mut(monitor)
             .ok_or(LayoutError::InvalidMonitor(monitor))?;
+        let ws_idx = mon.ensure_workspace(workspace)?;
         mon.workspaces[ws_idx].mode = mode;
         Ok(())
     }
@@ -618,11 +723,11 @@ impl WorkspaceModel {
         if target_mon >= self.monitors.len() {
             return Err(LayoutError::InvalidMonitor(target_mon).into());
         }
-        let ws_idx = match workspace {
-            Some(w) => ws_index(w)?,
-            None => self.monitors[target_mon].active_workspace,
-        };
         let mon = &mut self.monitors[target_mon];
+        let ws_idx = match workspace {
+            Some(w) => mon.ensure_workspace(w)?,
+            None => mon.active_workspace,
+        };
         let usable = mon.usable_rect;
         let gap = mon.inner_gap_px;
         mon.active_workspace = ws_idx;
@@ -655,6 +760,7 @@ impl WorkspaceModel {
                 min_size: None,
             },
         );
+        self.collapse_trailing_empty(target_mon);
         Ok(())
     }
 
@@ -680,6 +786,7 @@ impl WorkspaceModel {
             }
             ws.ensure_focus();
         }
+        self.collapse_trailing_empty(managed.monitor);
         Ok(id)
     }
 
@@ -692,9 +799,10 @@ impl WorkspaceModel {
         if target_mon >= self.monitors.len() {
             return Err(LayoutError::InvalidMonitor(target_mon).into());
         }
-        let ws_idx = ws_index(workspace)?;
+        let ws_idx = self.monitors[target_mon].ensure_workspace(workspace)?;
         self.monitors[target_mon].active_workspace = ws_idx;
         self.monitors[target_mon].workspaces[ws_idx].ensure_focus();
+        self.collapse_trailing_empty(target_mon);
         self.focused_monitor = target_mon;
         Ok(())
     }
@@ -706,7 +814,6 @@ impl WorkspaceModel {
         monitor: Option<usize>,
         workspace: u8,
     ) -> Result<(), ModelError> {
-        let dst_ws_idx = ws_index(workspace)?;
         let id = match window {
             Some(w) => w,
             None => self.focused_window().ok_or(LayoutError::NoFocusedWindow)?,
@@ -719,11 +826,13 @@ impl WorkspaceModel {
         if dst_mon >= self.monitors.len() {
             return Err(LayoutError::InvalidMonitor(dst_mon).into());
         }
+        let dst_ws_idx = self.monitors[dst_mon].ensure_workspace(workspace)?;
         let src_ws_idx = (managed.workspace - 1) as usize;
 
         if managed.monitor == dst_mon && src_ws_idx == dst_ws_idx {
             self.monitors[dst_mon].active_workspace = dst_ws_idx;
             self.monitors[dst_mon].workspaces[dst_ws_idx].focused_window = Some(id);
+            self.collapse_trailing_empty(dst_mon);
             self.focused_monitor = dst_mon;
             return Ok(());
         }
@@ -766,6 +875,10 @@ impl WorkspaceModel {
             entry.monitor = dst_mon;
             entry.workspace = workspace;
         }
+        self.collapse_trailing_empty(managed.monitor);
+        if managed.monitor != dst_mon {
+            self.collapse_trailing_empty(dst_mon);
+        }
         Ok(())
     }
 
@@ -791,6 +904,7 @@ impl WorkspaceModel {
         if ws.mode == LayoutMode::Dwindle {
             let _ = ws.dwindle.set_focus(window);
         }
+        self.collapse_trailing_empty(managed.monitor);
         Ok(())
     }
 
@@ -1240,20 +1354,32 @@ impl WorkspaceModel {
 
         // Minimized windows retain membership without occupying a tile.
         let mut migrated = 0usize;
+        let mut needed_minimized_ws: Vec<u8> = Vec::new();
         for win in self.windows.values_mut() {
             if win.monitor == removed_idx && matches!(win.mode, WindowMode::Minimized { .. }) {
                 win.monitor = fallback_idx;
+                needed_minimized_ws.push(win.workspace);
                 migrated += 1;
             } else if win.monitor > removed_idx {
                 win.monitor -= 1;
             }
+        }
+        for ws_num in needed_minimized_ws {
+            let _ = self.monitors[fallback_idx].ensure_workspace(ws_num);
         }
 
         // Migrate every window from the disconnected monitor to the fallback monitor's matching workspace.
         let fallback_usable = self.monitors[fallback_idx].usable_rect;
         let fallback_gap = self.monitors[fallback_idx].inner_gap_px;
         for (ws_idx, ws) in removed.workspaces.into_iter().enumerate() {
-            let dst_ws = &mut self.monitors[fallback_idx].workspaces[ws_idx];
+            if ws.equal_tiles.is_empty() && ws.floating.is_empty() && ws.fullscreen.is_none() {
+                continue;
+            }
+            let ws_num = (ws_idx + 1) as u8;
+            let Ok(dst_idx) = self.monitors[fallback_idx].ensure_workspace(ws_num) else {
+                continue;
+            };
+            let dst_ws = &mut self.monitors[fallback_idx].workspaces[dst_idx];
             for tile in ws.equal_tiles {
                 let _ = dst_ws.insert_tiled(tile.id, fallback_usable, fallback_gap);
                 if let Some(w) = self.windows.get_mut(&tile.id) {
@@ -1282,6 +1408,7 @@ impl WorkspaceModel {
         } else if self.focused_monitor > removed_idx {
             self.focused_monitor -= 1;
         }
+        self.collapse_trailing_empty(fallback_idx);
         Ok(migrated)
     }
 
@@ -1300,7 +1427,9 @@ impl WorkspaceModel {
         let Ok(ws_idx) = ws_index(workspace) else {
             return;
         };
-        if monitor < self.monitors.len() {
+        if let Some(mon) = self.monitors.get(monitor)
+            && ws_idx < mon.workspaces.len()
+        {
             self.append_workspace_placements(monitor, ws_idx, out);
         }
     }
@@ -1509,7 +1638,7 @@ pub(crate) fn diff_visibility(
 }
 
 fn ws_index(workspace: u8) -> Result<usize, LayoutError> {
-    if (1..=LOCAL_WORKSPACES as u8).contains(&workspace) {
+    if (1..=MAX_LOCAL_WORKSPACES as u8).contains(&workspace) {
         Ok((workspace - 1) as usize)
     } else {
         Err(LayoutError::InvalidWorkspace(workspace))

@@ -20,7 +20,7 @@ pub mod live {
         DEFAULT_INSTANCE_MUTEX, DEFAULT_IPC_PIPE, IpcRequest, IpcResponse, SingleInstanceGuard,
         serve_one_request,
     };
-    use crate::layout::{LOCAL_WORKSPACES, Rect, WindowId};
+    use crate::layout::{Rect, WindowId};
     use crate::model::{HandleFingerprint, WindowMode, WorkspaceModel};
     use crate::recovery::{EMERGENCY_STOP_EVENT_NAME, RecoveryJournal};
     use crate::render::clock::CompositorPacer;
@@ -783,7 +783,7 @@ pub mod live {
                         }
                     }
                     CompatCommand::FocusNextWorkspace | CompatCommand::FocusPrevWorkspace => {
-                        let count = LOCAL_WORKSPACES as u8;
+                        let count = (model.open_workspace_count(monitor) as u8).max(1);
                         let steps = if matches!(action, CompatCommand::FocusPrevWorkspace) {
                             count - 1
                         } else {
@@ -873,7 +873,7 @@ pub mod live {
             }
 
             // 4. Drain named-pipe CLI IPC requests.
-            let previous_modes = config.layout.modes();
+            let previous_layout = config.layout.clone();
             let previous_motion = config.motion;
             let previous_appearance = config.appearance.clone();
             let reset_previews = drain_ipc_requests(
@@ -889,7 +889,12 @@ pub mod live {
                 &shutdown_flag,
             );
 
-            let layout_changed = previous_modes != config.layout.modes();
+            let layout_changed = previous_layout.modes() != config.layout.modes()
+                || previous_layout.default_mode != config.layout.default_mode
+                || previous_layout.local_workspaces_per_monitor
+                    != config.layout.local_workspaces_per_monitor
+                || previous_layout.max_workspaces_per_monitor
+                    != config.layout.max_workspaces_per_monitor;
             if reset_previews
                 || layout_changed
                 || (renderer.is_visible()
@@ -906,7 +911,7 @@ pub mod live {
                 sync_visible_windows(controller.model(), &mut renderer);
             }
             if layout_changed {
-                apply_layout_defaults(controller.model_mut(), Some(previous_modes), &config);
+                apply_layout_defaults(controller.model_mut(), Some(&previous_layout), &config);
                 reapply_visible_bounds(&mut controller, &by_hwnd, &config);
                 if let Some(ws) = &bar_ws {
                     ws.update_snapshot(build_bar_snapshot(controller.model(), in_resize, &by_hwnd));
@@ -1808,17 +1813,24 @@ pub mod live {
 
     fn apply_layout_defaults(
         model: &mut WorkspaceModel,
-        previous: Option<[crate::model::LayoutMode; LOCAL_WORKSPACES]>,
+        previous: Option<&crate::config::LayoutSection>,
         config: &MotionConfig,
     ) {
-        for (index, mode) in config.layout.modes().into_iter().enumerate() {
-            if previous.is_some_and(|old| old[index] == mode) {
-                continue;
-            }
-            for monitor in 0..model.monitor_count() {
-                model
-                    .set_workspace_layout_mode(monitor, (index + 1) as u8, mode)
-                    .expect("valid workspace");
+        let configured_modes = config.layout.modes();
+        model.configure_workspaces(
+            config.layout.local_workspaces_per_monitor,
+            config.layout.max_workspaces_per_monitor,
+            config.layout.default_mode,
+            &configured_modes,
+        );
+        for monitor in 0..model.monitor_count() {
+            let open = model.open_workspace_count(monitor);
+            for ws_num in 1..=(open as u8) {
+                let mode = config.layout.mode_for_workspace(ws_num);
+                if previous.is_some_and(|old| old.mode_for_workspace(ws_num) == mode) {
+                    continue;
+                }
+                let _ = model.set_workspace_layout_mode(monitor, ws_num, mode);
             }
         }
     }

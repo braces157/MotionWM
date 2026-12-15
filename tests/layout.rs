@@ -454,12 +454,12 @@ fn error_conditions_are_reported_cleanly() {
             .apply(
                 Command::SwitchWorkspace {
                     monitor: None,
-                    workspace: 5,
+                    workspace: 11,
                 },
                 2,
             )
             .unwrap_err(),
-        LayoutError::InvalidWorkspace(5)
+        LayoutError::InvalidWorkspace(11)
     );
     assert_eq!(
         engine
@@ -515,4 +515,162 @@ fn display_info_converts_to_monitor_spec() {
     assert_eq!(spec.usable_rect(), Rect::new(119, 32, 2729, 1736));
     assert_eq!(spec.inner_gap_px(), 21);
     assert_eq!(spec.outer_gap_px(), 14);
+}
+
+#[test]
+fn dynamic_workspaces_expand_on_demand_and_collapse_trailing_empty() {
+    use motionwm::commands::{CommandDispatcher, ManagerCommand};
+    use motionwm::compat_ws::BarStateSnapshot;
+    use motionwm::input::{HotkeyRouter, InputAction, KeyEvent, vk};
+    use motionwm::model::{LayoutMode, WorkspaceModel};
+
+    let mut model = WorkspaceModel::new(desktop_specs(), 1).unwrap();
+    assert_eq!(model.open_workspace_count(0), 4);
+    assert_eq!(model.open_workspace_count(1), 4);
+
+    // Switching to workspace 8 expands monitor 1 to 8 open workspaces.
+    model.switch_workspace(None, 8).unwrap();
+    assert_eq!(model.open_workspace_count(1), 8);
+    assert_eq!(model.active_workspace(1), Some(8));
+    assert_eq!(model.open_workspace_count(0), 4);
+
+    // Bar snapshot exposes dynamic workspaces with fixed stride 10 per monitor.
+    let snap = BarStateSnapshot::from_model(&model, false, &|_| None);
+    assert_eq!(snap.monitors[0].workspaces.len(), 4);
+    assert_eq!(snap.monitors[1].workspaces.len(), 8);
+    assert_eq!(snap.monitors[1].workspaces[0].name, "11");
+    assert_eq!(snap.monitors[1].workspaces[7].name, "18");
+    assert_eq!(snap.resolve_workspace_name("10"), Some((1, 10)));
+    assert_eq!(snap.resolve_workspace_name("19"), Some((1, 9)));
+
+    // Open a window on ws 6, then switch to ws 1 -> ws 7..8 collapse, ws 1..6 remain.
+    model
+        .open_window(WindowId(1), None, Some(1), Some(6), None)
+        .unwrap();
+    assert_eq!(model.open_workspace_count(1), 6);
+    model.switch_workspace(Some(1), 1).unwrap();
+    assert_eq!(model.open_workspace_count(1), 6);
+
+    // Close the window on ws 6 -> trailing empty ws 5..6 collapse back to 4.
+    model.close_window(Some(WindowId(1))).unwrap();
+    assert_eq!(model.open_workspace_count(1), 4);
+
+    // A minimized window on ws 7 prevents collapsing ws 7 when switching away.
+    model
+        .open_window(WindowId(2), None, Some(1), Some(7), None)
+        .unwrap();
+    model.minimize_window(WindowId(2)).unwrap();
+    model.switch_workspace(Some(1), 1).unwrap();
+    assert_eq!(model.open_workspace_count(1), 7);
+
+    // Closing the minimized window collapses back to default 4.
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::CloseWindow {
+            window: Some(WindowId(2)),
+        },
+        10,
+    )
+    .unwrap();
+    assert_eq!(model.open_workspace_count(1), 4);
+
+    // LayoutEngine also expands up to 10 and collapses trailing empty above 4.
+    let mut engine = LayoutEngine::new(desktop_specs(), 1).unwrap();
+    assert_eq!(engine.open_workspace_count(1), 4);
+    engine
+        .apply(
+            Command::SwitchWorkspace {
+                monitor: None,
+                workspace: 10,
+            },
+            1,
+        )
+        .unwrap();
+    assert_eq!(engine.open_workspace_count(1), 10);
+    engine
+        .apply(
+            Command::SwitchWorkspace {
+                monitor: None,
+                workspace: 2,
+            },
+            2,
+        )
+        .unwrap();
+    assert_eq!(engine.open_workspace_count(1), 4);
+
+    // HotkeyRouter routes Win+1..9/0 and Win+Shift+1..9/0 to workspaces 1..=10.
+    let mut router = HotkeyRouter::default();
+    let expected_keys = [
+        (vk::KEY_1, 1u8),
+        (vk::KEY_2, 2),
+        (vk::KEY_3, 3),
+        (vk::KEY_4, 4),
+        (vk::KEY_5, 5),
+        (vk::KEY_6, 6),
+        (vk::KEY_7, 7),
+        (vk::KEY_8, 8),
+        (vk::KEY_9, 9),
+        (vk::KEY_0, 10),
+    ];
+    for (key, ws) in expected_keys {
+        router.on_key(KeyEvent {
+            vk: vk::LWIN,
+            is_key_down: true,
+        });
+        assert_eq!(
+            router.on_key(KeyEvent {
+                vk: key,
+                is_key_down: true,
+            }),
+            InputAction::Command(ManagerCommand::SwitchWorkspace {
+                monitor: None,
+                workspace: ws,
+            })
+        );
+        router.on_key(KeyEvent {
+            vk: key,
+            is_key_down: false,
+        });
+        router.on_key(KeyEvent {
+            vk: vk::LWIN,
+            is_key_down: false,
+        });
+
+        router.on_key(KeyEvent {
+            vk: vk::LWIN,
+            is_key_down: true,
+        });
+        router.on_key(KeyEvent {
+            vk: vk::LSHIFT,
+            is_key_down: true,
+        });
+        assert_eq!(
+            router.on_key(KeyEvent {
+                vk: key,
+                is_key_down: true,
+            }),
+            InputAction::Command(ManagerCommand::MoveAndFollow {
+                window: None,
+                monitor: None,
+                workspace: ws,
+            })
+        );
+        router.on_key(KeyEvent {
+            vk: key,
+            is_key_down: false,
+        });
+        router.on_key(KeyEvent {
+            vk: vk::LSHIFT,
+            is_key_down: false,
+        });
+        router.on_key(KeyEvent {
+            vk: vk::LWIN,
+            is_key_down: false,
+        });
+    }
+
+    // Dynamic workspace gets configured default mode.
+    model.configure_workspaces(4, 10, LayoutMode::Dwindle, &[LayoutMode::EqualColumns]);
+    model.switch_workspace(Some(1), 6).unwrap();
+    assert_eq!(model.workspace_layout_mode(1, 6), Some(LayoutMode::Dwindle));
 }

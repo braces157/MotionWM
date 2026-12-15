@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tungstenite::{Message, accept};
 
-use crate::layout::{Direction, LOCAL_WORKSPACES, Rect, ResizeAxis, SplitAxis, WindowId};
+use crate::layout::{Direction, MAX_LOCAL_WORKSPACES, Rect, ResizeAxis, SplitAxis, WindowId};
 use crate::model::{LayoutMode, WindowMode, WorkspaceModel};
 
 /// Commands sent from external bars (YASB, Caelestia, Zebar, custom bars) over WebSocket.
@@ -86,6 +86,7 @@ pub struct BarMonitor {
     pub work_rect: Rect,
     pub scale_factor: f64,
     pub has_focus: bool,
+    pub max_workspaces: usize,
     pub workspaces: Vec<BarWorkspace>,
 }
 
@@ -116,12 +117,14 @@ impl BarStateSnapshot {
             };
             let usable = model.monitor_usable_rect(m_idx).unwrap_or(spec.work_rect);
             let active_ws = model.active_workspace(m_idx).unwrap_or(1);
-            let mut workspaces = Vec::with_capacity(LOCAL_WORKSPACES);
+            let open_ws = model.open_workspace_count(m_idx);
+            let max_ws = model.max_workspaces(m_idx).max(1);
+            let mut workspaces = Vec::with_capacity(open_ws);
 
-            for ws_num in 1..=(LOCAL_WORKSPACES as u8) {
+            for ws_num in 1..=(open_ws as u8) {
                 let is_displayed = active_ws == ws_num;
                 let ws_has_focus = m_idx == focused_mon && is_displayed;
-                let global_num = m_idx * LOCAL_WORKSPACES + ws_num as usize;
+                let global_num = m_idx * max_ws + ws_num as usize;
 
                 let mut ws_windows = Vec::new();
                 for managed in model.all_windows() {
@@ -185,6 +188,7 @@ impl BarStateSnapshot {
                 work_rect: spec.work_rect,
                 scale_factor: (spec.dpi as f64) / 96.0,
                 has_focus: m_idx == focused_mon,
+                max_workspaces: max_ws,
                 workspaces,
             });
         }
@@ -260,7 +264,7 @@ impl BarStateSnapshot {
         json!({ "tilingDirection": dir })
     }
 
-    /// Resolves a workspace `name` (either global `"1".."8"` or local `"1".."4"`) to `(monitor_idx, local_ws)`.
+    /// Resolves a workspace `name` (either global stride-based name or local `1..=max`) to `(monitor_idx, local_ws)`.
     pub fn resolve_workspace_name(&self, name: &str) -> Option<(usize, u8)> {
         for m in &self.monitors {
             for ws in &m.workspaces {
@@ -269,11 +273,24 @@ impl BarStateSnapshot {
                 }
             }
         }
-        if let Ok(local) = name.parse::<u8>()
-            && (1..=(LOCAL_WORKSPACES as u8)).contains(&local)
+        if let Ok(num) = name.parse::<usize>()
+            && num >= 1
         {
             let focused_mon = self.monitors.iter().position(|m| m.has_focus).unwrap_or(0);
-            return Some((focused_mon, local));
+            let focused_max = self
+                .monitors
+                .get(focused_mon)
+                .map_or(MAX_LOCAL_WORKSPACES, |m| m.max_workspaces);
+            if num <= focused_max {
+                return Some((focused_mon, num as u8));
+            }
+            for (m_idx, m) in self.monitors.iter().enumerate() {
+                let stride = m.max_workspaces.max(1);
+                let base = m_idx * stride;
+                if num > base && num <= base + stride {
+                    return Some((m_idx, (num - base) as u8));
+                }
+            }
         }
         None
     }

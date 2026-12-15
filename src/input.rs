@@ -21,10 +21,16 @@ pub mod vk {
     pub const UP: u16 = 0x26;
     pub const RIGHT: u16 = 0x27;
     pub const DOWN: u16 = 0x28;
+    pub const KEY_0: u16 = 0x30;
     pub const KEY_1: u16 = 0x31;
     pub const KEY_2: u16 = 0x32;
     pub const KEY_3: u16 = 0x33;
     pub const KEY_4: u16 = 0x34;
+    pub const KEY_5: u16 = 0x35;
+    pub const KEY_6: u16 = 0x36;
+    pub const KEY_7: u16 = 0x37;
+    pub const KEY_8: u16 = 0x38;
+    pub const KEY_9: u16 = 0x39;
     pub const KEY_E: u16 = 0x45;
     pub const KEY_F: u16 = 0x46;
     pub const KEY_H: u16 = 0x48;
@@ -429,6 +435,12 @@ fn vk_to_local_workspace(key: u16) -> Option<u8> {
         vk::KEY_2 => Some(2),
         vk::KEY_3 => Some(3),
         vk::KEY_4 => Some(4),
+        vk::KEY_5 => Some(5),
+        vk::KEY_6 => Some(6),
+        vk::KEY_7 => Some(7),
+        vk::KEY_8 => Some(8),
+        vk::KEY_9 => Some(9),
+        vk::KEY_0 => Some(10),
         _ => None,
     }
 }

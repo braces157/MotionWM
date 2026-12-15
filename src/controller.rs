@@ -395,12 +395,9 @@ impl<B: PlatformBackend> Controller<B> {
             self.remove_source(closed.id);
             if let Some(fp) = closed.handle
                 && self.recovery.contains(fp)
+                && (!self.backend.is_window_valid(fp)
+                    || self.backend.set_cloaked(fp, false).is_ok())
             {
-                // Minimize can race a switch. Only discard the record once the
-                // window is gone or has actually been released to Windows.
-                if self.backend.is_window_valid(fp) {
-                    self.backend.set_cloaked(fp, false)?;
-                }
                 self.recovery.record_visible(fp);
             }
         }
@@ -409,8 +406,10 @@ impl<B: PlatformBackend> Controller<B> {
         {
             self.settle_queue.remove(&window);
             self.remove_source(window);
-            if self.recovery.contains(fp) && self.backend.is_window_valid(fp) {
-                self.backend.set_cloaked(fp, false)?;
+            if self.recovery.contains(fp)
+                && self.backend.is_window_valid(fp)
+                && self.backend.set_cloaked(fp, false).is_ok()
+            {
                 self.recovery.record_visible(fp);
             }
         }

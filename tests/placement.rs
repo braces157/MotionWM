@@ -1028,6 +1028,56 @@ fn inactive_workspace_tray_hide_releases_shell_cloak_without_unhiding_app() {
 }
 
 #[test]
+fn failed_cloak_release_on_close_or_minimize_still_reflows_and_keeps_recovery_record() {
+    let mut ctrl = controller();
+    open(&mut ctrl, 1, 1, 0);
+    open(&mut ctrl, 2, 1, 500_000_000);
+    let fp2 = ctrl.model().window(WindowId(2)).unwrap().handle.unwrap();
+    ctrl.execute_command(switch(2), 1_000_000_000).unwrap();
+    assert!(ctrl.recovery().contains(fp2));
+    ctrl.backend_mut().denied_handles.push(2);
+
+    ctrl.execute_command(
+        ManagerCommand::CloseWindow {
+            window: Some(WindowId(2)),
+        },
+        1_500_000_000,
+    )
+    .unwrap();
+    assert!(ctrl.model().window(WindowId(2)).is_none());
+    assert!(ctrl.recovery().contains(fp2));
+    assert_eq!(ctrl.backend().windows[&1].bounds.width, 2729);
+
+    let mut min_ctrl = controller();
+    open(&mut min_ctrl, 1, 1, 0);
+    open(&mut min_ctrl, 2, 1, 500_000_000);
+    let min_fp2 = min_ctrl
+        .model()
+        .window(WindowId(2))
+        .unwrap()
+        .handle
+        .unwrap();
+    min_ctrl.execute_command(switch(2), 1_000_000_000).unwrap();
+    assert!(min_ctrl.recovery().contains(min_fp2));
+    min_ctrl.backend_mut().denied_handles.push(2);
+
+    min_ctrl
+        .execute_command(
+            ManagerCommand::MinimizeWindow {
+                window: WindowId(2),
+            },
+            1_500_000_000,
+        )
+        .unwrap();
+    assert!(matches!(
+        min_ctrl.model().window(WindowId(2)).unwrap().mode,
+        motionwm::model::WindowMode::Minimized { .. }
+    ));
+    assert!(min_ctrl.recovery().contains(min_fp2));
+    assert_eq!(min_ctrl.backend().windows[&1].bounds.width, 2729);
+}
+
+#[test]
 fn foreign_virtual_desktop_cloak_preserves_membership_even_when_hidden_or_app_cloaked() {
     let mut ctrl = controller();
     open(&mut ctrl, 1, 1, 0);

@@ -25,7 +25,6 @@ pub mod live {
     use crate::recovery::{EMERGENCY_STOP_EVENT_NAME, RecoveryJournal};
     use crate::render::clock::CompositorPacer;
     use crate::render::compositor::ActiveRenderer;
-    use crate::render::compositor::scene::query_window_title_hash;
     use crate::rules::{RuleEngine, WindowRuleAction};
     use crate::win32::events::{SystemEvent, SystemEventWindow, WinEventWatcher};
     use crate::win32::hooks::KeyboardHookGuard;
@@ -531,7 +530,6 @@ pub mod live {
         let mut last_wm_activity_tick_ms: u64 = unsafe { GetTickCount64() };
         let mut last_seen_input_tick: u32 = last_input_tick_ms();
         let mut last_idle_cursor = cursor_position();
-        let mut last_title_hashes: HashMap<WindowId, u64> = HashMap::with_capacity(16);
         let mut pending_hides = PendingHides::default();
         let mut pending_decorations = PendingDecorations::default();
         let mut due_decorations: Vec<WindowId> = Vec::new();
@@ -1015,25 +1013,18 @@ pub mod live {
                     if let Some(fg_hwnd) = foreground
                         && let Some(wid) = by_hwnd.get(&fg_hwnd).map(|meta| meta.window_id)
                     {
-                        let th = query_window_title_hash(fg_hwnd);
-                        let title_changed = last_title_hashes
-                            .insert(wid, th)
-                            .is_some_and(|prev| prev != 0 && th != 0 && prev != th);
+                        let title_refreshed = refresh_window_title(
+                            fg_hwnd,
+                            &controller,
+                            &mut renderer,
+                            &mut by_hwnd,
+                            bar_ws.as_ref(),
+                            in_resize,
+                        );
                         let user_acted_in_app = inp_tick != last_seen_input_tick
                             && outside_wm_suppression
                             && (cur_pos == last_idle_cursor || mouse_pressed());
-                        if title_changed {
-                            if !refresh_window_title(
-                                fg_hwnd,
-                                &controller,
-                                &mut renderer,
-                                &mut by_hwnd,
-                                bar_ws.as_ref(),
-                                in_resize,
-                            ) {
-                                renderer.invalidate_user_content(wid);
-                            }
-                        } else if user_acted_in_app {
+                        if !title_refreshed && user_acted_in_app {
                             renderer.invalidate_user_content(wid);
                         }
                     }

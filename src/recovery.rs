@@ -1,8 +1,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread::JoinHandle;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
@@ -49,96 +48,6 @@ pub struct RecoveryReport {
     pub failed: usize,
 }
 
-struct AsyncPersistState {
-    pending: Option<Vec<JournalEntry>>,
-    shutdown: bool,
-}
-
-struct AsyncPersister {
-    state: Arc<(Mutex<AsyncPersistState>, Condvar)>,
-    worker: Mutex<Option<JoinHandle<()>>>,
-}
-
-impl std::fmt::Debug for AsyncPersister {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("AsyncPersister")
-    }
-}
-
-impl AsyncPersister {
-    fn spawn(path: PathBuf) -> Self {
-        let state = Arc::new((
-            Mutex::new(AsyncPersistState {
-                pending: None,
-                shutdown: false,
-            }),
-            Condvar::new(),
-        ));
-        let bg = Arc::clone(&state);
-        let handle = std::thread::Builder::new()
-            .name("motionwm-recovery-io".to_owned())
-            .spawn(move || {
-                let (lock, cv) = &*bg;
-                loop {
-                    let batch = {
-                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        while guard.pending.is_none() && !guard.shutdown {
-                            guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
-                        }
-                        if let Some(entries) = guard.pending.take() {
-                            Some(entries)
-                        } else if guard.shutdown {
-                            break;
-                        } else {
-                            None
-                        }
-                    };
-                    if let Some(entries) = batch {
-                        let _ = write_journal_atomic(&path, &entries);
-                    }
-                }
-            })
-            .expect("spawn motionwm-recovery-io");
-        Self {
-            state,
-            worker: Mutex::new(Some(handle)),
-        }
-    }
-
-    fn enqueue(&self, entries: Vec<JournalEntry>) {
-        let (lock, cv) = &*self.state;
-        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.pending = Some(entries);
-        cv.notify_one();
-    }
-}
-
-impl Drop for AsyncPersister {
-    fn drop(&mut self) {
-        let (lock, cv) = &*self.state;
-        {
-            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            guard.shutdown = true;
-            cv.notify_all();
-        }
-        if let Some(handle) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-fn write_journal_atomic(path: &Path, entries: &[JournalEntry]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let payload = PersistedJournal {
-        hidden_windows: entries.to_vec(),
-    };
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, serde_json::to_vec(&payload)?)?;
-    fs::rename(&tmp, path)
-}
-
 /// Independent crash & emergency-stop recovery journal tracking every window cloaked by MotionWM.
 /// Persists to disk on changes so an external `motionwm recover` invocation can uncloak every
 /// hidden window even if the main manager process crashes or hangs.
@@ -146,7 +55,6 @@ fn write_journal_atomic(path: &Path, entries: &[JournalEntry]) -> std::io::Resul
 pub struct RecoveryJournal {
     path: Option<PathBuf>,
     hidden: Arc<Mutex<BTreeSet<JournalEntry>>>,
-    async_io: Option<Arc<AsyncPersister>>,
 }
 
 impl RecoveryJournal {
@@ -154,7 +62,6 @@ impl RecoveryJournal {
         Self {
             path: None,
             hidden: Arc::new(Mutex::new(BTreeSet::new())),
-            async_io: None,
         }
     }
 
@@ -170,16 +77,7 @@ impl RecoveryJournal {
         Self {
             path: Some(path),
             hidden: Arc::new(Mutex::new(set)),
-            async_io: None,
         }
-    }
-
-    /// Creates a file-backed journal whose hot-path writes run coalesced on a dedicated
-    /// background I/O thread so window transitions never block on filesystem writes/renames.
-    pub fn with_async_file(path: PathBuf) -> Self {
-        let mut journal = Self::with_file(path.clone());
-        journal.async_io = Some(Arc::new(AsyncPersister::spawn(path)));
-        journal
     }
 
     pub fn default_journal_path() -> PathBuf {
@@ -303,12 +201,15 @@ impl RecoveryJournal {
         let Some(path) = &self.path else {
             return Ok(());
         };
-        let entries: Vec<JournalEntry> = set.iter().copied().collect();
-        if let Some(ref persister) = self.async_io {
-            persister.enqueue(entries);
-            return Ok(());
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
         }
-        write_journal_atomic(path, &entries)
+        let payload = PersistedJournal {
+            hidden_windows: set.iter().copied().collect(),
+        };
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, serde_json::to_vec(&payload)?)?;
+        fs::rename(&tmp, path)
     }
 }
 

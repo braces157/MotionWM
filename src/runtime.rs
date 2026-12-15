@@ -556,7 +556,7 @@ pub mod live {
         let mut model = WorkspaceModel::new(specs, primary_idx)
             .map_err(|e| format!("workspace model init: {e}"))?;
         apply_layout_defaults(&mut model, None, &config);
-        let journal = RecoveryJournal::with_async_file(RecoveryJournal::default_journal_path());
+        let journal = RecoveryJournal::with_file(RecoveryJournal::default_journal_path());
         let backend = Win32Backend::new();
         let mut controller = Controller::new(model, backend, journal.clone());
         controller.set_motion(config.motion);

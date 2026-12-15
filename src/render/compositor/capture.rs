@@ -1250,9 +1250,6 @@ mod win_worker {
                 Width: w,
                 Height: h,
             };
-            // Always recreate the 2-frame pool on retarget so stale parked buffers are
-            // flushed and WGC immediately emits a fresh frame even if a fast app already
-            // finished painting or a resting window is being cache-warmed.
             self.pool
                 .Recreate(
                     &ctx.winrt_device,

@@ -1,4 +1,5 @@
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 
 use crate::input::{HotkeyRouter, InputAction, KeyEvent, StartMask, vk};
@@ -9,6 +10,12 @@ struct HookState {
 }
 
 static KEYBOARD_STATE: Mutex<Option<HookState>> = Mutex::new(None);
+static PASSED_APP_KEY_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonic sequence incremented on every non-hotkey keystroke passed through to the app.
+pub fn passed_app_key_seq() -> u64 {
+    PASSED_APP_KEY_SEQ.load(Ordering::Relaxed)
+}
 
 #[cfg(windows)]
 const MASK_KEY: u16 = 0xE8; // Unassigned VK. Suppress the Start menu without invoking a command.
@@ -90,6 +97,9 @@ fn route_key(ev: KeyEvent, injected: bool, tag: usize) -> bool {
     }
     let was_resizing = state.router.in_resize_mode();
     let decision = state.router.route(ev);
+    if decision.action == InputAction::PassThrough {
+        PASSED_APP_KEY_SEQ.fetch_add(1, Ordering::Relaxed);
+    }
     let mut wake = was_resizing != state.router.in_resize_mode();
     if !matches!(
         decision.action,

@@ -48,7 +48,7 @@ fn paint(hwnd: HWND, rect: Rect, painted_width: i32) {
 }
 
 #[test]
-#[ignore = "displays a small nonactivating test window on a Windows 11 desktop"]
+#[ignore = "displays a small nonactivating test window on a Windows 11 x64 build 26300 desktop"]
 fn cold_move_and_follow_waits_for_real_pixels() {
     let mut display = inspect_displays(GapConfig::default())
         .unwrap()
@@ -59,6 +59,14 @@ fn cold_move_and_follow_waits_for_real_pixels() {
     let full = Rect::new(display.work_rect.x + 72, display.work_rect.y + 72, 720, 216);
     let split = Rect::new(full.x, full.y, 350, full.height);
     display.work_rect = full;
+    let origin = Instant::now();
+    let mut scene = match HybridCompositor::new(&[display], origin, Default::default()) {
+        Ok(scene) => scene,
+        Err(err) => {
+            eprintln!("skipping cold_resize desktop test (HybridCompositor unavailable: {err})");
+            return;
+        }
+    };
     let source = DisposableSurface::create(split, true).unwrap();
     let hwnd = HWND(source.raw_handle() as *mut _);
     unsafe {
@@ -82,8 +90,6 @@ fn cold_move_and_follow_waits_for_real_pixels() {
         .unwrap()
     };
     paint(hwnd, split, split.width);
-    let origin = Instant::now();
-    let mut scene = HybridCompositor::new(&[display], origin, Default::default()).unwrap();
     let (sender, receiver) = mpsc::channel();
     let capture = HybridCaptureManager::spawn(
         origin,
@@ -150,7 +156,7 @@ fn cold_move_and_follow_waits_for_real_pixels() {
     assert_eq!(probes.len(), 1);
     let start = Instant::now();
     capture.track(1, probes);
-    let mut painted_full = false;
+    let mut painted_full_ns: Option<u64> = None;
     let mut captured = false;
     let mut samples = Vec::new();
     let mut next_sample = Duration::from_millis(20);
@@ -165,9 +171,10 @@ fn cold_move_and_follow_waits_for_real_pixels() {
                 DispatchMessageW(&msg);
             }
         }
-        if start.elapsed() >= Duration::from_millis(245) && !painted_full {
+        if start.elapsed() >= Duration::from_millis(245) && painted_full_ns.is_none() {
+            let before_paint = now();
             paint(hwnd, full, full.width);
-            painted_full = true;
+            painted_full_ns = Some(before_paint);
         }
         if !captured {
             unsafe {
@@ -182,16 +189,26 @@ fn cold_move_and_follow_waits_for_real_pixels() {
             }
         }
         for event in receiver.try_iter() {
-            let frame = match event {
-                CaptureEvent::FrameReady { frame_token, .. }
-                | CaptureEvent::ProvisionalFrame { frame_token, .. } => {
-                    capture.take_validated_frame(frame_token)
+            let (frame, event_frame_ns) = match event {
+                CaptureEvent::FrameReady {
+                    frame_token,
+                    frame_ns,
+                    ..
                 }
-                _ => None,
+                | CaptureEvent::ProvisionalFrame {
+                    frame_token,
+                    frame_ns,
+                    ..
+                } => (capture.take_validated_frame(frame_token), frame_ns),
+                _ => (None, None),
             };
             if frame.is_some() && !captured {
                 eprintln!("received pixels after {:?}", start.elapsed());
-                assert!(painted_full, "accepted a partially painted destination");
+                let full_ns = painted_full_ns.expect("accepted a partially painted destination");
+                assert!(
+                    event_frame_ns.is_some_and(|captured_ns| captured_ns >= full_ns),
+                    "launched with a frame captured before full repaint: captured={event_frame_ns:?} full_ns={full_ns}"
+                );
                 captured = true;
             }
             scene.on_capture_event(event, frame, now());
@@ -226,11 +243,15 @@ fn cold_move_and_follow_waits_for_real_pixels() {
     );
     let dark = samples
         .iter()
-        .filter(|(_, edge, middle, right)| [*edge, *middle, *right].contains(&0x18161c))
+        .filter(|(_, edge, middle, right)| {
+            [*edge, *middle, *right]
+                .iter()
+                .any(|&px| px == 0x18161c || px == 0x000000)
+        })
         .count();
     assert_eq!(
         dark, 0,
-        "the growing clip exposed the default dark backdrop"
+        "the growing clip exposed the default dark backdrop or unpainted black fill"
     );
     eprintln!("samples={} dark={dark}", samples.len());
     let painted = |color| matches!(color, 0x70cc40 | 0x90ee60);

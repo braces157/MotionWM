@@ -631,11 +631,16 @@ mod win_scene {
         large_shrink: bool,
     }
 
+    fn covers_destination(tex_size: (i32, i32), end: Rect) -> bool {
+        tex_size.0 >= end.width && tex_size.1 >= end.height
+    }
+
     struct PendingLaunch {
         generation: u64,
         deadline_ns: u64,
         require_painted_growth: bool,
-        waiting_windows: Vec<WindowId>,
+        waiting_windows: Vec<(u32, WindowId)>,
+        required_wait_keys: Vec<(u32, WindowId)>,
         staged_surfaces: HashMap<(u32, WindowId), StagedSurface>,
         deferred_plans: HashMap<(u32, WindowId), DeferredNodeLaunch>,
         is_monitor_transfer: bool,
@@ -1937,6 +1942,7 @@ mod win_scene {
                         {
                             continue;
                         }
+                        let key = (stage.monitor_id, node.window);
                         if matches!(
                             node.shape,
                             TileTransitionShape::Grow {
@@ -1944,11 +1950,11 @@ mod win_scene {
                                 is_divider: false,
                             } | TileTransitionShape::Reshape { cached_dest: false }
                                 | TileTransitionShape::MonitorEnter { cached_dest: false }
-                        ) && !waiting_windows.contains(&node.window)
+                        ) && !waiting_windows.contains(&key)
                         {
                             require_painted_growth |=
                                 needs_painted_growth(self.last_transition_kind, timeline, node);
-                            waiting_windows.push(node.window);
+                            waiting_windows.push(key);
                         }
                     }
                 }
@@ -2118,11 +2124,13 @@ mod win_scene {
                 }
 
                 timeline.defer_launch();
+                let required_wait_keys = waiting_windows.clone();
                 self.pending_launch = Some(PendingLaunch {
                     generation: timeline.generation(),
                     deadline_ns,
                     require_painted_growth,
                     waiting_windows,
+                    required_wait_keys,
                     staged_surfaces: HashMap::new(),
                     deferred_plans,
                     is_monitor_transfer,
@@ -2788,12 +2796,15 @@ mod win_scene {
                         {
                             if let Some(surf) = uploaded_surface {
                                 let key = (stage.monitor_id, window);
-                                if pending.waiting_windows.contains(&window)
-                                    || (pending.staged_surfaces.contains_key(&key)
-                                        && node.validated_reason.is_none())
+                                let full_coverage = !pending.require_painted_growth
+                                    || covers_destination(prov_tex_size, node.end_pose.rect);
+                                if full_coverage
+                                    && (pending.waiting_windows.contains(&key)
+                                        || (pending.staged_surfaces.contains_key(&key)
+                                            && node.validated_reason.is_none()))
                                 {
                                     pending.staged_surfaces.insert(key, (surf, prov_tex_size));
-                                    pending.waiting_windows.retain(|&w| w != window);
+                                    pending.waiting_windows.retain(|&k| k != key);
                                 }
                             }
                         } else if let Some(ref surf) = uploaded_surface
@@ -2868,11 +2879,25 @@ mod win_scene {
                             .iter()
                             .any(|&(g, w)| g == generation && w == window);
                         if node.sm.is_active() || was_pending_reveal {
-                            // Revoke handoff authorization while keeping the immutable valid
-                            // Layer 4 GPU texture visible on screen!
+                            // Revoke handoff authorization while keeping any already-visible
+                            // Layer 4 GPU texture on screen; discard unpresented pending_launch
+                            // staged surfaces so launch never installs a revoked texture.
                             node.validated_ready_at_ns = None;
                             node.validated_reason = None;
                             node.staged_shrink = None;
+                            if let Some(pending) = self
+                                .pending_launch
+                                .as_mut()
+                                .filter(|p| p.generation == generation)
+                            {
+                                let key = (stage.monitor_id, window);
+                                pending.staged_surfaces.remove(&key);
+                                if pending.required_wait_keys.contains(&key)
+                                    && !pending.waiting_windows.contains(&key)
+                                {
+                                    pending.waiting_windows.push(key);
+                                }
+                            }
                             if was_pending_reveal {
                                 stage
                                     .pending_reveal_handoffs
@@ -3197,22 +3222,23 @@ mod win_scene {
                             .as_mut()
                             .filter(|p| p.generation == generation)
                         {
+                            let key = (stage.monitor_id, window);
                             if let Some(surf) = uploaded_surface {
                                 if node.shape == TileTransitionShape::Shrink {
                                     node.staged_shrink = Some((surf, uploaded_tex_size));
-                                } else {
-                                    pending.staged_surfaces.insert(
-                                        (stage.monitor_id, window),
-                                        (surf, uploaded_tex_size),
-                                    );
+                                } else if !pending.require_painted_growth
+                                    || covers_destination(uploaded_tex_size, node.end_pose.rect)
+                                {
+                                    pending
+                                        .staged_surfaces
+                                        .insert(key, (surf, uploaded_tex_size));
                                 }
                             }
-                            if !pending.require_painted_growth
-                                || pending
-                                    .staged_surfaces
-                                    .contains_key(&(stage.monitor_id, window))
-                            {
-                                pending.waiting_windows.retain(|&w| w != window);
+                            let ready_to_release = pending.staged_surfaces.contains_key(&key)
+                                || (!pending.require_painted_growth
+                                    && (keep_preview || node.shape == TileTransitionShape::Shrink));
+                            if ready_to_release {
+                                pending.waiting_windows.retain(|&k| k != key);
                             }
                             node.validated_ready_at_ns = Some(now_ns);
                             node.validated_reason = Some(reason);
@@ -3733,7 +3759,8 @@ mod win_scene {
             self.forget_departure(window);
             self.pool.remove_window(window);
             if let Some(pending) = &mut self.pending_launch {
-                pending.waiting_windows.retain(|&w| w != window);
+                pending.waiting_windows.retain(|&(_, w)| w != window);
+                pending.required_wait_keys.retain(|&(_, w)| w != window);
                 pending.staged_surfaces.retain(|&(_, w), _| w != window);
                 pending.deferred_plans.retain(|&(_, w), _| w != window);
             }
@@ -4829,6 +4856,172 @@ mod win_scene {
         assert_eq!(node.authoritative, AuthoritativeContent::SourceSnapshot);
 
         comp.cancel_and_hide();
+    }
+
+    #[test]
+    fn pending_launch_guards_revocation_bounds_fallback_and_undersized_painted_growth() {
+        use crate::render::compositor::diagnostics::RejectReason;
+        use crate::render::compositor::validation::SafeEdgeBands;
+        use windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC;
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+        };
+
+        let make_frame = |gpu: &crate::render::d3d11::D3d11Context,
+                          gen_id: u64,
+                          window: WindowId,
+                          width: u32,
+                          height: u32|
+         -> ValidatedGpuFrame {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: windows::Win32::Graphics::Direct3D11::D3D11_USAGE_DEFAULT,
+                BindFlags: 0,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut tex = None;
+            unsafe { gpu.device().CreateTexture2D(&desc, None, Some(&mut tex)) }.unwrap();
+            ValidatedGpuFrame {
+                generation: gen_id,
+                window,
+                monitor_id: 0,
+                frame_seq: 1,
+                frame_token: 1,
+                texture: tex.unwrap(),
+                width,
+                height,
+                frame_qpc_100ns: 1000,
+                dominant_bg_bgra: None,
+                interior_edge_density: 1.0,
+                dark_band_mask: (0, 0),
+                content_hash: 1,
+            }
+        };
+
+        // 1. BoundsFallback (no texture) must NOT prematurely release an ordinary cold Grow!
+        {
+            let (mut comp, mut timeline, t0) = cold_growth_fixture(TransitionKind::ReflowOrSwap);
+            let w1 = WindowId(1);
+            let t1 = t0 + 30_000_000;
+            comp.on_capture_event(
+                CaptureEvent::FrameReady {
+                    generation: 12,
+                    window: w1,
+                    monitor_id: 0,
+                    dominant_bg_bgra: None,
+                    edge_bands: None::<SafeEdgeBands>,
+                    interior_edge_density: 0.0,
+                    content_hash: 0,
+                    frame_ns: Some(t1),
+                    capture_startup_us: None,
+                    saw_transient: false,
+                    exposed_cells: None,
+                    readback_slot: None,
+                    frame_seq: 1,
+                    frame_token: 0,
+                    newest_received_seq: 1,
+                    client_paint_ms: None,
+                    reason: HandoffReason::BoundsFallback,
+                },
+                None,
+                t1,
+            );
+            assert!(
+                !comp.try_launch_pending(&mut timeline, t1),
+                "BoundsFallback without a staged texture must not release cold Grow early"
+            );
+            assert!(comp.has_pending_launch());
+            comp.cancel_and_hide();
+        }
+
+        // 2. Undersized (127x64 for 128x64) surface must NOT release require_painted_growth!
+        {
+            let (mut comp, mut timeline, t0) = cold_growth_fixture(TransitionKind::MoveAndFollow);
+            let w1 = WindowId(1);
+            let t1 = t0 + 40_000_000;
+            let short_frame = make_frame(&comp.dev.gpu, 12, w1, 127, 64);
+            comp.on_capture_event(
+                CaptureEvent::ProvisionalFrame {
+                    generation: 12,
+                    window: w1,
+                    monitor_id: 0,
+                    dominant_bg_bgra: None,
+                    edge_bands: None::<SafeEdgeBands>,
+                    interior_edge_density: 1.0,
+                    content_hash: 7,
+                    frame_ns: Some(t1),
+                    frame_seq: 1,
+                    frame_token: 1,
+                    exposed_cells: Some(0),
+                    readback_slot: None,
+                },
+                Some(short_frame),
+                t1,
+            );
+            assert!(
+                !comp.try_launch_pending(&mut timeline, t1),
+                "127px frame for 128px destination must not release require_painted_growth"
+            );
+            assert!(comp.has_pending_launch());
+
+            // 3. Complete 128x64 frame stages, then ReadinessRevoked must discard it and re-arm wait!
+            let full_frame = make_frame(&comp.dev.gpu, 12, w1, 128, 64);
+            comp.on_capture_event(
+                CaptureEvent::FrameReady {
+                    generation: 12,
+                    window: w1,
+                    monitor_id: 0,
+                    dominant_bg_bgra: None,
+                    edge_bands: None::<SafeEdgeBands>,
+                    interior_edge_density: 1.0,
+                    content_hash: 8,
+                    frame_ns: Some(t1 + 10_000_000),
+                    capture_startup_us: Some(50),
+                    saw_transient: false,
+                    exposed_cells: Some(0),
+                    readback_slot: None,
+                    frame_seq: 2,
+                    frame_token: 2,
+                    newest_received_seq: 2,
+                    client_paint_ms: Some(10.0),
+                    reason: HandoffReason::ValidatedFrame,
+                },
+                Some(full_frame),
+                t1 + 10_000_000,
+            );
+            assert!(
+                comp.pending_launch
+                    .as_ref()
+                    .unwrap()
+                    .staged_surfaces
+                    .contains_key(&(0, w1))
+            );
+            comp.on_capture_event(
+                CaptureEvent::ReadinessRevoked {
+                    generation: 12,
+                    window: w1,
+                    monitor_id: 0,
+                    frame_seq: 3,
+                    reason: RejectReason::DimensionsUnsettled,
+                },
+                None,
+                t1 + 20_000_000,
+            );
+            let pending = comp.pending_launch.as_ref().unwrap();
+            assert!(!pending.staged_surfaces.contains_key(&(0, w1)));
+            assert!(pending.waiting_windows.contains(&(0, w1)));
+            assert!(!comp.try_launch_pending(&mut timeline, t1 + 20_000_000));
+            comp.cancel_and_hide();
+        }
     }
 
     #[test]

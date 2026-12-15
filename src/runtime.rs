@@ -195,19 +195,27 @@ pub mod live {
         }
     }
 
-    /// Detects genuine in-app keyboard or click input while idle and ALWAYS absorbs
-    /// `inp_tick` into `last_seen_input_tick`, even during the post-WM suppression
-    /// window so MotionWM's own hotkey presses/releases never trigger a delayed cache
-    /// invalidation 350 ms later.
+    /// Detects genuine in-app keyboard or click input while idle without letting
+    /// consumed MotionWM hotkeys trigger delayed cache invalidations:
+    /// - Pass-through app keystrokes (`passed_app_key_seq`) ALWAYS invalidate even
+    ///   inside the 350 ms post-WM suppression window (e.g. pressing Page Down 100 ms
+    ///   after a preview closes).
+    /// - Consumed WM hotkeys do not increment `passed_app_key_seq`, and their
+    ///   `GetLastInputInfo()` ticks are absorbed during suppression so they never
+    ///   fire a delayed invalidation 350 ms later.
     fn poll_idle_user_input(
         last_seen_input_tick: &mut u32,
+        last_passed_key_seq: &mut u64,
         inp_tick: u32,
+        passed_key_seq: u64,
         outside_wm_suppression: bool,
         cursor_unchanged_or_pressed: bool,
     ) -> bool {
-        let changed = inp_tick != *last_seen_input_tick;
+        let app_key_pressed = passed_key_seq != *last_passed_key_seq;
+        *last_passed_key_seq = passed_key_seq;
+        let tick_changed = inp_tick != *last_seen_input_tick;
         *last_seen_input_tick = inp_tick;
-        changed && outside_wm_suppression && cursor_unchanged_or_pressed
+        app_key_pressed || (tick_changed && outside_wm_suppression && cursor_unchanged_or_pressed)
     }
 
     enum IpcCommand {
@@ -736,6 +744,7 @@ pub mod live {
         let mut last_settle_poll = Instant::now();
         let mut last_wm_activity_tick_ms: u64 = unsafe { GetTickCount64() };
         let mut last_seen_input_tick: u32 = last_input_tick_ms();
+        let mut last_passed_key_seq: u64 = crate::win32::hooks::passed_app_key_seq();
         let mut last_idle_cursor = cursor_position();
         let mut pending_hides = PendingHides::default();
         let mut pending_decorations = PendingDecorations::default();
@@ -1369,12 +1378,15 @@ pub mod live {
                     // textures from earlier tabs/scroll positions never flash on the next resize.
                     let now_tick = unsafe { GetTickCount64() };
                     let inp_tick = last_input_tick_ms();
+                    let passed_key_seq = crate::win32::hooks::passed_app_key_seq();
                     let cur_pos = cursor_position();
                     let outside_wm_suppression =
                         now_tick.saturating_sub(last_wm_activity_tick_ms) >= 350;
                     let user_acted_in_app = poll_idle_user_input(
                         &mut last_seen_input_tick,
+                        &mut last_passed_key_seq,
                         inp_tick,
+                        passed_key_seq,
                         outside_wm_suppression,
                         cur_pos == last_idle_cursor || mouse_pressed(),
                     );
@@ -2869,22 +2881,78 @@ pub mod live {
         #[test]
         fn hotkey_input_during_suppression_does_not_invalidate_cache_after_window_ends() {
             let mut last_seen = 1_000u32;
+            let mut last_key_seq = 10u64;
 
-            // WM hotkey press + release happen during the 350ms suppression window.
-            assert!(!poll_idle_user_input(&mut last_seen, 1_100, false, true));
-            assert!(!poll_idle_user_input(&mut last_seen, 1_160, false, true));
+            // WM hotkey press + release happen during the 350ms suppression window
+            // (passed_key_seq does NOT advance because the hook consumed the hotkey).
+            assert!(!poll_idle_user_input(
+                &mut last_seen,
+                &mut last_key_seq,
+                1_100,
+                10,
+                false,
+                true
+            ));
+            assert!(!poll_idle_user_input(
+                &mut last_seen,
+                &mut last_key_seq,
+                1_160,
+                10,
+                false,
+                true
+            ));
             assert_eq!(last_seen, 1_160);
 
             // Once the suppression window ends with no new input, cache MUST remain valid!
-            assert!(!poll_idle_user_input(&mut last_seen, 1_160, true, true));
+            assert!(!poll_idle_user_input(
+                &mut last_seen,
+                &mut last_key_seq,
+                1_160,
+                10,
+                true,
+                true
+            ));
+
+            // Pass-through app keystroke (e.g. Page Down 100ms after preview closes)
+            // increments passed_key_seq and MUST invalidate even during suppression!
+            assert!(poll_idle_user_input(
+                &mut last_seen,
+                &mut last_key_seq,
+                1_260,
+                11,
+                false,
+                true
+            ));
+            assert_eq!(last_key_seq, 11);
 
             // Plain pointer hover without click must NOT invalidate.
-            assert!(!poll_idle_user_input(&mut last_seen, 1_800, true, false));
+            assert!(!poll_idle_user_input(
+                &mut last_seen,
+                &mut last_key_seq,
+                1_800,
+                11,
+                true,
+                false
+            ));
             assert_eq!(last_seen, 1_800);
 
-            // Real in-app keystroke or click outside suppression DOES invalidate once.
-            assert!(poll_idle_user_input(&mut last_seen, 2_000, true, true));
-            assert!(!poll_idle_user_input(&mut last_seen, 2_000, true, true));
+            // Real mouse click or scroll outside suppression DOES invalidate once.
+            assert!(poll_idle_user_input(
+                &mut last_seen,
+                &mut last_key_seq,
+                2_000,
+                11,
+                true,
+                true
+            ));
+            assert!(!poll_idle_user_input(
+                &mut last_seen,
+                &mut last_key_seq,
+                2_000,
+                11,
+                true,
+                true
+            ));
         }
     }
 }

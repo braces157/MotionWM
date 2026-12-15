@@ -22,11 +22,14 @@ const PROBE_ACTIVE_WAIT_MS: u64 = 3;
 const POST_HANDOFF_WATCH_MS: u64 = 350;
 pub const SETTLE_TOLERANCE_PX: i32 = 2;
 
-/// Whether a same-display pair still needs a texture for this tile.
+/// Preview eligibility for a tile whose neighbors share the stage.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum PairCapture {
     None,
     Cold,
+    Transfer {
+        source_span: (i32, i32),
+    },
     Cached {
         edge_density_bits: u32,
         dark_cols: u16,
@@ -63,6 +66,13 @@ pub struct CaptureTarget {
 
 #[cfg(windows)]
 impl CaptureTarget {
+    fn validation_span(&self) -> (i32, i32) {
+        match self.pair {
+            PairCapture::Transfer { source_span } => source_span,
+            _ => (self.old_width, self.old_height),
+        }
+    }
+
     fn is_shrink(&self) -> bool {
         self.target_width <= self.old_width && self.target_height <= self.old_height
     }
@@ -771,10 +781,10 @@ mod win_worker {
     use crate::model::HandleFingerprint;
     use crate::render::compositor::diagnostics::RejectReason;
     use crate::render::compositor::state::HandoffReason;
-    use crate::render::compositor::validation::SafeEdgeBands;
     use crate::render::compositor::validation::{
-        FrameAnalysis, FrameVerdict, GpuGridValidator, PendingGridTicket, ResizeGridResult,
-        StructuralPeak, analyze_resize_grid, evaluate_frame_analysis,
+        ClientEngineHint, FrameAnalysis, FrameVerdict, GpuGridValidator, PendingGridTicket,
+        ResizeGridResult, SafeEdgeBands, StructuralPeak, analyze_resize_grid,
+        evaluate_frame_analysis,
     };
     use crate::render::d3d11::D3d11Context;
     use crate::win32::{PlatformBackend, Win32Backend};
@@ -1321,8 +1331,9 @@ mod win_worker {
                 return Err((seq, RejectReason::DimensionsUnsettled));
             }
 
-            let old_w = target.old_width.max(0) as u32;
-            let old_h = target.old_height.max(0) as u32;
+            let (width, height) = target.validation_span();
+            let old_w = width.max(0) as u32;
+            let old_h = height.max(0) as u32;
             if let Some(ticket) = ctx
                 .validator
                 .dispatch_for_resize(&texture, old_w, old_h, valid_w, valid_h)
@@ -1719,10 +1730,11 @@ mod win_worker {
             monitoring: bool,
             confirmed_via_quiescence: bool,
         ) -> PollResult {
+            let (width, height) = target.validation_span();
             let analysis = analyze_resize_grid(
                 grid_buf,
-                target.old_width,
-                target.old_height,
+                width,
+                height,
                 target.target_width,
                 target.target_height,
             );
@@ -1763,6 +1775,14 @@ mod win_worker {
             if matched_seam && verdict == FrameVerdict::Rejected(RejectReason::DarkBlankFill) {
                 verdict = FrameVerdict::SuspectFlat(RejectReason::DarkBlankFill);
             }
+            let horizontal_transfer = matches!(target.pair, PairCapture::Transfer { .. })
+                && !target.cache_only
+                && exact_size
+                && !is_transparent
+                && !observed_transparent
+                && target.source_dpi == target.target_dpi
+                && target.engine_hint == ClientEngineHint::ChromiumElectron
+                && target.old_height == target.target_height;
             match verdict {
                 FrameVerdict::Rejected(reason) => {
                     self.saw_transient_resize = true;
@@ -1771,6 +1791,37 @@ mod win_worker {
                     self.emitted_provisional_for_valid = false;
                     self.pending_quiescence = None;
                     self.pending_confirmation = None;
+                    if !monitoring
+                        && horizontal_transfer
+                        && reason == RejectReason::DarkBlankFill
+                        && analysis.painted_oled_preview()
+                        && let Some(frame) = ctx.copy_validated_snapshot(
+                            target.generation,
+                            target.window,
+                            target.monitor_id,
+                            inflight.frame_seq,
+                            &inflight.texture,
+                            inflight.valid_w,
+                            inflight.valid_h,
+                            inflight.frame_qpc,
+                            analysis.dominant_interior_bgra,
+                            analysis.interior_edge_density,
+                            (analysis.dark_cols, analysis.dark_rows),
+                            analysis.content_hash,
+                        )
+                    {
+                        return PollResult::Provisional {
+                            dominant_bg_bgra: analysis.dominant_interior_bgra,
+                            edge_bands: analysis.edge_bands,
+                            interior_edge_density: analysis.interior_edge_density,
+                            content_hash: analysis.content_hash,
+                            frame_ns: inflight.frame_ns,
+                            frame_seq: inflight.frame_seq,
+                            exposed_cells: Some(analysis.exposed_cells),
+                            readback_slot: slot_info,
+                            captured: Some(frame),
+                        };
+                    }
                     if monitoring {
                         PollResult::Revoked {
                             frame_seq: inflight.frame_seq,
@@ -1814,23 +1865,24 @@ mod win_worker {
                         self.pending_quiescence.as_ref().map_or((None, false), |q| {
                             (q.painted_margin_since, q.emitted_preview)
                         });
-                    let painted_margin_since = (target.pair != PairCapture::None
+                    let painted_margin_since =
+                        (matches!(target.pair, PairCapture::Cold | PairCapture::Cached { .. })
+                            && reason == RejectReason::DarkBlankFill
+                            && exact_size
+                            && !observed_transparent
+                            && !is_transparent
+                            && (analysis.painted_margin_preview() || matched_seam))
+                            .then_some(previous.unwrap_or(inflight.frame_qpc));
+                    let wide_preview = horizontal_transfer
                         && reason == RejectReason::DarkBlankFill
-                        && exact_size
-                        && !observed_transparent
-                        && !is_transparent
-                        && (analysis.painted_margin_preview() || matched_seam))
-                        .then_some(previous.unwrap_or(inflight.frame_qpc));
-                    // Track preview emission separately from margin dwell so a
-                    // transient allocation failure retries without resetting dwell.
-                    let emitted_preview = prev_emitted && painted_margin_since.is_some();
-                    // StaticQuiescence textures aren't published to the destination
-                    // cache. A cold tile needs just the first covered preview.
+                        && analysis.painted_horizontal_preview();
+                    let emitted_preview =
+                        prev_emitted && (painted_margin_since.is_some() || wide_preview);
                     let needs_preview = super::cold_pair_needs_preview(
                         target.pair,
                         emitted_preview,
                         painted_margin_since,
-                    );
+                    ) || (wide_preview && !emitted_preview);
                     let captured =
                         if exact_size && (target.pair == PairCapture::None || needs_preview) {
                             ctx.copy_validated_snapshot(
@@ -3491,6 +3543,60 @@ mod tests {
             false,
             Some(first)
         ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn transfer_validates_exposed_strips_even_when_native_size_shrinks() {
+        use crate::render::compositor::validation::{
+            FrameVerdict, GRID_CELLS, ResizeGridResult, STRIP_CELLS, TileCell, analyze_resize_grid,
+            evaluate_frame_analysis,
+        };
+        let mut target = CaptureTarget {
+            generation: 1,
+            window: WindowId(1),
+            hwnd: 1,
+            pid: 20,
+            old_width: 1200,
+            old_height: 1000,
+            target_width: 900,
+            target_height: 750,
+            not_before_ns: 0,
+            is_reversed_growth: false,
+            previous_content_hash: None,
+            deadline_ns: 590_000_000,
+            monitor_deadline_ns: 0,
+            adaptive_protection: true,
+            was_uncloaked_resize: false,
+            source_dpi: 192,
+            target_dpi: 96,
+            monitor_id: 0,
+            cache_only: false,
+            pair: PairCapture::Transfer {
+                source_span: (600, 500),
+            },
+            category: TransitionCategory::MonitorDpiTransfer,
+            engine_hint: ClientEngineHint::ChromiumElectron,
+        };
+        let rich = TileCell::from_stats(36, 36, 12, 48, [70, 90, 110, 255], 20, 180, 40);
+        let black = TileCell::from_stats(36, 0, 0, 0, [0, 0, 0, 255], 0, 0, 0);
+        let grid = ResizeGridResult {
+            full: [rich; GRID_CELLS],
+            has_right_strip: true,
+            right_strip: [black; STRIP_CELLS],
+            ..Default::default()
+        };
+        assert!(target.is_shrink());
+        let (w, h) = target.validation_span();
+        assert_eq!((w, h), (600, 500));
+        let analysis = analyze_resize_grid(&grid, w, h, target.target_width, target.target_height);
+        assert_eq!(analysis.worst_band_non_black_ratio, 0.);
+        assert!(matches!(
+            evaluate_frame_analysis(&analysis, 4., false),
+            FrameVerdict::Rejected(_)
+        ));
+        target.pair = PairCapture::None;
+        assert_eq!(target.validation_span(), (1200, 1000));
     }
 
     #[cfg(windows)]

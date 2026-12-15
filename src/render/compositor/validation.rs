@@ -187,6 +187,49 @@ impl FrameAnalysis {
         !self.worst_band_is_seam && self.has_painted_quadrants()
     }
 
+    pub(super) fn painted_oled_preview(&self) -> bool {
+        self.large_horizontal_growth
+            && !self.large_vertical_growth
+            && self.exposed_opaque_ratio >= 0.99
+            && self.worst_band_opaque_ratio >= 0.99
+            && self
+                .unexposed_bg_bgr
+                .is_some_and(|bg| bg.iter().all(|&c| c <= 6))
+            && self
+                .worst_band_dark_bgr
+                .is_some_and(|bg| bg.iter().all(|&c| c <= 6))
+            && self.seam_dark_cols == 0
+            && self.seam_dark_rows == 0
+            && !self.worst_band_is_seam
+            && self.max_contiguous_dark_px <= self.exposed_span_px / 6
+            && self.exposed_non_black_ratio >= 0.05
+            && self.exposed_flat_ratio <= 0.55
+            && self.exposed_edge_density >= 2.
+            && self.quadrant_edges.iter().all(|&q| q >= 2.)
+    }
+
+    pub(super) fn painted_horizontal_preview(&self) -> bool {
+        let [tl, tr, bl, br] = self.quadrant_edges;
+        self.large_horizontal_growth
+            && !self.large_vertical_growth
+            && self.seam_dark_cols == 0
+            && self.seam_dark_rows == 0
+            && !self.worst_band_is_seam
+            && self.worst_band_opaque_ratio >= 0.99
+            && self.worst_band_non_black_ratio >= 0.95
+            && self.exposed_opaque_ratio >= 0.99
+            && self.exposed_non_black_ratio >= 0.95
+            && self.max_contiguous_dark_px <= self.exposed_span_px / 4
+            && tl >= 1.0
+            && tr >= 1.0
+            && tr >= tl * 0.5
+            && (br >= 0.8 || (bl <= 0.25 && br <= 0.25))
+            && self
+                .unexposed_bg_bgr
+                .zip(self.worst_band_dark_bgr)
+                .is_some_and(|(bg, margin)| bgr_matches_close(bg, margin, 8))
+    }
+
     pub(super) fn matches_cached_seam(
         &self,
         cached_edges: f32,
@@ -3145,6 +3188,90 @@ mod tests {
             0
         };
         TileCell::from_stats(op, nb, 0, 0, bgra, mn, mx, mx - mn)
+    }
+
+    #[test]
+    fn transfer_preview_rejects_a_dark_seam_tied_with_the_outer_margin() {
+        for bg in [[0, 0, 0, 255], [23, 17, 13, 255]] {
+            let mut grid = ResizeGridResult {
+                full: make_grid(|x, y| {
+                    if x < 7 && y == 5 {
+                        flat_cell(bg)
+                    } else {
+                        rich_cell(bg)
+                    }
+                }),
+                has_right_strip: true,
+                right_strip: [flat_cell(bg); STRIP_CELLS],
+                has_right_seam: true,
+                right_seam_strip: [rich_cell(bg); STRIP_CELLS],
+                ..Default::default()
+            };
+            let outer = analyze_resize_grid(&grid, 1354, 1736, 2729, 1736);
+            assert_eq!(outer.seam_dark_cols, 0);
+            if bg[0] == 0 {
+                assert!(outer.painted_oled_preview(), "{outer:?}");
+            } else {
+                assert!(outer.painted_horizontal_preview(), "{outer:?}");
+            }
+            grid.right_seam_strip = grid.right_strip;
+            let tied = analyze_resize_grid(&grid, 1354, 1736, 2729, 1736);
+            assert!(!tied.worst_band_is_seam);
+            assert_ne!(tied.seam_dark_cols, 0);
+            assert!(!tied.painted_oled_preview());
+            assert!(!tied.painted_horizontal_preview());
+        }
+    }
+
+    #[test]
+    fn oled_preview_does_not_promote_a_black_strip_to_native_readiness() {
+        let grid = make_grid(|_, _| rich_cell([23, 17, 13, 255]));
+        let mut a = analyze_tile_grid(&grid, 1354, 1736, 2729, 1736);
+        a.worst_band_is_seam = false;
+        a.unexposed_bg_bgr = Some([0; 3]);
+        a.worst_band_dark_bgr = a.unexposed_bg_bgr;
+        a.worst_band_non_black_ratio = 0.;
+        a.exposed_non_black_ratio = 0.07;
+        a.exposed_flat_ratio = 0.48;
+        a.quadrant_edges = [8.0, 4.7, 21.4, 5.1];
+        a.max_contiguous_dark_px = 171;
+        assert!(a.painted_oled_preview());
+        assert_eq!(
+            evaluate_frame_analysis(&a, 4., false),
+            FrameVerdict::Rejected(RejectReason::DarkBlankFill)
+        );
+        a.quadrant_edges[3] = 0.;
+        assert!(!a.painted_oled_preview());
+        a.quadrant_edges[3] = 5.;
+        a.worst_band_is_seam = true;
+        assert!(!a.painted_oled_preview());
+        a.worst_band_is_seam = false;
+        a.max_contiguous_dark_px = 682;
+        assert!(!a.painted_oled_preview());
+    }
+
+    #[test]
+    fn wide_preview_requires_document_detail_on_both_sides() {
+        let grid = make_grid(|_, _| rich_cell([23, 17, 13, 255]));
+        let mut a = analyze_tile_grid(&grid, 1354, 1736, 2729, 1736);
+        a.worst_band_is_seam = false;
+        a.worst_band_dark_bgr = Some([23, 17, 13]);
+        a.unexposed_bg_bgr = a.worst_band_dark_bgr;
+        a.quadrant_edges = [9.3, 0., 1., 0.];
+        a.max_contiguous_dark_px = 1365;
+        assert!(!a.painted_horizontal_preview());
+        a.max_contiguous_dark_px = 171;
+        assert!(!a.painted_horizontal_preview());
+        a.quadrant_edges = [4.89, 5.5, 0., 0.];
+        assert!(a.painted_horizontal_preview());
+        a.quadrant_edges[2] = 2.;
+        assert!(!a.painted_horizontal_preview());
+        a.quadrant_edges[3] = 2.;
+        a.worst_band_is_seam = true;
+        assert!(!a.painted_horizontal_preview());
+        a.worst_band_is_seam = false;
+        a.worst_band_non_black_ratio = 0.;
+        assert!(!a.painted_horizontal_preview());
     }
 
     #[test]

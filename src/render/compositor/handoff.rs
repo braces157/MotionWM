@@ -186,11 +186,7 @@ impl HandoffPlan {
             TileTransitionShape::Grow {
                 is_divider: true, ..
             } => {
-                let extra = if large_reflow {
-                    adaptive_extra_ns.clamp(BASE_REPAINT_LIMIT_NS, 340 * NS_PER_MS)
-                } else {
-                    adaptive_extra_ns.clamp(BASE_REPAINT_LIMIT_NS, 240 * NS_PER_MS)
-                };
+                let extra = adaptive_extra_ns.clamp(BASE_REPAINT_LIMIT_NS, 340 * NS_PER_MS);
                 Self {
                     probe_not_before_ns: 0,
                     slide_end_ns,

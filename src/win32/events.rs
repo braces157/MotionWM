@@ -1,4 +1,5 @@
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 
 /// Live desktop events emitted by `SetWinEventHook` and `SystemEventWindow`.
@@ -21,6 +22,11 @@ pub enum SystemEvent {
 }
 
 static EVENT_TX: Mutex<Option<Sender<SystemEvent>>> = Mutex::new(None);
+static MOUSE_MOVED: AtomicBool = AtomicBool::new(false);
+
+pub fn take_mouse_moved() -> bool {
+    MOUSE_MOVED.swap(false, Ordering::AcqRel)
+}
 
 /// RAII guard for Win32 `SetWinEventHook` subscriptions (`WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS`).
 #[cfg(windows)]
@@ -128,10 +134,12 @@ impl SystemEventWindow {
         use std::sync::Once;
         use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::Input::{RAWINPUTDEVICE, RIDEV_INPUTSINK, RegisterRawInputDevices};
         use windows::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
-            PBT_APMSUSPEND, RegisterClassExW, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_POWERBROADCAST,
-            WM_SETTINGCHANGE, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+            PBT_APMSUSPEND, RegisterClassExW, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_INPUT,
+            WM_POWERBROADCAST, WM_SETTINGCHANGE, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            WS_POPUP,
         };
         use windows::core::PCWSTR;
 
@@ -147,6 +155,10 @@ impl SystemEventWindow {
             wparam: WPARAM,
             lparam: LPARAM,
         ) -> LRESULT {
+            if msg == WM_INPUT {
+                MOUSE_MOVED.store(true, Ordering::Release);
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            }
             let ev = match msg {
                 WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => {
                     Some(SystemEvent::DisplayChanged)
@@ -199,6 +211,18 @@ impl SystemEventWindow {
             )
         }
         .map_err(|e| format!("SystemEventWindow CreateWindowExW failed: {e}"))?;
+
+        let rid = RAWINPUTDEVICE {
+            usUsagePage: 0x01,
+            usUsage: 0x02,
+            dwFlags: RIDEV_INPUTSINK,
+            hwndTarget: hwnd,
+        };
+        if let Err(err) = unsafe {
+            RegisterRawInputDevices(&[rid], std::mem::size_of::<RAWINPUTDEVICE>() as u32)
+        } {
+            eprintln!("warning: raw mouse input registration failed: {err}");
+        }
 
         Ok(Self {
             hwnd_raw: hwnd.0 as isize,

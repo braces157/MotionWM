@@ -190,6 +190,19 @@ impl Win32Backend {
         Some(Rect::from_ltrb(r.left, r.top, r.right, r.bottom))
     }
 
+    pub fn window_at_point(x: i32, y: i32) -> Option<isize> {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, WindowFromPoint};
+
+        let hit = unsafe { WindowFromPoint(POINT { x, y }) };
+        if hit.0.is_null() {
+            return None;
+        }
+        let root = unsafe { GetAncestor(hit, GA_ROOT) };
+        let target = if root.0.is_null() { hit } else { root };
+        (!target.0.is_null()).then_some(target.0 as isize)
+    }
+
     pub fn window_title(hwnd: isize) -> Option<String> {
         use windows::Win32::Foundation::{ERROR_SUCCESS, GetLastError, HWND, SetLastError};
         use windows::Win32::UI::WindowsAndMessaging::GetWindowTextW;

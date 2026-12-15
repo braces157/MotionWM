@@ -25,6 +25,7 @@ outer_logical_px = 8
 focused_border_hex = "#ceb8f8"
 unfocused_border_hex = "#47434f"
 rounded_corners = true
+hover_highlight = true
 
 [motion]
 # Set enabled to false for instant placement everywhere, or set any duration

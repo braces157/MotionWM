@@ -46,6 +46,8 @@ pub struct AppearanceSection {
     pub unfocused_border_hex: String,
     #[serde(default = "default_true")]
     pub rounded_corners: bool,
+    #[serde(default = "default_true")]
+    pub hover_highlight: bool,
 }
 
 fn default_focused_border() -> String {
@@ -66,6 +68,7 @@ impl Default for AppearanceSection {
             focused_border_hex: default_focused_border(),
             unfocused_border_hex: default_unfocused_border(),
             rounded_corners: true,
+            hover_highlight: true,
         }
     }
 }

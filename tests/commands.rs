@@ -260,13 +260,11 @@ fn rules_engine_excludes_shell_wincast_lab_and_validates_user_rules() {
 
 #[test]
 fn game_ignore_rules_exe_normalization_extra_matchers_and_inaccessible_fallback() {
-    // Built-in Riot / League of Legends exclusions match by process or class, with or without .exe.
+    // Built-in Riot / League of Legends exclusions match canonical process stems and class.
     let engine = RuleEngine::default();
     for proc_name in [
         "League of Legends",
-        "League of Legends.exe",
         "LeagueClientUx",
-        "LeagueClientUx.EXE",
         "LeagueClient",
         "RiotClientUx",
     ] {
@@ -368,12 +366,80 @@ fn game_ignore_rules_exe_normalization_extra_matchers_and_inaccessible_fallback(
     );
     assert_eq!(
         custom.evaluate(&WindowIdentity {
-            process_name: "VALORANT-Win64-Shipping.exe".to_owned(),
+            process_name: "VALORANT-Win64-Shipping".to_owned(),
             is_resizable: true,
             ..Default::default()
         }),
         WindowRuleAction::Ignore
     );
+    // Double-extension stem (`tool.exe` from `tool.exe.exe`) is not double-stripped to `tool`.
+    let tool_rules = RuleEngine::with_builtin_defaults(vec![WindowRule {
+        name: "ignore-tool".to_owned(),
+        process_equals: Some("tool.exe".to_owned()),
+        process_prefix: None,
+        process_contains: None,
+        class_equals: None,
+        class_prefix: None,
+        title_equals: None,
+        title_contains: None,
+        action: WindowRuleAction::Ignore,
+    }])
+    .unwrap();
+    assert_eq!(
+        tool_rules.evaluate(&WindowIdentity {
+            process_name: "tool".to_owned(),
+            is_resizable: true,
+            ..Default::default()
+        }),
+        WindowRuleAction::Ignore
+    );
+    assert_eq!(
+        tool_rules.evaluate(&WindowIdentity {
+            process_name: "tool.exe".to_owned(),
+            is_resizable: true,
+            ..Default::default()
+        }),
+        WindowRuleAction::Tile
+    );
+
+    // Process matchers that become empty after `.exe` normalization must be rejected.
+    for bad_rule in [
+        WindowRule {
+            name: "empty-eq".to_owned(),
+            process_equals: Some(".exe".to_owned()),
+            process_prefix: None,
+            process_contains: None,
+            class_equals: None,
+            class_prefix: None,
+            title_equals: None,
+            title_contains: None,
+            action: WindowRuleAction::Ignore,
+        },
+        WindowRule {
+            name: "empty-prefix".to_owned(),
+            process_equals: None,
+            process_prefix: Some(".EXE".to_owned()),
+            process_contains: None,
+            class_equals: None,
+            class_prefix: None,
+            title_equals: None,
+            title_contains: None,
+            action: WindowRuleAction::Ignore,
+        },
+        WindowRule {
+            name: "empty-contains".to_owned(),
+            process_equals: None,
+            process_prefix: None,
+            process_contains: Some(" .exe ".to_owned()),
+            class_equals: None,
+            class_prefix: None,
+            title_equals: None,
+            title_contains: None,
+            action: WindowRuleAction::Ignore,
+        },
+    ] {
+        assert!(RuleEngine::with_builtin_defaults(vec![bad_rule]).is_err());
+    }
     assert_eq!(
         custom.evaluate(&WindowIdentity {
             process_name: "MyGame-Win64-Shipping".to_owned(),

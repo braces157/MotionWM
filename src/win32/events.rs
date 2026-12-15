@@ -134,7 +134,10 @@ impl SystemEventWindow {
         use std::sync::Once;
         use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-        use windows::Win32::UI::Input::{RAWINPUTDEVICE, RIDEV_INPUTSINK, RegisterRawInputDevices};
+        use windows::Win32::UI::Input::{
+            GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
+            RIDEV_INPUTSINK, RIM_TYPEMOUSE, RegisterRawInputDevices,
+        };
         use windows::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
             PBT_APMSUSPEND, RegisterClassExW, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_INPUT,
@@ -156,7 +159,27 @@ impl SystemEventWindow {
             lparam: LPARAM,
         ) -> LRESULT {
             if msg == WM_INPUT {
-                MOUSE_MOVED.store(true, Ordering::Release);
+                let mut raw = RAWINPUT::default();
+                let mut size = std::mem::size_of::<RAWINPUT>() as u32;
+                let copied = unsafe {
+                    GetRawInputData(
+                        HRAWINPUT(lparam.0 as *mut _),
+                        RID_INPUT,
+                        Some((&mut raw as *mut RAWINPUT).cast()),
+                        &mut size,
+                        std::mem::size_of::<RAWINPUTHEADER>() as u32,
+                    )
+                };
+                if copied != u32::MAX && raw.header.dwType == RIM_TYPEMOUSE.0 {
+                    const RAW_MOUSE_MOVE_ABSOLUTE: u16 = 0x0001;
+                    let mouse = unsafe { raw.data.mouse };
+                    let moved = (mouse.usFlags.0 & RAW_MOUSE_MOVE_ABSOLUTE) != 0
+                        || mouse.lLastX != 0
+                        || mouse.lLastY != 0;
+                    if moved {
+                        MOUSE_MOVED.store(true, Ordering::Release);
+                    }
+                }
                 return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
             }
             let ev = match msg {

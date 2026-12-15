@@ -1447,14 +1447,21 @@ impl WorkspaceModel {
         // Minimized windows retain membership without occupying a tile.
         let mut migrated = 0usize;
         let mut needed_minimized_ws: Vec<u8> = Vec::new();
+        let mut highest_migrated_ws = 0usize;
         for win in self.windows.values_mut() {
-            if win.monitor == removed_idx && matches!(win.mode, WindowMode::Minimized { .. }) {
-                win.monitor = fallback_idx;
-                needed_minimized_ws.push(win.workspace);
-                migrated += 1;
+            if win.monitor == removed_idx {
+                highest_migrated_ws = highest_migrated_ws.max(usize::from(win.workspace));
+                if matches!(win.mode, WindowMode::Minimized { .. }) {
+                    win.monitor = fallback_idx;
+                    needed_minimized_ws.push(win.workspace);
+                    migrated += 1;
+                }
             } else if win.monitor > removed_idx {
                 win.monitor -= 1;
             }
+        }
+        if highest_migrated_ws > self.monitors[fallback_idx].max_workspaces {
+            self.monitors[fallback_idx].max_workspaces = highest_migrated_ws;
         }
         for ws_num in needed_minimized_ws {
             let _ = self.monitors[fallback_idx].ensure_workspace(ws_num);

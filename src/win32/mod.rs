@@ -190,6 +190,14 @@ impl Win32Backend {
         Some(Rect::from_ltrb(r.left, r.top, r.right, r.bottom))
     }
 
+    pub fn window_has_caption(hwnd: isize) -> bool {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongW, WS_CAPTION};
+
+        let style = unsafe { GetWindowLongW(HWND(hwnd as *mut _), GWL_STYLE) } as u32;
+        (style & WS_CAPTION.0) == WS_CAPTION.0
+    }
+
     pub fn window_at_point(x: i32, y: i32) -> Option<isize> {
         use windows::Win32::Foundation::POINT;
         use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, WindowFromPoint};

@@ -673,4 +673,28 @@ fn dynamic_workspaces_expand_on_demand_and_collapse_trailing_empty() {
     model.configure_workspaces(4, 10, LayoutMode::Dwindle, &[LayoutMode::EqualColumns]);
     model.switch_workspace(Some(1), 6).unwrap();
     assert_eq!(model.workspace_layout_mode(1, 6), Some(LayoutMode::Dwindle));
+
+    // Reloading max_workspaces down to 4 while monitor 0 holds ws 8 keeps unique bar names
+    // via shared MAX_LOCAL_WORKSPACES stride and migrates safely if that monitor is removed.
+    let mut reload_model = WorkspaceModel::new(desktop_specs(), 0).unwrap();
+    reload_model
+        .open_window(WindowId(10), None, Some(0), Some(8), None)
+        .unwrap();
+    reload_model
+        .open_window(WindowId(11), None, Some(0), Some(7), None)
+        .unwrap();
+    reload_model.minimize_window(WindowId(11)).unwrap();
+    reload_model.configure_workspaces(4, 4, LayoutMode::EqualColumns, &[]);
+    assert_eq!(reload_model.max_workspaces(0), 8);
+    assert_eq!(reload_model.max_workspaces(1), 4);
+    let snap = BarStateSnapshot::from_model(&reload_model, false, &|_| None);
+    assert_eq!(snap.resolve_workspace_name("5"), Some((0, 5)));
+    assert_eq!(snap.resolve_workspace_name("11"), Some((1, 1)));
+    assert_eq!(snap.monitors[1].workspaces[0].name, "11");
+
+    // Removing monitor 0 raises fallback monitor 1 capacity and preserves both tiled and minimized windows.
+    reload_model.remove_monitor(0).unwrap();
+    assert!(reload_model.open_workspace_count(0) >= 8);
+    reload_model.focus_window(WindowId(10)).unwrap();
+    reload_model.focus_window(WindowId(11)).unwrap();
 }

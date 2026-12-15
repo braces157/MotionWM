@@ -133,11 +133,23 @@ impl WindowRule {
         if matchers.iter().flatten().any(|v| v.trim().is_empty()) {
             return Err(RuleError::EmptyMatcherValue(self.name.clone()));
         }
+        let process_matchers = [
+            self.process_equals.as_deref(),
+            self.process_prefix.as_deref(),
+            self.process_contains.as_deref(),
+        ];
+        if process_matchers
+            .iter()
+            .flatten()
+            .any(|v| strip_exe_suffix(v.trim()).trim().is_empty())
+        {
+            return Err(RuleError::EmptyMatcherValue(self.name.clone()));
+        }
         Ok(())
     }
 
     pub fn matches(&self, id: &WindowIdentity) -> bool {
-        let proc_stem = strip_exe_suffix(&id.process_name);
+        let proc_stem = id.process_name.as_str();
         if let Some(proc_eq) = &self.process_equals
             && !proc_stem.eq_ignore_ascii_case(strip_exe_suffix(proc_eq))
         {
@@ -232,7 +244,7 @@ impl RuleEngine {
     }
 
     pub fn evaluate(&self, id: &WindowIdentity) -> WindowRuleAction {
-        if strip_exe_suffix(&id.process_name).eq_ignore_ascii_case("SnippingTool")
+        if id.process_name.eq_ignore_ascii_case("SnippingTool")
             || id.class_name.eq_ignore_ascii_case("tooltips_class32")
         {
             return WindowRuleAction::Ignore;

@@ -124,7 +124,7 @@ impl BarStateSnapshot {
             for ws_num in 1..=(open_ws as u8) {
                 let is_displayed = active_ws == ws_num;
                 let ws_has_focus = m_idx == focused_mon && is_displayed;
-                let global_num = m_idx * max_ws + ws_num as usize;
+                let global_num = m_idx * MAX_LOCAL_WORKSPACES + ws_num as usize;
 
                 let mut ws_windows = Vec::new();
                 for managed in model.all_windows() {
@@ -287,9 +287,8 @@ impl BarStateSnapshot {
                 return Some((focused_mon, num as u8));
             }
             for (m_idx, m) in self.monitors.iter().enumerate() {
-                let stride = m.max_workspaces.max(1);
-                let base = m_idx * stride;
-                if num > base && num <= base + stride {
+                let base = m_idx * MAX_LOCAL_WORKSPACES;
+                if num > base && num <= base + m.max_workspaces {
                     return Some((m_idx, (num - base) as u8));
                 }
             }

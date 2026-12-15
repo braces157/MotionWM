@@ -41,6 +41,7 @@ pub enum PairCapture {
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct CaptureTarget {
     pub generation: u64,
+    pub content_epoch: u64,
     pub window: WindowId,
     pub hwnd: isize,
     pub pid: u32,
@@ -162,6 +163,7 @@ pub enum CaptureEvent {
     },
     CacheSnapshotReady {
         window: WindowId,
+        content_epoch: u64,
         hwnd: isize,
         pid: u32,
         monitor_id: u32,
@@ -2377,17 +2379,6 @@ mod win_worker {
             }
         }
 
-        fn take_parked(&mut self, target: &CaptureTarget) -> Option<WgcSession> {
-            self.expire(Instant::now());
-            let idx = self.sessions.iter().position(|(_, e)| {
-                e.target.window == target.window && e.target.hwnd == target.hwnd
-            })?;
-            match self.sessions.remove(idx)?.1.tracker {
-                Tracker::Wgc(s) => Some(*s),
-                Tracker::Fallback { .. } => None,
-            }
-        }
-
         fn len(&self) -> usize {
             self.sessions.len()
         }
@@ -2639,9 +2630,10 @@ mod win_worker {
                     active.retain(|e| e.target.window != w);
                     warm.remove_window(w);
                 }
-                let has_live_validation = active
-                    .iter()
-                    .any(|e| !matches!(e.phase, EntryPhase::PostHandoffWatch { .. }));
+                let has_live_validation = active.iter().any(|entry| {
+                    !entry.target.cache_only
+                        && !matches!(entry.phase, EntryPhase::PostHandoffWatch { .. })
+                });
                 if !new_targets.is_empty() || invalidate {
                     let mut previous = std::mem::take(&mut active);
                     for target in new_targets {
@@ -2703,14 +2695,18 @@ mod win_worker {
                         if origin.elapsed().as_nanos() as u64 >= target.deadline_ns {
                             continue;
                         }
-                        if let Some(existing) = active.iter_mut().find(|e| {
-                            e.target.window == target.window
-                                && e.target.monitor_id == target.monitor_id
-                                && (e.target.target_width - target.target_width).abs()
-                                    <= SETTLE_TOLERANCE_PX
-                                && (e.target.target_height - target.target_height).abs()
-                                    <= SETTLE_TOLERANCE_PX
-                                && e.target.target_dpi == target.target_dpi
+                        if let Some(existing) = active.iter_mut().find(|entry| {
+                            entry.target.window == target.window
+                                && entry.target.content_epoch == target.content_epoch
+                                && entry.target.hwnd == target.hwnd
+                                && entry.target.monitor_id == target.monitor_id
+                                && entry.target.target_dpi == target.target_dpi
+                                && bounds_settled(
+                                    entry.target.target_width,
+                                    entry.target.target_height,
+                                    target.target_width,
+                                    target.target_height,
+                                )
                         }) {
                             if let EntryPhase::PostHandoffWatch {
                                 refresh_cache_on_valid,
@@ -2721,11 +2717,13 @@ mod win_worker {
                             }
                             continue;
                         }
-                        if active.iter().any(|e| e.target.window == target.window) {
+                        if active.iter().any(|entry| {
+                            entry.target.window == target.window && entry.target.hwnd != target.hwnd
+                        }) {
                             continue;
                         }
                         if let Some(session) = capture_ctx.as_mut().and_then(|ctx| {
-                            warm.take_parked(&target)
+                            warm.take(&mut active, &target)
                                 .and_then(|s| s.retarget(ctx, &target, None))
                                 .or_else(|| WgcSession::open(ctx, &target, None, &shared))
                         }) {
@@ -2791,6 +2789,7 @@ mod win_worker {
                                         );
                                         on_event(CaptureEvent::CacheSnapshotReady {
                                             window: t.window,
+                                            content_epoch: t.content_epoch,
                                             hwnd: t.hwnd,
                                             pid: t.pid,
                                             monitor_id: t.monitor_id,
@@ -2983,6 +2982,7 @@ mod win_worker {
                                         );
                                         on_event(CaptureEvent::CacheSnapshotReady {
                                             window: target.window,
+                                            content_epoch: target.content_epoch,
                                             hwnd: target.hwnd,
                                             pid: target.pid,
                                             monitor_id: target.monitor_id,
@@ -3162,6 +3162,7 @@ mod win_worker {
                                     store_validated_frame(&shared, &mut next_frame_token, frame);
                                 on_event(CaptureEvent::CacheSnapshotReady {
                                     window: target.window,
+                                    content_epoch: target.content_epoch,
                                     hwnd: target.hwnd,
                                     pid: target.pid,
                                     monitor_id: target.monitor_id,
@@ -3476,6 +3477,7 @@ mod tests {
         // High-risk monitoring stays enabled for Chromium/DPI/reversals and off for fast native.
         let mut target = CaptureTarget {
             generation: 1,
+            content_epoch: 0,
             window: WindowId(1),
             hwnd: 1,
             pid: 20,
@@ -3543,6 +3545,7 @@ mod tests {
         };
         let mut target = CaptureTarget {
             generation: 1,
+            content_epoch: 0,
             window: WindowId(1),
             hwnd: 1,
             pid: 20,
@@ -3593,6 +3596,7 @@ mod tests {
     fn monitor_deadline_honors_paired_reveal_tail_with_bounded_fallback() {
         let mut target = CaptureTarget {
             generation: 1,
+            content_epoch: 0,
             window: WindowId(1),
             hwnd: 1,
             pid: 20,

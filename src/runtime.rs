@@ -746,7 +746,6 @@ pub mod live {
         let mut last_seen_input_tick: u32 = last_input_tick_ms();
         let mut last_passed_key_seq: u64 = crate::win32::hooks::passed_app_key_seq();
         let mut last_idle_cursor = cursor_position();
-        let mut pending_content_warm_at: Option<Instant> = None;
         let mut pending_hides = PendingHides::default();
         let mut pending_decorations = PendingDecorations::default();
         let mut due_decorations: Vec<WindowId> = Vec::new();
@@ -1428,21 +1427,12 @@ pub mod live {
                             );
                         } else if !title_refreshed && user_acted_in_app {
                             renderer.invalidate_user_content(wid);
-                            pending_content_warm_at =
-                                Some(Instant::now() + Duration::from_millis(800));
-                        } else if title_refreshed {
-                            pending_content_warm_at =
-                                Some(Instant::now() + Duration::from_millis(800));
                         }
                     }
                     last_idle_cursor = cur_pos;
-                    if pending_content_warm_at.is_some_and(|at| Instant::now() >= at) {
-                        pending_content_warm_at = None;
-                        warm_visible_cache(controller.model(), &hwnd_by_win, &mut renderer, now_ns);
-                    }
                     if let ActiveRenderer::Hybrid { compositor, .. } = &mut renderer {
                         compositor.expire_departures();
-                        if compositor.shrink_cache_due(now_ns) {
+                        if compositor.cache_warm_due(now_ns) {
                             warm_visible_cache(
                                 controller.model(),
                                 &hwnd_by_win,

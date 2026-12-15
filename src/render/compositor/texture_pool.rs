@@ -834,6 +834,10 @@ mod win {
             self.core.min_generation(window)
         }
 
+        pub fn content_epoch(&self, window: WindowId) -> u64 {
+            self.core.content_epoch(window)
+        }
+
         pub fn advance_generation(&mut self, window: WindowId, generation: u64) {
             self.core.advance_generation(window, generation);
         }

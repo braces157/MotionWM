@@ -184,6 +184,23 @@ pub fn plan_atomic_destination_replacement(
     })
 }
 
+/// Chromium can submit a crop of the wide layout at the new dimensions. Keep
+/// the complete, current-epoch layout ahead of that unconfirmed capture.
+#[cfg(any(windows, test))]
+pub(super) fn shrink_landing<T>(
+    shape: crate::render::compositor::handoff::TileTransitionShape,
+    staged: Option<T>,
+    fresh_cache: impl FnOnce() -> Option<T>,
+) -> Option<(AuthoritativeContent, T)> {
+    use crate::render::compositor::handoff::TileTransitionShape;
+    if shape != TileTransitionShape::Shrink {
+        return None;
+    }
+    fresh_cache()
+        .map(|frame| (AuthoritativeContent::CachedDestination, frame))
+        .or_else(|| staged.map(|frame| (AuthoritativeContent::ValidatedDestination, frame)))
+}
+
 /// Computes the exact source-texture scale `(sx, sy)` to apply to Layer 2 (`source_layer`).
 ///
 /// - Same-DPI transitions (or unknown DPI): strictly `(1.0, 1.0)` — window geometry
@@ -441,6 +458,7 @@ mod win_node {
         pub shape: TileTransitionShape,
         pub plan: Option<HandoffPlan>,
         pub local_path: Option<LocalTransferPath>,
+        cold_arrival: Option<SlideTiming>,
         pub start_pose: Pose,
         pub current_pose: Pose,
         pub end_pose: Pose,
@@ -485,6 +503,7 @@ mod win_node {
         source_scale: IDCompositionScaleTransform,
         source_gpu_visual: IDCompositionVisual2,
         source_backing: Option<StillSource>,
+        detached_thumbnail: Option<StillSource>,
         pub source_content_size: (i32, i32),
         source_covers_end: bool,
 
@@ -492,12 +511,14 @@ mod win_node {
         live_slot: IDCompositionVisual2,
         live_fade: Option<IDCompositionEffectGroup>,
         pub live: Option<LiveThumbVisual>,
+        detached_live: Option<LiveThumbVisual>,
 
         // Freshly validated/provisional destination GPU surface (atomically replaces
         // `source_layer` in the same DirectComposition commit so zero duplicate UI exists!)
         validated_visual: IDCompositionVisual2,
         validated_fade: Option<IDCompositionEffectGroup>,
         validated_surface: Option<Rc<IDCompositionSurface>>,
+        pub staged_shrink: Option<(Rc<IDCompositionSurface>, (i32, i32))>,
 
         // Layer 5: Consistent rounded focused/unfocused border frame
         border: BorderFrameVisuals,
@@ -605,6 +626,7 @@ mod win_node {
                 shape: TileTransitionShape::ConstantSize,
                 plan: None,
                 local_path: None,
+                cold_arrival: None,
                 start_pose: Pose::default(),
                 current_pose: Pose::default(),
                 end_pose: Pose::default(),
@@ -639,14 +661,17 @@ mod win_node {
                 source_scale,
                 source_gpu_visual,
                 source_backing: None,
+                detached_thumbnail: None,
                 source_content_size: (0, 0),
                 source_covers_end: false,
                 live_slot,
                 live_fade: None,
                 live: None,
+                detached_live: None,
                 validated_visual,
                 validated_fade: None,
                 validated_surface: None,
+                staged_shrink: None,
                 border,
             })
         }
@@ -710,6 +735,7 @@ mod win_node {
             unsafe {
                 let _ = self.source_layer.RemoveAllVisuals();
                 let _ = self.source_layer.SetClip(None);
+                let _ = self.source_layer.SetEffect(None);
                 let _ = self.source_scale.SetScaleX2(1.0);
                 let _ = self.source_scale.SetScaleY2(1.0);
                 let _ = self.live_slot.RemoveAllVisuals();
@@ -726,10 +752,14 @@ mod win_node {
             self.live_fade = None;
             self.validated_fade = None;
             self.source_backing = None;
+            self.detached_thumbnail = None;
             self.live = None;
+            self.detached_live = None;
             self.validated_surface = None;
+            self.staged_shrink = None;
             self.plan = None;
             self.local_path = None;
+            self.cold_arrival = None;
             self.needs_snapshot_sync = false;
             self.validated_ready_at_ns = None;
             self.blend_committed_ns = None;
@@ -748,6 +778,32 @@ mod win_node {
 
         pub fn has_source_backing(&self) -> bool {
             self.source_backing.is_some()
+        }
+
+        /// A workspace return can interrupt the split or arrive after its cut.
+        pub fn take_departing_thumbnail(&mut self) -> Option<StillSource> {
+            if !matches!(
+                self.shape,
+                TileTransitionShape::Shrink | TileTransitionShape::MonitorLeave
+            ) {
+                return None;
+            }
+            if matches!(self.source_backing, Some(StillSource::DwmFrozen { .. })) {
+                self.source_backing.take()
+            } else if self.shape == TileTransitionShape::Shrink && self.source_backing.is_none() {
+                self.detached_thumbnail.take()
+            } else {
+                None
+            }
+        }
+
+        fn detach_source(&mut self) {
+            // DwmUnregisterThumbnail takes effect independently of the pending DComp
+            // commit. Keep the frozen registration alive until reset, even if several
+            // provisional frames replace each other before the stage hides.
+            if let Some(frozen @ StillSource::DwmFrozen { .. }) = self.source_backing.take() {
+                self.detached_thumbnail = Some(frozen);
+            }
         }
 
         pub fn is_showing_cached_destination(&self) -> bool {
@@ -796,11 +852,13 @@ mod win_node {
             end_pose: Pose,
         ) -> Result<()> {
             unsafe {
+                self.source_layer.SetEffect(None)?;
                 self.validated_visual.SetContent(None)?;
                 self.validated_visual.SetEffect(None)?;
             }
             self.validated_fade = None;
             self.validated_surface = None;
+            self.staged_shrink = None;
             self.has_validated_gpu_surface = false;
             self.authoritative = if self.source_covers_end {
                 AuthoritativeContent::CachedDestination
@@ -936,7 +994,13 @@ mod win_node {
             source_frame: Rect,
         ) -> Result<()> {
             // Reset layer bindings cleanly before attaching the new generation's textures.
+            // DWM unregisters immediately, before DComp presents the replacement.
+            // Keep the last visible live cut registered through a rapid reversal.
+            if self.authoritative == AuthoritativeContent::LiveWindow {
+                self.detached_live = self.live.take();
+            }
             unsafe {
+                self.source_layer.SetEffect(None)?;
                 self.source_layer.RemoveAllVisuals()?;
                 self.source_layer.SetClip(None)?;
                 self.source_gpu_visual.SetContent(None)?;
@@ -950,8 +1014,10 @@ mod win_node {
             self.live_fade = None;
             self.validated_fade = None;
             self.validated_surface = None;
+            self.staged_shrink = None;
             self.has_validated_gpu_surface = false;
             self.authoritative = authoritative_content;
+            self.cold_arrival = None;
             self.validated_ready_at_ns = None;
             self.blend_committed_ns = None;
             self.validated_reason = None;
@@ -986,6 +1052,7 @@ mod win_node {
             let mut eff_w = source_frame.width;
             let mut eff_h = source_frame.height;
 
+            self.detach_source();
             if let Some(src) = source_backing {
                 match &src {
                     StillSource::GpuSurface(surf) => unsafe {
@@ -1044,8 +1111,6 @@ mod win_node {
                         self.source_layer.SetClip(&self.source_clip)?;
                     }
                 }
-            } else {
-                self.source_backing = None;
             }
 
             // Live DWM visual (ONLY attached to live_slot when safe to show immediately AND
@@ -1317,6 +1382,160 @@ mod win_node {
             Ok(())
         }
 
+        /// A cold cross-DPI source can leave a third of an empty monitor blank
+        /// inside the tile. Slide in the complete layout once it is confirmed.
+        /// Pre-schedule a bounded fallback for clients that never produce a frame.
+        pub(crate) fn defer_cold_arrival(
+            &mut self,
+            device: &IDCompositionDesktopDevice,
+            origin: Instant,
+            area: Rect,
+            mut timing: SlideTiming,
+        ) {
+            let Some(plan) = self.plan else { return };
+            let end = self.end_pose.rect;
+            let (w, h) = self.effective_source_span();
+            if !matches!(
+                self.shape,
+                TileTransitionShape::MonitorEnter { cached_dest: false }
+            ) || self.engine_hint != ClientEngineHint::ChromiumElectron
+                || self.source_dpi == self.target_dpi
+                || self.authoritative != AuthoritativeContent::SourceSnapshot
+                || timing.duration_ns == 0
+                || (w * 4 >= end.width * 3 && h * 4 >= end.height * 3)
+                || area.overlaps(self.start_pose.rect)
+            {
+                return;
+            }
+            let latest_end = plan.hard_deadline_ns.saturating_sub(plan.present_grace_ns);
+            timing.duration_ns = timing.duration_ns.min(150_000_000);
+            timing.start_ns = latest_end.saturating_sub(timing.duration_ns);
+            if timing.start_ns > plan.slide_end_ns
+                && self
+                    .schedule_arrival_offset(device, origin, area, timing)
+                    .is_ok()
+            {
+                self.cold_arrival = Some(timing);
+            }
+        }
+
+        fn schedule_arrival_offset(
+            &self,
+            device: &IDCompositionDesktopDevice,
+            origin: Instant,
+            area: Rect,
+            timing: SlideTiming,
+        ) -> Result<()> {
+            let start = self.start_pose.rect;
+            let end = self.end_pose.rect;
+            let qpc = win_sched::begin_qpc_at(device, origin, timing.start_ns)?;
+            let horizontal = start.x != end.x;
+            let (from, to) = if horizontal {
+                (start.x - area.x, end.x - area.x)
+            } else {
+                (start.y - area.y, end.y - area.y)
+            };
+            let curve =
+                win_sched::create_curve_animation(device, timing, qpc, from as f32, to as f32)?;
+            unsafe {
+                if horizontal {
+                    self.group.SetOffsetX(&curve)
+                } else {
+                    self.group.SetOffsetY(&curve)
+                }
+            }
+        }
+
+        /// Start once, in the same commit as the confirmed destination texture.
+        pub(crate) fn start_cold_arrival(
+            &mut self,
+            device: &IDCompositionDesktopDevice,
+            origin: Instant,
+            area: Rect,
+            now_ns: u64,
+        ) -> bool {
+            let Some(mut timing) = self.cold_arrival else {
+                return false;
+            };
+            let mut dirty = false;
+            if now_ns < timing.start_ns {
+                let mut earlier = timing;
+                earlier.start_ns = now_ns;
+                if self
+                    .schedule_arrival_offset(device, origin, area, earlier)
+                    .is_ok()
+                {
+                    timing = earlier;
+                    self.cold_arrival = Some(timing);
+                    dirty = true;
+                }
+            }
+            if let Some(plan) = &mut self.plan {
+                let landed = timing
+                    .start_ns
+                    .saturating_add(timing.duration_ns)
+                    .saturating_add(plan.present_grace_ns);
+                plan.slide_end_ns = plan.slide_end_ns.max(landed.min(plan.hard_deadline_ns));
+            }
+            dirty
+        }
+
+        pub(crate) fn arrival_progress(&self, composed_ns: u64) -> Option<f64> {
+            self.cold_arrival.map(|timing| {
+                let t =
+                    composed_ns.saturating_sub(timing.start_ns) as f64 / timing.duration_ns as f64;
+                timing.sample(t.min(1.0))
+            })
+        }
+
+        /// Bind both images before motion starts. The two step functions share the
+        /// clip clock, so only one layout is visible even when the UI thread stalls.
+        pub fn schedule_shrink_cut(
+            &mut self,
+            device: &IDCompositionDesktopDevice,
+            begin_qpc: i64,
+            duration_ns: u64,
+            surface: Option<Rc<IDCompositionSurface>>,
+        ) -> Result<()> {
+            let step = |from, to| -> Result<IDCompositionEffectGroup> {
+                unsafe {
+                    let anim = device.CreateAnimation()?;
+                    anim.SetAbsoluteBeginTime(begin_qpc)?;
+                    anim.AddCubic(0.0, from, 0.0, 0.0, 0.0)?;
+                    anim.End(duration_ns as f64 / 1e9, to)?;
+                    let fx = device.CreateEffectGroup()?;
+                    fx.SetOpacity(&anim)?;
+                    Ok(fx)
+                }
+            };
+            let outgoing = step(1.0, 0.0)?;
+            let incoming = step(0.0, 1.0)?;
+            unsafe {
+                if let Some(surface) = surface {
+                    self.validated_visual.SetEffect(&incoming)?;
+                    self.validated_visual.SetContent(surface.as_ref())?;
+                    if let Err(err) = self.source_layer.SetEffect(&outgoing) {
+                        let _ = self.validated_visual.SetContent(None);
+                        return Err(err);
+                    }
+                    self.validated_surface = Some(surface);
+                    self.authoritative = AuthoritativeContent::CachedDestination;
+                } else {
+                    // A live DWM view follows the app's reflow without a readback
+                    // round trip. Only use it on a same-DPI, fully covered shrink.
+                    let live = self.live.as_ref().ok_or(E_FAIL)?;
+                    self.live_slot.SetEffect(&incoming)?;
+                    self.live_slot.AddVisual(&live.visual, false, None)?;
+                    if let Err(err) = self.source_layer.SetEffect(&outgoing) {
+                        let _ = self.live_slot.RemoveAllVisuals();
+                        return Err(err);
+                    }
+                    self.authoritative = AuthoritativeContent::LiveWindow;
+                }
+            }
+            Ok(())
+        }
+
         /// Atomically replaces the node's authoritative content with a freshly captured,
         /// GPU-validated (or provisional) destination-resolution texture in a single
         /// DirectComposition commit.
@@ -1345,7 +1564,7 @@ mod win_node {
             }
             self.validated_fade = None;
             self.validated_surface = Some(surface);
-            self.source_backing = None;
+            self.detach_source();
             self.live_fade = None;
             if dest_size.0 > 0 && dest_size.1 > 0 {
                 self.source_content_size = dest_size;
@@ -1401,6 +1620,190 @@ mod win_node {
             self.group_fade = Some(fx);
             Ok(())
         }
+    }
+
+    #[test]
+    fn cold_arrival_runs_once_inside_the_existing_repaint_deadline() {
+        use crate::config::MotionSection;
+        use crate::timeline::{MotionTimeline, TrackTarget, TransitionKind};
+        use windows::Win32::Graphics::DirectComposition::DCompositionCreateDevice3;
+
+        let gpu = D3d11Context::new().unwrap();
+        let device: IDCompositionDesktopDevice =
+            unsafe { DCompositionCreateDevice3(gpu.dxgi_device()) }.unwrap();
+        let mut node =
+            WindowNode::new(WindowId(1), &gpu, &device, 0.0, DEFAULT_BACKDROP_BGRA).unwrap();
+        let area = Rect::new(-1022, 10, 1012, 1900);
+        let from = Rect::new(119, 32, 2729, 1736);
+        let to = Rect::new(-1012, 20, 992, 1880);
+        let path = LocalTransferPath::between(area, from, to).unwrap();
+        node.start_pose = Pose::opaque(path.start);
+        node.end_pose = Pose::opaque(path.end);
+        node.source_frame = from;
+        node.engine_hint = ClientEngineHint::ChromiumElectron;
+        node.shape = TileTransitionShape::MonitorEnter { cached_dest: false };
+        node.source_dpi = 168;
+        node.source_backing_dpi = 168;
+        node.target_dpi = 120;
+        node.source_backing = Some(StillSource::GpuSurface(Rc::new(
+            node.backdrop_surface.clone(),
+        )));
+        let mut timeline = MotionTimeline::with_capacity(1);
+        timeline.set_motion(MotionSection {
+            compositor_slides: true,
+            ..MotionSection::DEFAULT
+        });
+        timeline.start_or_retarget(
+            1,
+            0,
+            TransitionKind::MonitorTransfer,
+            &[TrackTarget {
+                window: node.window,
+                start: Pose::opaque(from),
+                end: node.end_pose,
+                native_scale: true,
+            }],
+        );
+        let timing = timeline.resize_timing().unwrap();
+        let plan = HandoffPlan::build(
+            node.shape,
+            0,
+            320_000_000,
+            16_000_000,
+            from,
+            to,
+            true,
+            false,
+            520_000_000,
+        );
+        node.plan = Some(plan);
+        let origin = Instant::now();
+        node.authoritative = AuthoritativeContent::CachedDestination;
+        node.defer_cold_arrival(&device, origin, area, timing);
+        assert!(node.cold_arrival.is_none());
+        node.authoritative = AuthoritativeContent::SourceSnapshot;
+        node.defer_cold_arrival(&device, origin, area, timing);
+        assert_eq!(node.arrival_progress(450_000_000), Some(0.0));
+        assert_eq!(node.arrival_progress(plan.hard_deadline_ns), Some(1.0));
+        assert!(node.start_cold_arrival(&device, origin, area, 450_000_000));
+        let mid = node.arrival_progress(525_000_000).unwrap();
+        assert!(mid > 0.0 && mid < 1.0);
+        assert!(!node.start_cold_arrival(&device, origin, area, 560_000_000));
+        assert_eq!(node.arrival_progress(600_000_000), Some(1.0));
+        assert_eq!(node.plan.unwrap().slide_end_ns, 616_000_000);
+        assert_eq!(node.plan.unwrap().hard_deadline_ns, plan.hard_deadline_ns);
+        node.reset_to_idle();
+        assert!(node.cold_arrival.is_none());
+    }
+
+    #[test]
+    fn cold_shrink_binds_live_content_without_reusing_a_stale_surface() {
+        use windows::Win32::Graphics::DirectComposition::DCompositionCreateDevice3;
+        let gpu = D3d11Context::new().unwrap();
+        let device: IDCompositionDesktopDevice =
+            unsafe { DCompositionCreateDevice3(gpu.dxgi_device()) }.unwrap();
+        let mut node =
+            WindowNode::new(WindowId(1), &gpu, &device, 0.0, DEFAULT_BACKDROP_BGRA).unwrap();
+        let begin = win_sched::begin_qpc_at(&device, Instant::now(), 0).unwrap();
+        assert!(
+            node.schedule_shrink_cut(&device, begin, 180_000_000, None)
+                .is_err()
+        );
+        node.live = Some(LiveThumbVisual {
+            hwnd: 1,
+            visual: unsafe { device.CreateVisual() }.unwrap(),
+            _thumb: SharedThumbHandle(0),
+            origin: (0, 0),
+        });
+        node.schedule_shrink_cut(&device, begin, 180_000_000, None)
+            .unwrap();
+        assert_eq!(node.authoritative, AuthoritativeContent::LiveWindow);
+        assert!(node.validated_surface.is_none());
+        let split = Rect::new(1494, 32, 1354, 1736);
+        let full = Rect::new(119, 32, 2729, 1736);
+        node.configure_layers(
+            &gpu,
+            &device,
+            AuthoritativeContent::CachedDestination,
+            Some(StillSource::GpuSurface(Rc::new(
+                node.backdrop_surface.clone(),
+            ))),
+            (full.width, full.height),
+            168,
+            168,
+            true,
+            None,
+            None,
+            None,
+            DEFAULT_BACKDROP_BGRA,
+            false,
+            full,
+            Pose::opaque(split),
+            Pose::opaque(full),
+            split,
+        )
+        .unwrap();
+        assert!(node.live.is_none());
+        assert!(node.detached_live.is_some());
+        node.reset_to_idle();
+        assert!(node.detached_live.is_none());
+        assert!(node.live.is_none());
+        assert_eq!(node.authoritative, AuthoritativeContent::None);
+    }
+
+    #[test]
+    fn workspace_shrink_can_return_its_original_thumbnail_once() {
+        use windows::Win32::Graphics::DirectComposition::DCompositionCreateDevice3;
+        let gpu = D3d11Context::new().unwrap();
+        let device: IDCompositionDesktopDevice =
+            unsafe { DCompositionCreateDevice3(gpu.dxgi_device()) }.unwrap();
+        let mut node =
+            WindowNode::new(WindowId(1), &gpu, &device, 0.0, DEFAULT_BACKDROP_BGRA).unwrap();
+        node.shape = TileTransitionShape::Shrink;
+        for replaced in [false, true] {
+            node.source_backing = Some(StillSource::DwmFrozen {
+                visual: unsafe { device.CreateVisual() }.unwrap(),
+                _thumb: SharedThumbHandle(0),
+            });
+            if replaced {
+                node.detach_source();
+            }
+            assert!(matches!(
+                node.take_departing_thumbnail(),
+                Some(StillSource::DwmFrozen { .. })
+            ));
+            assert!(node.take_departing_thumbnail().is_none());
+        }
+    }
+
+    #[test]
+    fn frozen_thumbnail_outlives_replacement_without_becoming_a_retarget_source() {
+        use windows::Win32::Graphics::DirectComposition::DCompositionCreateDevice3;
+
+        let gpu = D3d11Context::new().unwrap();
+        let device: IDCompositionDesktopDevice =
+            unsafe { DCompositionCreateDevice3(gpu.dxgi_device()) }.unwrap();
+        let mut node =
+            WindowNode::new(WindowId(1), &gpu, &device, 0.0, DEFAULT_BACKDROP_BGRA).unwrap();
+        let visual = unsafe { device.CreateVisual() }.unwrap();
+        unsafe { node.source_layer.AddVisual(&visual, false, None) }.unwrap();
+        node.source_backing = Some(StillSource::DwmFrozen {
+            visual,
+            _thumb: SharedThumbHandle(0),
+        });
+        let surface = Rc::new(node.backdrop_surface.clone());
+        for _ in 0..2 {
+            node.present_validated_gpu_surface(surface.clone(), (1, 1))
+                .unwrap();
+            assert!(!node.has_source_backing());
+            assert!(node.detached_thumbnail.is_some());
+        }
+        node.reset_to_idle();
+        assert!(node.detached_thumbnail.is_none());
+        node.source_backing = Some(StillSource::GpuSurface(surface.clone()));
+        node.present_validated_gpu_surface(surface.clone(), (1, 1))
+            .unwrap();
+        assert_eq!(Rc::strong_count(&surface), 2);
     }
 
     pub fn fill_band_surface(
@@ -1550,6 +1953,39 @@ mod tests {
 
         // Target-DPI cached texture on mixed-DPI transfer has source_backing_dpi == target_dpi -> 1.0!
         assert_eq!(compute_source_content_scale(168, 168), (1.0, 1.0));
+    }
+
+    #[test]
+    fn shrink_landing_keeps_a_complete_layout_over_a_newer_cropped_frame() {
+        use crate::render::compositor::handoff::TileTransitionShape;
+
+        let wide = TestImage::render_app_layout(320, 120, false);
+        let narrow = TestImage::render_app_layout(160, 120, false);
+        let shrink = TileTransitionShape::Shrink;
+        let start = plan_initial_authoritative_content(shrink, true, true, true);
+        assert_eq!(start.content, AuthoritativeContent::SourceSnapshot);
+        let button = [40, 40, 240, 255];
+        let cropped = TestImage::composite_single_authoritative(
+            start,
+            160,
+            120,
+            [0; 4],
+            Some(&wide),
+            None,
+            None,
+        );
+        assert_eq!(cropped.count_color_components(button), 0);
+
+        let (kind, image) = shrink_landing(shrink, Some(&cropped), || Some(&narrow)).unwrap();
+        assert_eq!(kind, AuthoritativeContent::CachedDestination);
+        assert_eq!(image.count_color_components(button), 1);
+        let (kind, image) = shrink_landing(shrink, Some(&narrow), || None).unwrap();
+        assert_eq!(kind, AuthoritativeContent::ValidatedDestination);
+        assert_eq!(image.count_color_components(button), 1);
+        assert!(shrink_landing::<&TestImage>(shrink, None, || None).is_none());
+        assert!(
+            shrink_landing(TileTransitionShape::ConstantSize, None, || Some(&narrow)).is_none()
+        );
     }
 
     #[test]

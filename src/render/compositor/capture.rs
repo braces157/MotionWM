@@ -47,6 +47,13 @@ pub struct CaptureTarget {
     pub engine_hint: ClientEngineHint,
 }
 
+#[cfg(windows)]
+impl CaptureTarget {
+    fn is_shrink(&self) -> bool {
+        self.target_width <= self.old_width && self.target_height <= self.old_height
+    }
+}
+
 /// Validated GPU-resident window frame produced on the shared D3D11 device.
 #[cfg(windows)]
 pub struct ValidatedGpuFrame {
@@ -283,6 +290,7 @@ pub(crate) fn compute_confirmation_requirements(
     is_reversed_growth: bool,
     dpi_changed: bool,
     large_change: bool,
+    large_shrink: bool,
     was_uncloaked_resize: bool,
     saw_transient: bool,
     saw_blank_pane: bool,
@@ -308,8 +316,15 @@ pub(crate) fn compute_confirmation_requirements(
         0
     };
 
+    // A size-correct Chromium frame can be a crop of the old swap chain.
+    // Reuse the app's repaint guard until we observe the layout change.
+    let waiting_for_reflow = adaptive_protection
+        && large_shrink
+        && !saw_reflow_delta
+        && prof.stats(pid).engine_hint == ClientEngineHint::ChromiumElectron;
     let needs_stability_peak = adaptive_protection
-        && (dpi_changed
+        && (waiting_for_reflow
+            || dpi_changed
             || ((large_change || was_uncloaked_resize) && (saw_blank_pane || is_multi_stage)));
     let (stab_dwell, stab_min_elapsed) = if needs_stability_peak {
         prof.stability_window_100ns(
@@ -324,7 +339,12 @@ pub(crate) fn compute_confirmation_requirements(
         (0, 0)
     };
 
-    let min_elapsed_100ns = rev_guard.max(stab_min_elapsed);
+    let shrink_guard = if waiting_for_reflow {
+        prof.reversal_guard_100ns(pid, true, false, content_changed)
+    } else {
+        0
+    };
+    let min_elapsed_100ns = rev_guard.max(stab_min_elapsed).max(shrink_guard);
     let dwell_100ns = rev_dwell.max(stab_dwell);
     let max_hold_ms: i64 = if dpi_changed || (is_reversed_growth && is_multi_stage) {
         460
@@ -1569,6 +1589,7 @@ mod win_worker {
                             target.is_reversed_growth,
                             dpi_changed,
                             large_change,
+                            large_change && target.is_shrink(),
                             target.was_uncloaked_resize,
                             conf.after_transient,
                             self.saw_blank_pane,
@@ -1888,6 +1909,7 @@ mod win_worker {
                             target.is_reversed_growth,
                             dpi_changed,
                             large_change,
+                            large_change && target.is_shrink(),
                             target.was_uncloaked_resize,
                             self.saw_transient_resize,
                             self.saw_blank_pane,
@@ -1927,6 +1949,7 @@ mod win_worker {
                                     target.is_reversed_growth,
                                     dpi_changed,
                                     large_change,
+                                    large_change && target.is_shrink(),
                                     target.was_uncloaked_resize,
                                     existing.after_transient,
                                     self.saw_blank_pane,
@@ -3179,6 +3202,21 @@ mod tests {
     }
 
     #[test]
+    fn a_large_chromium_crop_cannot_confirm_on_the_first_quiet_frame() {
+        let mut prof = AppRepaintProfiler::default();
+        prof.set_client_engine_hint(10, ClientEngineHint::ChromiumElectron);
+        let requirements = |shrink, reflow| {
+            compute_confirmation_requirements(
+                &prof, 10, true, false, false, true, shrink, false, false, false, true, reflow,
+            )
+        };
+        // The wide layout was still clipped at 300 ms despite valid bounds at 46 ms.
+        assert!(requirements(true, false).min_elapsed_100ns > 300 * 10_000);
+        assert_eq!(requirements(true, true).min_elapsed_100ns, 0);
+        assert_eq!(requirements(false, false).min_elapsed_100ns, 0);
+    }
+
+    #[test]
     fn rapid_reversal_never_bypasses_mixed_dpi_stability_and_keeps_fast_native_path() {
         let mut prof = AppRepaintProfiler::default();
         prof.set_client_engine_hint(10, ClientEngineHint::ChromiumElectron);
@@ -3201,9 +3239,10 @@ mod tests {
         // Electron rapid reversal + mixed DPI after transient: MUST require BOTH reversal
         // guard AND mixed-DPI stability peak, NEVER dropping to 32 ms!
         let req_electron_rev_dpi = compute_confirmation_requirements(
-            &prof, 10, true, true, // is_reversed_growth
-            true, // dpi_changed
-            true, // large_change
+            &prof, 10, true, true,  // is_reversed_growth
+            true,  // dpi_changed
+            true,  // large_change
+            false, // large_shrink
             false, true, // saw_transient
             true, // saw_blank_pane
             true, false,
@@ -3223,7 +3262,7 @@ mod tests {
 
         // Fast native app same-DPI non-reversed adjustment: zero extra hold!
         let req_native_fast = compute_confirmation_requirements(
-            &prof, 20, true, false, false, false, false, false, false, true, false,
+            &prof, 20, true, false, false, false, false, false, false, false, true, false,
         );
         assert!(!req_native_fast.needs_reversal_guard);
         assert!(!req_native_fast.needs_stability_peak);

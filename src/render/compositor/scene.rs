@@ -55,7 +55,7 @@ mod win_scene {
     use crate::render::compositor::validation::{ClientEngineHint, TransitionCategory};
     use crate::render::compositor::window_node::{
         AuthoritativeContent, LiveThumbVisual, SharedThumbHandle, StillSource, WindowNode,
-        compute_source_content_scale, plan_atomic_destination_replacement,
+        compute_source_content_scale, plan_atomic_destination_replacement, shrink_landing,
     };
     use crate::render::d3d11::D3d11Context;
     use crate::timeline::{
@@ -91,6 +91,34 @@ mod win_scene {
                 && active
                 && !matches!(shape, TileTransitionShape::MonitorLeave)
         })
+    }
+
+    /// A destination-size Chromium capture can still contain a temporary scroll
+    /// position. Keep the complete cached layout until the native window takes over.
+    pub(super) fn keep_arrival_preview(
+        kind: TransitionKind,
+        path: Option<LocalTransferPath>,
+        shape: TileTransitionShape,
+        engine: ClientEngineHint,
+        content: AuthoritativeContent,
+    ) -> bool {
+        if engine != ClientEngineHint::ChromiumElectron
+            || content != AuthoritativeContent::CachedDestination
+        {
+            return false;
+        }
+        if let Some(path) = path {
+            return !path.leaving;
+        }
+        kind == TransitionKind::MoveAndFollow
+            && matches!(
+                shape,
+                TileTransitionShape::Shrink
+                    | TileTransitionShape::Grow {
+                        is_divider: false,
+                        ..
+                    }
+            )
     }
 
     /// Computes whether a growing/entering transition requires rapid-reversal protection,
@@ -317,6 +345,92 @@ mod win_scene {
         })
     }
 
+    // A frozen DWM visual belongs to its original stage. Only the immediately
+    // following transfer may reuse it, with the same freshness bound as GpuSource.
+    const SOURCE_MAX_AGE: Duration = Duration::from_secs(2);
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct ReturnKey {
+        window: WindowId,
+        hwnd: isize,
+        pid: u32,
+        title: u64,
+        epoch: u64,
+        size: (i32, i32),
+        dpi: u32,
+    }
+
+    struct Departure {
+        key: ReturnKey,
+        captured_at: Instant,
+        // An interrupted split still owns this image on the WindowNode.
+        thumbnail: Option<StillSource>,
+    }
+
+    impl Departure {
+        fn matches(&self, key: ReturnKey) -> bool {
+            self.key == key && self.captured_at.elapsed() < SOURCE_MAX_AGE
+        }
+
+        fn take_return(&mut self, key: ReturnKey, node: &mut WindowNode) -> Option<StillSource> {
+            if !self.matches(key) {
+                return None;
+            }
+            self.thumbnail.take().or_else(|| {
+                if node.shape == TileTransitionShape::Shrink {
+                    node.take_departing_thumbnail()
+                } else {
+                    None
+                }
+            })
+        }
+    }
+
+    #[test]
+    fn arrival_requires_a_matching_retired_thumbnail() {
+        let key = ReturnKey {
+            window: WindowId(1),
+            hwnd: 123,
+            pid: 42,
+            title: 77,
+            epoch: 2,
+            size: (2729, 1736),
+            dpi: 168,
+        };
+        let mut departure = Departure {
+            key,
+            captured_at: Instant::now(),
+            thumbnail: None,
+        };
+        let dev = SharedCompositorDevice::new().unwrap();
+        let mut node = WindowNode::new(key.window, &dev.gpu, &dev.dcomp, 0.0, [0; 4]).unwrap();
+        assert!(departure.take_return(key, &mut node).is_none());
+        departure.thumbnail = Some(StillSource::DwmFrozen {
+            visual: unsafe { dev.dcomp.CreateVisual() }.unwrap(),
+            _thumb: SharedThumbHandle(0),
+        });
+        assert!(departure.matches(key));
+        for other in [
+            ReturnKey {
+                window: WindowId(2),
+                ..key
+            },
+            ReturnKey { hwnd: 456, ..key },
+            ReturnKey { pid: 73, ..key },
+            ReturnKey { title: 88, ..key },
+            ReturnKey { epoch: 3, ..key },
+            ReturnKey {
+                size: (992, 1880),
+                ..key
+            },
+            ReturnKey { dpi: 120, ..key },
+        ] {
+            assert!(!departure.matches(other));
+        }
+        departure.captured_at -= SOURCE_MAX_AGE;
+        assert!(!departure.matches(key));
+    }
+
     /// Persistent DirectComposition visual stage owned for a single physical monitor.
     struct MonitorStage {
         monitor_id: u32,
@@ -329,6 +443,7 @@ mod win_scene {
         _wallpaper: Option<(IDCompositionVisual2, SharedThumbHandle)>,
         tiles_layer: IDCompositionVisual2,
         nodes: HashMap<WindowId, WindowNode>,
+        departure: Option<Departure>,
         active_generation: u64,
         is_workspace_slide: bool,
         visible: bool,
@@ -368,6 +483,7 @@ mod win_scene {
                 _wallpaper: wallpaper,
                 tiles_layer,
                 nodes: HashMap::with_capacity(8),
+                departure: None,
                 active_generation: 0,
                 is_workspace_slide: false,
                 visible: false,
@@ -452,6 +568,7 @@ mod win_scene {
         }
 
         fn hide_and_idle_all(&mut self) {
+            self.departure = None;
             self.surface.hide();
             self.visible = false;
             self.is_workspace_slide = false;
@@ -491,6 +608,7 @@ mod win_scene {
         /// Per-(window, width, height, dpi) warm-attempt throttle so moving a window to a
         /// brand-new dimension (e.g. split -> full) is never locked out by an earlier size!
         last_warm_attempt: HashMap<(WindowId, i32, i32, u32), Instant>,
+        warm_after_shrink_ns: Option<u64>,
         retired_handoffs: Vec<(u64, WindowId, u32)>,
     }
 
@@ -524,6 +642,7 @@ mod win_scene {
                 last_transition_was_rapid_transfer: false,
                 last_transition_kind: TransitionKind::ReflowOrSwap,
                 last_warm_attempt: HashMap::with_capacity(16),
+                warm_after_shrink_ns: None,
                 retired_handoffs: Vec::with_capacity(8),
             })
         }
@@ -553,6 +672,9 @@ mod win_scene {
         }
 
         pub fn reconfigure(&mut self, config: HybridCompositorConfig) {
+            for stage in &mut self.stages {
+                stage.departure = None;
+            }
             let rounded_changed = self.config.rounded_corners != config.rounded_corners;
             if !config.gpu_surface_cache {
                 self.pool.clear();
@@ -577,8 +699,33 @@ mod win_scene {
 
         pub fn invalidate_user_content(&mut self, window: WindowId) {
             self.pool.invalidate_user_content(window);
+            self.forget_departure(window);
             self.last_warm_attempt
                 .retain(|(w, _, _, _), _| *w != window);
+        }
+
+        fn forget_departure(&mut self, window: WindowId) {
+            for stage in &mut self.stages {
+                if stage
+                    .departure
+                    .as_ref()
+                    .is_some_and(|d| d.key.window == window)
+                {
+                    stage.departure = None;
+                }
+            }
+        }
+
+        pub(crate) fn expire_departures(&mut self) {
+            for stage in &mut self.stages {
+                if stage
+                    .departure
+                    .as_ref()
+                    .is_some_and(|d| d.captured_at.elapsed() >= SOURCE_MAX_AGE)
+                {
+                    stage.departure = None;
+                }
+            }
         }
 
         pub fn overlay_handles(&self) -> Vec<isize> {
@@ -627,7 +774,10 @@ mod win_scene {
                         }
                         if let Some(path) = node.local_path {
                             node.current_pose = Pose::new(
-                                path.sample(timeline.track_progress(win)),
+                                path.sample(
+                                    node.arrival_progress(last_ns)
+                                        .unwrap_or_else(|| timeline.track_progress(win)),
+                                ),
                                 node.current_pose.alpha,
                             );
                         } else if let Some(track) =
@@ -662,6 +812,7 @@ mod win_scene {
             }
             self.pool.expire();
             self.last_transition_kind = kind;
+            self.warm_after_shrink_ns = None;
             let generation = timeline.generation();
             let backend = Win32Backend::new();
 
@@ -685,6 +836,7 @@ mod win_scene {
             let mut any_needs_snapshot_sync = false;
 
             for stage in &mut self.stages {
+                let mut previous_departure = stage.departure.take();
                 let affected = workspace_area.map_or_else(
                     || {
                         targets.iter().any(|t| {
@@ -839,6 +991,33 @@ mod win_scene {
                         (None, "Skipped")
                     };
 
+                    let return_key = ReturnKey {
+                        window: target.window,
+                        hwnd,
+                        pid,
+                        title: current_title_hash,
+                        epoch: self.pool.content_epoch(target.window),
+                        size: (end_pose.rect.width, end_pose.rect.height),
+                        dpi: stage.dpi_x,
+                    };
+                    let workspace_return = kind == TransitionKind::MoveAndFollow
+                        && local_path.is_none()
+                        && !is_popin
+                        && !divider
+                        && end_pose.rect.width >= source_frame.width
+                        && end_pose.rect.height >= source_frame.height;
+                    let returned = if (is_enter || workspace_return)
+                        && cached_dest.is_none()
+                        && was_uncloaked
+                        && let Some(departure) = &mut previous_departure
+                        && let Some(image) = departure.take_return(return_key, node)
+                    {
+                        cache_age_ms = Some(departure.captured_at.elapsed().as_millis() as u64);
+                        Some(image)
+                    } else {
+                        None
+                    };
+                    let has_destination = cached_dest.is_some() || returned.is_some();
                     let mut shape = TileTransitionShape::classify(
                         source_frame,
                         end_pose.rect,
@@ -846,19 +1025,30 @@ mod win_scene {
                         is_leave,
                         is_popin,
                         divider,
-                        cached_dest.is_some(),
+                        has_destination,
                     );
-                    // Uncloaked + resized tile (e.g. MoveAndFollow returning to an occupied
-                    // workspace) needs full repaint protection rather than immediate live reveal.
-                    if !was_uncloaked && !stage.is_workspace_slide && source_frame != end_pose.rect
+                    let source_dpi = unsafe { GetDpiForWindow(HWND(hwnd as *mut _)) };
+                    let engine_hint = query_client_engine_hint(hwnd);
+                    // A restored sibling can be shrinking too. Preserve its true
+                    // shape only for a local, cold Chromium split. Growth, DPI
+                    // changes and transfers still require repaint protection.
+                    let cold_split = self.last_transition_kind == TransitionKind::MoveAndFollow
+                        && shape == TileTransitionShape::Shrink
+                        && cached_dest.is_none()
+                        && source_dpi == stage.dpi_x
+                        && engine_hint == ClientEngineHint::ChromiumElectron
+                        && (source_frame.width.saturating_sub(end_pose.rect.width) > 300
+                            || source_frame.height.saturating_sub(end_pose.rect.height) > 300);
+                    if !was_uncloaked
+                        && !stage.is_workspace_slide
+                        && source_frame != end_pose.rect
+                        && !cold_split
                     {
                         shape = TileTransitionShape::Grow {
                             cached_dest: cached_dest.is_some(),
                             is_divider: false,
                         };
                     }
-                    let source_dpi = unsafe { GetDpiForWindow(HWND(hwnd as *mut _)) };
-                    let engine_hint = query_client_engine_hint(hwnd);
                     node.hwnd = hwnd;
                     node.pid = pid;
                     node.shape = shape;
@@ -962,7 +1152,7 @@ mod win_scene {
                     let mut source_covers_end = false;
                     let mut authoritative_content = AuthoritativeContent::None;
                     let mut needs_sync = false;
-                    let mut cache_hit = cached_dest.is_some();
+                    let mut cache_hit = has_destination;
 
                     let pad_l = raw.map_or(0, |r| (source_frame.x - r.x).max(0));
                     let pad_t = raw.map_or(0, |r| (source_frame.y - r.y).max(0));
@@ -983,9 +1173,17 @@ mod win_scene {
                                     | TileTransitionShape::MonitorEnter { .. }
                             ));
 
-                    if use_cached_dest_as_authoritative && let Some(ref dest_surf) = cached_dest {
-                        source_backing = Some(StillSource::GpuSurface(dest_surf.clone()));
-                        source_backing_kind = "CachedDest";
+                    let destination = returned.or_else(|| {
+                        cached_dest
+                            .filter(|_| use_cached_dest_as_authoritative)
+                            .map(StillSource::GpuSurface)
+                    });
+                    if let Some(dest) = destination {
+                        source_backing_kind = match dest {
+                            StillSource::GpuSurface(_) => "CachedDest",
+                            StillSource::DwmFrozen { .. } => "FrozenReturn",
+                        };
+                        source_backing = Some(dest);
                         source_content_size = (end_pose.rect.width, end_pose.rect.height);
                         source_backing_dpi = stage.dpi_x;
                         source_covers_end = true;
@@ -1071,7 +1269,7 @@ mod win_scene {
                                     source_frame.width,
                                     source_frame.height,
                                     lookup_dpi,
-                                    Duration::from_secs(2),
+                                    SOURCE_MAX_AGE,
                                     current_title_hash,
                                 )
                             {
@@ -1107,6 +1305,24 @@ mod win_scene {
                                 source_backing_dpi = lookup_dpi;
                                 authoritative_content = AuthoritativeContent::SourceSnapshot;
                                 needs_sync = true;
+                                if self.config.gpu_surface_cache
+                                    && (is_leave
+                                        || (kind == TransitionKind::MoveAndFollow
+                                            && shape == TileTransitionShape::Shrink))
+                                    && !was_active
+                                    && source_dpi == stage.dpi_x
+                                    && current_title_hash != 0
+                                    && engine_hint == ClientEngineHint::ChromiumElectron
+                                {
+                                    stage.departure = Some(Departure {
+                                        key: ReturnKey {
+                                            size: source_content_size,
+                                            ..return_key
+                                        },
+                                        captured_at: Instant::now(),
+                                        thumbnail: None,
+                                    });
+                                }
                             } else if self.config.gpu_surface_cache
                                 && let Some((meta, lkg)) = self.pool.best_aspect_match(
                                     target.window,
@@ -1468,6 +1684,9 @@ mod win_scene {
                 }
                 let frame_period_ns = monitor_frame_period_ns(stage.refresh_hz);
                 let dest_hwnd = HWND(stage.surface.raw_handle() as *mut _);
+                let solo_transfer = is_monitor_transfer
+                    && self.config.gpu_surface_cache
+                    && stage.nodes.values().filter(|n| n.attached_to_scene).count() == 1;
 
                 for node in stage.nodes.values_mut() {
                     if !node.sm.is_active() {
@@ -1536,10 +1755,7 @@ mod win_scene {
                     let extreme_growth = node.end_pose.rect.width
                         > node.source_frame.width.saturating_mul(2)
                         || node.end_pose.rect.height > node.source_frame.height.saturating_mul(2);
-                    // Uncloaked + resized tiles on MoveAndFollow AND large (>300 px)
-                    // Chromium/Electron shrinks (e.g. 2729 -> 1354 split restore) need
-                    // repaint protection so multi-stage React/Blink layout reflow finishes
-                    // before native handoff!
+                    // Guard reflow unless a live thumbnail can follow the app directly.
                     let was_uncloaked_resize =
                         !node.was_uncloaked && node.source_frame != node.end_pose.rect;
                     let is_large_chromium_shrink =
@@ -1555,7 +1771,51 @@ mod win_scene {
                                     .height
                                     .saturating_sub(node.end_pose.rect.height)
                                     > 300);
-                    let needs_reflow_guard = was_uncloaked_resize || is_large_chromium_shrink;
+                    let mut live_shrink = false;
+                    if is_large_chromium_shrink
+                        && tile_timing.duration_ns > 0
+                        && self.config.gpu_surface_cache
+                        && node.has_source_backing()
+                    {
+                        let surface = self
+                            .pool
+                            .lookup_detailed(
+                                node.window,
+                                node.end_pose.rect.width,
+                                node.end_pose.rect.height,
+                                stage.dpi_x,
+                                DESTINATION_CACHE_MAX_AGE,
+                                query_window_title_hash(node.hwnd),
+                            )
+                            .ok()
+                            .map(|(_, surface)| surface);
+                        let live_ok = self.last_transition_kind == TransitionKind::MoveAndFollow
+                            && node.source_dpi == stage.dpi_x
+                            && node.live.is_some();
+                        let use_live = surface.is_none() && live_ok;
+                        if (surface.is_some() || use_live)
+                            && node
+                                .schedule_shrink_cut(
+                                    &self.dev.dcomp,
+                                    begin_qpc,
+                                    tile_timing.duration_ns,
+                                    surface,
+                                )
+                                .is_ok()
+                        {
+                            live_shrink = use_live;
+                            self.diag.set_authoritative_layer(
+                                stage.active_generation,
+                                node.window,
+                                stage.monitor_id,
+                                node.authoritative.as_str(),
+                            );
+                        }
+                    }
+                    // A live view already follows the native surface. Waiting for a
+                    // separate readback cannot improve it. Warm the cache at rest.
+                    let needs_reflow_guard =
+                        (was_uncloaked_resize || is_large_chromium_shrink) && !live_shrink;
                     let base_extra = if is_reversed_growth {
                         480 * 1_000_000
                     } else if dpi_changed || (is_monitor_transfer && extreme_growth) {
@@ -1614,6 +1874,21 @@ mod win_scene {
                     );
 
                     node.plan = Some(plan);
+                    if solo_transfer && dpi_changed && !recent_reversal {
+                        node.defer_cold_arrival(
+                            &self.dev.dcomp,
+                            self.origin,
+                            stage.area,
+                            tile_timing,
+                        );
+                    }
+                    if live_shrink {
+                        // Bounds settle before Chromium repaints. A cache-only
+                        // capture at slide end can save the crop as a valid layout.
+                        self.warm_after_shrink_ns = Some(plan.slide_end_ns.saturating_add(
+                            crate::render::compositor::handoff::BASE_TRANSFER_EXTRA_NS,
+                        ));
+                    }
                     node.sm.apply(NodeEvent::CommitMotion {
                         generation: stage.active_generation,
                         started_ns: tile_timing.start_ns,
@@ -1625,7 +1900,10 @@ mod win_scene {
                     let needs_probe = plan.wait_reason.is_some()
                         || (self.config.gpu_surface_cache
                             && matches!(node.shape, TileTransitionShape::Shrink));
-                    if needs_probe && let Some(&hwnd) = hwnd_by_window.get(&node.window) {
+                    if needs_probe
+                        && !live_shrink
+                        && let Some(&hwnd) = hwnd_by_window.get(&node.window)
+                    {
                         capture_targets.push(CaptureTarget {
                             generation: stage.active_generation,
                             window: node.window,
@@ -1666,6 +1944,10 @@ mod win_scene {
             }
         }
 
+        pub(crate) fn shrink_cache_due(&self, now_ns: u64) -> bool {
+            self.warm_after_shrink_ns.is_some_and(|at| now_ns >= at)
+        }
+
         /// Builds low-priority background `cache_only` capture targets for currently resting
         /// visible windows that lack a fresh GPU snapshot at their current size and DPI.
         /// Ensures moving a resting window away and back (e.g. primary -> portrait -> primary)
@@ -1675,7 +1957,11 @@ mod win_scene {
             visible: &[(WindowId, isize, Rect)],
             now_ns: u64,
         ) -> Vec<CaptureTarget> {
-            if !self.config.gpu_surface_cache || self.is_visible() {
+            if self.is_visible() || self.warm_after_shrink_ns.is_some_and(|at| now_ns < at) {
+                return Vec::new();
+            }
+            self.warm_after_shrink_ns = None;
+            if !self.config.gpu_surface_cache {
                 return Vec::new();
             }
             self.pool.expire();
@@ -1782,12 +2068,6 @@ mod win_scene {
                 } => {
                     self.diag
                         .mark_provisional_frame(generation, window, monitor_id, now_ns, frame_seq);
-                    self.pool.update_window_appearance(
-                        window,
-                        dominant_bg_bgra,
-                        edge_bands,
-                        interior_edge_density,
-                    );
                     let target_stage_idx = {
                         let candidates: Vec<(u32, u64, bool, TileTransitionShape)> =
                             self.stages
@@ -1803,22 +2083,43 @@ mod win_scene {
                                 .collect();
                         select_capture_target_stage(&candidates, monitor_id, generation)
                     };
-                    // Materialize a standalone transient provisional destination texture so a
-                    // cold SourceSnapshot (or slightly older CachedDestination once landed) is
-                    // atomically replaced with fresh real destination UI WITHOUT polluting
-                    // `GpuTexturePool` with unconfirmed frames!
+                    if target_stage_idx
+                        .and_then(|idx| self.stages[idx].nodes.get(&window))
+                        .is_some_and(|n| {
+                            keep_arrival_preview(
+                                self.last_transition_kind,
+                                n.local_path,
+                                n.shape,
+                                n.engine_hint,
+                                n.authoritative,
+                            )
+                        })
+                    {
+                        self.diag.record_validation_detail(
+                            generation,
+                            window,
+                            monitor_id,
+                            exposed_cells,
+                            readback_slot,
+                            None,
+                        );
+                        return;
+                    }
+                    self.pool.update_window_appearance(
+                        window,
+                        dominant_bg_bgra,
+                        edge_bands,
+                        interior_edge_density,
+                    );
+                    // Unconfirmed textures can fill a cold preview but never enter the cache.
                     let wants_provisional_surface = target_stage_idx
                         .and_then(|idx| self.stages.get(idx))
                         .and_then(|s| s.nodes.get(&window))
                         .is_some_and(|n| {
-                            if !n.sm.is_active() {
-                                return false;
-                            }
-                            let in_wait = matches!(
-                                n.sm.state(),
-                                WindowCompositorState::WaitingForNativeFrame { .. }
-                            );
-                            if plan_atomic_destination_replacement(n.shape, in_wait).is_none() {
+                            if !n.sm.is_active()
+                                || (n.shape == TileTransitionShape::Shrink
+                                    && n.is_showing_cached_destination())
+                            {
                                 return false;
                             }
                             let needs_dest = n.shape.exposes_new_pixels()
@@ -1828,7 +2129,7 @@ mod win_scene {
                             }
                             // Replace cold SourceSnapshot immediately (even while sliding!) or
                             // refresh live destination once already displaying Validated/Cached.
-                            !n.has_validated_gpu_surface
+                            (!n.has_validated_gpu_surface && n.staged_shrink.is_none())
                                 || n.last_content_hash != Some(content_hash)
                         });
                     let mut uploaded_surface = None;
@@ -1896,11 +2197,14 @@ mod win_scene {
                                 node.sm.state(),
                                 WindowCompositorState::WaitingForNativeFrame { .. }
                             );
-                            if plan_atomic_destination_replacement(node.shape, in_wait).is_some()
-                                && node
-                                    .present_validated_gpu_surface(surf.clone(), prov_tex_size)
-                                    .is_ok()
+                            if plan_atomic_destination_replacement(node.shape, in_wait).is_none() {
+                                node.staged_shrink = Some((surf.clone(), prov_tex_size));
+                            } else if node
+                                .present_validated_gpu_surface(surf.clone(), prov_tex_size)
+                                .is_ok()
                             {
+                                // A full-size provisional texture can still be at the
+                                // old scroll offset. Only FrameReady starts a deferred slide.
                                 self.diag.mark_dest_replaced(
                                     generation,
                                     window,
@@ -1955,6 +2259,7 @@ mod win_scene {
                         // Layer 4 GPU texture visible on screen!
                         node.validated_ready_at_ns = None;
                         node.validated_reason = None;
+                        node.staged_shrink = None;
                         node.sm.apply(NodeEvent::RevokeReadiness { generation });
                         if self.config.diagnostics {
                             eprintln!(
@@ -2181,8 +2486,17 @@ mod win_scene {
                         && let Some(node) = stage.nodes.get_mut(&window)
                         && node.sm.is_active()
                     {
+                        let keep_preview = keep_arrival_preview(
+                            self.last_transition_kind,
+                            node.local_path,
+                            node.shape,
+                            node.engine_hint,
+                            node.authoritative,
+                        );
                         if !is_bounds_fallback {
                             node.last_content_hash = Some(content_hash);
+                        }
+                        if !is_bounds_fallback && !keep_preview {
                             if let Some(bg) = dominant_bg_bgra {
                                 let _ = node.set_backdrop_color(&self.dev.gpu, bg);
                                 dirty = true;
@@ -2193,15 +2507,20 @@ mod win_scene {
                             }
                         }
 
-                        // Single-authoritative atomic replacement: commit the freshly validated
-                        // destination GPU texture with a 0 ms synchronized cut (clearing prior
-                        // source/cached visual in the exact same commit — zero duplicate controls,
-                        // zero crossfade ghosting, zero extra blend delay!).
+                        // Cache and validate the new frame even when the existing
+                        // preview should go directly to native presentation.
+                        let uploaded_surface = uploaded_surface.filter(|_| !keep_preview);
                         let in_wait = matches!(
                             node.sm.state(),
                             WindowCompositorState::WaitingForNativeFrame { .. }
                         );
 
+                        if let Some(ref surf) = uploaded_surface
+                            && node.plan.is_some_and(|p| p.wait_reason.is_some())
+                            && plan_atomic_destination_replacement(node.shape, in_wait).is_none()
+                        {
+                            node.staged_shrink = Some((surf.clone(), uploaded_tex_size));
+                        }
                         if let Some(ref surf) = uploaded_surface
                             && (node.shape.exposes_new_pixels()
                                 || node.plan.is_some_and(|p| p.wait_reason.is_some()))
@@ -2226,6 +2545,12 @@ mod win_scene {
                             dirty = true;
                         }
 
+                        dirty |= node.start_cold_arrival(
+                            &self.dev.dcomp,
+                            self.origin,
+                            stage.area,
+                            now_ns,
+                        );
                         let release_at = node.plan.map_or(now_ns, |p| {
                             p.release_time_with_visual_commit(now_ns, frame_ns, 0)
                         });
@@ -2421,6 +2746,57 @@ mod win_scene {
                             wait_if_unready: wait_opt,
                             handoff_fade_ns: fade_ns,
                         }) {
+                            NodeAction::EnterWait { .. }
+                                if self.config.gpu_surface_cache
+                                    && !node.is_showing_cached_destination() =>
+                            {
+                                let end = node.end_pose.rect;
+                                let landing =
+                                    shrink_landing(node.shape, node.staged_shrink.take(), || {
+                                        // Recheck content epoch, title and DPI at the actual cut.
+                                        self.pool
+                                            .lookup_detailed(
+                                                node.window,
+                                                end.width,
+                                                end.height,
+                                                stage.dpi_x,
+                                                DESTINATION_CACHE_MAX_AGE,
+                                                query_window_title_hash(node.hwnd),
+                                            )
+                                            .ok()
+                                            .map(|(meta, surface)| {
+                                                (
+                                                    surface,
+                                                    (
+                                                        meta.content_width as i32,
+                                                        meta.content_height as i32,
+                                                    ),
+                                                )
+                                            })
+                                    });
+                                if let Some((kind, (surface, size))) = landing
+                                    && node.present_validated_gpu_surface(surface, size).is_ok()
+                                {
+                                    // Selecting a preview never authorizes native handoff.
+                                    node.authoritative = kind;
+                                    node.has_validated_gpu_surface =
+                                        kind == AuthoritativeContent::ValidatedDestination;
+                                    self.diag.mark_dest_replaced(
+                                        gen_id,
+                                        node.window,
+                                        stage.monitor_id,
+                                        now_ns,
+                                        size,
+                                    );
+                                    self.diag.set_authoritative_layer(
+                                        gen_id,
+                                        node.window,
+                                        stage.monitor_id,
+                                        kind.as_str(),
+                                    );
+                                    dirty = true;
+                                }
+                            }
                             NodeAction::BeginHandoff {
                                 started_ns,
                                 fade_ns,
@@ -2607,7 +2983,13 @@ mod win_scene {
             let mut committed_cleanup = false;
             for stage in &mut self.stages {
                 if stage.visible && !stage.has_active_nodes() {
+                    let departure = stage.departure.take().and_then(|mut d| {
+                        let node = stage.nodes.get_mut(&d.key.window)?;
+                        d.thumbnail = Some(node.take_departing_thumbnail()?);
+                        Some(d)
+                    });
                     stage.hide_and_idle_all();
+                    stage.departure = departure;
                     committed_cleanup = true;
                 }
             }
@@ -2618,6 +3000,7 @@ mod win_scene {
 
         /// Safely removes a closed or minimized window without flashing active siblings.
         pub fn remove_source(&mut self, window: WindowId, mut cancel: impl FnMut(Rect)) {
+            self.forget_departure(window);
             self.pool.remove_window(window);
             let mut dirty = false;
             for stage in &mut self.stages {
@@ -2642,9 +3025,12 @@ mod win_scene {
         pub fn hide_preview(&mut self, workspace_area: Option<Rect>) {
             let mut dirty = false;
             for stage in &mut self.stages {
-                if workspace_area.is_none_or(|a| a == stage.area) && stage.visible {
-                    stage.hide_and_idle_all();
-                    dirty = true;
+                if workspace_area.is_none_or(|a| a == stage.area) {
+                    stage.departure = None;
+                    if stage.visible {
+                        stage.hide_and_idle_all();
+                        dirty = true;
+                    }
                 }
             }
             if dirty {
@@ -2789,6 +3175,98 @@ mod tests {
             win_scene::select_capture_target_stage(&order_b, 0, 41),
             None
         );
+    }
+
+    #[test]
+    fn cached_chromium_arrival_keeps_its_layout_until_native_reveal() {
+        use crate::render::compositor::handoff::TileTransitionShape::MonitorEnter;
+        use crate::render::compositor::scheduler::LocalTransferPath;
+        use crate::render::compositor::validation::ClientEngineHint::*;
+        use crate::render::compositor::window_node::AuthoritativeContent::{
+            CachedDestination, SourceSnapshot, ValidatedDestination,
+        };
+        use crate::timeline::TransitionKind::MonitorTransfer;
+
+        let keep_arrival_preview = |path, engine, content| {
+            win_scene::keep_arrival_preview(
+                MonitorTransfer,
+                path,
+                MonitorEnter { cached_dest: true },
+                engine,
+                content,
+            )
+        };
+
+        let area = Rect::new(0, 0, 2880, 1800);
+        let portrait = Rect::new(-1012, 20, 992, 1880);
+        let full = Rect::new(119, 32, 2729, 1736);
+        let enter = LocalTransferPath::between(area, portrait, full);
+        let leave = LocalTransferPath::between(area, full, portrait);
+        assert!(keep_arrival_preview(
+            enter,
+            ChromiumElectron,
+            CachedDestination
+        ));
+        // The outgoing image and a cold arrival still need their usual updates.
+        assert!(!keep_arrival_preview(
+            leave,
+            ChromiumElectron,
+            CachedDestination
+        ));
+        assert!(!keep_arrival_preview(
+            enter,
+            ChromiumElectron,
+            SourceSnapshot
+        ));
+        assert!(!keep_arrival_preview(
+            enter,
+            ChromiumElectron,
+            ValidatedDestination
+        ));
+        assert!(!keep_arrival_preview(enter, NativeFast, CachedDestination));
+        assert!(!keep_arrival_preview(
+            None,
+            ChromiumElectron,
+            CachedDestination
+        ));
+    }
+
+    #[test]
+    fn cached_chromium_arrival_protects_workspace_split_and_return() {
+        use crate::render::compositor::handoff::TileTransitionShape::{Grow, Shrink};
+        use crate::render::compositor::validation::ClientEngineHint::{
+            ChromiumElectron, NativeFast,
+        };
+        use crate::render::compositor::window_node::AuthoritativeContent::{
+            CachedDestination, LiveWindow, SourceSnapshot,
+        };
+        use crate::timeline::TransitionKind::{MoveAndFollow, ReflowOrSwap};
+
+        let keep = |kind, shape, content| {
+            win_scene::keep_arrival_preview(kind, None, shape, ChromiumElectron, content)
+        };
+        let grow = Grow {
+            cached_dest: true,
+            is_divider: false,
+        };
+        let divider = Grow {
+            cached_dest: true,
+            is_divider: true,
+        };
+        for shape in [grow, Shrink] {
+            assert!(keep(MoveAndFollow, shape, CachedDestination));
+            assert!(!keep(MoveAndFollow, shape, SourceSnapshot));
+            assert!(!keep(ReflowOrSwap, shape, CachedDestination));
+        }
+        assert!(!keep(MoveAndFollow, Shrink, LiveWindow));
+        assert!(!keep(MoveAndFollow, divider, CachedDestination));
+        assert!(!win_scene::keep_arrival_preview(
+            MoveAndFollow,
+            None,
+            grow,
+            NativeFast,
+            CachedDestination
+        ));
     }
 
     #[test]

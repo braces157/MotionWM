@@ -276,11 +276,15 @@ impl HandoffPlan {
     }
 
     /// Computes the exact release timestamp when a validated frame was captured at `frame_ns`.
-    /// Anchors presentation grace to the real GPU capture timestamp so early repaints
-    /// release cleanly at `slide_end_ns` with zero extra latency.
+    /// A reversal can confirm an older capture while a newer resize is still in
+    /// flight. Leave time for presentation and the next capture to revoke it.
     pub fn release_time_for_frame(&self, now_ns: u64, frame_ns: Option<u64>) -> u64 {
         let observed = frame_ns.unwrap_or(now_ns).min(now_ns);
-        let presented = observed.saturating_add(self.present_grace_ns);
+        let presented = if self.is_reversed_growth {
+            now_ns.saturating_add(self.present_grace_ns.saturating_mul(2))
+        } else {
+            observed.saturating_add(self.present_grace_ns)
+        };
         presented.max(self.slide_end_ns).min(self.hard_deadline_ns)
     }
 
@@ -385,6 +389,36 @@ mod tests {
         assert_eq!(
             plan.release_time_for_frame(132 * NS_PER_MS, Some(130 * NS_PER_MS)),
             130 * NS_PER_MS + 8_333_333
+        );
+    }
+
+    #[test]
+    fn reversed_growth_keeps_monitoring_after_a_late_confirmation() {
+        let plan = HandoffPlan::build(
+            TileTransitionShape::Grow {
+                cached_dest: true,
+                is_divider: false,
+            },
+            0,
+            320 * NS_PER_MS,
+            8_333_333,
+            Rect::new(1494, 32, 1354, 1736),
+            Rect::new(119, 32, 2729, 1736),
+            true,
+            true,
+            480 * NS_PER_MS,
+        );
+        // A delayed validation must not consume the entire presentation grace.
+        let confirmed = 484 * NS_PER_MS;
+        let release = plan.release_time_with_visual_commit(confirmed, Some(336 * NS_PER_MS), 0);
+        assert_eq!(release, confirmed + plan.present_grace_ns * 2);
+        assert_eq!(
+            plan.release_time_for_frame(plan.hard_deadline_ns - 1, Some(confirmed)),
+            plan.hard_deadline_ns
+        );
+        assert_eq!(
+            plan.release_time_for_frame(120 * NS_PER_MS, Some(100 * NS_PER_MS)),
+            plan.slide_end_ns
         );
     }
 

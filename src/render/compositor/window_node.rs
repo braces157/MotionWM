@@ -243,7 +243,7 @@ mod win_node {
 
     use crate::layout::{Rect, WindowId};
     use crate::render::compositor::handoff::{HandoffPlan, TileTransitionShape};
-    use crate::render::compositor::scheduler::{LocalTransferPath, ReshapeMotion, win_sched};
+    use crate::render::compositor::scheduler::{LocalTransferPath, win_sched};
     use crate::render::compositor::state::{HandoffReason, WindowStateMachine};
     use crate::render::compositor::validation::{
         ClientEngineHint, GRID_DIM, SafeEdgeBands, TransitionCategory,
@@ -395,14 +395,12 @@ mod win_node {
             Ok(())
         }
 
-        #[allow(clippy::too_many_arguments)]
         fn animate_edges(
             &mut self,
             device: &IDCompositionDesktopDevice,
             from: Rect,
             to: Rect,
-            x_timing: SlideTiming,
-            y_timing: SlideTiming,
+            timing: SlideTiming,
             begin_qpc: i64,
         ) -> Result<()> {
             let t = self.thickness.clamp(1, 3);
@@ -422,7 +420,7 @@ mod win_node {
                 if from.width != to.width {
                     let anim_r = win_sched::create_curve_animation(
                         device,
-                        x_timing,
+                        timing,
                         begin_qpc,
                         (from.width - t).max(0) as f32,
                         (to.width - t).max(0) as f32,
@@ -435,7 +433,7 @@ mod win_node {
                 if from.height != to.height {
                     let anim_b = win_sched::create_curve_animation(
                         device,
-                        y_timing,
+                        timing,
                         begin_qpc,
                         (from.height - t).max(0) as f32,
                         (to.height - t).max(0) as f32,
@@ -458,7 +456,6 @@ mod win_node {
         pub shape: TileTransitionShape,
         pub plan: Option<HandoffPlan>,
         pub local_path: Option<LocalTransferPath>,
-        cold_arrival: Option<SlideTiming>,
         pub start_pose: Pose,
         pub current_pose: Pose,
         pub end_pose: Pose,
@@ -476,7 +473,6 @@ mod win_node {
         pub has_validated_gpu_surface: bool,
         pub authoritative: AuthoritativeContent,
         pub last_content_hash: Option<u64>,
-        pub cached_destination_seam: Option<(f32, u16, u16)>,
         pub attached_to_scene: bool,
 
         // Persistent COM visual hierarchy (reused across commands without churn).
@@ -519,9 +515,6 @@ mod win_node {
         validated_visual: IDCompositionVisual2,
         validated_fade: Option<IDCompositionEffectGroup>,
         validated_surface: Option<Rc<IDCompositionSurface>>,
-        pub(crate) reshape_motion: Option<ReshapeMotion>,
-        /// A single pending layout, never stacked with the visible source.
-        pub pending_destination: Option<(AuthoritativeContent, Rc<IDCompositionSurface>)>,
         pub staged_shrink: Option<(Rc<IDCompositionSurface>, (i32, i32))>,
 
         // Layer 5: Consistent rounded focused/unfocused border frame
@@ -630,7 +623,6 @@ mod win_node {
                 shape: TileTransitionShape::ConstantSize,
                 plan: None,
                 local_path: None,
-                cold_arrival: None,
                 start_pose: Pose::default(),
                 current_pose: Pose::default(),
                 end_pose: Pose::default(),
@@ -648,7 +640,6 @@ mod win_node {
                 has_validated_gpu_surface: false,
                 authoritative: AuthoritativeContent::None,
                 last_content_hash: None,
-                cached_destination_seam: None,
                 attached_to_scene: false,
                 group,
                 clip,
@@ -677,8 +668,6 @@ mod win_node {
                 validated_fade: None,
                 validated_surface: None,
                 staged_shrink: None,
-                pending_destination: None,
-                reshape_motion: None,
                 border,
             })
         }
@@ -764,18 +753,14 @@ mod win_node {
             self.detached_live = None;
             self.validated_surface = None;
             self.staged_shrink = None;
-            self.pending_destination = None;
-            self.reshape_motion = None;
             self.plan = None;
             self.local_path = None;
-            self.cold_arrival = None;
             self.needs_snapshot_sync = false;
             self.validated_ready_at_ns = None;
             self.blend_committed_ns = None;
             self.validated_reason = None;
             self.has_validated_gpu_surface = false;
             self.authoritative = AuthoritativeContent::None;
-            self.cached_destination_seam = None;
             self.source_content_size = (0, 0);
             self.source_covers_end = false;
             self.source_dpi = 0;
@@ -816,25 +801,6 @@ mod win_node {
             }
         }
 
-        pub fn show_destination(&mut self) -> Result<()> {
-            let end = self.end_pose.rect;
-            if let Some((kind, surface)) = self.pending_destination.take() {
-                self.present_validated_gpu_surface(surface, (end.width, end.height))?;
-                self.authoritative = kind;
-                self.has_validated_gpu_surface = kind == AuthoritativeContent::ValidatedDestination;
-            } else {
-                let live = self.live.as_ref().ok_or(E_FAIL)?;
-                unsafe {
-                    self.live_slot.AddVisual(&live.visual, false, None)?;
-                    self.source_layer.RemoveAllVisuals()?;
-                    self.source_gpu_visual.SetContent(None)?;
-                }
-                self.detach_source();
-                self.authoritative = AuthoritativeContent::LiveWindow;
-            }
-            Ok(())
-        }
-
         pub fn is_showing_cached_destination(&self) -> bool {
             self.authoritative == AuthoritativeContent::CachedDestination
         }
@@ -868,24 +834,6 @@ mod win_node {
             )
         }
 
-        pub(crate) fn needs_transfer_coverage(&self) -> bool {
-            if self.authoritative != AuthoritativeContent::SourceSnapshot
-                || !self.has_source_backing()
-                || !matches!(
-                    self.shape,
-                    TileTransitionShape::Grow {
-                        cached_dest: false,
-                        is_divider: false,
-                    } | TileTransitionShape::MonitorEnter { cached_dest: false }
-                )
-            {
-                return false;
-            }
-            let (width, height) = self.effective_source_span();
-            let end = self.end_pose.rect;
-            end.width.saturating_sub(width) > 2 || end.height.saturating_sub(height) > 2
-        }
-
         /// Fast-path divider repeat retarget: keeps the original crisp pre-burst
         /// `source_backing` intact so rapid 40-50 ms key repeats never freeze a
         /// half-painted intermediate window or stall on `WaitForCommitCompletion`.
@@ -906,8 +854,6 @@ mod win_node {
             self.validated_fade = None;
             self.validated_surface = None;
             self.staged_shrink = None;
-            self.pending_destination = None;
-            self.reshape_motion = None;
             self.has_validated_gpu_surface = false;
             self.authoritative = if self.source_covers_end {
                 AuthoritativeContent::CachedDestination
@@ -1064,11 +1010,8 @@ mod win_node {
             self.validated_fade = None;
             self.validated_surface = None;
             self.staged_shrink = None;
-            self.pending_destination = None;
-            self.reshape_motion = None;
             self.has_validated_gpu_surface = false;
             self.authoritative = authoritative_content;
-            self.cold_arrival = None;
             self.validated_ready_at_ns = None;
             self.blend_committed_ns = None;
             self.validated_reason = None;
@@ -1271,7 +1214,7 @@ mod win_node {
         }
 
         /// Commits GPU-clock DirectComposition animations for position, clip, pop-in scale,
-        /// opacity, shrink reveal ramp, and animated borders.
+        /// opacity, shrink reveal ramp, and animated borders on one unified timing curve.
         pub(crate) fn commit_gpu_animations(
             &mut self,
             device: &IDCompositionDesktopDevice,
@@ -1281,19 +1224,12 @@ mod win_node {
             timing: SlideTiming,
             begin_qpc: i64,
         ) -> Result<()> {
-            let (x_timing, y_timing) = if matches!(self.shape, TileTransitionShape::Reshape { .. })
-            {
-                ReshapeMotion::axis_timings(timing, from, to)
-            } else {
-                (timing, timing)
-            };
-
             let popin = matches!(self.shape, TileTransitionShape::PopIn);
             unsafe {
                 if from.rect.x != to.rect.x {
                     let ax = win_sched::create_curve_animation(
                         device,
-                        x_timing,
+                        timing,
                         begin_qpc,
                         (from.rect.x - area.x) as f32,
                         (to.rect.x - area.x) as f32,
@@ -1306,7 +1242,7 @@ mod win_node {
                 if from.rect.y != to.rect.y {
                     let ay = win_sched::create_curve_animation(
                         device,
-                        y_timing,
+                        timing,
                         begin_qpc,
                         (from.rect.y - area.y) as f32,
                         (to.rect.y - area.y) as f32,
@@ -1348,7 +1284,7 @@ mod win_node {
                     if from.rect.width != to.rect.width {
                         let aw = win_sched::create_curve_animation(
                             device,
-                            x_timing,
+                            timing,
                             begin_qpc,
                             from.rect.width.max(1) as f32,
                             to.rect.width.max(1) as f32,
@@ -1360,7 +1296,7 @@ mod win_node {
                     if from.rect.height != to.rect.height {
                         let ah = win_sched::create_curve_animation(
                             device,
-                            y_timing,
+                            timing,
                             begin_qpc,
                             from.rect.height.max(1) as f32,
                             to.rect.height.max(1) as f32,
@@ -1424,116 +1360,10 @@ mod win_node {
 
             if self.border.visible {
                 self.border
-                    .animate_edges(device, from.rect, to.rect, x_timing, y_timing, begin_qpc)?;
+                    .animate_edges(device, from.rect, to.rect, timing, begin_qpc)?;
             }
 
             Ok(())
-        }
-
-        /// A cold cross-DPI source can leave a third of an empty monitor blank
-        /// inside the tile. Slide in the complete layout once it is confirmed.
-        /// Pre-schedule a bounded fallback for clients that never produce a frame.
-        pub(crate) fn defer_cold_arrival(
-            &mut self,
-            device: &IDCompositionDesktopDevice,
-            origin: Instant,
-            area: Rect,
-            mut timing: SlideTiming,
-        ) {
-            let Some(plan) = self.plan else { return };
-            let end = self.end_pose.rect;
-            let (w, h) = self.effective_source_span();
-            if !matches!(
-                self.shape,
-                TileTransitionShape::MonitorEnter { cached_dest: false }
-            ) || self.engine_hint != ClientEngineHint::ChromiumElectron
-                || self.source_dpi == self.target_dpi
-                || self.authoritative != AuthoritativeContent::SourceSnapshot
-                || timing.duration_ns == 0
-                || (w * 4 >= end.width * 3 && h * 4 >= end.height * 3)
-                || area.overlaps(self.start_pose.rect)
-            {
-                return;
-            }
-            let latest_end = plan.hard_deadline_ns.saturating_sub(plan.present_grace_ns);
-            timing.duration_ns = timing.duration_ns.min(150_000_000);
-            timing.start_ns = latest_end.saturating_sub(timing.duration_ns);
-            if timing.start_ns > plan.slide_end_ns
-                && self
-                    .schedule_arrival_offset(device, origin, area, timing)
-                    .is_ok()
-            {
-                self.cold_arrival = Some(timing);
-            }
-        }
-
-        fn schedule_arrival_offset(
-            &self,
-            device: &IDCompositionDesktopDevice,
-            origin: Instant,
-            area: Rect,
-            timing: SlideTiming,
-        ) -> Result<()> {
-            let start = self.start_pose.rect;
-            let end = self.end_pose.rect;
-            let qpc = win_sched::begin_qpc_at(device, origin, timing.start_ns)?;
-            let horizontal = start.x != end.x;
-            let (from, to) = if horizontal {
-                (start.x - area.x, end.x - area.x)
-            } else {
-                (start.y - area.y, end.y - area.y)
-            };
-            let curve =
-                win_sched::create_curve_animation(device, timing, qpc, from as f32, to as f32)?;
-            unsafe {
-                if horizontal {
-                    self.group.SetOffsetX(&curve)
-                } else {
-                    self.group.SetOffsetY(&curve)
-                }
-            }
-        }
-
-        /// Start once, in the same commit as the confirmed destination texture.
-        pub(crate) fn start_cold_arrival(
-            &mut self,
-            device: &IDCompositionDesktopDevice,
-            origin: Instant,
-            area: Rect,
-            now_ns: u64,
-        ) -> bool {
-            let Some(mut timing) = self.cold_arrival else {
-                return false;
-            };
-            let mut dirty = false;
-            if now_ns < timing.start_ns {
-                let mut earlier = timing;
-                earlier.start_ns = now_ns;
-                if self
-                    .schedule_arrival_offset(device, origin, area, earlier)
-                    .is_ok()
-                {
-                    timing = earlier;
-                    self.cold_arrival = Some(timing);
-                    dirty = true;
-                }
-            }
-            if let Some(plan) = &mut self.plan {
-                let landed = timing
-                    .start_ns
-                    .saturating_add(timing.duration_ns)
-                    .saturating_add(plan.present_grace_ns);
-                plan.slide_end_ns = plan.slide_end_ns.max(landed.min(plan.hard_deadline_ns));
-            }
-            dirty
-        }
-
-        pub(crate) fn arrival_progress(&self, composed_ns: u64) -> Option<f64> {
-            self.cold_arrival.map(|timing| {
-                let t =
-                    composed_ns.saturating_sub(timing.start_ns) as f64 / timing.duration_ns as f64;
-                timing.sample(t.min(1.0))
-            })
         }
 
         /// Bind both images before motion starts. The two step functions share the
@@ -1671,158 +1501,95 @@ mod win_node {
     }
 
     #[test]
-    fn transfer_coverage_checks_the_painted_span_in_destination_pixels() {
-        use windows::Win32::Graphics::DirectComposition::DCompositionCreateDevice3;
-        let gpu = D3d11Context::new().unwrap();
-        let device: IDCompositionDesktopDevice =
-            unsafe { DCompositionCreateDevice3(gpu.dxgi_device()) }.unwrap();
-        let mut node =
-            WindowNode::new(WindowId(1), &gpu, &device, 0.0, DEFAULT_BACKDROP_BGRA).unwrap();
-        node.shape = TileTransitionShape::Grow {
-            cached_dest: false,
-            is_divider: false,
-        };
-        node.authoritative = AuthoritativeContent::SourceSnapshot;
-        node.source_frame = Rect::new(1494, 32, 1354, 1736);
-        node.end_pose = Pose::opaque(Rect::new(119, 32, 2729, 1736));
-        node.source_backing_dpi = 168;
-        node.target_dpi = 168;
-        assert!(!node.needs_transfer_coverage());
-        node.source_backing = Some(StillSource::GpuSurface(Rc::new(
-            node.backdrop_surface.clone(),
-        )));
-        assert!(node.needs_transfer_coverage());
-        node.source_content_size = (2726, 1736);
-        assert!(node.needs_transfer_coverage());
-        node.source_content_size = (2727, 1736);
-        assert!(!node.needs_transfer_coverage());
-
-        node.shape = TileTransitionShape::MonitorEnter { cached_dest: false };
-        node.source_backing_dpi = 120;
-        node.end_pose = Pose::opaque(Rect::new(119, 32, 1354, 1736));
-        node.source_content_size = (992, 933);
-        assert!(node.needs_transfer_coverage());
-        node.source_content_size = (992, 1240);
-        assert!(!node.needs_transfer_coverage());
-    }
-
-    #[test]
-    fn transfer_coverage_excludes_cached_live_and_unrelated_tiles() {
-        use windows::Win32::Graphics::DirectComposition::DCompositionCreateDevice3;
-        let gpu = D3d11Context::new().unwrap();
-        let device: IDCompositionDesktopDevice =
-            unsafe { DCompositionCreateDevice3(gpu.dxgi_device()) }.unwrap();
-        let mut node =
-            WindowNode::new(WindowId(1), &gpu, &device, 0.0, DEFAULT_BACKDROP_BGRA).unwrap();
-        node.source_backing = Some(StillSource::DwmFrozen {
-            visual: unsafe { device.CreateVisual() }.unwrap(),
-            _thumb: SharedThumbHandle(0),
-        });
-        node.source_content_size = (992, 933);
-        node.end_pose = Pose::opaque(Rect::new(119, 32, 1354, 1736));
-        node.shape = TileTransitionShape::MonitorEnter { cached_dest: false };
-        for content in [
-            AuthoritativeContent::CachedDestination,
-            AuthoritativeContent::ValidatedDestination,
-            AuthoritativeContent::LiveWindow,
-            AuthoritativeContent::None,
-        ] {
-            node.authoritative = content;
-            assert!(!node.needs_transfer_coverage());
-        }
-        node.authoritative = AuthoritativeContent::SourceSnapshot;
-        assert!(node.needs_transfer_coverage());
-        for shape in [
-            TileTransitionShape::MonitorEnter { cached_dest: true },
-            TileTransitionShape::Grow {
-                cached_dest: true,
-                is_divider: false,
-            },
-            TileTransitionShape::Grow {
-                cached_dest: false,
-                is_divider: true,
-            },
-            TileTransitionShape::Reshape { cached_dest: false },
-            TileTransitionShape::MonitorLeave,
-            TileTransitionShape::Shrink,
-        ] {
-            node.shape = shape;
-            assert!(!node.needs_transfer_coverage(), "{shape:?}");
-        }
-    }
-
-    #[test]
-    fn cold_arrival_runs_once_inside_the_existing_repaint_deadline() {
-        use crate::config::MotionSection;
+    fn commit_gpu_animations_uses_shared_timing_for_reshape_axes() {
+        use crate::config::{Easing, MotionSection};
+        use crate::render::compositor::scheduler::{ANIMATION_SEGMENTS, cubic_segment};
         use crate::timeline::{MotionTimeline, TrackTarget, TransitionKind};
         use windows::Win32::Graphics::DirectComposition::DCompositionCreateDevice3;
 
         let gpu = D3d11Context::new().unwrap();
         let device: IDCompositionDesktopDevice =
             unsafe { DCompositionCreateDevice3(gpu.dxgi_device()) }.unwrap();
-        let mut node =
-            WindowNode::new(WindowId(1), &gpu, &device, 0.0, DEFAULT_BACKDROP_BGRA).unwrap();
-        let area = Rect::new(-1022, 10, 1012, 1900);
-        let from = Rect::new(119, 32, 2729, 1736);
-        let to = Rect::new(-1012, 20, 992, 1880);
-        let path = LocalTransferPath::between(area, from, to).unwrap();
-        node.start_pose = Pose::opaque(path.start);
-        node.end_pose = Pose::opaque(path.end);
-        node.source_frame = from;
-        node.engine_hint = ClientEngineHint::ChromiumElectron;
-        node.shape = TileTransitionShape::MonitorEnter { cached_dest: false };
-        node.source_dpi = 168;
-        node.source_backing_dpi = 168;
-        node.target_dpi = 120;
-        node.source_backing = Some(StillSource::GpuSurface(Rc::new(
-            node.backdrop_surface.clone(),
-        )));
-        let mut timeline = MotionTimeline::with_capacity(1);
-        timeline.set_motion(MotionSection {
-            compositor_slides: true,
-            ..MotionSection::DEFAULT
-        });
-        timeline.start_or_retarget(
-            1,
-            0,
-            TransitionKind::MonitorTransfer,
-            &[TrackTarget {
-                window: node.window,
-                start: Pose::opaque(from),
-                end: node.end_pose,
-                native_scale: true,
-            }],
-        );
-        let timing = timeline.resize_timing().unwrap();
-        let plan = HandoffPlan::build(
-            node.shape,
-            0,
-            320_000_000,
-            16_000_000,
-            from,
-            to,
-            true,
-            false,
-            520_000_000,
-        );
-        node.plan = Some(plan);
-        let origin = Instant::now();
-        node.authoritative = AuthoritativeContent::CachedDestination;
-        node.defer_cold_arrival(&device, origin, area, timing);
-        assert!(node.cold_arrival.is_none());
-        node.authoritative = AuthoritativeContent::SourceSnapshot;
-        node.defer_cold_arrival(&device, origin, area, timing);
-        assert_eq!(node.arrival_progress(450_000_000), Some(0.0));
-        assert_eq!(node.arrival_progress(plan.hard_deadline_ns), Some(1.0));
-        assert!(node.start_cold_arrival(&device, origin, area, 450_000_000));
-        let mid = node.arrival_progress(525_000_000).unwrap();
-        assert!(mid > 0.0 && mid < 1.0);
-        assert!(!node.start_cold_arrival(&device, origin, area, 560_000_000));
-        assert_eq!(node.arrival_progress(600_000_000), Some(1.0));
-        assert_eq!(node.plan.unwrap().slide_end_ns, 616_000_000);
-        assert_eq!(node.plan.unwrap().hard_deadline_ns, plan.hard_deadline_ns);
-        node.reset_to_idle();
-        assert!(node.cold_arrival.is_none());
+        let area = Rect::new(105, 18, 2757, 1764);
+        let from = Pose::opaque(Rect::new(1494, 32, 1354, 1736));
+        let to = Pose::opaque(Rect::new(119, 911, 2729, 857));
+
+        for easing in [Easing::Smooth, Easing::Glide, Easing::Linear] {
+            let mut node =
+                WindowNode::new(WindowId(1), &gpu, &device, 14.0, DEFAULT_BACKDROP_BGRA).unwrap();
+            node.shape = TileTransitionShape::Reshape { cached_dest: false };
+            node.set_border_visible(true).unwrap();
+            node.start_pose = from;
+            node.current_pose = from;
+            node.end_pose = to;
+            node.source_frame = from.rect;
+
+            let mut timeline = MotionTimeline::with_capacity(1);
+            timeline.set_motion(MotionSection {
+                compositor_slides: true,
+                window_easing: easing,
+                reflow_or_swap_ms: 280,
+                ..MotionSection::DEFAULT
+            });
+            timeline.start_or_retarget(
+                1,
+                0,
+                TransitionKind::ReflowOrSwap,
+                &[TrackTarget {
+                    window: node.window,
+                    start: from,
+                    end: to,
+                    native_scale: true,
+                }],
+            );
+            let timing = timeline.track_resize_timing(node.window).unwrap();
+            let begin = win_sched::begin_qpc_at(&device, Instant::now(), 0).unwrap();
+            node.commit_gpu_animations(&device, area, from, to, timing, begin)
+                .unwrap();
+
+            // Verify X, Y, width, and height share identical normalized progress at every knot.
+            for i in 0..ANIMATION_SEGMENTS {
+                let (ox, cx) = cubic_segment(
+                    timing,
+                    (from.rect.x - area.x) as f32,
+                    (to.rect.x - area.x) as f32,
+                    i,
+                );
+                let (oy, cy) = cubic_segment(
+                    timing,
+                    (from.rect.y - area.y) as f32,
+                    (to.rect.y - area.y) as f32,
+                    i,
+                );
+                let (ow, cw) =
+                    cubic_segment(timing, from.rect.width as f32, to.rect.width as f32, i);
+                let (oh, ch) =
+                    cubic_segment(timing, from.rect.height as f32, to.rect.height as f32, i);
+                assert_eq!(ox, oy);
+                assert_eq!(ox, ow);
+                assert_eq!(ox, oh);
+                let px =
+                    (cx[0] - (from.rect.x - area.x) as f32) / ((to.rect.x - from.rect.x) as f32);
+                let py =
+                    (cy[0] - (from.rect.y - area.y) as f32) / ((to.rect.y - from.rect.y) as f32);
+                let pw =
+                    (cw[0] - from.rect.width as f32) / ((to.rect.width - from.rect.width) as f32);
+                let ph = (ch[0] - from.rect.height as f32)
+                    / ((to.rect.height - from.rect.height) as f32);
+                assert!(
+                    (px - py).abs() < 1e-4,
+                    "{easing:?} seg {i}: px={px} py={py}"
+                );
+                assert!(
+                    (px - pw).abs() < 1e-4,
+                    "{easing:?} seg {i}: px={px} pw={pw}"
+                );
+                assert!(
+                    (px - ph).abs() < 1e-4,
+                    "{easing:?} seg {i}: px={px} ph={ph}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1980,7 +1747,7 @@ mod win_node {
         Ok(())
     }
 
-    pub fn fill_1x1_surface(
+    fn fill_1x1_surface(
         gpu: &D3d11Context,
         surface: &IDCompositionSurface,
         bgra: [u8; 4],
@@ -2056,7 +1823,6 @@ mod win_node {
 #[cfg(windows)]
 pub use win_node::{
     DEFAULT_BACKDROP_BGRA, LiveThumbVisual, SharedThumbHandle, StillSource, WindowNode,
-    fill_1x1_surface,
 };
 
 #[cfg(test)]

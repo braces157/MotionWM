@@ -45,8 +45,7 @@ mod win_scene {
         HandoffPlan, NativeAlignment, TileTransitionShape, check_native_alignment,
     };
     use crate::render::compositor::scheduler::{
-        LocalTransferPath, ReshapeMotion, is_pair_reshape, monitor_frame_period_ns, reshape_crop,
-        win_sched, window_corner_radius_px,
+        LocalTransferPath, monitor_frame_period_ns, win_sched, window_corner_radius_px,
     };
     use crate::render::compositor::state::{
         HandoffReason, NodeAction, NodeEvent, RecoveryReason, WindowCompositorState,
@@ -58,13 +57,12 @@ mod win_scene {
     use crate::render::compositor::validation::{ClientEngineHint, TransitionCategory};
     use crate::render::compositor::window_node::{
         AuthoritativeContent, LiveThumbVisual, SharedThumbHandle, StillSource, WindowNode,
-        compute_source_content_scale, fill_1x1_surface, plan_atomic_destination_replacement,
-        shrink_landing,
+        compute_source_content_scale, plan_atomic_destination_replacement, shrink_landing,
     };
     use crate::render::d3d11::D3d11Context;
     use crate::timeline::{
-        EvaluatedTrack, FrameStatus, MotionTimeline, Pose, SlideTiming, TrackTarget,
-        TransitionKind, compute_desktop_background_crop, intersect_rect,
+        EvaluatedTrack, FrameStatus, MotionTimeline, Pose, TrackTarget, TransitionKind,
+        compute_desktop_background_crop, intersect_rect,
     };
     use crate::win32::{PlatformBackend, Win32Backend};
 
@@ -351,7 +349,6 @@ mod win_scene {
 
     // A frozen DWM visual belongs to its original stage. Only the immediately
     // following transfer may reuse it, with the same freshness bound as GpuSource.
-    const RESHAPE_SWAP_PROGRESS: f64 = 0.86;
     const SOURCE_MAX_AGE: Duration = Duration::from_secs(2);
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -463,21 +460,6 @@ mod win_scene {
         .map(|(_, surface)| surface)
     }
 
-    #[derive(Clone, Copy)]
-    enum TransferMotion {
-        Waiting(SlideTiming),
-        Moving(SlideTiming),
-    }
-
-    impl TransferMotion {
-        fn progress(self, now: u64) -> f64 {
-            match self {
-                Self::Waiting(_) => 0.,
-                Self::Moving(t) => ReshapeMotion::progress(t, now),
-            }
-        }
-    }
-
     /// Persistent DirectComposition visual stage owned for a single physical monitor.
     struct MonitorStage {
         monitor_id: u32,
@@ -486,13 +468,9 @@ mod win_scene {
         refresh_hz: Option<u32>,
         surface: DisposableSurface,
         _target: IDCompositionTarget,
-        root_visual: IDCompositionVisual2,
+        _root_visual: IDCompositionVisual2,
         _wallpaper: Option<(IDCompositionVisual2, SharedThumbHandle)>,
         tiles_layer: IDCompositionVisual2,
-        pair_reshape: bool,
-        transfer_motion: Option<TransferMotion>,
-        outgoing_neighbor: Option<(WindowId, SharedThumbHandle)>,
-        shade: IDCompositionVisual2,
         nodes: HashMap<WindowId, WindowNode>,
         departure: Option<Departure>,
         /// Nodes on this stage that became eligible to reveal native content while a sibling
@@ -519,29 +497,6 @@ mod win_scene {
             let tiles_layer = unsafe { dev.dcomp.CreateVisual()? };
 
             let wallpaper = Self::register_wallpaper(dev, dest_hwnd, area);
-            let shade = unsafe {
-                use windows::Win32::Graphics::DirectComposition::DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR;
-                use windows::Win32::Graphics::Dxgi::Common::{
-                    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
-                };
-                let fill = dev.dcomp.CreateSurface(
-                    1,
-                    1,
-                    DXGI_FORMAT_B8G8R8A8_UNORM,
-                    DXGI_ALPHA_MODE_PREMULTIPLIED,
-                )?;
-                fill_1x1_surface(&dev.gpu, &fill, [28, 19, 16, 255])?;
-                let shade = dev.dcomp.CreateVisual()?;
-                let scale = dev.dcomp.CreateScaleTransform()?;
-                scale.SetScaleX2(area.width as f32)?;
-                scale.SetScaleY2(area.height as f32)?;
-                shade.SetContent(&fill)?;
-                shade.SetTransform(&scale)?;
-                shade.SetBitmapInterpolationMode(
-                    DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-                )?;
-                shade
-            };
             unsafe {
                 if let Some((ref wp_vis, _)) = wallpaper {
                     root_visual.AddVisual(wp_vis, false, None)?;
@@ -557,13 +512,9 @@ mod win_scene {
                 refresh_hz: display.refresh_hz,
                 surface,
                 _target: target,
-                root_visual,
+                _root_visual: root_visual,
                 _wallpaper: wallpaper,
                 tiles_layer,
-                pair_reshape: false,
-                transfer_motion: None,
-                outgoing_neighbor: None,
-                shade,
                 nodes: HashMap::with_capacity(8),
                 departure: None,
                 pending_reveal_handoffs: Vec::with_capacity(4),
@@ -601,246 +552,7 @@ mod win_scene {
         }
 
         fn has_post_slide_hold(&self) -> bool {
-            self.transfer_motion.is_some()
-                || self
-                    .nodes
-                    .values()
-                    .any(|n| n.sm.is_holding_post_slide() || n.reshape_motion.is_some())
-        }
-
-        fn shade_gaps(
-            &self,
-            device: &IDCompositionDesktopDevice,
-            qpc: i64,
-            duration_ns: u64,
-            phase: Option<ReshapeMotion>,
-        ) -> Result<()> {
-            let d = duration_ns.max(1) as f64 * 1e-9;
-            let ramp = (d * 0.18) as f32;
-            let dim = 0.88;
-            unsafe {
-                let fx = device.CreateEffectGroup()?;
-                let curve = device.CreateAnimation()?;
-                curve.SetAbsoluteBeginTime(qpc)?;
-                let opening = matches!(phase, Some(ReshapeMotion::Opening { .. }));
-                let closing = matches!(phase, Some(ReshapeMotion::Closing(_)));
-                if !opening {
-                    curve.AddCubic(0., 0., dim / ramp, 0., 0.)?;
-                    curve.AddCubic(d * 0.18, dim, 0., 0., 0.)?;
-                } else {
-                    curve.AddCubic(0., dim, 0., 0., 0.)?;
-                }
-                if !closing {
-                    curve.AddCubic(d * 0.82, dim, -dim / ramp, 0., 0.)?;
-                }
-                curve.End(d, if closing { dim } else { 0. })?;
-                fx.SetOpacity(&curve)?;
-                self.shade.SetEffect(&fx)?;
-                if !opening {
-                    self.root_visual
-                        .AddVisual(&self.shade, false, &self.tiles_layer)?;
-                }
-            }
-            Ok(())
-        }
-
-        fn retain_neighbor(
-            &mut self,
-            dev: &SharedCompositorDevice,
-            visible: &[WindowId],
-            handles: &HashMap<WindowId, isize>,
-        ) -> Result<()> {
-            let Some(tile) = self
-                .nodes
-                .values()
-                .find(|n| n.attached_to_scene && n.needs_transfer_coverage())
-            else {
-                return Ok(());
-            };
-            let backend = Win32Backend::new();
-            for &id in visible {
-                if id == tile.window {
-                    continue;
-                }
-                let Some(&hwnd) = handles.get(&id) else {
-                    continue;
-                };
-                let Some(pid) = Win32Backend::current_pid(hwnd) else {
-                    continue;
-                };
-                if !backend.is_revealed(crate::model::HandleFingerprint { hwnd, pid }) {
-                    continue;
-                }
-                let Some(frame) = backend.extended_frame_bounds(hwnd) else {
-                    continue;
-                };
-                if frame.is_empty()
-                    || frame.overlaps(tile.start_pose.rect)
-                    || intersect_rect(frame, tile.end_pose.rect) != Some(frame)
-                {
-                    continue;
-                }
-                let raw = Win32Backend::raw_window_rect(hwnd).unwrap_or(frame);
-                let (image, handle) = dev.create_shared_thumbnail(
-                    HWND(self.surface.raw_handle() as *mut _),
-                    HWND(hwnd as *mut _),
-                    Rect::new(
-                        (frame.x - raw.x).max(0),
-                        (frame.y - raw.y).max(0),
-                        frame.width,
-                        frame.height,
-                    ),
-                    frame.width,
-                    frame.height,
-                    true,
-                )?;
-                unsafe {
-                    let slot = dev.dcomp.CreateVisual()?;
-                    slot.SetOffsetX2((frame.x - self.area.x) as f32)?;
-                    slot.SetOffsetY2((frame.y - self.area.y) as f32)?;
-                    slot.AddVisual(&image, false, None)?;
-                    self.tiles_layer.AddVisual(&slot, true, None)?;
-                }
-                self.outgoing_neighbor = Some((id, handle));
-                break;
-            }
-            Ok(())
-        }
-
-        fn advance_transfer(
-            &mut self,
-            dev: &SharedCompositorDevice,
-            pool: &mut GpuTexturePool,
-            origin: Instant,
-            now: u64,
-        ) -> Result<bool> {
-            let mut timing = match self.transfer_motion {
-                None => return Ok(false),
-                Some(TransferMotion::Moving(t)) => {
-                    if now < t.start_ns.saturating_add(t.duration_ns) {
-                        return Ok(false);
-                    }
-                    self.transfer_motion = None;
-                    let mut dirty = false;
-                    for node in self.nodes.values_mut().filter(|n| n.attached_to_scene) {
-                        if node.shape == TileTransitionShape::Shrink
-                            && let Some((surface, size)) = node.staged_shrink.take()
-                        {
-                            node.present_validated_gpu_surface(surface, size)?;
-                            dirty = true;
-                        }
-                    }
-                    return Ok(dirty);
-                }
-                Some(TransferMotion::Waiting(t)) => t,
-            };
-            let mut waiting = false;
-            for node in self.nodes.values().filter(|n| n.attached_to_scene) {
-                if node.needs_transfer_coverage() && node.pending_destination.is_none() {
-                    if !node.sm.is_active() {
-                        self.transfer_motion = None;
-                        return Ok(false);
-                    }
-                    waiting = true;
-                }
-            }
-            if waiting {
-                return Ok(false);
-            }
-            let elapsed = now.saturating_sub(timing.start_ns);
-            timing.start_ns = timing.start_ns.max(now);
-            timing.duration_ns = timing
-                .duration_ns
-                .saturating_sub(elapsed)
-                .max(timing.duration_ns.min(140_000_000));
-            let qpc = win_sched::begin_qpc_at(&dev.dcomp, origin, timing.start_ns)?;
-            for n in self.nodes.values_mut().filter(|n| n.attached_to_scene) {
-                if n.needs_transfer_coverage() {
-                    n.show_destination()?;
-                }
-                n.commit_gpu_animations(
-                    &dev.dcomp,
-                    self.area,
-                    n.start_pose,
-                    n.end_pose,
-                    timing,
-                    qpc,
-                )?;
-                if n.shape == TileTransitionShape::Shrink {
-                    let staged = n.staged_shrink.take().map(|(s, _)| s);
-                    let landing = shrink_landing(n.shape, staged, || {
-                        if is_large_chromium_shrink(n) {
-                            cached_shrink_surface(pool, n, self.dpi_x)
-                        } else {
-                            None
-                        }
-                    });
-                    if let Some((_, surface)) = landing {
-                        n.schedule_shrink_cut(&dev.dcomp, qpc, timing.duration_ns, Some(surface))?;
-                    }
-                }
-            }
-            self.transfer_motion = Some(TransferMotion::Moving(timing));
-            Ok(true)
-        }
-
-        fn advance_reshape(
-            &mut self,
-            dev: &SharedCompositorDevice,
-            origin: Instant,
-            now: u64,
-        ) -> Result<bool> {
-            let mut opening = None;
-            let mut waiting = false;
-            let mut begin = None;
-            for node in self.nodes.values_mut().filter(|n| n.attached_to_scene) {
-                match node.reshape_motion {
-                    Some(motion @ ReshapeMotion::Closing(mut timing)) => {
-                        let split = ReshapeMotion::progress(timing.with_reshape_axis(true), now);
-                        if split < RESHAPE_SWAP_PROGRESS
-                            || (node.pending_destination.is_none() && node.sm.is_active())
-                        {
-                            waiting = true;
-                            continue;
-                        }
-                        let end = node.plan.map_or(now, |plan| plan.slide_end_ns);
-                        timing.start_ns = now;
-                        timing.duration_ns = end
-                            .saturating_sub(now)
-                            .max(timing.duration_ns.min(123_000_000));
-                        let qpc = if let Some(t) = begin {
-                            t
-                        } else {
-                            let t = win_sched::begin_qpc_at(&dev.dcomp, origin, now)?;
-                            begin = Some(t);
-                            t
-                        };
-                        node.show_destination()?;
-                        let crop = motion.sample(node.start_pose, node.end_pose, now);
-                        node.commit_gpu_animations(
-                            &dev.dcomp,
-                            self.area,
-                            crop,
-                            node.end_pose,
-                            timing,
-                            qpc,
-                        )?;
-                        let phase = ReshapeMotion::Opening { timing, turn: crop };
-                        node.reshape_motion = Some(phase);
-                        opening = Some((qpc, timing.duration_ns, phase));
-                    }
-                    Some(ReshapeMotion::Opening { timing, .. })
-                        if now >= timing.start_ns + timing.duration_ns =>
-                    {
-                        node.reshape_motion = None;
-                    }
-                    _ => {}
-                }
-            }
-            if !waiting && let Some((qpc, duration, phase)) = opening {
-                let _ = self.shade_gaps(&dev.dcomp, qpc, duration, Some(phase));
-            }
-            Ok(opening.is_some())
+            self.nodes.values().any(|n| n.sm.is_holding_post_slide())
         }
 
         fn show_below_caelestia(&mut self) {
@@ -893,10 +605,6 @@ mod win_scene {
             self.departure = None;
             self.pending_reveal_handoffs.clear();
             self.surface.hide();
-            self.pair_reshape = false;
-            self.transfer_motion = None;
-            self.outgoing_neighbor = None;
-            let _ = unsafe { self.root_visual.RemoveVisual(&self.shade) };
             self.visible = false;
             self.is_workspace_slide = false;
             self.static_fallback = false;
@@ -929,7 +637,6 @@ mod win_scene {
         origin: Instant,
         primary_hz: Option<u32>,
         frame_buf: Vec<EvaluatedTrack>,
-        visible_windows: Vec<WindowId>,
         last_transfer_at: Option<Instant>,
         last_transition_was_rapid_transfer: bool,
         last_transition_kind: TransitionKind,
@@ -966,7 +673,6 @@ mod win_scene {
                 origin,
                 primary_hz,
                 frame_buf: Vec::with_capacity(32),
-                visible_windows: Vec::new(),
                 last_transfer_at: None,
                 last_transition_was_rapid_transfer: false,
                 last_transition_kind: TransitionKind::ReflowOrSwap,
@@ -1023,8 +729,6 @@ mod win_scene {
         }
 
         pub fn set_visible_windows(&mut self, visible: &[WindowId]) {
-            self.visible_windows.clear();
-            self.visible_windows.extend_from_slice(visible);
             self.pool.set_visible_windows(visible);
         }
 
@@ -1100,34 +804,15 @@ mod win_scene {
                         continue;
                     }
                     for (&win, node) in &mut stage.nodes {
-                        if let Some(motion) = stage.transfer_motion
-                            && node.attached_to_scene
-                        {
-                            node.current_pose = Pose::interpolate(
-                                node.start_pose,
-                                node.end_pose,
-                                motion.progress(last_ns),
-                            );
+                        if !node.sm.is_active() {
                             continue;
                         }
-                        if !node.sm.is_active() && node.reshape_motion.is_none() {
-                            continue;
-                        }
-                        if let Some(motion) = node.reshape_motion {
-                            node.current_pose =
-                                motion.sample(node.start_pose, node.end_pose, last_ns);
-                        } else if let Some(path) = node.local_path {
-                            node.current_pose = Pose::new(
-                                path.sample(
-                                    node.arrival_progress(last_ns)
-                                        .unwrap_or_else(|| timeline.track_progress(win)),
-                                ),
-                                node.current_pose.alpha,
-                            );
+                        let p = timeline.track_progress(win);
+                        if let Some(path) = node.local_path {
+                            node.current_pose = Pose::new(path.sample(p), node.current_pose.alpha);
                         } else if let Some(track) =
                             timeline.slide_targets().find(|t| t.window == win)
                         {
-                            let p = timeline.track_progress(win);
                             node.current_pose = Pose::interpolate(track.start, track.end, p);
                         }
                     }
@@ -1178,7 +863,6 @@ mod win_scene {
 
             let mut any_prepared = false;
             let mut any_needs_snapshot_sync = false;
-            let mut retired_neighbors = Vec::new();
             for stage in &mut self.stages {
                 let mut previous_departure = stage.departure.take();
                 let affected = workspace_area.map_or_else(
@@ -1198,24 +882,7 @@ mod win_scene {
                     continue;
                 }
 
-                if let Some(old) = stage.outgoing_neighbor.take() {
-                    retired_neighbors.push(old);
-                }
-                let interrupted_tiles = stage.transfer_motion.take().map(|_| {
-                    stage
-                        .nodes
-                        .values()
-                        .filter(|n| n.attached_to_scene)
-                        .map(|n| n.window)
-                        .collect::<Vec<_>>()
-                });
-                let stage_had_active = stage.has_active_nodes() || interrupted_tiles.is_some();
-                let _ = unsafe { stage.root_visual.RemoveVisual(&stage.shade) };
-                stage.pair_reshape = kind == TransitionKind::ReflowOrSwap
-                    && !divider
-                    && workspace_area.is_none()
-                    && self.config.gpu_surface_cache
-                    && is_pair_reshape(stage.area, targets, focused_window);
+                let stage_had_active = stage.has_active_nodes();
                 stage.is_workspace_slide = workspace_area.is_some();
                 stage.active_generation = generation;
                 stage.static_fallback = false;
@@ -1279,12 +946,7 @@ mod win_scene {
                             }
                         }
                     };
-                    let was_active = node.sm.is_active()
-                        || node.reshape_motion.is_some()
-                        || interrupted_tiles
-                            .as_ref()
-                            .is_some_and(|ids| ids.contains(&node.window));
-                    node.reshape_motion = None;
+                    let was_active = node.sm.is_active();
                     let is_interrupted = was_active || stage_had_active || recent_transfer;
 
                     // Compute display-local path for cross-monitor transfers, preserving
@@ -1332,7 +994,6 @@ mod win_scene {
                     let mut dest_tex_size = (0i32, 0i32);
                     let mut cached_dest_bg: Option<[u8; 4]> = None;
                     let mut cached_dest_edge_bands = None;
-                    node.cached_destination_seam = None;
                     let (cached_dest, dest_lookup_label) = if !self.config.gpu_surface_cache {
                         (None, CacheMissReason::Disabled.as_str())
                     } else if !is_leave && !is_popin && !divider && !stage.is_workspace_slide {
@@ -1350,15 +1011,6 @@ mod win_scene {
                                     (meta.content_width as i32, meta.content_height as i32);
                                 cached_dest_bg = meta.dominant_bg_bgra;
                                 cached_dest_edge_bands = meta.edge_bands;
-                                if meta.content_width as i32 == end_pose.rect.width
-                                    && meta.content_height as i32 == end_pose.rect.height
-                                {
-                                    node.cached_destination_seam = Some((
-                                        meta.baseline_edge_density,
-                                        meta.dark_band_mask.0,
-                                        meta.dark_band_mask.1,
-                                    ));
-                                }
                                 (Some(surf), "Hit")
                             }
                             Err(reason) => (None, reason.as_str()),
@@ -1549,28 +1201,6 @@ mod win_scene {
                                     | TileTransitionShape::MonitorEnter { .. }
                             ));
 
-                    if kind == TransitionKind::MoveAndFollow
-                        && !divider
-                        && self.config.gpu_surface_cache
-                        && local_path.is_none()
-                        && was_uncloaked
-                        && source_dpi == stage.dpi_x
-                        && matches!(shape, TileTransitionShape::Reshape { .. })
-                        && source_frame.max_boundary_delta(start_pose.rect) <= 2
-                        && start_pose.rect.overlaps(end_pose.rect)
-                    {
-                        stage.pair_reshape = true;
-                    }
-                    let (pending_destination, cached_dest) = if stage.pair_reshape
-                        && matches!(shape, TileTransitionShape::Reshape { .. })
-                        && source_frame.max_boundary_delta(start_pose.rect) <= 2
-                        && was_uncloaked
-                        && source_dpi == stage.dpi_x
-                    {
-                        (cached_dest, None)
-                    } else {
-                        (None, cached_dest)
-                    };
                     let destination = returned.or_else(|| {
                         cached_dest
                             .filter(|_| use_cached_dest_as_authoritative)
@@ -1849,8 +1479,6 @@ mod win_scene {
                         continue;
                     }
 
-                    node.pending_destination = pending_destination
-                        .map(|surface| (AuthoritativeContent::CachedDestination, surface));
                     let applied_scale = node.applied_source_scale();
                     let render_strategy: &'static str = match shape {
                         TileTransitionShape::ConstantSize
@@ -1919,9 +1547,7 @@ mod win_scene {
 
                 // Idle any nodes on this stage that are no longer part of this transition.
                 for node in stage.nodes.values_mut() {
-                    if !node.attached_to_scene
-                        && (node.sm.is_active() || node.reshape_motion.is_some())
-                    {
+                    if !node.attached_to_scene && node.sm.is_active() {
                         node.reset_to_idle();
                         node.sm.apply(NodeEvent::Recover {
                             reason: RecoveryReason::EmergencyStop,
@@ -1932,12 +1558,6 @@ mod win_scene {
 
                 if attached_count > 0 {
                     any_prepared = true;
-                    if attached_count == 1 && kind == TransitionKind::MoveAndFollow {
-                        let _ =
-                            stage.retain_neighbor(&self.dev, &self.visible_windows, hwnd_by_window);
-                    }
-                    stage.pair_reshape &=
-                        attached_count == 2 || kind == TransitionKind::MoveAndFollow;
                 } else {
                     stage.hide_and_idle_all();
                 }
@@ -1962,11 +1582,10 @@ mod win_scene {
                     | TransitionKind::MonitorTransfer
                     | TransitionKind::MoveAndFollow
             ) && !divider
-                && self.stages.iter().any(|s| {
-                    !s.visible
-                        && (s.outgoing_neighbor.is_some()
-                            || s.nodes.values().filter(|n| n.attached_to_scene).count() == 2)
-                })
+                && self
+                    .stages
+                    .iter()
+                    .any(|s| !s.visible && s.nodes.values().any(|n| n.attached_to_scene))
             {
                 let _ = unsafe { self.dev.dcomp.WaitForCommitCompletion() };
                 any_needs_snapshot_sync = false;
@@ -2130,83 +1749,8 @@ mod win_scene {
                 if !stage.visible || stage.is_workspace_slide || !stage.has_active_nodes() {
                     continue;
                 }
-                let reshape_tile = |n: &WindowNode| {
-                    matches!(n.shape, TileTransitionShape::Reshape { .. })
-                        && n.was_uncloaked
-                        && n.source_dpi == stage.dpi_x
-                        && n.has_source_backing()
-                        && n.start_pose.rect.overlaps(n.end_pose.rect)
-                        && n.source_frame.max_boundary_delta(n.start_pose.rect) <= 2
-                };
-                let reshape_motion = if stage.pair_reshape
-                    && stage
-                        .nodes
-                        .values()
-                        .any(|n| n.attached_to_scene && reshape_tile(n))
-                {
-                    let mut closing = base_timing;
-                    if stage.nodes.values().any(|n| {
-                        n.attached_to_scene && reshape_tile(n) && n.pending_destination.is_none()
-                    }) {
-                        closing.duration_ns = closing
-                            .duration_ns
-                            .saturating_add((closing.duration_ns / 2).min(160_000_000));
-                    }
-                    Some(ReshapeMotion::Closing(closing))
-                } else {
-                    None
-                };
-                if stage.pair_reshape && reshape_motion.is_none() {
-                    for node in stage
-                        .nodes
-                        .values_mut()
-                        .filter(|n| n.attached_to_scene && n.pending_destination.is_some())
-                    {
-                        let _ = node.show_destination();
-                    }
-                }
-                if (self.last_transition_kind == TransitionKind::ReflowOrSwap
-                    || reshape_motion.is_some())
-                    && stage.nodes.values().filter(|n| n.attached_to_scene).count() == 2
-                    && !is_monitor_transfer
-                    && (reshape_motion.is_some()
-                        || stage
-                            .nodes
-                            .values()
-                            .filter(|n| n.attached_to_scene)
-                            .all(|n| n.shape == TileTransitionShape::ConstantSize))
-                {
-                    let _ = stage.shade_gaps(
-                        &self.dev.dcomp,
-                        begin_qpc,
-                        base_timing.duration_ns,
-                        reshape_motion,
-                    );
-                }
-                let stage_capture_start = capture_targets.len();
                 let frame_period_ns = monitor_frame_period_ns(stage.refresh_hz);
                 let dest_hwnd = HWND(stage.surface.raw_handle() as *mut _);
-                let solo_transfer = is_monitor_transfer
-                    && self.config.gpu_surface_cache
-                    && stage.nodes.values().filter(|n| n.attached_to_scene).count() == 1;
-
-                let tiles = stage.nodes.values().filter(|n| n.attached_to_scene);
-                if (is_monitor_transfer
-                    || self.last_transition_kind == TransitionKind::MoveAndFollow
-                    || (self.last_transition_kind == TransitionKind::ReflowOrSwap
-                        && tiles.clone().count() == 1))
-                    && self.config.gpu_surface_cache
-                    && !solo_transfer
-                    && tiles.clone().any(|n| n.needs_transfer_coverage())
-                    && tiles.clone().all(|n| {
-                        !matches!(
-                            n.shape,
-                            TileTransitionShape::Reshape { .. } | TileTransitionShape::PopIn
-                        )
-                    })
-                {
-                    stage.transfer_motion = Some(TransferMotion::Waiting(base_timing));
-                }
 
                 for node in stage.nodes.values_mut() {
                     if !node.sm.is_active() {
@@ -2252,25 +1796,16 @@ mod win_scene {
                     let tile_timing = timeline
                         .track_resize_timing(node.window)
                         .unwrap_or(base_timing);
-
-                    node.reshape_motion = reshape_motion.filter(|_| reshape_tile(node));
-                    let (goal, motion_timing) = match node.reshape_motion {
-                        Some(ReshapeMotion::Closing(t)) => {
-                            (reshape_crop(node.start_pose.rect, node.end_pose.rect), t)
-                        }
-                        _ => (node.end_pose, tile_timing),
-                    };
-                    if stage.transfer_motion.is_none()
-                        && node
-                            .commit_gpu_animations(
-                                &self.dev.dcomp,
-                                stage.area,
-                                node.start_pose,
-                                goal,
-                                motion_timing,
-                                begin_qpc,
-                            )
-                            .is_err()
+                    if node
+                        .commit_gpu_animations(
+                            &self.dev.dcomp,
+                            stage.area,
+                            node.start_pose,
+                            node.end_pose,
+                            tile_timing,
+                            begin_qpc,
+                        )
+                        .is_err()
                     {
                         commit_ok = false;
                         break;
@@ -2289,7 +1824,6 @@ mod win_scene {
                     let large_shrink = is_large_chromium_shrink(node);
                     let mut live_shrink = false;
                     if large_shrink
-                        && stage.transfer_motion.is_none()
                         && tile_timing.duration_ns > 0
                         && self.config.gpu_surface_cache
                         && node.has_source_backing()
@@ -2379,14 +1913,6 @@ mod win_scene {
                     );
 
                     node.plan = Some(plan);
-                    if solo_transfer && dpi_changed && !recent_reversal {
-                        node.defer_cold_arrival(
-                            &self.dev.dcomp,
-                            self.origin,
-                            stage.area,
-                            tile_timing,
-                        );
-                    }
                     if live_shrink {
                         // Bounds settle before Chromium repaints. A cache-only
                         // capture at slide end can save the crop as a valid layout.
@@ -2429,48 +1955,10 @@ mod win_scene {
                             target_dpi: stage.dpi_x,
                             monitor_id: stage.monitor_id,
                             cache_only: false,
-                            pair: if stage.transfer_motion.is_some()
-                                && node.needs_transfer_coverage()
-                            {
-                                PairCapture::Transfer {
-                                    source_span: node.effective_source_span(),
-                                }
-                            } else if !is_reversed_growth
-                                && !dpi_changed
-                                && !is_monitor_transfer
-                                && matches!(node.shape, TileTransitionShape::Reshape { .. })
-                                && stage.pair_reshape
-                            {
-                                if node.is_showing_cached_destination()
-                                    || node.pending_destination.is_some()
-                                {
-                                    let (edges, dark_cols, dark_rows) =
-                                        node.cached_destination_seam.unwrap_or((0.0, 0, 0));
-                                    PairCapture::Cached {
-                                        edge_density_bits: edges.to_bits(),
-                                        dark_cols,
-                                        dark_rows,
-                                    }
-                                } else {
-                                    PairCapture::Cold
-                                }
-                            } else {
-                                PairCapture::None
-                            },
+                            pair: PairCapture::None,
                             category,
                             engine_hint: node.engine_hint,
                         });
-                    }
-                }
-                if stage.pair_reshape || stage.transfer_motion.is_some() {
-                    let deadline = capture_targets[stage_capture_start..]
-                        .iter()
-                        .map(|t| t.deadline_ns)
-                        .max()
-                        .unwrap_or(0)
-                        .saturating_add(200_000_000);
-                    for t in &mut capture_targets[stage_capture_start..] {
-                        t.monitor_deadline_ns = t.monitor_deadline_ns.max(deadline);
                     }
                 }
             }
@@ -2633,17 +2121,13 @@ mod win_scene {
                     if target_stage_idx.is_some_and(|idx| {
                         let stage = &self.stages[idx];
                         stage.nodes.get(&window).is_some_and(|n| {
-                            (stage.pair_reshape
-                                && (n.pending_destination.is_some()
-                                    || n.is_showing_cached_destination()
-                                    || n.has_validated_gpu_surface))
-                                || keep_arrival_preview(
-                                    self.last_transition_kind,
-                                    n.local_path,
-                                    n.shape,
-                                    n.engine_hint,
-                                    n.authoritative,
-                                )
+                            keep_arrival_preview(
+                                self.last_transition_kind,
+                                n.local_path,
+                                n.shape,
+                                n.engine_hint,
+                                n.authoritative,
+                            )
                         })
                     }) {
                         self.diag.record_validation_detail(
@@ -2742,28 +2226,12 @@ mod win_scene {
                                 node.sm.state(),
                                 WindowCompositorState::WaitingForNativeFrame { .. }
                             );
-                            if matches!(node.reshape_motion, Some(ReshapeMotion::Closing(_)))
-                                || (matches!(
-                                    stage.transfer_motion,
-                                    Some(TransferMotion::Waiting(_))
-                                ) && node.needs_transfer_coverage())
-                            {
-                                node.pending_destination = Some((
-                                    AuthoritativeContent::ValidatedDestination,
-                                    surf.clone(),
-                                ));
-                            } else if (stage.transfer_motion.is_some()
-                                && node.shape == TileTransitionShape::Shrink)
-                                || plan_atomic_destination_replacement(node.shape, in_wait)
-                                    .is_none()
-                            {
+                            if plan_atomic_destination_replacement(node.shape, in_wait).is_none() {
                                 node.staged_shrink = Some((surf.clone(), prov_tex_size));
                             } else if node
                                 .present_validated_gpu_surface(surf.clone(), prov_tex_size)
                                 .is_ok()
                             {
-                                // A full-size provisional texture can still be at the
-                                // old scroll offset. Only FrameReady starts a deferred slide.
                                 self.diag.mark_dest_replaced(
                                     generation,
                                     window,
@@ -2783,9 +2251,6 @@ mod win_scene {
                     }
                     if dirty {
                         let _ = unsafe { self.dev.dcomp.Commit() };
-                    }
-                    if target_stage_idx.is_some_and(|i| self.stages[i].transfer_motion.is_some()) {
-                        self.retire_idle_stages();
                     }
                 }
                 CaptureEvent::ReadinessRevoked {
@@ -3093,31 +2558,13 @@ mod win_scene {
                         && let Some(node) = stage.nodes.get_mut(&window)
                         && node.sm.is_active()
                     {
-                        let closing =
-                            matches!(node.reshape_motion, Some(ReshapeMotion::Closing(_)))
-                                || (matches!(
-                                    stage.transfer_motion,
-                                    Some(TransferMotion::Waiting(_))
-                                ) && node.needs_transfer_coverage());
-                        if closing && let Some(surf) = &uploaded_surface {
-                            node.pending_destination =
-                                Some((AuthoritativeContent::ValidatedDestination, surf.clone()));
-                        }
-                        let delayed_shrink = stage.transfer_motion.is_some()
-                            && node.shape == TileTransitionShape::Shrink;
-                        if delayed_shrink && let Some(surf) = &uploaded_surface {
-                            node.staged_shrink = Some((surf.clone(), uploaded_tex_size));
-                        }
-                        let keep_preview = closing
-                            || delayed_shrink
-                            || (stage.pair_reshape && node.is_showing_cached_destination())
-                            || keep_arrival_preview(
-                                self.last_transition_kind,
-                                node.local_path,
-                                node.shape,
-                                node.engine_hint,
-                                node.authoritative,
-                            );
+                        let keep_preview = keep_arrival_preview(
+                            self.last_transition_kind,
+                            node.local_path,
+                            node.shape,
+                            node.engine_hint,
+                            node.authoritative,
+                        );
                         if !is_bounds_fallback {
                             node.last_content_hash = Some(content_hash);
                         }
@@ -3170,12 +2617,6 @@ mod win_scene {
                             dirty = true;
                         }
 
-                        dirty |= node.start_cold_arrival(
-                            &self.dev.dcomp,
-                            self.origin,
-                            stage.area,
-                            now_ns,
-                        );
                         let release_at = node.plan.map_or(now_ns, |p| {
                             p.release_time_with_visual_commit(now_ns, frame_ns, 0)
                         });
@@ -3379,7 +2820,6 @@ mod win_scene {
                         }) {
                             NodeAction::EnterWait { .. }
                                 if self.config.gpu_surface_cache
-                                    && stage.transfer_motion.is_none()
                                     && !node.is_showing_cached_destination() =>
                             {
                                 let end = node.end_pose.rect;
@@ -3627,51 +3067,6 @@ mod win_scene {
             let mut committed_cleanup = false;
             let mut revealed: Vec<(u64, WindowId, u32)> = Vec::new();
             for stage in &mut self.stages {
-                if stage.visible && stage.transfer_motion.is_some() {
-                    match stage.advance_transfer(
-                        &self.dev,
-                        &mut self.pool,
-                        self.origin,
-                        self.origin.elapsed().as_nanos() as u64,
-                    ) {
-                        Ok(dirty) => committed_cleanup |= dirty,
-                        Err(_) => {
-                            stage.transfer_motion = None;
-                            for n in stage.nodes.values_mut().filter(|n| n.attached_to_scene) {
-                                let _ =
-                                    n.apply_static_pose(&self.dev.dcomp, stage.area, n.end_pose);
-                            }
-                            committed_cleanup = true;
-                        }
-                    }
-                    if stage.transfer_motion.is_some() {
-                        continue;
-                    }
-                }
-                if stage.visible && stage.pair_reshape {
-                    match stage.advance_reshape(
-                        &self.dev,
-                        self.origin,
-                        self.origin.elapsed().as_nanos() as u64,
-                    ) {
-                        Ok(dirty) => committed_cleanup |= dirty,
-                        Err(_) => {
-                            stage.pair_reshape = false;
-                            for node in stage.nodes.values_mut().filter(|n| n.attached_to_scene) {
-                                node.reshape_motion = None;
-                                let _ = node.apply_static_pose(
-                                    &self.dev.dcomp,
-                                    stage.area,
-                                    node.end_pose,
-                                );
-                            }
-                            committed_cleanup = true;
-                        }
-                    }
-                    if stage.nodes.values().any(|n| n.reshape_motion.is_some()) {
-                        continue;
-                    }
-                }
                 if stage.visible && !stage.has_active_nodes() {
                     let departure = stage.departure.take().and_then(|mut d| {
                         let node = stage.nodes.get_mut(&d.key.window)?;
@@ -3698,13 +3093,6 @@ mod win_scene {
             self.pool.remove_window(window);
             let mut dirty = false;
             for stage in &mut self.stages {
-                if stage
-                    .outgoing_neighbor
-                    .as_ref()
-                    .is_some_and(|(id, _)| *id == window)
-                {
-                    stage.outgoing_neighbor = None;
-                }
                 if let Some(mut node) = stage.nodes.remove(&window) {
                     if node.attached_to_scene {
                         let _ = unsafe { stage.tiles_layer.RemoveVisual(&node.group) };
@@ -3769,356 +3157,429 @@ mod win_scene {
         }
     }
 
-    #[cfg(test)]
-    fn waiting_transfer() -> (SharedCompositorDevice, MonitorStage, TrackTarget) {
+    #[test]
+    fn reshape_and_three_tile_layout_changes_animate_directly_and_retarget_from_current_pose() {
         let area = Rect::new(105, 18, 2757, 1764);
         let display = super::tests::test_display("primary", true, area, 168, 120);
-        let dev = SharedCompositorDevice::new().unwrap();
-        let mut stage = MonitorStage::new(0, &display, &dev).unwrap();
-        let start = Rect::new(1494, 32, 1354, 1736);
-        let end = Rect::new(119, 32, 2729, 1736);
-        let id = WindowId(1);
-        let target = TrackTarget {
-            window: id,
-            start: Pose::opaque(start),
-            end: Pose::opaque(end),
-            native_scale: true,
-        };
-        let mut timeline = MotionTimeline::with_capacity(2);
-        timeline.set_motion(crate::config::MotionSection {
-            compositor_slides: true,
-            monitor_transfer_ms: 320,
-            ..crate::config::MotionSection::DEFAULT
-        });
-        timeline.start_or_retarget(1, 0, TransitionKind::MonitorTransfer, &[target]);
-        let timing = timeline.resize_timing().unwrap();
-        let mut tile = WindowNode::new(id, &dev.gpu, &dev.dcomp, 0., [0; 4]).unwrap();
-        tile.attached_to_scene = true;
-        tile.shape = TileTransitionShape::Grow {
-            cached_dest: false,
-            is_divider: false,
-        };
-        let still = StillSource::DwmFrozen {
-            visual: unsafe { dev.dcomp.CreateVisual() }.unwrap(),
-            _thumb: SharedThumbHandle(0),
-        };
-        tile.configure_layers(
-            &dev.gpu,
-            &dev.dcomp,
-            AuthoritativeContent::SourceSnapshot,
-            Some(still),
-            (start.width, start.height),
-            168,
-            168,
-            false,
-            None,
-            None,
-            None,
-            [0; 4],
-            false,
-            area,
-            target.start,
-            target.end,
-            start,
-        )
-        .unwrap();
-        tile.sm.apply(NodeEvent::BeginPrepare {
-            generation: 1,
-            now_ns: 0,
-        });
-        stage.nodes.insert(id, tile);
-        stage.transfer_motion = Some(TransferMotion::Waiting(timing));
-        (dev, stage, target)
-    }
+        let origin = Instant::now();
+        let mut comp = HybridCompositor::new(&[display], origin, HybridCompositorConfig::default())
+            .expect("compositor");
 
-    #[cfg(test)]
-    fn stage_growing_preview(dev: &SharedCompositorDevice, node: &mut WindowNode) {
-        use windows::Win32::Graphics::Dxgi::Common::{
-            DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
-        };
-        let end = node.end_pose.rect;
-        let surface = unsafe {
-            dev.dcomp.CreateSurface(
-                end.width as u32,
-                end.height as u32,
-                DXGI_FORMAT_B8G8R8A8_UNORM,
-                DXGI_ALPHA_MODE_PREMULTIPLIED,
-            )
-        }
-        .unwrap();
-        node.pending_destination = Some((
-            AuthoritativeContent::ValidatedDestination,
-            std::rc::Rc::new(surface),
-        ));
-    }
+        type TileSpec = (u32, Rect, Rect);
+        let cases: &[(&str, &[TileSpec])] = &[
+            (
+                "two_tile_columns_to_rows",
+                &[
+                    (
+                        1,
+                        Rect::new(119, 32, 1354, 1736),
+                        Rect::new(119, 32, 2729, 858),
+                    ),
+                    (
+                        2,
+                        Rect::new(1494, 32, 1354, 1736),
+                        Rect::new(119, 911, 2729, 857),
+                    ),
+                ],
+            ),
+            (
+                "three_tile_layout_change",
+                &[
+                    (
+                        1,
+                        Rect::new(119, 32, 1354, 1736),
+                        Rect::new(119, 32, 900, 1736),
+                    ),
+                    (
+                        2,
+                        Rect::new(1494, 32, 1354, 858),
+                        Rect::new(1031, 32, 900, 1736),
+                    ),
+                    (
+                        3,
+                        Rect::new(1494, 911, 1354, 857),
+                        Rect::new(1943, 32, 905, 1736),
+                    ),
+                ],
+            ),
+        ];
 
-    #[test]
-    fn transfer_timeout_keeps_the_frozen_source_without_starting_another_animation() {
-        use crate::render::compositor::state::WaitReason;
-        let (dev, mut stage, target) = waiting_transfer();
-        let node = stage.nodes.get_mut(&target.window).unwrap();
-        node.live = Some(LiveThumbVisual {
-            hwnd: 0,
-            visual: unsafe { dev.dcomp.CreateVisual() }.unwrap(),
-            _thumb: SharedThumbHandle(0),
-            origin: (0, 0),
-        });
-        node.sm.apply(NodeEvent::CommitMotion {
-            generation: 1,
-            started_ns: 0,
-            deadline_ns: 320_000_000,
-        });
-        node.sm.apply(NodeEvent::MotionDeadlineReached {
-            generation: 1,
-            now_ns: 320_000_000,
-            wait_if_unready: Some((580_000_000, WaitReason::ExposedRegionPaint)),
-            handoff_fade_ns: 0,
-        });
-        let now = 580_000_000;
-        assert!(matches!(
-            node.sm.apply(NodeEvent::Tick {
-                now_ns: now,
-                timeout_fade_ns: 0
-            }),
-            NodeAction::RevealNativeAndIdle {
-                reason: HandoffReason::BoundedTimeout,
-                ..
+        for &(label, tiles) in cases {
+            let mut timeline = MotionTimeline::with_capacity(tiles.len());
+            timeline.set_motion(crate::config::MotionSection {
+                compositor_slides: true,
+                window_easing: crate::config::Easing::Smooth,
+                reflow_or_swap_ms: 300,
+                ..crate::config::MotionSection::DEFAULT
+            });
+            let targets: Vec<TrackTarget> = tiles
+                .iter()
+                .map(|&(id, from, to)| TrackTarget {
+                    window: WindowId(id),
+                    start: Pose::opaque(from),
+                    end: Pose::opaque(to),
+                    native_scale: from.width != to.width || from.height != to.height,
+                })
+                .collect();
+            timeline.start_or_retarget(1, 0, TransitionKind::ReflowOrSwap, &targets);
+            let base_timing = timeline.resize_timing().unwrap();
+            let begin_qpc =
+                win_sched::begin_qpc_at(&comp.dev.dcomp, origin, base_timing.start_ns).unwrap();
+
+            {
+                let stage = &mut comp.stages[0];
+                stage.visible = true;
+                stage.active_generation = 1;
+                stage.nodes.clear();
+                for &t in &targets {
+                    let mut node =
+                        WindowNode::new(t.window, &comp.dev.gpu, &comp.dev.dcomp, 14.0, [0; 4])
+                            .unwrap();
+                    node.attached_to_scene = true;
+                    node.shape = TileTransitionShape::classify(
+                        t.start.rect,
+                        t.end.rect,
+                        false,
+                        false,
+                        false,
+                        false,
+                        false,
+                    );
+                    node.start_pose = t.start;
+                    node.current_pose = t.start;
+                    node.end_pose = t.end;
+                    node.source_frame = t.start.rect;
+                    node.sm.apply(NodeEvent::BeginPrepare {
+                        generation: 1,
+                        now_ns: 0,
+                    });
+                    let tile_timing = timeline
+                        .track_resize_timing(t.window)
+                        .unwrap_or(base_timing);
+                    node.commit_gpu_animations(
+                        &comp.dev.dcomp,
+                        stage.area,
+                        node.start_pose,
+                        node.end_pose,
+                        tile_timing,
+                        begin_qpc,
+                    )
+                    .unwrap();
+                    node.sm.apply(NodeEvent::CommitMotion {
+                        generation: 1,
+                        started_ns: tile_timing.start_ns,
+                        deadline_ns: tile_timing.start_ns + tile_timing.duration_ns,
+                    });
+                    stage.nodes.insert(t.window, node);
+                }
             }
-        ));
-        let mut pool = GpuTexturePool::new(TexturePoolConfig::default());
-        assert!(
-            !stage
-                .advance_transfer(&dev, &mut pool, Instant::now(), now)
-                .unwrap()
-        );
-        assert!(stage.transfer_motion.is_none());
-        assert_eq!(
-            stage.nodes[&target.window].authoritative,
-            AuthoritativeContent::SourceSnapshot
-        );
-        assert!(!stage.has_post_slide_hold());
+            timeline.commit_slide_timing(base_timing);
+            assert!(
+                !comp.has_post_slide_hold(),
+                "{label}: active tiles should slide directly without waiting holds"
+            );
+
+            // Sample mid-flight at 50%: every tile moves directly from start_pose to end_pose
+            // on one shared curve with zero intermediate intersection-box collapse.
+            let mid_ns = base_timing.start_ns + base_timing.duration_ns / 2;
+            timeline.sync_composed_pose(mid_ns, mid_ns);
+            let mut mid_poses = Vec::new();
+            for &t in &targets {
+                let p = timeline.track_progress(t.window);
+                assert!(p > 0.1 && p < 0.9, "{label}: unexpected mid progress {p}");
+                let expected = Pose::interpolate(t.start, t.end, p);
+                let node = comp.stages[0].nodes.get_mut(&t.window).unwrap();
+                node.current_pose = expected;
+                if let Some(overlap) = intersect_rect(t.start.rect, t.end.rect)
+                    && t.start.rect.width != t.end.rect.width
+                    && t.start.rect.height != t.end.rect.height
+                {
+                    assert!(
+                        expected.rect.width > overlap.width
+                            || expected.rect.height > overlap.height,
+                        "{label}: tile {:?} collapsed into intersection crop {overlap:?}",
+                        t.window
+                    );
+                }
+                for (cur, a, b) in [
+                    (expected.rect.left(), t.start.rect.left(), t.end.rect.left()),
+                    (expected.rect.top(), t.start.rect.top(), t.end.rect.top()),
+                    (
+                        expected.rect.right(),
+                        t.start.rect.right(),
+                        t.end.rect.right(),
+                    ),
+                    (
+                        expected.rect.bottom(),
+                        t.start.rect.bottom(),
+                        t.end.rect.bottom(),
+                    ),
+                ] {
+                    assert!(
+                        cur >= a.min(b) && cur <= a.max(b),
+                        "{label}: edge out of monotonic bounds"
+                    );
+                }
+                mid_poses.push((t.window, expected, t.start));
+            }
+
+            // Mid-flight interruption reversing back to start_pose must retarget seamlessly from
+            // current_pose without snapping back to the original start_pose.
+            let reverse_targets: Vec<TrackTarget> = mid_poses
+                .iter()
+                .map(|&(win, cur, orig_start)| TrackTarget {
+                    window: win,
+                    start: cur,
+                    end: orig_start,
+                    native_scale: cur.rect.width != orig_start.rect.width
+                        || cur.rect.height != orig_start.rect.height,
+                })
+                .collect();
+            timeline.start_or_retarget(2, mid_ns, TransitionKind::ReflowOrSwap, &reverse_targets);
+            let retarget_timing = timeline.resize_timing().unwrap();
+            let retarget_qpc =
+                win_sched::begin_qpc_at(&comp.dev.dcomp, origin, retarget_timing.start_ns).unwrap();
+            for &rt in &reverse_targets {
+                let node = comp.stages[0].nodes.get_mut(&rt.window).unwrap();
+                let prev_mid = node.current_pose;
+                node.sm.apply(NodeEvent::Retarget {
+                    new_generation: 2,
+                    now_ns: mid_ns,
+                    current_pose: prev_mid,
+                });
+                node.start_pose = prev_mid;
+                node.end_pose = rt.end;
+                let tile_timing = timeline
+                    .track_resize_timing(rt.window)
+                    .unwrap_or(retarget_timing);
+                node.commit_gpu_animations(
+                    &comp.dev.dcomp,
+                    area,
+                    node.start_pose,
+                    node.end_pose,
+                    tile_timing,
+                    retarget_qpc,
+                )
+                .unwrap();
+                assert_eq!(node.start_pose, prev_mid);
+                assert_eq!(node.current_pose, prev_mid);
+            }
+            comp.cancel_and_hide();
+        }
     }
 
     #[test]
-    fn deferred_shrink_uses_a_cached_cut_then_presents_a_late_frame_at_landing() {
+    fn frame_ready_presents_reshape_grow_enter_immediately_and_defers_shrink_to_landing() {
+        use crate::render::compositor::validation::SafeEdgeBands;
         use windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC;
         use windows::Win32::Graphics::Dxgi::Common::{
             DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
         };
-        let (dev, mut stage, target) = waiting_transfer();
-        let mut pool = GpuTexturePool::new(TexturePoolConfig::default());
-        let id = WindowId(2);
-        let mut shrink = WindowNode::new(id, &dev.gpu, &dev.dcomp, 0., [0; 4]).unwrap();
-        shrink.attached_to_scene = true;
-        shrink.shape = TileTransitionShape::Shrink;
-        shrink.engine_hint = ClientEngineHint::ChromiumElectron;
-        let end = Rect::new(119, 32, 64, 64);
-        shrink.start_pose = Pose::opaque(Rect::new(119, 32, 640, 64));
-        shrink.source_frame = shrink.start_pose.rect;
-        shrink.end_pose = Pose::opaque(end);
-        stage.nodes.insert(id, shrink);
-        let desc = D3D11_TEXTURE2D_DESC {
-            Width: 64,
-            Height: 64,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            ..Default::default()
-        };
-        let mut tex = None;
-        unsafe {
-            dev.gpu
-                .device()
-                .CreateTexture2D(&desc, None, Some(&mut tex))
-        }
-        .unwrap();
-        let tex = tex.unwrap();
-        pool.upload_validated(
-            &dev.gpu,
-            &dev.dcomp,
-            id,
-            0,
-            1,
-            0,
-            stage.dpi_x,
-            end,
-            end,
-            &tex,
-            64,
-            64,
-            1,
-            1,
-            None,
-            None,
-            None,
-            None,
-            1,
-            0,
-        )
-        .unwrap();
-        let now = 450_000_000;
-        let origin = Instant::now();
-        let grow = stage.nodes.get_mut(&target.window).unwrap();
-        stage_growing_preview(&dev, grow);
-        assert!(
-            stage
-                .advance_transfer(&dev, &mut pool, origin, now)
-                .unwrap()
-        );
-        assert!(stage.nodes[&id].is_showing_cached_destination());
-        let late = pool
-            .create_provisional_surface(&dev.gpu, &dev.dcomp, end, &tex, 64, 64)
-            .unwrap();
-        stage.nodes.get_mut(&id).unwrap().staged_shrink = Some((late, (64, 64)));
-        assert!(
-            !stage
-                .advance_transfer(&dev, &mut pool, origin, now + 70_000_000)
-                .unwrap()
-        );
-        assert!(stage.nodes[&id].is_showing_cached_destination());
-        assert!(
-            stage
-                .advance_transfer(&dev, &mut pool, origin, now + 140_000_000)
-                .unwrap()
-        );
-        assert!(stage.nodes[&id].staged_shrink.is_none());
-        assert!(stage.nodes[&id].has_validated_gpu_surface);
-        assert!(stage.nodes[&id].validated_ready_at_ns.is_none());
-    }
 
-    #[test]
-    fn cold_transfer_keeps_the_original_split_until_the_preview_covers_the_growth() {
-        let (dev, mut stage, target) = waiting_transfer();
+        let area = Rect::new(0, 0, 2880, 1800);
+        let display = super::tests::test_display("primary", true, area, 168, 120);
         let origin = Instant::now();
-        let id = target.window;
-        let late = 450_000_000;
-        let mut pool = GpuTexturePool::new(TexturePoolConfig::default());
-        assert!(
-            !stage
-                .advance_transfer(&dev, &mut pool, origin, late)
-                .unwrap()
-        );
-        assert_eq!(stage.transfer_motion.unwrap().progress(late), 0.);
-        assert_eq!(stage.nodes[&id].current_pose, target.start);
-        stage_growing_preview(&dev, stage.nodes.get_mut(&id).unwrap());
-        assert!(
-            stage
-                .advance_transfer(&dev, &mut pool, origin, late)
-                .unwrap()
-        );
-        assert!(stage.nodes[&id].has_validated_gpu_surface);
-        assert!(stage.nodes[&id].validated_ready_at_ns.is_none());
-        let motion = stage.transfer_motion.unwrap();
-        assert_eq!(motion.progress(late), 0.);
-        let mid = motion.progress(late + 70_000_000);
-        assert!(mid > 0. && mid < 1.);
-        assert_eq!(motion.progress(late + 140_000_000), 1.);
-        assert!(
-            !stage
-                .advance_transfer(&dev, &mut pool, origin, late + 140_000_000)
-                .unwrap()
-        );
-        assert!(stage.transfer_motion.is_none());
-    }
+        let mut comp = HybridCompositor::new(&[display], origin, HybridCompositorConfig::default())
+            .expect("compositor");
 
-    #[test]
-    fn interrupted_reshape_matches_gpu_axis_curves_before_and_after_turn() {
-        use crate::config::Easing;
-        for easing in [Easing::Smooth, Easing::Glide] {
-            let mut timeline = MotionTimeline::with_capacity(1);
-            timeline.set_motion(crate::config::MotionSection {
-                compositor_slides: true,
-                window_easing: easing,
-                reflow_or_swap_ms: 320,
-                ..crate::config::MotionSection::DEFAULT
-            });
-            let from = Pose::opaque(Rect::new(800, 0, 800, 1000));
-            let to = Pose::opaque(Rect::new(0, 500, 1600, 500));
-            let target = TrackTarget {
-                window: WindowId(1),
-                start: from,
-                end: to,
-                native_scale: true,
+        let make_frame = |gpu: &D3d11Context, gen_id: u64, w: u32, h: u32| -> ValidatedGpuFrame {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                ..Default::default()
             };
-            timeline.start_or_retarget(1, 0, TransitionKind::ReflowOrSwap, &[target]);
-            let mut timing = timeline.resize_timing().unwrap();
-            let mid = timing.start_ns + timing.duration_ns / 2;
-            let close = ReshapeMotion::Closing(timing);
-            let turn = close.sample(from, to, mid);
-            let shrink = timing.with_reshape_axis(true).sample(0.5);
-            assert_eq!(
-                turn,
-                Pose::interpolate(from, reshape_crop(from.rect, to.rect), shrink)
-            );
-            timing.start_ns = mid;
-            let open = ReshapeMotion::Opening { timing, turn };
-            assert_eq!(open.sample(from, to, mid), turn);
-            let next = open.sample(from, to, mid + timing.duration_ns / 2);
-            let grow = timing.with_reshape_axis(false).sample(0.5);
-            assert_eq!(
-                next.rect.left(),
-                Pose::interpolate(turn, to, grow).rect.left()
-            );
-            assert_eq!(
-                next.rect.top(),
-                Pose::interpolate(turn, to, shrink).rect.top()
-            );
-        }
-    }
+            let mut tex = None;
+            unsafe { gpu.device().CreateTexture2D(&desc, None, Some(&mut tex)) }.unwrap();
+            ValidatedGpuFrame {
+                generation: gen_id,
+                window: WindowId(0),
+                monitor_id: 0,
+                frame_seq: 1,
+                frame_token: 1,
+                texture: tex.unwrap(),
+                width: w,
+                height: h,
+                frame_qpc_100ns: 1,
+                dominant_bg_bgra: None,
+                interior_edge_density: 1.0,
+                dark_band_mask: (0, 0),
+                content_hash: 1,
+            }
+        };
 
-    #[test]
-    fn row_and_column_changes_preserve_the_shared_corner_and_never_wrap() {
-        let left = Rect::new(119, 32, 1354, 1736);
-        let right = Rect::new(1494, 32, 1354, 1736);
-        let top = Rect::new(119, 32, 2729, 858);
-        let bottom = Rect::new(119, 911, 2729, 857);
-        let mut timeline = MotionTimeline::with_capacity(2);
+        let gen_id = 7u64;
+        let cases = [
+            (
+                WindowId(1),
+                TileTransitionShape::Reshape { cached_dest: false },
+                Rect::new(0, 0, 64, 128),
+                Rect::new(0, 0, 128, 64),
+                false,
+            ),
+            (
+                WindowId(2),
+                TileTransitionShape::Grow {
+                    cached_dest: false,
+                    is_divider: false,
+                },
+                Rect::new(0, 0, 64, 64),
+                Rect::new(0, 0, 128, 64),
+                false,
+            ),
+            (
+                WindowId(3),
+                TileTransitionShape::MonitorEnter { cached_dest: false },
+                Rect::new(-128, 0, 128, 64),
+                Rect::new(0, 0, 128, 64),
+                false,
+            ),
+            (
+                WindowId(4),
+                TileTransitionShape::Shrink,
+                Rect::new(0, 0, 128, 64),
+                Rect::new(0, 0, 64, 64),
+                true,
+            ),
+        ];
+
+        let mut timeline = MotionTimeline::with_capacity(cases.len());
         timeline.set_motion(crate::config::MotionSection {
             compositor_slides: true,
-            window_easing: crate::config::Easing::Glide,
-            reflow_or_swap_ms: 330,
+            reflow_or_swap_ms: 200,
             ..crate::config::MotionSection::DEFAULT
         });
-        for (a, b) in [(left, top), (left, bottom), (right, top), (right, bottom)] {
-            for (start, end) in [(a, b), (b, a)] {
-                let from = Pose::opaque(start);
-                let to = Pose::opaque(end);
-                let target = TrackTarget {
-                    window: WindowId(1),
-                    start: from,
-                    end: to,
-                    native_scale: true,
-                };
-                timeline.cancel();
-                timeline.start_or_retarget(1, 0, TransitionKind::ReflowOrSwap, &[target]);
-                let mut timing = timeline.resize_timing().unwrap();
-                let closing = ReshapeMotion::Closing(timing);
-                let turn = timing.start_ns + timing.duration_ns * 2 / 3;
-                let last = closing.sample(from, to, turn);
-                timing.start_ns = turn;
-                timing.duration_ns /= 3;
-                let opening = ReshapeMotion::Opening { timing, turn: last };
-                assert_eq!(last, opening.sample(from, to, turn));
-                let mut prev = start;
-                for now in (0..=turn + timing.duration_ns + 1_000_000).step_by(1_000_000) {
-                    let motion = if now < turn { closing } else { opening };
-                    let cur = motion.sample(from, to, now).rect;
-                    let edges = |r: Rect| [r.left(), r.top(), r.right(), r.bottom()];
-                    for ((x, y), z) in edges(prev).into_iter().zip(edges(cur)).zip(edges(end)) {
-                        assert!(
-                            y >= x.min(z) && y <= x.max(z),
-                            "{start:?} {end:?} {prev:?} {cur:?}"
-                        );
+        let targets: Vec<TrackTarget> = cases
+            .iter()
+            .map(|&(win, _, from, to, _)| TrackTarget {
+                window: win,
+                start: Pose::opaque(from),
+                end: Pose::opaque(to),
+                native_scale: true,
+            })
+            .collect();
+        timeline.start_or_retarget(gen_id, 0, TransitionKind::ReflowOrSwap, &targets);
+
+        {
+            let stage = &mut comp.stages[0];
+            stage.visible = true;
+            stage.active_generation = gen_id;
+            for &(win, shape, from, to, is_shrink) in &cases {
+                let mut node =
+                    WindowNode::new(win, &comp.dev.gpu, &comp.dev.dcomp, 0.0, [0; 4]).unwrap();
+                node.attached_to_scene = true;
+                node.shape = shape;
+                node.authoritative = AuthoritativeContent::SourceSnapshot;
+                node.start_pose = Pose::opaque(from);
+                node.current_pose = Pose::opaque(from);
+                node.end_pose = Pose::opaque(to);
+                node.source_frame = from;
+                let plan_shape = if is_shrink {
+                    TileTransitionShape::Grow {
+                        cached_dest: false,
+                        is_divider: false,
                     }
-                    prev = cur;
-                }
-                assert_eq!(prev, end);
+                } else {
+                    shape
+                };
+                let plan = HandoffPlan::build(
+                    plan_shape,
+                    0,
+                    200_000_000,
+                    8_333_333,
+                    from,
+                    to,
+                    false,
+                    false,
+                    400_000_000,
+                );
+                node.plan = Some(plan);
+                node.sm.apply(NodeEvent::BeginPrepare {
+                    generation: gen_id,
+                    now_ns: 0,
+                });
+                node.sm.apply(NodeEvent::CommitMotion {
+                    generation: gen_id,
+                    started_ns: 0,
+                    deadline_ns: 200_000_000,
+                });
+                stage.nodes.insert(win, node);
             }
         }
+
+        // Mid-slide FrameReady (t = 80ms): Reshape, Grow, and MonitorEnter cut immediately;
+        // Shrink holds its validated surface in staged_shrink until landing.
+        for &(win, shape, _, to, is_shrink) in &cases {
+            let mut frame = make_frame(&comp.dev.gpu, gen_id, to.width as u32, to.height as u32);
+            frame.window = win;
+            comp.on_capture_event(
+                CaptureEvent::FrameReady {
+                    generation: gen_id,
+                    window: win,
+                    monitor_id: 0,
+                    dominant_bg_bgra: None,
+                    edge_bands: None::<SafeEdgeBands>,
+                    interior_edge_density: 1.0,
+                    content_hash: u64::from(win.0),
+                    frame_ns: Some(80_000_000),
+                    capture_startup_us: Some(100),
+                    saw_transient: false,
+                    exposed_cells: Some(0),
+                    readback_slot: None,
+                    frame_seq: 1,
+                    frame_token: 1,
+                    newest_received_seq: 1,
+                    client_paint_ms: Some(10.0),
+                    reason: HandoffReason::ValidatedFrame,
+                },
+                Some(frame),
+                80_000_000,
+            );
+
+            let node = &comp.stages[0].nodes[&win];
+            if is_shrink {
+                assert!(
+                    !node.has_validated_gpu_surface,
+                    "Shrink should hold validated cut until landing"
+                );
+                assert_eq!(node.authoritative, AuthoritativeContent::SourceSnapshot);
+                assert!(node.staged_shrink.is_some());
+            } else {
+                assert!(
+                    node.has_validated_gpu_surface,
+                    "{shape:?} must present validated surface immediately in-place"
+                );
+                assert_eq!(
+                    node.authoritative,
+                    AuthoritativeContent::ValidatedDestination
+                );
+                assert!(node.staged_shrink.is_none());
+            }
+        }
+
+        // At slide completion (t = 220ms), Shrink transitions to WaitingForNativeFrame
+        // and cuts cleanly to the destination surface (using staged_shrink when not cached).
+        comp.pool.clear();
+        comp.stages[0]
+            .nodes
+            .get_mut(&WindowId(4))
+            .unwrap()
+            .validated_ready_at_ns = Some(300_000_000);
+        comp.present_frame(&mut timeline, 220_000_000, None);
+        let shrink_node = &comp.stages[0].nodes[&WindowId(4)];
+        assert!(shrink_node.staged_shrink.is_none());
+        assert!(shrink_node.has_validated_gpu_surface);
+        assert_eq!(
+            shrink_node.authoritative,
+            AuthoritativeContent::ValidatedDestination
+        );
+        comp.cancel_and_hide();
     }
 
     #[test]

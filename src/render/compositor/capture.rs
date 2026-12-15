@@ -22,11 +22,12 @@ const PROBE_ACTIVE_WAIT_MS: u64 = 3;
 const POST_HANDOFF_WATCH_MS: u64 = 350;
 pub const SETTLE_TOLERANCE_PX: i32 = 2;
 
-/// Whether a same-display pair still needs a texture for this tile.
+/// Preview eligibility for a tile whose neighbors share the stage.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum PairCapture {
     None,
     Cold,
+    Transfer,
     Cached {
         edge_density_bits: u32,
         dark_cols: u16,
@@ -771,10 +772,10 @@ mod win_worker {
     use crate::model::HandleFingerprint;
     use crate::render::compositor::diagnostics::RejectReason;
     use crate::render::compositor::state::HandoffReason;
-    use crate::render::compositor::validation::SafeEdgeBands;
     use crate::render::compositor::validation::{
-        FrameAnalysis, FrameVerdict, GpuGridValidator, PendingGridTicket, ResizeGridResult,
-        StructuralPeak, analyze_resize_grid, evaluate_frame_analysis,
+        ClientEngineHint, FrameAnalysis, FrameVerdict, GpuGridValidator, PendingGridTicket,
+        ResizeGridResult, SafeEdgeBands, StructuralPeak, analyze_resize_grid,
+        evaluate_frame_analysis,
     };
     use crate::render::d3d11::D3d11Context;
     use crate::win32::{PlatformBackend, Win32Backend};
@@ -1763,6 +1764,14 @@ mod win_worker {
             if matched_seam && verdict == FrameVerdict::Rejected(RejectReason::DarkBlankFill) {
                 verdict = FrameVerdict::SuspectFlat(RejectReason::DarkBlankFill);
             }
+            let horizontal_transfer = target.pair == PairCapture::Transfer
+                && !target.cache_only
+                && exact_size
+                && !is_transparent
+                && !observed_transparent
+                && target.source_dpi == target.target_dpi
+                && target.engine_hint == ClientEngineHint::ChromiumElectron
+                && target.old_height == target.target_height;
             match verdict {
                 FrameVerdict::Rejected(reason) => {
                     self.saw_transient_resize = true;
@@ -1771,6 +1780,37 @@ mod win_worker {
                     self.emitted_provisional_for_valid = false;
                     self.pending_quiescence = None;
                     self.pending_confirmation = None;
+                    if !monitoring
+                        && horizontal_transfer
+                        && reason == RejectReason::DarkBlankFill
+                        && analysis.painted_oled_preview()
+                        && let Some(frame) = ctx.copy_validated_snapshot(
+                            target.generation,
+                            target.window,
+                            target.monitor_id,
+                            inflight.frame_seq,
+                            &inflight.texture,
+                            inflight.valid_w,
+                            inflight.valid_h,
+                            inflight.frame_qpc,
+                            analysis.dominant_interior_bgra,
+                            analysis.interior_edge_density,
+                            (analysis.dark_cols, analysis.dark_rows),
+                            analysis.content_hash,
+                        )
+                    {
+                        return PollResult::Provisional {
+                            dominant_bg_bgra: analysis.dominant_interior_bgra,
+                            edge_bands: analysis.edge_bands,
+                            interior_edge_density: analysis.interior_edge_density,
+                            content_hash: analysis.content_hash,
+                            frame_ns: inflight.frame_ns,
+                            frame_seq: inflight.frame_seq,
+                            exposed_cells: Some(analysis.exposed_cells),
+                            readback_slot: slot_info,
+                            captured: Some(frame),
+                        };
+                    }
                     if monitoring {
                         PollResult::Revoked {
                             frame_seq: inflight.frame_seq,
@@ -1814,23 +1854,24 @@ mod win_worker {
                         self.pending_quiescence.as_ref().map_or((None, false), |q| {
                             (q.painted_margin_since, q.emitted_preview)
                         });
-                    let painted_margin_since = (target.pair != PairCapture::None
+                    let painted_margin_since =
+                        (matches!(target.pair, PairCapture::Cold | PairCapture::Cached { .. })
+                            && reason == RejectReason::DarkBlankFill
+                            && exact_size
+                            && !observed_transparent
+                            && !is_transparent
+                            && (analysis.painted_margin_preview() || matched_seam))
+                            .then_some(previous.unwrap_or(inflight.frame_qpc));
+                    let wide_preview = horizontal_transfer
                         && reason == RejectReason::DarkBlankFill
-                        && exact_size
-                        && !observed_transparent
-                        && !is_transparent
-                        && (analysis.painted_margin_preview() || matched_seam))
-                        .then_some(previous.unwrap_or(inflight.frame_qpc));
-                    // Track preview emission separately from margin dwell so a
-                    // transient allocation failure retries without resetting dwell.
-                    let emitted_preview = prev_emitted && painted_margin_since.is_some();
-                    // StaticQuiescence textures aren't published to the destination
-                    // cache. A cold tile needs just the first covered preview.
+                        && analysis.painted_horizontal_preview();
+                    let emitted_preview =
+                        prev_emitted && (painted_margin_since.is_some() || wide_preview);
                     let needs_preview = super::cold_pair_needs_preview(
                         target.pair,
                         emitted_preview,
                         painted_margin_since,
-                    );
+                    ) || (wide_preview && !emitted_preview);
                     let captured =
                         if exact_size && (target.pair == PairCapture::None || needs_preview) {
                             ctx.copy_validated_snapshot(

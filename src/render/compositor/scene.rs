@@ -45,8 +45,8 @@ mod win_scene {
         HandoffPlan, NativeAlignment, TileTransitionShape, check_native_alignment,
     };
     use crate::render::compositor::scheduler::{
-        LocalTransferPath, monitor_frame_period_ns, paired_slide, win_sched,
-        window_corner_radius_px,
+        LocalTransferPath, ReshapeMotion, is_pair_reshape, monitor_frame_period_ns, reshape_crop,
+        win_sched, window_corner_radius_px,
     };
     use crate::render::compositor::state::{
         HandoffReason, NodeAction, NodeEvent, RecoveryReason, WindowCompositorState,
@@ -58,7 +58,8 @@ mod win_scene {
     use crate::render::compositor::validation::{ClientEngineHint, TransitionCategory};
     use crate::render::compositor::window_node::{
         AuthoritativeContent, LiveThumbVisual, SharedThumbHandle, StillSource, WindowNode,
-        compute_source_content_scale, plan_atomic_destination_replacement, shrink_landing,
+        compute_source_content_scale, fill_1x1_surface, plan_atomic_destination_replacement,
+        shrink_landing,
     };
     use crate::render::d3d11::D3d11Context;
     use crate::timeline::{
@@ -350,6 +351,7 @@ mod win_scene {
 
     // A frozen DWM visual belongs to its original stage. Only the immediately
     // following transfer may reuse it, with the same freshness bound as GpuSource.
+    const RESHAPE_SWAP_PROGRESS: f64 = 0.86;
     const SOURCE_MAX_AGE: Duration = Duration::from_secs(2);
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -434,193 +436,18 @@ mod win_scene {
         assert!(!departure.matches(key));
     }
 
-    // During a cold axis change, enter from the growing edge. The left
-    // (or top) part of both incoming tiles already exists at native scale.
-    // Reveal only that prefix until the new pixels pass capture validation.
     #[derive(Clone, Copy)]
-    struct PairLead {
-        distance: f32,
-        start_ns: u64,
-        duration_ns: u64,
+    enum TransferMotion {
+        Waiting(SlideTiming),
+        Moving(SlideTiming),
     }
 
-    impl PairLead {
-        fn for_tiles<'a>(
-            offset: (i32, i32),
-            dpi: u32,
-            timing: SlideTiming,
-            tiles: impl Iterator<Item = &'a WindowNode>,
-        ) -> Option<Self> {
-            let horizontal = offset.0 != 0;
-            let mut limit = None;
-            for n in
-                tiles.filter(|n| n.attached_to_scene && !PairSlide::preview_ready(n.authoritative))
-            {
-                let (w, h) = n.source_content_size;
-                let (prefix, cross, required) = if horizontal {
-                    (w, h, n.end_pose.rect.height)
-                } else {
-                    (h, w, n.end_pose.rect.width)
-                };
-                if n.shape != (TileTransitionShape::Reshape { cached_dest: false })
-                    || n.authoritative != AuthoritativeContent::SourceSnapshot
-                    || n.source_backing_dpi != dpi
-                    || cross < required
-                {
-                    return None;
-                }
-                limit = Some(prefix.min(limit.unwrap_or(offset.0.max(offset.1) / 2)));
+    impl TransferMotion {
+        fn progress(self, now: u64) -> f64 {
+            match self {
+                Self::Waiting(_) => 0.,
+                Self::Moving(t) => ReshapeMotion::progress(t, now),
             }
-            // Stay inside the frozen source clip, including its inset DWM edge.
-            let limit = limit.filter(|&pixels| pixels > 64)?;
-            Some(Self {
-                distance: (limit - 32) as f32,
-                start_ns: timing.start_ns,
-                duration_ns: timing.duration_ns,
-            })
-        }
-
-        fn sample(self, now_ns: u64) -> (f32, f32) {
-            let t = (now_ns.saturating_sub(self.start_ns) as f64 / self.duration_ns as f64).min(1.)
-                as f32;
-            let speed = self.distance * 1.5 / (self.duration_ns as f32 * 1e-9);
-            (
-                self.distance * t * (1.5 - 0.5 * t * t),
-                speed * (1. - t * t),
-            )
-        }
-    }
-
-    struct PairSlide {
-        outgoing: IDCompositionVisual2,
-        originals: Vec<(WindowId, Rect, SharedThumbHandle)>,
-        offset: (i32, i32),
-        timing: SlideTiming,
-        lead: Option<PairLead>,
-        // A reversal reuses the current incoming views until they scroll out.
-        // Keep their DWM registrations alive while preparing the new nodes.
-        reversing: Option<(IDCompositionVisual2, Vec<WindowNode>)>,
-        end_ns: Option<u64>,
-    }
-
-    impl PairSlide {
-        fn preview_ready(content: AuthoritativeContent) -> bool {
-            matches!(
-                content,
-                AuthoritativeContent::CachedDestination
-                    | AuthoritativeContent::ValidatedDestination
-            )
-        }
-
-        // The two translations are the same polynomial with different
-        // intercepts. Retarget at the current position and velocity, including
-        // on a reversal before the first full capture.
-        #[allow(clippy::too_many_arguments)]
-        fn travel(
-            &self,
-            device: &IDCompositionDesktopDevice,
-            incoming: &IDCompositionVisual2,
-            origin: Instant,
-            start_ns: u64,
-            duration_ns: u64,
-            from: f32,
-            to: f32,
-            speed: f32,
-        ) -> Result<()> {
-            let qpc = win_sched::begin_qpc_at(device, origin, start_ns)?;
-            let duration = duration_ns as f64 * 1e-9;
-            let seconds = duration as f32;
-            let delta = to - from;
-            let speed = speed.clamp(0., 3. * delta.abs() / seconds);
-            let curve = |base: f32| unsafe {
-                let anim = device.CreateAnimation()?;
-                anim.SetAbsoluteBeginTime(qpc)?;
-                anim.AddCubic(
-                    0.,
-                    base - from,
-                    -speed,
-                    (2. * speed - 3. * delta / seconds) / seconds,
-                    (2. * delta / seconds - speed) / (seconds * seconds),
-                )?;
-                anim.End(duration, base - to)?;
-                Ok::<_, windows::core::Error>(anim)
-            };
-            let horizontal = self.offset.0 != 0;
-            let enter = curve(if horizontal {
-                self.offset.0
-            } else {
-                self.offset.1
-            } as f32)?;
-            let leave = curve(0.)?;
-            unsafe {
-                if horizontal {
-                    incoming.SetOffsetX(&enter)?;
-                    self.outgoing.SetOffsetX(&leave)?;
-                } else {
-                    incoming.SetOffsetY(&enter)?;
-                    self.outgoing.SetOffsetY(&leave)?;
-                }
-            }
-            Ok(())
-        }
-
-        fn animate(
-            &mut self,
-            device: &IDCompositionDesktopDevice,
-            incoming: &IDCompositionVisual2,
-            origin: Instant,
-            now_ns: u64,
-        ) -> Result<()> {
-            let mut timing = self.timing;
-            let elapsed = now_ns.saturating_sub(timing.start_ns);
-            timing.start_ns = timing.start_ns.max(now_ns);
-            // Use the remaining motion budget for a cold layout. Never finish
-            // a late repaint by snapping directly to the last frame.
-            timing.duration_ns =
-                timing
-                    .duration_ns
-                    .saturating_sub(elapsed)
-                    .max(timing.duration_ns.min(if self.lead.is_some() {
-                        112_000_000
-                    } else {
-                        150_000_000
-                    }));
-            if let Some(lead) = self.lead {
-                let (pos, speed) = lead.sample(timing.start_ns);
-                let distance = self.offset.0.max(self.offset.1) as f32;
-                self.travel(
-                    device,
-                    incoming,
-                    origin,
-                    timing.start_ns,
-                    timing.duration_ns,
-                    pos,
-                    distance,
-                    speed,
-                )?;
-                self.end_ns = Some(timing.start_ns.saturating_add(timing.duration_ns));
-                return Ok(());
-            }
-            let qpc = win_sched::begin_qpc_at(device, origin, timing.start_ns)?;
-            let horizontal = self.offset.0 != 0;
-            let distance = if horizontal {
-                self.offset.0
-            } else {
-                self.offset.1
-            } as f32;
-            let enter = win_sched::create_curve_animation(device, timing, qpc, distance, 0.0)?;
-            let leave = win_sched::create_curve_animation(device, timing, qpc, 0.0, -distance)?;
-            unsafe {
-                if horizontal {
-                    incoming.SetOffsetX(&enter)?;
-                    self.outgoing.SetOffsetX(&leave)?;
-                } else {
-                    incoming.SetOffsetY(&enter)?;
-                    self.outgoing.SetOffsetY(&leave)?;
-                }
-            }
-            self.end_ns = Some(timing.start_ns.saturating_add(timing.duration_ns));
-            Ok(())
         }
     }
 
@@ -635,7 +462,10 @@ mod win_scene {
         root_visual: IDCompositionVisual2,
         _wallpaper: Option<(IDCompositionVisual2, SharedThumbHandle)>,
         tiles_layer: IDCompositionVisual2,
-        pair: Option<PairSlide>,
+        pair_reshape: bool,
+        transfer_motion: Option<TransferMotion>,
+        outgoing_neighbor: Option<(WindowId, SharedThumbHandle)>,
+        shade: IDCompositionVisual2,
         nodes: HashMap<WindowId, WindowNode>,
         departure: Option<Departure>,
         /// Nodes on this stage that became eligible to reveal native content while a sibling
@@ -662,6 +492,29 @@ mod win_scene {
             let tiles_layer = unsafe { dev.dcomp.CreateVisual()? };
 
             let wallpaper = Self::register_wallpaper(dev, dest_hwnd, area);
+            let shade = unsafe {
+                use windows::Win32::Graphics::DirectComposition::DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR;
+                use windows::Win32::Graphics::Dxgi::Common::{
+                    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
+                };
+                let fill = dev.dcomp.CreateSurface(
+                    1,
+                    1,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                    DXGI_ALPHA_MODE_PREMULTIPLIED,
+                )?;
+                fill_1x1_surface(&dev.gpu, &fill, [28, 19, 16, 255])?;
+                let shade = dev.dcomp.CreateVisual()?;
+                let scale = dev.dcomp.CreateScaleTransform()?;
+                scale.SetScaleX2(area.width as f32)?;
+                scale.SetScaleY2(area.height as f32)?;
+                shade.SetContent(&fill)?;
+                shade.SetTransform(&scale)?;
+                shade.SetBitmapInterpolationMode(
+                    DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                )?;
+                shade
+            };
             unsafe {
                 if let Some((ref wp_vis, _)) = wallpaper {
                     root_visual.AddVisual(wp_vis, false, None)?;
@@ -680,7 +533,10 @@ mod win_scene {
                 root_visual,
                 _wallpaper: wallpaper,
                 tiles_layer,
-                pair: None,
+                pair_reshape: false,
+                transfer_motion: None,
+                outgoing_neighbor: None,
+                shade,
                 nodes: HashMap::with_capacity(8),
                 departure: None,
                 pending_reveal_handoffs: Vec::with_capacity(4),
@@ -718,136 +574,222 @@ mod win_scene {
         }
 
         fn has_post_slide_hold(&self) -> bool {
-            self.pair.is_some() || self.nodes.values().any(|n| n.sm.is_holding_post_slide())
+            self.transfer_motion.is_some()
+                || self
+                    .nodes
+                    .values()
+                    .any(|n| n.sm.is_holding_post_slide() || n.reshape_motion.is_some())
         }
 
-        fn detach_pair(&mut self) -> Option<PairSlide> {
-            let pair = self.pair.take()?;
-            unsafe {
-                let _ = self.root_visual.RemoveVisual(&pair.outgoing);
-                if let Some((layer, _)) = &pair.reversing {
-                    let _ = self.root_visual.RemoveVisual(layer);
-                }
-                let _ = self.tiles_layer.SetOffsetX2(0.0);
-                let _ = self.tiles_layer.SetOffsetY2(0.0);
-            }
-            Some(pair)
-        }
-
-        fn prepare_pair(
-            &mut self,
-            dev: &SharedCompositorDevice,
-            targets: &[TrackTarget],
-            focus: Option<WindowId>,
-            timing: SlideTiming,
+        fn shade_gaps(
+            &self,
+            device: &IDCompositionDesktopDevice,
+            qpc: i64,
+            duration_ns: u64,
+            phase: Option<ReshapeMotion>,
         ) -> Result<()> {
-            let offset = paired_slide(self.area, targets, focus).ok_or(E_FAIL)?;
-            let swap = offset.0.abs() < self.area.width && offset.1.abs() < self.area.height;
-            let lead = if swap {
-                None
-            } else {
-                PairLead::for_tiles(offset, self.dpi_x, timing, self.nodes.values())
-            };
-            let outgoing = unsafe { dev.dcomp.CreateVisual()? };
-            let mut thumbs = Vec::with_capacity(2);
-            for t in targets.iter().filter(|t| self.area.overlaps(t.start.rect)) {
-                let node = self.nodes.get(&t.window).ok_or(E_FAIL)?;
-                if !node.attached_to_scene
-                    || !node.was_uncloaked
-                    || node.source_dpi != self.dpi_x
-                    || node.source_frame.max_boundary_delta(t.start.rect) > 2
-                    || node.start_pose.rect.max_boundary_delta(t.start.rect) > 2
-                {
-                    return Err(E_FAIL.into());
-                }
-                // On equal-size swaps the focused tile crosses directly. Its
-                // sibling needs one extra image as it wraps past the edge.
-                if swap && Some(t.window) == focus {
-                    continue;
-                }
-                let r = node.source_frame;
-                let raw = Win32Backend::raw_window_rect(node.hwnd).unwrap_or(r);
-                let (image, handle) = dev.create_shared_thumbnail(
-                    HWND(self.surface.raw_handle() as *mut _),
-                    HWND(node.hwnd as *mut _),
-                    Rect::new(
-                        (r.x - raw.x).max(0),
-                        (r.y - raw.y).max(0),
-                        r.width,
-                        r.height,
-                    ),
-                    r.width,
-                    r.height,
-                    true,
-                )?;
-                unsafe {
-                    let slot = dev.dcomp.CreateVisual()?;
-                    slot.SetOffsetX2((r.x - self.area.x) as f32)?;
-                    slot.SetOffsetY2((r.y - self.area.y) as f32)?;
-                    slot.AddVisual(&image, false, None)?;
-                    outgoing.AddVisual(&slot, false, None)?;
-                }
-                thumbs.push((t.window, r, handle));
-            }
+            let d = duration_ns.max(1) as f64 * 1e-9;
+            let ramp = (d * 0.18) as f32;
+            let dim = 0.88;
             unsafe {
-                self.root_visual
-                    .AddVisual(&outgoing, true, &self.tiles_layer)?;
-            }
-            self.pair = Some(PairSlide {
-                outgoing,
-                originals: thumbs,
-                offset,
-                timing,
-                lead,
-                reversing: None,
-                end_ns: None,
-            });
-            unsafe {
-                self.tiles_layer.SetOffsetX2(offset.0 as f32)?;
-                self.tiles_layer.SetOffsetY2(offset.1 as f32)?;
-            }
-            for node in self.nodes.values_mut().filter(|n| n.attached_to_scene) {
-                node.apply_static_pose(&dev.dcomp, self.area, node.end_pose)?;
+                let fx = device.CreateEffectGroup()?;
+                let curve = device.CreateAnimation()?;
+                curve.SetAbsoluteBeginTime(qpc)?;
+                let opening = matches!(phase, Some(ReshapeMotion::Opening { .. }));
+                let closing = matches!(phase, Some(ReshapeMotion::Closing(_)));
+                if !opening {
+                    curve.AddCubic(0., 0., dim / ramp, 0., 0.)?;
+                    curve.AddCubic(d * 0.18, dim, 0., 0., 0.)?;
+                } else {
+                    curve.AddCubic(0., dim, 0., 0., 0.)?;
+                }
+                if !closing {
+                    curve.AddCubic(d * 0.82, dim, -dim / ramp, 0., 0.)?;
+                }
+                curve.End(d, if closing { dim } else { 0. })?;
+                fx.SetOpacity(&curve)?;
+                self.shade.SetEffect(&fx)?;
+                if !opening {
+                    self.root_visual
+                        .AddVisual(&self.shade, false, &self.tiles_layer)?;
+                }
             }
             Ok(())
         }
 
-        fn start_ready_pair(
+        fn retain_neighbor(
+            &mut self,
+            dev: &SharedCompositorDevice,
+            visible: &[WindowId],
+            handles: &HashMap<WindowId, isize>,
+        ) -> Result<()> {
+            let Some(tile) = self
+                .nodes
+                .values()
+                .find(|n| n.attached_to_scene && n.needs_transfer_coverage())
+            else {
+                return Ok(());
+            };
+            let backend = Win32Backend::new();
+            for &id in visible {
+                if id == tile.window {
+                    continue;
+                }
+                let Some(&hwnd) = handles.get(&id) else {
+                    continue;
+                };
+                let Some(pid) = Win32Backend::current_pid(hwnd) else {
+                    continue;
+                };
+                if !backend.is_revealed(crate::model::HandleFingerprint { hwnd, pid }) {
+                    continue;
+                }
+                let Some(frame) = backend.extended_frame_bounds(hwnd) else {
+                    continue;
+                };
+                if frame.is_empty()
+                    || frame.overlaps(tile.start_pose.rect)
+                    || intersect_rect(frame, tile.end_pose.rect) != Some(frame)
+                {
+                    continue;
+                }
+                let raw = Win32Backend::raw_window_rect(hwnd).unwrap_or(frame);
+                let (image, handle) = dev.create_shared_thumbnail(
+                    HWND(self.surface.raw_handle() as *mut _),
+                    HWND(hwnd as *mut _),
+                    Rect::new(
+                        (frame.x - raw.x).max(0),
+                        (frame.y - raw.y).max(0),
+                        frame.width,
+                        frame.height,
+                    ),
+                    frame.width,
+                    frame.height,
+                    true,
+                )?;
+                unsafe {
+                    let slot = dev.dcomp.CreateVisual()?;
+                    slot.SetOffsetX2((frame.x - self.area.x) as f32)?;
+                    slot.SetOffsetY2((frame.y - self.area.y) as f32)?;
+                    slot.AddVisual(&image, false, None)?;
+                    self.tiles_layer.AddVisual(&slot, true, None)?;
+                }
+                self.outgoing_neighbor = Some((id, handle));
+                break;
+            }
+            Ok(())
+        }
+
+        fn advance_transfer(
             &mut self,
             dev: &SharedCompositorDevice,
             origin: Instant,
-            now_ns: u64,
-        ) -> bool {
-            let Some(pair) = &mut self.pair else {
-                return false;
+            now: u64,
+        ) -> Result<bool> {
+            let mut timing = match self.transfer_motion {
+                None => return Ok(false),
+                Some(TransferMotion::Moving(t)) => {
+                    if now >= t.start_ns.saturating_add(t.duration_ns) {
+                        self.transfer_motion = None;
+                    }
+                    return Ok(false);
+                }
+                Some(TransferMotion::Waiting(t)) => t,
             };
-            if pair.end_ns.is_some() {
-                return false;
+            if self.nodes.values().any(|n| {
+                n.attached_to_scene
+                    && n.needs_transfer_coverage()
+                    && n.pending_destination.is_none()
+                    && n.sm.is_active()
+            }) {
+                return Ok(false);
             }
-            let needs_live = |node: &WindowNode| {
-                node.attached_to_scene
-                    && !PairSlide::preview_ready(node.authoritative)
-                    && node.authoritative != AuthoritativeContent::LiveWindow
-            };
-            if self
-                .nodes
-                .values()
-                .any(|n| needs_live(n) && n.sm.is_active())
-            {
-                return false;
-            }
-            for node in self.nodes.values_mut().filter(|n| needs_live(n)) {
-                if node.use_live_layout().is_err() {
-                    return false;
+            let elapsed = now.saturating_sub(timing.start_ns);
+            timing.start_ns = timing.start_ns.max(now);
+            timing.duration_ns = timing
+                .duration_ns
+                .saturating_sub(elapsed)
+                .max(timing.duration_ns.min(140_000_000));
+            let qpc = win_sched::begin_qpc_at(&dev.dcomp, origin, timing.start_ns)?;
+            for n in self.nodes.values_mut().filter(|n| n.attached_to_scene) {
+                if n.needs_transfer_coverage() {
+                    n.show_destination()?;
+                }
+                n.commit_gpu_animations(
+                    &dev.dcomp,
+                    self.area,
+                    n.start_pose,
+                    n.end_pose,
+                    timing,
+                    qpc,
+                )?;
+                if n.shape == TileTransitionShape::Shrink
+                    && let Some((surf, _)) = n.staged_shrink.take()
+                {
+                    n.schedule_shrink_cut(&dev.dcomp, qpc, timing.duration_ns, Some(surf))?;
                 }
             }
-            if pair
-                .animate(&dev.dcomp, &self.tiles_layer, origin, now_ns)
-                .is_err()
-            {
-                self.detach_pair();
+            self.transfer_motion = Some(TransferMotion::Moving(timing));
+            Ok(true)
+        }
+
+        fn advance_reshape(
+            &mut self,
+            dev: &SharedCompositorDevice,
+            origin: Instant,
+            now: u64,
+        ) -> Result<bool> {
+            let mut opening = None;
+            let mut waiting = false;
+            let mut begin = None;
+            for node in self.nodes.values_mut().filter(|n| n.attached_to_scene) {
+                match node.reshape_motion {
+                    Some(motion @ ReshapeMotion::Closing(mut timing)) => {
+                        let split = ReshapeMotion::progress(timing, now);
+                        if split < RESHAPE_SWAP_PROGRESS
+                            || (node.pending_destination.is_none() && node.sm.is_active())
+                        {
+                            waiting = true;
+                            continue;
+                        }
+                        let end = node.plan.map_or(now, |plan| plan.slide_end_ns);
+                        timing.start_ns = now;
+                        timing.duration_ns = end
+                            .saturating_sub(now)
+                            .max(timing.duration_ns.min(123_000_000));
+                        let qpc = if let Some(t) = begin {
+                            t
+                        } else {
+                            let t = win_sched::begin_qpc_at(&dev.dcomp, origin, now)?;
+                            begin = Some(t);
+                            t
+                        };
+                        node.show_destination()?;
+                        let crop = motion.sample(node.start_pose, node.end_pose, now);
+                        node.commit_gpu_animations(
+                            &dev.dcomp,
+                            self.area,
+                            crop,
+                            node.end_pose,
+                            timing,
+                            qpc,
+                        )?;
+                        let phase = ReshapeMotion::Opening { timing, split };
+                        node.reshape_motion = Some(phase);
+                        opening = Some((qpc, timing.duration_ns, phase));
+                    }
+                    Some(ReshapeMotion::Opening { timing, .. })
+                        if now >= timing.start_ns + timing.duration_ns =>
+                    {
+                        node.reshape_motion = None;
+                    }
+                    _ => {}
+                }
             }
-            true
+            if !waiting && let Some((qpc, duration, phase)) = opening {
+                let _ = self.shade_gaps(&dev.dcomp, qpc, duration, Some(phase));
+            }
+            Ok(opening.is_some())
         }
 
         fn show_below_caelestia(&mut self) {
@@ -900,7 +842,10 @@ mod win_scene {
             self.departure = None;
             self.pending_reveal_handoffs.clear();
             self.surface.hide();
-            self.detach_pair();
+            self.pair_reshape = false;
+            self.transfer_motion = None;
+            self.outgoing_neighbor = None;
+            let _ = unsafe { self.root_visual.RemoveVisual(&self.shade) };
             self.visible = false;
             self.is_workspace_slide = false;
             self.static_fallback = false;
@@ -933,6 +878,7 @@ mod win_scene {
         origin: Instant,
         primary_hz: Option<u32>,
         frame_buf: Vec<EvaluatedTrack>,
+        visible_windows: Vec<WindowId>,
         last_transfer_at: Option<Instant>,
         last_transition_was_rapid_transfer: bool,
         last_transition_kind: TransitionKind,
@@ -969,6 +915,7 @@ mod win_scene {
                 origin,
                 primary_hz,
                 frame_buf: Vec::with_capacity(32),
+                visible_windows: Vec::new(),
                 last_transfer_at: None,
                 last_transition_was_rapid_transfer: false,
                 last_transition_kind: TransitionKind::ReflowOrSwap,
@@ -1025,6 +972,8 @@ mod win_scene {
         }
 
         pub fn set_visible_windows(&mut self, visible: &[WindowId]) {
+            self.visible_windows.clear();
+            self.visible_windows.extend_from_slice(visible);
             self.pool.set_visible_windows(visible);
         }
 
@@ -1081,7 +1030,7 @@ mod win_scene {
         ) {
             let any_active = self.stages.iter().any(|s| {
                 s.visible
-                    && s.has_active_nodes()
+                    && (s.has_active_nodes() || s.has_post_slide_hold())
                     && match area {
                         Some(rect) => s.is_workspace_slide && s.area == rect,
                         None => !s.is_workspace_slide,
@@ -1100,10 +1049,23 @@ mod win_scene {
                         continue;
                     }
                     for (&win, node) in &mut stage.nodes {
-                        if !node.sm.is_active() {
+                        if let Some(motion) = stage.transfer_motion
+                            && node.attached_to_scene
+                        {
+                            node.current_pose = Pose::interpolate(
+                                node.start_pose,
+                                node.end_pose,
+                                motion.progress(last_ns),
+                            );
                             continue;
                         }
-                        if let Some(path) = node.local_path {
+                        if !node.sm.is_active() && node.reshape_motion.is_none() {
+                            continue;
+                        }
+                        if let Some(motion) = node.reshape_motion {
+                            node.current_pose =
+                                motion.sample(node.start_pose, node.end_pose, last_ns);
+                        } else if let Some(path) = node.local_path {
                             node.current_pose = Pose::new(
                                 path.sample(
                                     node.arrival_progress(last_ns)
@@ -1165,10 +1127,7 @@ mod win_scene {
 
             let mut any_prepared = false;
             let mut any_needs_snapshot_sync = false;
-            // DWM unregisters thumbnails immediately. Retain interrupted layouts
-            // through the commit that removes them from the composition tree.
-            let mut replaced_pairs = Vec::new();
-
+            let mut retired_neighbors = Vec::new();
             for stage in &mut self.stages {
                 let mut previous_departure = stage.departure.take();
                 let affected = workspace_area.map_or_else(
@@ -1188,82 +1147,24 @@ mod win_scene {
                     continue;
                 }
 
-                let stage_had_active = stage.has_active_nodes();
-                // A quick reversal can arrive before the incoming layout has
-                // painted. Keep the intact pair already on screen in that case.
-                let cancelled_pair = if let Some(pair) = &mut stage.pair
-                    && kind == TransitionKind::ReflowOrSwap
+                if let Some(old) = stage.outgoing_neighbor.take() {
+                    retired_neighbors.push(old);
+                }
+                let interrupted_tiles = stage.transfer_motion.take().map(|_| {
+                    stage
+                        .nodes
+                        .values()
+                        .filter(|n| n.attached_to_scene)
+                        .map(|n| n.window)
+                        .collect::<Vec<_>>()
+                });
+                let stage_had_active = stage.has_active_nodes() || interrupted_tiles.is_some();
+                let _ = unsafe { stage.root_visual.RemoveVisual(&stage.shade) };
+                stage.pair_reshape = kind == TransitionKind::ReflowOrSwap
                     && !divider
-                    && pair.end_ns.is_none()
-                    && pair.originals.len() == 2
-                    && pair.originals.iter().all(|(id, r, _)| {
-                        targets
-                            .iter()
-                            .any(|t| t.window == *id && t.end.rect.max_boundary_delta(*r) <= 1)
-                    })
-                    && paired_slide(stage.area, targets, focused_window).is_some()
-                {
-                    let handled = if let Some(lead) = pair.lead {
-                        if let Ok(layer) = unsafe { self.dev.dcomp.CreateVisual() }
-                            && unsafe {
-                                layer.SetOffsetX2(stage.area.width as f32).and_then(|_| {
-                                    stage
-                                        .root_visual
-                                        .AddVisual(&layer, false, &stage.tiles_layer)
-                                })
-                            }
-                            .is_ok()
-                        {
-                            let mut end = now_ns;
-                            let (pos, _) = lead.sample(now_ns);
-                            let duration = lead.duration_ns.min(140_000_000);
-                            if pair
-                                .travel(
-                                    &self.dev.dcomp,
-                                    &stage.tiles_layer,
-                                    self.origin,
-                                    now_ns,
-                                    duration,
-                                    pos,
-                                    0.,
-                                    0.,
-                                )
-                                .is_ok()
-                            {
-                                end += duration;
-                            } else {
-                                let _ = unsafe { pair.outgoing.SetOffsetX2(0.) };
-                                let _ = unsafe { pair.outgoing.SetOffsetY2(0.) };
-                                let _ = unsafe {
-                                    stage.tiles_layer.SetOffsetX2(stage.area.width as f32)
-                                };
-                            }
-                            let retained = pair
-                                .originals
-                                .iter()
-                                .filter_map(|(id, _, _)| stage.nodes.remove(id))
-                                .collect();
-                            pair.reversing =
-                                Some((std::mem::replace(&mut stage.tiles_layer, layer), retained));
-                            pair.end_ns = Some(end);
-                            true
-                        } else {
-                            false
-                        }
-                    } else {
-                        pair.end_ns = Some(now_ns);
-                        true
-                    };
-                    if !handled && let Some(pair) = stage.detach_pair() {
-                        replaced_pairs.push(pair);
-                    }
-                    handled
-                } else {
-                    if let Some(pair) = stage.detach_pair() {
-                        replaced_pairs.push(pair);
-                    }
-                    false
-                };
+                    && workspace_area.is_none()
+                    && self.config.gpu_surface_cache
+                    && is_pair_reshape(stage.area, targets, focused_window);
                 stage.is_workspace_slide = workspace_area.is_some();
                 stage.active_generation = generation;
                 stage.static_fallback = false;
@@ -1327,7 +1228,12 @@ mod win_scene {
                             }
                         }
                     };
-                    let was_active = node.sm.is_active();
+                    let was_active = node.sm.is_active()
+                        || node.reshape_motion.is_some()
+                        || interrupted_tiles
+                            .as_ref()
+                            .is_some_and(|ids| ids.contains(&node.window));
+                    node.reshape_motion = None;
                     let is_interrupted = was_active || stage_had_active || recent_transfer;
 
                     // Compute display-local path for cross-monitor transfers, preserving
@@ -1592,6 +1498,28 @@ mod win_scene {
                                     | TileTransitionShape::MonitorEnter { .. }
                             ));
 
+                    if kind == TransitionKind::MoveAndFollow
+                        && !divider
+                        && self.config.gpu_surface_cache
+                        && local_path.is_none()
+                        && was_uncloaked
+                        && source_dpi == stage.dpi_x
+                        && matches!(shape, TileTransitionShape::Reshape { .. })
+                        && source_frame.max_boundary_delta(start_pose.rect) <= 2
+                        && start_pose.rect.overlaps(end_pose.rect)
+                    {
+                        stage.pair_reshape = true;
+                    }
+                    let (pending_destination, cached_dest) = if stage.pair_reshape
+                        && matches!(shape, TileTransitionShape::Reshape { .. })
+                        && source_frame.max_boundary_delta(start_pose.rect) <= 2
+                        && was_uncloaked
+                        && source_dpi == stage.dpi_x
+                    {
+                        (cached_dest, None)
+                    } else {
+                        (None, cached_dest)
+                    };
                     let destination = returned.or_else(|| {
                         cached_dest
                             .filter(|_| use_cached_dest_as_authoritative)
@@ -1870,6 +1798,8 @@ mod win_scene {
                         continue;
                     }
 
+                    node.pending_destination = pending_destination
+                        .map(|surface| (AuthoritativeContent::CachedDestination, surface));
                     let applied_scale = node.applied_source_scale();
                     let render_strategy: &'static str = match shape {
                         TileTransitionShape::ConstantSize
@@ -1928,7 +1858,6 @@ mod win_scene {
                     );
                 }
 
-                // Ensure the focused window is always stacked on top during crossing/overlapping moves.
                 if let Some(fw) = focused_window
                     && let Some(node) = stage.nodes.get(&fw)
                     && node.attached_to_scene
@@ -1939,7 +1868,9 @@ mod win_scene {
 
                 // Idle any nodes on this stage that are no longer part of this transition.
                 for node in stage.nodes.values_mut() {
-                    if !node.attached_to_scene && node.sm.is_active() {
+                    if !node.attached_to_scene
+                        && (node.sm.is_active() || node.reshape_motion.is_some())
+                    {
                         node.reset_to_idle();
                         node.sm.apply(NodeEvent::Recover {
                             reason: RecoveryReason::EmergencyStop,
@@ -1950,27 +1881,12 @@ mod win_scene {
 
                 if attached_count > 0 {
                     any_prepared = true;
-                    if !cancelled_pair
-                        && attached_count == 2
-                        && kind == TransitionKind::ReflowOrSwap
-                        && !divider
-                        && self.config.gpu_surface_cache
-                        && !stage.is_workspace_slide
-                        && let Some(timing) = timeline.resize_timing()
-                        && timing.duration_ns > 0
-                    {
-                        if stage
-                            .prepare_pair(&self.dev, targets, focused_window, timing)
-                            .is_ok()
-                        {
-                            any_needs_snapshot_sync = true;
-                        } else if stage.detach_pair().is_some() {
-                            for n in stage.nodes.values_mut().filter(|n| n.attached_to_scene) {
-                                let _ =
-                                    n.apply_static_pose(&self.dev.dcomp, stage.area, n.start_pose);
-                            }
-                        }
+                    if attached_count == 1 && kind == TransitionKind::MoveAndFollow {
+                        let _ =
+                            stage.retain_neighbor(&self.dev, &self.visible_windows, hwnd_by_window);
                     }
+                    stage.pair_reshape &=
+                        attached_count == 2 || kind == TransitionKind::MoveAndFollow;
                 } else {
                     stage.hide_and_idle_all();
                 }
@@ -1987,9 +1903,20 @@ mod win_scene {
                 return false;
             }
 
-            // Both incoming tiles start outside the work area. Showing the
-            // stage before the outgoing thumbnails latch exposes its wallpaper.
-            if any_needs_snapshot_sync && self.stages.iter().any(|s| s.pair.is_some()) {
+            // The hidden stage's last commit has wallpaper but no tiles.
+            // Even cache hits need the new tree latched before ShowWindow.
+            if matches!(
+                kind,
+                TransitionKind::ReflowOrSwap
+                    | TransitionKind::MonitorTransfer
+                    | TransitionKind::MoveAndFollow
+            ) && !divider
+                && self.stages.iter().any(|s| {
+                    !s.visible
+                        && (s.outgoing_neighbor.is_some()
+                            || s.nodes.values().filter(|n| n.attached_to_scene).count() == 2)
+                })
+            {
                 let _ = unsafe { self.dev.dcomp.WaitForCommitCompletion() };
                 any_needs_snapshot_sync = false;
             }
@@ -2007,8 +1934,7 @@ mod win_scene {
                 }
             }
 
-            // Synchronize ONLY if a cold DWM_TNP_FREEZE thumbnail needs to latch before SetWindowPos.
-            // Warm GPU-cached transitions bypass WaitForCommitCompletion completely (0 ms UI stall)!
+            // Other cold thumbnails still have to latch before SetWindowPos.
             if any_needs_snapshot_sync && workspace_area.is_none() {
                 let _ = unsafe { self.dev.dcomp.WaitForCommitCompletion() };
             }
@@ -2153,12 +2079,83 @@ mod win_scene {
                 if !stage.visible || stage.is_workspace_slide || !stage.has_active_nodes() {
                     continue;
                 }
+                let reshape_tile = |n: &WindowNode| {
+                    matches!(n.shape, TileTransitionShape::Reshape { .. })
+                        && n.was_uncloaked
+                        && n.source_dpi == stage.dpi_x
+                        && n.has_source_backing()
+                        && n.start_pose.rect.overlaps(n.end_pose.rect)
+                        && n.source_frame.max_boundary_delta(n.start_pose.rect) <= 2
+                };
+                let reshape_motion = if stage.pair_reshape
+                    && stage
+                        .nodes
+                        .values()
+                        .any(|n| n.attached_to_scene && reshape_tile(n))
+                {
+                    let mut closing = base_timing;
+                    if stage.nodes.values().any(|n| {
+                        n.attached_to_scene && reshape_tile(n) && n.pending_destination.is_none()
+                    }) {
+                        closing.duration_ns = closing
+                            .duration_ns
+                            .saturating_add((closing.duration_ns / 2).min(160_000_000));
+                    }
+                    Some(ReshapeMotion::Closing(closing))
+                } else {
+                    None
+                };
+                if stage.pair_reshape && reshape_motion.is_none() {
+                    for node in stage
+                        .nodes
+                        .values_mut()
+                        .filter(|n| n.attached_to_scene && n.pending_destination.is_some())
+                    {
+                        let _ = node.show_destination();
+                    }
+                }
+                if (self.last_transition_kind == TransitionKind::ReflowOrSwap
+                    || reshape_motion.is_some())
+                    && stage.nodes.values().filter(|n| n.attached_to_scene).count() == 2
+                    && !is_monitor_transfer
+                    && (reshape_motion.is_some()
+                        || stage
+                            .nodes
+                            .values()
+                            .filter(|n| n.attached_to_scene)
+                            .all(|n| n.shape == TileTransitionShape::ConstantSize))
+                {
+                    let _ = stage.shade_gaps(
+                        &self.dev.dcomp,
+                        begin_qpc,
+                        base_timing.duration_ns,
+                        reshape_motion,
+                    );
+                }
                 let stage_capture_start = capture_targets.len();
                 let frame_period_ns = monitor_frame_period_ns(stage.refresh_hz);
                 let dest_hwnd = HWND(stage.surface.raw_handle() as *mut _);
                 let solo_transfer = is_monitor_transfer
                     && self.config.gpu_surface_cache
                     && stage.nodes.values().filter(|n| n.attached_to_scene).count() == 1;
+
+                let tiles = stage.nodes.values().filter(|n| n.attached_to_scene);
+                if (is_monitor_transfer
+                    || self.last_transition_kind == TransitionKind::MoveAndFollow
+                    || (self.last_transition_kind == TransitionKind::ReflowOrSwap
+                        && tiles.clone().count() == 1))
+                    && self.config.gpu_surface_cache
+                    && !solo_transfer
+                    && tiles.clone().any(|n| n.needs_transfer_coverage())
+                    && tiles.clone().all(|n| {
+                        !matches!(
+                            n.shape,
+                            TileTransitionShape::Reshape { .. } | TileTransitionShape::PopIn
+                        )
+                    })
+                {
+                    stage.transfer_motion = Some(TransferMotion::Waiting(base_timing));
+                }
 
                 for node in stage.nodes.values_mut() {
                     if !node.sm.is_active() {
@@ -2205,14 +2202,21 @@ mod win_scene {
                         .track_resize_timing(node.window)
                         .unwrap_or(base_timing);
 
-                    if stage.pair.is_none()
+                    node.reshape_motion = reshape_motion.filter(|_| reshape_tile(node));
+                    let (goal, motion_timing) = match node.reshape_motion {
+                        Some(ReshapeMotion::Closing(t)) => {
+                            (reshape_crop(node.start_pose.rect, node.end_pose.rect), t)
+                        }
+                        _ => (node.end_pose, tile_timing),
+                    };
+                    if stage.transfer_motion.is_none()
                         && node
                             .commit_gpu_animations(
                                 &self.dev.dcomp,
                                 stage.area,
                                 node.start_pose,
-                                node.end_pose,
-                                tile_timing,
+                                goal,
+                                motion_timing,
                                 begin_qpc,
                             )
                             .is_err()
@@ -2246,6 +2250,7 @@ mod win_scene {
                                     > 300);
                     let mut live_shrink = false;
                     if is_large_chromium_shrink
+                        && stage.transfer_motion.is_none()
                         && tile_timing.duration_ns > 0
                         && self.config.gpu_surface_cache
                         && node.has_source_backing()
@@ -2397,13 +2402,19 @@ mod win_scene {
                             target_dpi: stage.dpi_x,
                             monitor_id: stage.monitor_id,
                             cache_only: false,
-                            pair: if !is_reversed_growth
+                            pair: if stage.transfer_motion.is_some()
+                                && node.needs_transfer_coverage()
+                            {
+                                PairCapture::Transfer
+                            } else if !is_reversed_growth
                                 && !dpi_changed
                                 && !is_monitor_transfer
                                 && matches!(node.shape, TileTransitionShape::Reshape { .. })
-                                && stage.pair.as_ref().is_some_and(|p| p.end_ns.is_none())
+                                && stage.pair_reshape
                             {
-                                if node.is_showing_cached_destination() {
+                                if node.is_showing_cached_destination()
+                                    || node.pending_destination.is_some()
+                                {
                                     let (edges, dark_cols, dark_rows) =
                                         node.cached_destination_seam.unwrap_or((0.0, 0, 0));
                                     PairCapture::Cached {
@@ -2422,61 +2433,16 @@ mod win_scene {
                         });
                     }
                 }
-                if let Some(pair) = &stage.pair {
-                    let stage_max_deadline = stage
-                        .nodes
-                        .values()
-                        .filter(|n| n.attached_to_scene)
-                        .filter_map(|n| n.plan.as_ref().map(|p| p.hard_deadline_ns))
+                if stage.pair_reshape || stage.transfer_motion.is_some() {
+                    let deadline = capture_targets[stage_capture_start..]
+                        .iter()
+                        .map(|t| t.deadline_ns)
                         .max()
-                        .unwrap_or_else(|| {
-                            base_timing.start_ns.saturating_add(base_timing.duration_ns)
-                        });
-                    let pair_reveal_bound = pair.end_ns.map_or_else(
-                        || stage_max_deadline.saturating_add(base_timing.duration_ns),
-                        |end| end.max(stage_max_deadline),
-                    );
-                    let monitor_deadline = pair_reveal_bound.saturating_add(200_000_000);
-                    for target in &mut capture_targets[stage_capture_start..] {
-                        target.monitor_deadline_ns =
-                            target.monitor_deadline_ns.max(monitor_deadline);
+                        .unwrap_or(0)
+                        .saturating_add(200_000_000);
+                    for t in &mut capture_targets[stage_capture_start..] {
+                        t.monitor_deadline_ns = t.monitor_deadline_ns.max(deadline);
                     }
-                }
-            }
-
-            for stage in &mut self.stages {
-                if let Some(pair) = &mut stage.pair {
-                    if pair.end_ns.is_some() {
-                        continue;
-                    }
-                    pair.timing = base_timing;
-                    if let Some(mut lead) = pair.lead {
-                        lead.start_ns = base_timing.start_ns;
-                        // Approach the crop limit without stopping at mid-slide
-                        // on slow repaints. A capture can retarget on any tick.
-                        lead.duration_ns = base_timing
-                            .duration_ns
-                            .saturating_add(base_timing.duration_ns / 4)
-                            .clamp(1, 500_000_000);
-                        pair.lead = Some(lead);
-                        let (_, speed) = lead.sample(lead.start_ns);
-                        if pair
-                            .travel(
-                                &self.dev.dcomp,
-                                &stage.tiles_layer,
-                                self.origin,
-                                lead.start_ns,
-                                lead.duration_ns,
-                                0.,
-                                lead.distance,
-                                speed,
-                            )
-                            .is_err()
-                        {
-                            pair.lead = None;
-                        }
-                    }
-                    stage.start_ready_pair(&self.dev, self.origin, now_ns);
                 }
             }
             if commit_ok && unsafe { self.dev.dcomp.Commit() }.is_ok() {
@@ -2638,7 +2604,10 @@ mod win_scene {
                     if target_stage_idx.is_some_and(|idx| {
                         let stage = &self.stages[idx];
                         stage.nodes.get(&window).is_some_and(|n| {
-                            (stage.pair.is_some() && PairSlide::preview_ready(n.authoritative))
+                            (stage.pair_reshape
+                                && (n.pending_destination.is_some()
+                                    || n.is_showing_cached_destination()
+                                    || n.has_validated_gpu_surface))
                                 || keep_arrival_preview(
                                     self.last_transition_kind,
                                     n.local_path,
@@ -2721,12 +2690,6 @@ mod win_scene {
                         readback_slot,
                         upload_ok,
                     );
-                    // Single-authoritative atomic replacement:
-                    // The instant a genuine destination-resolution frame passes GPU validation,
-                    // replace the entire visual atomically (`0 ms` cut, detaching `source_layer`
-                    // in the exact same `dcomp.Commit()`). Never paste two layouts together and
-                    // never crossfade incompatible layouts; final native handoff remains gated
-                    // on `FrameReady`!
                     let mut dirty = false;
                     if let Some(stage_idx) = target_stage_idx
                         && let Some(stage) = self.stages.get_mut(stage_idx)
@@ -2750,7 +2713,21 @@ mod win_scene {
                                 node.sm.state(),
                                 WindowCompositorState::WaitingForNativeFrame { .. }
                             );
-                            if plan_atomic_destination_replacement(node.shape, in_wait).is_none() {
+                            if matches!(node.reshape_motion, Some(ReshapeMotion::Closing(_)))
+                                || (matches!(
+                                    stage.transfer_motion,
+                                    Some(TransferMotion::Waiting(_))
+                                ) && node.needs_transfer_coverage())
+                            {
+                                node.pending_destination = Some((
+                                    AuthoritativeContent::ValidatedDestination,
+                                    surf.clone(),
+                                ));
+                            } else if (stage.transfer_motion.is_some()
+                                && node.shape == TileTransitionShape::Shrink)
+                                || plan_atomic_destination_replacement(node.shape, in_wait)
+                                    .is_none()
+                            {
                                 node.staged_shrink = Some((surf.clone(), prov_tex_size));
                             } else if node
                                 .present_validated_gpu_surface(surf.clone(), prov_tex_size)
@@ -2777,6 +2754,9 @@ mod win_scene {
                     }
                     if dirty {
                         let _ = unsafe { self.dev.dcomp.Commit() };
+                    }
+                    if target_stage_idx.is_some_and(|i| self.stages[i].transfer_motion.is_some()) {
+                        self.retire_idle_stages();
                     }
                 }
                 CaptureEvent::ReadinessRevoked {
@@ -3084,8 +3064,24 @@ mod win_scene {
                         && let Some(node) = stage.nodes.get_mut(&window)
                         && node.sm.is_active()
                     {
-                        let keep_preview = (stage.pair.is_some()
-                            && node.is_showing_cached_destination())
+                        let closing =
+                            matches!(node.reshape_motion, Some(ReshapeMotion::Closing(_)))
+                                || (matches!(
+                                    stage.transfer_motion,
+                                    Some(TransferMotion::Waiting(_))
+                                ) && node.needs_transfer_coverage());
+                        if closing && let Some(surf) = &uploaded_surface {
+                            node.pending_destination =
+                                Some((AuthoritativeContent::ValidatedDestination, surf.clone()));
+                        }
+                        let delayed_shrink = stage.transfer_motion.is_some()
+                            && node.shape == TileTransitionShape::Shrink;
+                        if delayed_shrink && let Some(surf) = &uploaded_surface {
+                            node.staged_shrink = Some((surf.clone(), uploaded_tex_size));
+                        }
+                        let keep_preview = closing
+                            || delayed_shrink
+                            || (stage.pair_reshape && node.is_showing_cached_destination())
                             || keep_arrival_preview(
                                 self.last_transition_kind,
                                 node.local_path,
@@ -3354,6 +3350,7 @@ mod win_scene {
                         }) {
                             NodeAction::EnterWait { .. }
                                 if self.config.gpu_surface_cache
+                                    && stage.transfer_motion.is_none()
                                     && !node.is_showing_cached_destination() =>
                             {
                                 let end = node.end_pose.rect;
@@ -3601,15 +3598,47 @@ mod win_scene {
             let mut committed_cleanup = false;
             let mut revealed: Vec<(u64, WindowId, u32)> = Vec::new();
             for stage in &mut self.stages {
-                let now = self.origin.elapsed().as_nanos() as u64;
-                if stage.visible && stage.pair.is_some() {
-                    committed_cleanup |= stage.start_ready_pair(&self.dev, self.origin, now);
-                    if stage
-                        .pair
-                        .as_ref()
-                        .and_then(|p| p.end_ns)
-                        .is_some_and(|end| now < end)
-                    {
+                if stage.visible && stage.transfer_motion.is_some() {
+                    match stage.advance_transfer(
+                        &self.dev,
+                        self.origin,
+                        self.origin.elapsed().as_nanos() as u64,
+                    ) {
+                        Ok(dirty) => committed_cleanup |= dirty,
+                        Err(_) => {
+                            stage.transfer_motion = None;
+                            for n in stage.nodes.values_mut().filter(|n| n.attached_to_scene) {
+                                let _ =
+                                    n.apply_static_pose(&self.dev.dcomp, stage.area, n.end_pose);
+                            }
+                            committed_cleanup = true;
+                        }
+                    }
+                    if stage.transfer_motion.is_some() {
+                        continue;
+                    }
+                }
+                if stage.visible && stage.pair_reshape {
+                    match stage.advance_reshape(
+                        &self.dev,
+                        self.origin,
+                        self.origin.elapsed().as_nanos() as u64,
+                    ) {
+                        Ok(dirty) => committed_cleanup |= dirty,
+                        Err(_) => {
+                            stage.pair_reshape = false;
+                            for node in stage.nodes.values_mut().filter(|n| n.attached_to_scene) {
+                                node.reshape_motion = None;
+                                let _ = node.apply_static_pose(
+                                    &self.dev.dcomp,
+                                    stage.area,
+                                    node.end_pose,
+                                );
+                            }
+                            committed_cleanup = true;
+                        }
+                    }
+                    if stage.nodes.values().any(|n| n.reshape_motion.is_some()) {
                         continue;
                     }
                 }
@@ -3639,6 +3668,13 @@ mod win_scene {
             self.pool.remove_window(window);
             let mut dirty = false;
             for stage in &mut self.stages {
+                if stage
+                    .outgoing_neighbor
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == window)
+                {
+                    stage.outgoing_neighbor = None;
+                }
                 if let Some(mut node) = stage.nodes.remove(&window) {
                     if node.attached_to_scene {
                         let _ = unsafe { stage.tiles_layer.RemoveVisual(&node.group) };
@@ -3704,200 +3740,151 @@ mod win_scene {
     }
 
     #[test]
-    fn cold_pair_only_reveals_the_painted_prefix() {
-        let lead = PairLead {
-            distance: 1322.,
-            start_ns: 10_000_000,
-            duration_ns: 330_000_000,
+    fn cold_transfer_keeps_the_original_split_until_the_preview_covers_the_growth() {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
         };
-        let mut last = 0.;
-        for ms in 0..=650 {
-            let (pos, speed) = lead.sample(ms * 1_000_000);
-            assert!(pos >= last && pos <= lead.distance && speed >= 0.);
-            last = pos;
-        }
-        assert!(lead.sample(60_000_000).0 > 100.);
-        assert_eq!(lead.sample(600_000_000), (1322., 0.));
-        assert!(!PairSlide::preview_ready(
-            AuthoritativeContent::SourceSnapshot
-        ));
-        assert!(PairSlide::preview_ready(
-            AuthoritativeContent::ValidatedDestination
-        ));
-    }
-
-    #[test]
-    fn paired_layout_waits_for_both_tiles_and_animates_late_handoff_once() {
         let area = Rect::new(105, 18, 2757, 1764);
         let display = super::tests::test_display("primary", true, area, 168, 120);
         let dev = SharedCompositorDevice::new().unwrap();
         let mut stage = MonitorStage::new(0, &display, &dev).unwrap();
+        let origin = Instant::now();
+        let start = Rect::new(1494, 32, 1354, 1736);
+        let end = Rect::new(119, 32, 2729, 1736);
+        let id = WindowId(1);
+        let target = TrackTarget {
+            window: id,
+            start: Pose::opaque(start),
+            end: Pose::opaque(end),
+            native_scale: true,
+        };
         let mut timeline = MotionTimeline::with_capacity(2);
         timeline.set_motion(crate::config::MotionSection {
             compositor_slides: true,
-            reflow_or_swap_ms: 330,
+            monitor_transfer_ms: 320,
             ..crate::config::MotionSection::DEFAULT
         });
-        let pair = [
-            (
-                Rect::new(119, 32, 1354, 1736),
-                Rect::new(119, 32, 2729, 858),
-            ),
-            (
-                Rect::new(1494, 32, 1354, 1736),
-                Rect::new(119, 911, 2729, 857),
-            ),
-        ];
-        let targets: Vec<_> = pair
-            .iter()
-            .enumerate()
-            .map(|(i, &(start, end))| {
-                let w = WindowId(i as u32 + 1);
-                let mut node = WindowNode::new(w, &dev.gpu, &dev.dcomp, 0.0, [0; 4]).unwrap();
-                node.attached_to_scene = true;
-                node.authoritative = AuthoritativeContent::CachedDestination;
-                stage.nodes.insert(w, node);
-                TrackTarget {
-                    window: w,
-                    start: Pose::opaque(start),
-                    end: Pose::opaque(end),
-                    native_scale: true,
-                }
-            })
-            .collect();
-        timeline.start_or_retarget(1, 0, TransitionKind::ReflowOrSwap, &targets);
-        let outgoing = unsafe { dev.dcomp.CreateVisual() }.unwrap();
-        unsafe {
-            stage
-                .root_visual
-                .AddVisual(&outgoing, true, &stage.tiles_layer)
-        }
-        .unwrap();
-        stage.pair = Some(PairSlide {
-            outgoing,
-            originals: Vec::new(),
-            offset: (0, area.height),
-            timing: timeline.resize_timing().unwrap(),
-            lead: None,
-            reversing: None,
-            end_ns: None,
-        });
-        let origin = Instant::now();
-        let lead = |stage: &MonitorStage| {
-            PairLead::for_tiles(
-                (area.width, 0),
-                168,
-                timeline.resize_timing().unwrap(),
-                stage.nodes.values(),
-            )
+        timeline.start_or_retarget(1, 0, TransitionKind::MonitorTransfer, &[target]);
+        let timing = timeline.resize_timing().unwrap();
+        let mut tile = WindowNode::new(id, &dev.gpu, &dev.dcomp, 0., [0; 4]).unwrap();
+        tile.attached_to_scene = true;
+        tile.shape = TileTransitionShape::Grow {
+            cached_dest: false,
+            is_divider: false,
         };
-        assert!(lead(&stage).is_none());
-        let slow = stage.nodes.get_mut(&WindowId(2)).unwrap();
-        slow.authoritative = AuthoritativeContent::SourceSnapshot;
-        slow.shape = TileTransitionShape::Reshape { cached_dest: false };
-        slow.source_backing_dpi = 168;
-        slow.end_pose = targets[1].end;
-        slow.source_content_size = (1354, 600);
-        assert!(lead(&stage).is_none());
-        stage
-            .nodes
-            .get_mut(&WindowId(2))
-            .unwrap()
-            .source_content_size = (1354, 1736);
-        assert_eq!(lead(&stage).unwrap().distance, 1322.);
-        let slow = stage.nodes.get_mut(&WindowId(2)).unwrap();
-        slow.live = Some(LiveThumbVisual {
-            hwnd: 0,
+        let still = StillSource::DwmFrozen {
             visual: unsafe { dev.dcomp.CreateVisual() }.unwrap(),
             _thumb: SharedThumbHandle(0),
-            origin: (0, 0),
-        });
-        slow.sm.apply(NodeEvent::BeginPrepare {
+        };
+        tile.configure_layers(
+            &dev.gpu,
+            &dev.dcomp,
+            AuthoritativeContent::SourceSnapshot,
+            Some(still),
+            (start.width, start.height),
+            168,
+            168,
+            false,
+            None,
+            None,
+            None,
+            [0; 4],
+            false,
+            area,
+            target.start,
+            target.end,
+            start,
+        )
+        .unwrap();
+        tile.sm.apply(NodeEvent::BeginPrepare {
             generation: 1,
             now_ns: 0,
         });
-        assert!(!stage.start_ready_pair(&dev, origin, 330_000_000));
-        assert_eq!(stage.pair.as_ref().unwrap().end_ns, None);
-        let slow = stage.nodes.get_mut(&WindowId(2)).unwrap();
-        slow.sm.apply(NodeEvent::CommitMotion {
-            generation: 1,
-            started_ns: 0,
-            deadline_ns: 330_000_000,
-        });
-        slow.sm.apply(NodeEvent::MotionDeadlineReached {
-            generation: 1,
-            now_ns: 590_000_000,
-            wait_if_unready: None,
-            handoff_fade_ns: 0,
-        });
-        assert!(stage.start_ready_pair(&dev, origin, 590_000_000));
-        assert_eq!(
-            stage.nodes[&WindowId(2)].authoritative,
-            AuthoritativeContent::LiveWindow
+        stage.nodes.insert(id, tile);
+        stage.transfer_motion = Some(TransferMotion::Waiting(timing));
+        let late = 450_000_000;
+        assert!(!stage.advance_transfer(&dev, origin, late).unwrap());
+        assert_eq!(stage.transfer_motion.unwrap().progress(late), 0.);
+        assert_eq!(stage.nodes[&id].current_pose, target.start);
+        let surface = unsafe {
+            dev.dcomp.CreateSurface(
+                end.width as u32,
+                end.height as u32,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                DXGI_ALPHA_MODE_PREMULTIPLIED,
+            )
+        }
+        .unwrap();
+        stage.nodes.get_mut(&id).unwrap().pending_destination = Some((
+            AuthoritativeContent::ValidatedDestination,
+            std::rc::Rc::new(surface),
+        ));
+        assert!(stage.advance_transfer(&dev, origin, late).unwrap());
+        assert!(stage.nodes[&id].has_validated_gpu_surface);
+        assert!(stage.nodes[&id].validated_ready_at_ns.is_none());
+        let motion = stage.transfer_motion.unwrap();
+        assert_eq!(motion.progress(late), 0.);
+        let mid = motion.progress(late + 70_000_000);
+        assert!(mid > 0. && mid < 1.);
+        assert_eq!(motion.progress(late + 140_000_000), 1.);
+        assert!(
+            !stage
+                .advance_transfer(&dev, origin, late + 140_000_000)
+                .unwrap()
         );
-        assert!(!stage.start_ready_pair(&dev, origin, 650_000_000));
-        assert_eq!(stage.pair.as_ref().unwrap().end_ns, Some(740_000_000));
-        stage.hide_and_idle_all();
-        assert!(!stage.has_post_slide_hold());
+        assert!(stage.transfer_motion.is_none());
     }
 
     #[test]
-    fn interrupted_swap_with_mid_flight_start_pose_declines_pairing() {
-        let area = Rect::new(105, 18, 2757, 1764);
+    fn row_and_column_changes_preserve_the_shared_corner_and_never_wrap() {
         let left = Rect::new(119, 32, 1354, 1736);
         let right = Rect::new(1494, 32, 1354, 1736);
-        let mid_flight = Rect::new(800, 32, 1354, 1736);
-        let display = super::tests::test_display("primary", true, area, 168, 120);
-        let dev = SharedCompositorDevice::new().unwrap();
-        let mut stage = MonitorStage::new(0, &display, &dev).unwrap();
+        let top = Rect::new(119, 32, 2729, 858);
+        let bottom = Rect::new(119, 911, 2729, 857);
         let mut timeline = MotionTimeline::with_capacity(2);
         timeline.set_motion(crate::config::MotionSection {
             compositor_slides: true,
+            window_easing: crate::config::Easing::Glide,
             reflow_or_swap_ms: 330,
             ..crate::config::MotionSection::DEFAULT
         });
-        let targets = [
-            TrackTarget {
-                window: WindowId(1),
-                start: Pose::opaque(right),
-                end: Pose::opaque(left),
-                native_scale: false,
-            },
-            TrackTarget {
-                window: WindowId(2),
-                start: Pose::opaque(left),
-                end: Pose::opaque(right),
-                native_scale: false,
-            },
-        ];
-        for (i, t) in targets.iter().enumerate() {
-            let mut node = WindowNode::new(t.window, &dev.gpu, &dev.dcomp, 0.0, [0; 4]).unwrap();
-            node.attached_to_scene = true;
-            node.was_uncloaked = true;
-            node.source_dpi = 168;
-            node.source_frame = t.start.rect;
-            node.start_pose = if i == 0 {
-                Pose::opaque(mid_flight)
-            } else {
-                t.start
-            };
-            node.current_pose = node.start_pose;
-            node.end_pose = t.end;
-            stage.nodes.insert(t.window, node);
+        for (a, b) in [(left, top), (left, bottom), (right, top), (right, bottom)] {
+            for (start, end) in [(a, b), (b, a)] {
+                let from = Pose::opaque(start);
+                let to = Pose::opaque(end);
+                let target = TrackTarget {
+                    window: WindowId(1),
+                    start: from,
+                    end: to,
+                    native_scale: true,
+                };
+                timeline.cancel();
+                timeline.start_or_retarget(1, 0, TransitionKind::ReflowOrSwap, &[target]);
+                let mut timing = timeline.resize_timing().unwrap();
+                let closing = ReshapeMotion::Closing(timing);
+                let turn = timing.start_ns + timing.duration_ns * 2 / 3;
+                let split = ReshapeMotion::progress(timing, turn);
+                let last = closing.sample(from, to, turn);
+                timing.start_ns = turn;
+                timing.duration_ns /= 3;
+                let opening = ReshapeMotion::Opening { timing, split };
+                assert_eq!(last, opening.sample(from, to, turn));
+                let mut prev = start;
+                for now in (0..=turn + timing.duration_ns + 1_000_000).step_by(1_000_000) {
+                    let motion = if now < turn { closing } else { opening };
+                    let cur = motion.sample(from, to, now).rect;
+                    let edges = |r: Rect| [r.left(), r.top(), r.right(), r.bottom()];
+                    for ((x, y), z) in edges(prev).into_iter().zip(edges(cur)).zip(edges(end)) {
+                        assert!(
+                            y >= x.min(z) && y <= x.max(z),
+                            "{start:?} {end:?} {prev:?} {cur:?}"
+                        );
+                    }
+                    prev = cur;
+                }
+                assert_eq!(prev, end);
+            }
         }
-        timeline.start_or_retarget(1, 0, TransitionKind::ReflowOrSwap, &targets);
-        assert!(
-            stage
-                .prepare_pair(
-                    &dev,
-                    &targets,
-                    Some(WindowId(1)),
-                    timeline.resize_timing().unwrap(),
-                )
-                .is_err()
-        );
-        assert!(stage.pair.is_none());
-        assert_eq!(stage.nodes[&WindowId(1)].current_pose.rect, mid_flight);
     }
 
     #[test]

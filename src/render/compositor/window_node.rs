@@ -243,7 +243,7 @@ mod win_node {
 
     use crate::layout::{Rect, WindowId};
     use crate::render::compositor::handoff::{HandoffPlan, TileTransitionShape};
-    use crate::render::compositor::scheduler::{LocalTransferPath, win_sched};
+    use crate::render::compositor::scheduler::{LocalTransferPath, ReshapeMotion, win_sched};
     use crate::render::compositor::state::{HandoffReason, WindowStateMachine};
     use crate::render::compositor::validation::{
         ClientEngineHint, GRID_DIM, SafeEdgeBands, TransitionCategory,
@@ -519,6 +519,9 @@ mod win_node {
         validated_visual: IDCompositionVisual2,
         validated_fade: Option<IDCompositionEffectGroup>,
         validated_surface: Option<Rc<IDCompositionSurface>>,
+        pub(crate) reshape_motion: Option<ReshapeMotion>,
+        /// A single pending layout, never stacked with the visible source.
+        pub pending_destination: Option<(AuthoritativeContent, Rc<IDCompositionSurface>)>,
         pub staged_shrink: Option<(Rc<IDCompositionSurface>, (i32, i32))>,
 
         // Layer 5: Consistent rounded focused/unfocused border frame
@@ -674,6 +677,8 @@ mod win_node {
                 validated_fade: None,
                 validated_surface: None,
                 staged_shrink: None,
+                pending_destination: None,
+                reshape_motion: None,
                 border,
             })
         }
@@ -759,6 +764,8 @@ mod win_node {
             self.detached_live = None;
             self.validated_surface = None;
             self.staged_shrink = None;
+            self.pending_destination = None;
+            self.reshape_motion = None;
             self.plan = None;
             self.local_path = None;
             self.cold_arrival = None;
@@ -809,22 +816,27 @@ mod win_node {
             }
         }
 
-        pub fn is_showing_cached_destination(&self) -> bool {
-            self.authoritative == AuthoritativeContent::CachedDestination
+        pub fn show_destination(&mut self) -> Result<()> {
+            let end = self.end_pose.rect;
+            if let Some((kind, surface)) = self.pending_destination.take() {
+                self.present_validated_gpu_surface(surface, (end.width, end.height))?;
+                self.authoritative = kind;
+                self.has_validated_gpu_surface = kind == AuthoritativeContent::ValidatedDestination;
+            } else {
+                let live = self.live.as_ref().ok_or(E_FAIL)?;
+                unsafe {
+                    self.live_slot.AddVisual(&live.visual, false, None)?;
+                    self.source_layer.RemoveAllVisuals()?;
+                    self.source_gpu_visual.SetContent(None)?;
+                }
+                self.detach_source();
+                self.authoritative = AuthoritativeContent::LiveWindow;
+            }
+            Ok(())
         }
 
-        /// Once native presentation is allowed, a capture timeout or a failed
-        /// cache upload must not leave the incoming layout using a cropped source.
-        pub(crate) fn use_live_layout(&mut self) -> Result<()> {
-            let live = self.live.as_ref().ok_or(E_FAIL)?;
-            unsafe {
-                self.live_slot.AddVisual(&live.visual, false, None)?;
-                self.source_layer.RemoveAllVisuals()?;
-                self.source_gpu_visual.SetContent(None)?;
-            }
-            self.detach_source();
-            self.authoritative = AuthoritativeContent::LiveWindow;
-            Ok(())
+        pub fn is_showing_cached_destination(&self) -> bool {
+            self.authoritative == AuthoritativeContent::CachedDestination
         }
 
         /// Returns the uniform source content scale applied to Layer 2 (`(1.0, 1.0)` on all
@@ -856,6 +868,24 @@ mod win_node {
             )
         }
 
+        pub(crate) fn needs_transfer_coverage(&self) -> bool {
+            if self.authoritative != AuthoritativeContent::SourceSnapshot
+                || !self.has_source_backing()
+                || !matches!(
+                    self.shape,
+                    TileTransitionShape::Grow {
+                        cached_dest: false,
+                        is_divider: false,
+                    } | TileTransitionShape::MonitorEnter { cached_dest: false }
+                )
+            {
+                return false;
+            }
+            let (width, height) = self.effective_source_span();
+            let end = self.end_pose.rect;
+            end.width.saturating_sub(width) > 2 || end.height.saturating_sub(height) > 2
+        }
+
         /// Fast-path divider repeat retarget: keeps the original crisp pre-burst
         /// `source_backing` intact so rapid 40-50 ms key repeats never freeze a
         /// half-painted intermediate window or stall on `WaitForCommitCompletion`.
@@ -876,6 +906,8 @@ mod win_node {
             self.validated_fade = None;
             self.validated_surface = None;
             self.staged_shrink = None;
+            self.pending_destination = None;
+            self.reshape_motion = None;
             self.has_validated_gpu_surface = false;
             self.authoritative = if self.source_covers_end {
                 AuthoritativeContent::CachedDestination
@@ -1032,6 +1064,8 @@ mod win_node {
             self.validated_fade = None;
             self.validated_surface = None;
             self.staged_shrink = None;
+            self.pending_destination = None;
+            self.reshape_motion = None;
             self.has_validated_gpu_surface = false;
             self.authoritative = authoritative_content;
             self.cold_arrival = None;
@@ -1640,6 +1674,87 @@ mod win_node {
     }
 
     #[test]
+    fn transfer_coverage_checks_the_painted_span_in_destination_pixels() {
+        use windows::Win32::Graphics::DirectComposition::DCompositionCreateDevice3;
+        let gpu = D3d11Context::new().unwrap();
+        let device: IDCompositionDesktopDevice =
+            unsafe { DCompositionCreateDevice3(gpu.dxgi_device()) }.unwrap();
+        let mut node =
+            WindowNode::new(WindowId(1), &gpu, &device, 0.0, DEFAULT_BACKDROP_BGRA).unwrap();
+        node.shape = TileTransitionShape::Grow {
+            cached_dest: false,
+            is_divider: false,
+        };
+        node.authoritative = AuthoritativeContent::SourceSnapshot;
+        node.source_frame = Rect::new(1494, 32, 1354, 1736);
+        node.end_pose = Pose::opaque(Rect::new(119, 32, 2729, 1736));
+        node.source_backing_dpi = 168;
+        node.target_dpi = 168;
+        assert!(!node.needs_transfer_coverage());
+        node.source_backing = Some(StillSource::GpuSurface(Rc::new(
+            node.backdrop_surface.clone(),
+        )));
+        assert!(node.needs_transfer_coverage());
+        node.source_content_size = (2726, 1736);
+        assert!(node.needs_transfer_coverage());
+        node.source_content_size = (2727, 1736);
+        assert!(!node.needs_transfer_coverage());
+
+        node.shape = TileTransitionShape::MonitorEnter { cached_dest: false };
+        node.source_backing_dpi = 120;
+        node.end_pose = Pose::opaque(Rect::new(119, 32, 1354, 1736));
+        node.source_content_size = (992, 933);
+        assert!(node.needs_transfer_coverage());
+        node.source_content_size = (992, 1240);
+        assert!(!node.needs_transfer_coverage());
+    }
+
+    #[test]
+    fn transfer_coverage_excludes_cached_live_and_unrelated_tiles() {
+        use windows::Win32::Graphics::DirectComposition::DCompositionCreateDevice3;
+        let gpu = D3d11Context::new().unwrap();
+        let device: IDCompositionDesktopDevice =
+            unsafe { DCompositionCreateDevice3(gpu.dxgi_device()) }.unwrap();
+        let mut node =
+            WindowNode::new(WindowId(1), &gpu, &device, 0.0, DEFAULT_BACKDROP_BGRA).unwrap();
+        node.source_backing = Some(StillSource::DwmFrozen {
+            visual: unsafe { device.CreateVisual() }.unwrap(),
+            _thumb: SharedThumbHandle(0),
+        });
+        node.source_content_size = (992, 933);
+        node.end_pose = Pose::opaque(Rect::new(119, 32, 1354, 1736));
+        node.shape = TileTransitionShape::MonitorEnter { cached_dest: false };
+        for content in [
+            AuthoritativeContent::CachedDestination,
+            AuthoritativeContent::ValidatedDestination,
+            AuthoritativeContent::LiveWindow,
+            AuthoritativeContent::None,
+        ] {
+            node.authoritative = content;
+            assert!(!node.needs_transfer_coverage());
+        }
+        node.authoritative = AuthoritativeContent::SourceSnapshot;
+        assert!(node.needs_transfer_coverage());
+        for shape in [
+            TileTransitionShape::MonitorEnter { cached_dest: true },
+            TileTransitionShape::Grow {
+                cached_dest: true,
+                is_divider: false,
+            },
+            TileTransitionShape::Grow {
+                cached_dest: false,
+                is_divider: true,
+            },
+            TileTransitionShape::Reshape { cached_dest: false },
+            TileTransitionShape::MonitorLeave,
+            TileTransitionShape::Shrink,
+        ] {
+            node.shape = shape;
+            assert!(!node.needs_transfer_coverage(), "{shape:?}");
+        }
+    }
+
+    #[test]
     fn cold_arrival_runs_once_inside_the_existing_repaint_deadline() {
         use crate::config::MotionSection;
         use crate::timeline::{MotionTimeline, TrackTarget, TransitionKind};
@@ -1944,6 +2059,7 @@ mod win_node {
 #[cfg(windows)]
 pub use win_node::{
     DEFAULT_BACKDROP_BGRA, LiveThumbVisual, SharedThumbHandle, StillSource, WindowNode,
+    fill_1x1_surface,
 };
 
 #[cfg(test)]

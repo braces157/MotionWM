@@ -641,9 +641,8 @@ impl HybridCaptureManager {
         self.submit(targets, false);
     }
 
-    /// Queues low-priority background resting-window snapshots (`cache_only = true`)
-    /// that run ONLY when no transition validation is active and immediately release
-    /// their WGC sessions upon capture so idle session count stays zero.
+    /// Queues background snapshots when no transition targets are pending.
+    /// The warm pool can retain their capture sessions for reuse.
     pub fn warm_cache(&self, targets: Vec<CaptureTarget>) {
         if targets.is_empty() {
             return;

@@ -9,7 +9,7 @@ Edit the existing `[motion]` section in the [configuration](../config.example.to
 | `gpu_memory_budget_mb` | `160` | Maximum VRAM budget (MiB, `16..=1024`) for cached GPU window surfaces |
 | `max_cached_surfaces` | `20` | Maximum cached GPU surfaces (`2..=64`) before priority LRU eviction |
 | `max_variants_per_window` | `6` | Maximum cached size/DPI variants per window (`1..=8`) |
-| `capture_retention_ms` | `45000` | Warm WGC session retention after a transition before decaying to zero idle sessions (`0..=60000`) |
+| `capture_retention_ms` | `45000` | How long to keep up to eight idle capture sessions for reuse after transitions or background snapshots. Set `0` to release them immediately (`0..=60000` ms). |
 | `adaptive_repaint_protection` | `true` | Enables per-process adaptive repaint profiling, reversal stale-frame guards, and multi-stage stability confirmation |
 | `diagnostics` | `false` | Optional transition telemetry ring buffer and stderr logging (also toggleable via `MOTIONWM_DIAGNOSTICS=1`) |
 | `workspace_switch_ms` | 500 | Workspace shortcuts, bar switches, and Alt + Tab to an app on another workspace |
@@ -36,9 +36,9 @@ During a second switch, MotionWM starts at the last submitted position. It carri
 
 ## Compositor slides
 
-The example configuration sets `compositor_slides = true`. On Windows 11 x64 build 26300, DirectComposition animates the live windows together over a stationary desktop. MotionWM uses the compositor's latest frame time when you interrupt the slide. Both directions keep the configured completion deadline.
+The example configuration sets `compositor_slides = true`. On Windows 11 x64 builds 22000 and later, MotionWM tries to animate live windows together over a stationary desktop using DirectComposition. We tested this on build 26300. MotionWM uses the compositor's latest frame time when you interrupt the slide. Both directions keep the configured completion deadline.
 
-This mode uses an undocumented Windows shared-thumbnail interface. MotionWM checks the Windows build and interface availability before using it. Other builds, unsupported transitions, and failed setup use standard DWM thumbnails. To use standard thumbnails everywhere (including when `config.example.toml` sets `renderer = "hybrid"`), set `renderer = "legacy"` and `compositor_slides = false`, then press **Alt + Shift + O**. Configurations that omit both settings keep standard thumbnails.
+This mode uses an undocumented Windows shared-thumbnail interface. MotionWM checks the Windows build and interface availability before using it. MotionWM falls back to standard DWM thumbnails if the interface is unavailable, the transition is unsupported or setup fails. To use standard thumbnails everywhere (including when `config.example.toml` sets `renderer = "hybrid"`), set `renderer = "legacy"` and `compositor_slides = false`, then press **Alt + Shift + O**. Configurations that omit both settings keep standard thumbnails.
 
 ## Resizing and moving tiles
 

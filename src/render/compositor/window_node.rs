@@ -476,7 +476,7 @@ mod win_node {
         pub has_validated_gpu_surface: bool,
         pub authoritative: AuthoritativeContent,
         pub last_content_hash: Option<u64>,
-        pub cached_destination_edges: Option<f32>,
+        pub cached_destination_seam: Option<(f32, u16, u16)>,
         pub attached_to_scene: bool,
 
         // Persistent COM visual hierarchy (reused across commands without churn).
@@ -645,7 +645,7 @@ mod win_node {
                 has_validated_gpu_surface: false,
                 authoritative: AuthoritativeContent::None,
                 last_content_hash: None,
-                cached_destination_edges: None,
+                cached_destination_seam: None,
                 attached_to_scene: false,
                 group,
                 clip,
@@ -768,7 +768,7 @@ mod win_node {
             self.validated_reason = None;
             self.has_validated_gpu_surface = false;
             self.authoritative = AuthoritativeContent::None;
-            self.cached_destination_edges = None;
+            self.cached_destination_seam = None;
             self.source_content_size = (0, 0);
             self.source_covers_end = false;
             self.source_dpi = 0;

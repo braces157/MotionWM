@@ -756,6 +756,7 @@ mod win_scene {
                     || !node.was_uncloaked
                     || node.source_dpi != self.dpi_x
                     || node.source_frame.max_boundary_delta(t.start.rect) > 2
+                    || node.start_pose.rect.max_boundary_delta(t.start.rect) > 2
                 {
                     return Err(E_FAIL.into());
                 }
@@ -1202,50 +1203,61 @@ mod win_scene {
                     })
                     && paired_slide(stage.area, targets, focused_window).is_some()
                 {
-                    let mut end = now_ns;
-                    if let Some(lead) = pair.lead
-                        && let Ok(layer) = unsafe { self.dev.dcomp.CreateVisual() }
-                        && unsafe {
-                            layer.SetOffsetX2(stage.area.width as f32).and_then(|_| {
-                                stage
-                                    .root_visual
-                                    .AddVisual(&layer, false, &stage.tiles_layer)
-                            })
-                        }
-                        .is_ok()
-                    {
-                        let (pos, _) = lead.sample(now_ns);
-                        let duration = lead.duration_ns.min(140_000_000);
-                        if pair
-                            .travel(
-                                &self.dev.dcomp,
-                                &stage.tiles_layer,
-                                self.origin,
-                                now_ns,
-                                duration,
-                                pos,
-                                0.,
-                                0.,
-                            )
+                    let handled = if let Some(lead) = pair.lead {
+                        if let Ok(layer) = unsafe { self.dev.dcomp.CreateVisual() }
+                            && unsafe {
+                                layer.SetOffsetX2(stage.area.width as f32).and_then(|_| {
+                                    stage
+                                        .root_visual
+                                        .AddVisual(&layer, false, &stage.tiles_layer)
+                                })
+                            }
                             .is_ok()
                         {
-                            end += duration;
+                            let mut end = now_ns;
+                            let (pos, _) = lead.sample(now_ns);
+                            let duration = lead.duration_ns.min(140_000_000);
+                            if pair
+                                .travel(
+                                    &self.dev.dcomp,
+                                    &stage.tiles_layer,
+                                    self.origin,
+                                    now_ns,
+                                    duration,
+                                    pos,
+                                    0.,
+                                    0.,
+                                )
+                                .is_ok()
+                            {
+                                end += duration;
+                            } else {
+                                let _ = unsafe { pair.outgoing.SetOffsetX2(0.) };
+                                let _ = unsafe { pair.outgoing.SetOffsetY2(0.) };
+                                let _ = unsafe {
+                                    stage.tiles_layer.SetOffsetX2(stage.area.width as f32)
+                                };
+                            }
+                            let retained = pair
+                                .originals
+                                .iter()
+                                .filter_map(|(id, _, _)| stage.nodes.remove(id))
+                                .collect();
+                            pair.reversing =
+                                Some((std::mem::replace(&mut stage.tiles_layer, layer), retained));
+                            pair.end_ns = Some(end);
+                            true
                         } else {
-                            let _ = unsafe { pair.outgoing.SetOffsetX2(0.) };
-                            let _ = unsafe { pair.outgoing.SetOffsetY2(0.) };
-                            let _ =
-                                unsafe { stage.tiles_layer.SetOffsetX2(stage.area.width as f32) };
+                            false
                         }
-                        let retained = pair
-                            .originals
-                            .iter()
-                            .filter_map(|(id, _, _)| stage.nodes.remove(id))
-                            .collect();
-                        pair.reversing =
-                            Some((std::mem::replace(&mut stage.tiles_layer, layer), retained));
+                    } else {
+                        pair.end_ns = Some(now_ns);
+                        true
+                    };
+                    if !handled && let Some(pair) = stage.detach_pair() {
+                        replaced_pairs.push(pair);
                     }
-                    pair.end_ns = Some(end);
-                    true
+                    handled
                 } else {
                     if let Some(pair) = stage.detach_pair() {
                         replaced_pairs.push(pair);
@@ -1363,7 +1375,7 @@ mod win_scene {
                     let mut dest_tex_size = (0i32, 0i32);
                     let mut cached_dest_bg: Option<[u8; 4]> = None;
                     let mut cached_dest_edge_bands = None;
-                    node.cached_destination_edges = None;
+                    node.cached_destination_seam = None;
                     let (cached_dest, dest_lookup_label) = if !self.config.gpu_surface_cache {
                         (None, CacheMissReason::Disabled.as_str())
                     } else if !is_leave && !is_popin && !divider && !stage.is_workspace_slide {
@@ -1384,8 +1396,11 @@ mod win_scene {
                                 if meta.content_width as i32 == end_pose.rect.width
                                     && meta.content_height as i32 == end_pose.rect.height
                                 {
-                                    node.cached_destination_edges =
-                                        Some(meta.baseline_edge_density);
+                                    node.cached_destination_seam = Some((
+                                        meta.baseline_edge_density,
+                                        meta.dark_band_mask.0,
+                                        meta.dark_band_mask.1,
+                                    ));
                                 }
                                 (Some(surf), "Hit")
                             }
@@ -2138,6 +2153,7 @@ mod win_scene {
                 if !stage.visible || stage.is_workspace_slide || !stage.has_active_nodes() {
                     continue;
                 }
+                let stage_capture_start = capture_targets.len();
                 let frame_period_ns = monitor_frame_period_ns(stage.refresh_hz);
                 let dest_hwnd = HWND(stage.surface.raw_handle() as *mut _);
                 let solo_transfer = is_monitor_transfer
@@ -2374,6 +2390,7 @@ mod win_scene {
                             is_reversed_growth: plan.is_reversed_growth,
                             previous_content_hash: node.last_content_hash,
                             deadline_ns: plan.hard_deadline_ns,
+                            monitor_deadline_ns: 0,
                             adaptive_protection: self.config.adaptive_repaint_protection,
                             was_uncloaked_resize,
                             source_dpi: node.source_dpi,
@@ -2387,11 +2404,12 @@ mod win_scene {
                                 && stage.pair.as_ref().is_some_and(|p| p.end_ns.is_none())
                             {
                                 if node.is_showing_cached_destination() {
+                                    let (edges, dark_cols, dark_rows) =
+                                        node.cached_destination_seam.unwrap_or((0.0, 0, 0));
                                     PairCapture::Cached {
-                                        edge_density_bits: node
-                                            .cached_destination_edges
-                                            .unwrap_or_default()
-                                            .to_bits(),
+                                        edge_density_bits: edges.to_bits(),
+                                        dark_cols,
+                                        dark_rows,
                                     }
                                 } else {
                                     PairCapture::Cold
@@ -2402,6 +2420,26 @@ mod win_scene {
                             category,
                             engine_hint: node.engine_hint,
                         });
+                    }
+                }
+                if let Some(pair) = &stage.pair {
+                    let stage_max_deadline = stage
+                        .nodes
+                        .values()
+                        .filter(|n| n.attached_to_scene)
+                        .filter_map(|n| n.plan.as_ref().map(|p| p.hard_deadline_ns))
+                        .max()
+                        .unwrap_or_else(|| {
+                            base_timing.start_ns.saturating_add(base_timing.duration_ns)
+                        });
+                    let pair_reveal_bound = pair.end_ns.map_or_else(
+                        || stage_max_deadline.saturating_add(base_timing.duration_ns),
+                        |end| end.max(stage_max_deadline),
+                    );
+                    let monitor_deadline = pair_reveal_bound.saturating_add(200_000_000);
+                    for target in &mut capture_targets[stage_capture_start..] {
+                        target.monitor_deadline_ns =
+                            target.monitor_deadline_ns.max(monitor_deadline);
                     }
                 }
             }
@@ -2530,6 +2568,7 @@ mod win_scene {
                     is_reversed_growth: false,
                     previous_content_hash: None,
                     deadline_ns: now_ns.saturating_add(1_500 * 1_000_000),
+                    monitor_deadline_ns: 0,
                     adaptive_protection: false,
                     was_uncloaked_resize: false,
                     source_dpi: stage.dpi_x,
@@ -2883,7 +2922,8 @@ mod win_scene {
                         min_gen,
                         dominant_bg_bgra,
                         edge_bands,
-                        interior_edge_density,
+                        Some(interior_edge_density),
+                        Some(frame.dark_band_mask),
                         content_hash,
                         title_hash,
                     );
@@ -2990,7 +3030,8 @@ mod win_scene {
                                 generation,
                                 dominant_bg_bgra,
                                 edge_bands,
-                                interior_edge_density,
+                                Some(interior_edge_density),
+                                Some(frame.dark_band_mask),
                                 content_hash,
                                 title_hash,
                             ) {
@@ -3798,6 +3839,65 @@ mod win_scene {
         assert_eq!(stage.pair.as_ref().unwrap().end_ns, Some(740_000_000));
         stage.hide_and_idle_all();
         assert!(!stage.has_post_slide_hold());
+    }
+
+    #[test]
+    fn interrupted_swap_with_mid_flight_start_pose_declines_pairing() {
+        let area = Rect::new(105, 18, 2757, 1764);
+        let left = Rect::new(119, 32, 1354, 1736);
+        let right = Rect::new(1494, 32, 1354, 1736);
+        let mid_flight = Rect::new(800, 32, 1354, 1736);
+        let display = super::tests::test_display("primary", true, area, 168, 120);
+        let dev = SharedCompositorDevice::new().unwrap();
+        let mut stage = MonitorStage::new(0, &display, &dev).unwrap();
+        let mut timeline = MotionTimeline::with_capacity(2);
+        timeline.set_motion(crate::config::MotionSection {
+            compositor_slides: true,
+            reflow_or_swap_ms: 330,
+            ..crate::config::MotionSection::DEFAULT
+        });
+        let targets = [
+            TrackTarget {
+                window: WindowId(1),
+                start: Pose::opaque(right),
+                end: Pose::opaque(left),
+                native_scale: false,
+            },
+            TrackTarget {
+                window: WindowId(2),
+                start: Pose::opaque(left),
+                end: Pose::opaque(right),
+                native_scale: false,
+            },
+        ];
+        for (i, t) in targets.iter().enumerate() {
+            let mut node = WindowNode::new(t.window, &dev.gpu, &dev.dcomp, 0.0, [0; 4]).unwrap();
+            node.attached_to_scene = true;
+            node.was_uncloaked = true;
+            node.source_dpi = 168;
+            node.source_frame = t.start.rect;
+            node.start_pose = if i == 0 {
+                Pose::opaque(mid_flight)
+            } else {
+                t.start
+            };
+            node.current_pose = node.start_pose;
+            node.end_pose = t.end;
+            stage.nodes.insert(t.window, node);
+        }
+        timeline.start_or_retarget(1, 0, TransitionKind::ReflowOrSwap, &targets);
+        assert!(
+            stage
+                .prepare_pair(
+                    &dev,
+                    &targets,
+                    Some(WindowId(1)),
+                    timeline.resize_timing().unwrap(),
+                )
+                .is_err()
+        );
+        assert!(stage.pair.is_none());
+        assert_eq!(stage.nodes[&WindowId(1)].current_pose.rect, mid_flight);
     }
 
     #[test]

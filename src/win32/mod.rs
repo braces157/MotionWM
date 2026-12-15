@@ -101,6 +101,9 @@ pub trait PlatformBackend {
         false
     }
     fn is_window_maximized(&self, hwnd: isize) -> bool;
+    fn is_window_fullscreen(&self, _hwnd: isize, _monitor_rect: Rect, _work_rect: Rect) -> bool {
+        false
+    }
     fn extended_frame_bounds(&self, hwnd: isize) -> Option<Rect>;
     fn set_bounds(
         &mut self,
@@ -548,6 +551,41 @@ impl PlatformBackend for Win32Backend {
         unsafe { IsZoomed(HWND(hwnd as *mut _)).as_bool() }
     }
 
+    fn is_window_fullscreen(&self, hwnd: isize, monitor_rect: Rect, work_rect: Rect) -> bool {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWL_STYLE, GetClassNameW, GetWindowLongW, WS_CAPTION,
+        };
+
+        if monitor_rect.is_empty() {
+            return false;
+        }
+        let h = HWND(hwnd as *mut _);
+        let mut class_buf = [0u16; 64];
+        let class_len = unsafe { GetClassNameW(h, &mut class_buf) } as usize;
+        if class_len > 0 {
+            let class_name = String::from_utf16_lossy(&class_buf[..class_len]);
+            if class_name.eq_ignore_ascii_case("Progman")
+                || class_name.eq_ignore_ascii_case("WorkerW")
+            {
+                return false;
+            }
+        }
+        let Some(raw) = Self::raw_window_rect(hwnd) else {
+            return false;
+        };
+        let covers_monitor = raw.left() <= monitor_rect.left() + 2
+            && raw.top() <= monitor_rect.top() + 2
+            && raw.right() >= monitor_rect.right() - 2
+            && raw.bottom() >= monitor_rect.bottom() - 2;
+        if !covers_monitor {
+            return false;
+        }
+        let style = unsafe { GetWindowLongW(h, GWL_STYLE) } as u32;
+        let borderless = (style & WS_CAPTION.0) != WS_CAPTION.0;
+        borderless || (!self.is_window_maximized(hwnd) && monitor_rect != work_rect)
+    }
+
     fn extended_frame_bounds(&self, hwnd: isize) -> Option<Rect> {
         use windows::Win32::Foundation::{HWND, RECT};
         use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
@@ -758,8 +796,8 @@ impl PlatformBackend for Win32Backend {
     ) -> Result<(), PlatformError> {
         use windows::Win32::Foundation::HWND;
         use windows::Win32::Graphics::Dwm::{
-            DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE,
-            DWMWCP_DONOTROUND, DWMWCP_ROUND, DwmSetWindowAttribute,
+            DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
+            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND, DwmSetWindowAttribute,
         };
 
         if !self.is_window_valid(fp) {
@@ -767,18 +805,17 @@ impl PlatformBackend for Win32Backend {
         }
         let h = HWND(fp.hwnd as *mut _);
 
-        if let Some(hex) = border_hex
-            && let Some(colorref) = parse_hex_color_colorref(hex)
-        {
-            let _ = unsafe {
-                DwmSetWindowAttribute(
-                    h,
-                    DWMWA_BORDER_COLOR,
-                    (&colorref as *const u32).cast(),
-                    std::mem::size_of::<u32>() as u32,
-                )
-            };
-        }
+        let colorref = border_hex
+            .and_then(parse_hex_color_colorref)
+            .unwrap_or(DWMWA_COLOR_NONE);
+        let _ = unsafe {
+            DwmSetWindowAttribute(
+                h,
+                DWMWA_BORDER_COLOR,
+                (&colorref as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        };
 
         let corner_pref: DWM_WINDOW_CORNER_PREFERENCE = if rounded_corners {
             DWMWCP_ROUND

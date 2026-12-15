@@ -82,6 +82,16 @@ impl LayoutMode {
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum NativeFullscreenPrevious {
+    Tiling,
+    Floating {
+        rect: Rect,
+        centered: bool,
+        topmost: bool,
+    },
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum WindowMode {
     Tiling,
     Floating {
@@ -91,6 +101,9 @@ pub enum WindowMode {
     },
     Fullscreen {
         previous_was_floating: bool,
+    },
+    NativeFullscreen {
+        previous: NativeFullscreenPrevious,
     },
     Minimized {
         previous_was_floating: bool,
@@ -864,6 +877,15 @@ impl WorkspaceModel {
                 dst_ws.fullscreen = Some(id);
                 dst_ws.focused_window = Some(id);
             }
+            WindowMode::NativeFullscreen { previous } => match previous {
+                NativeFullscreenPrevious::Tiling => {
+                    dst_ws.insert_tiled(id, dst_usable, dst_gap)?;
+                }
+                NativeFullscreenPrevious::Floating { .. } => {
+                    dst_ws.floating.push(id);
+                    dst_ws.focused_window = Some(id);
+                }
+            },
             WindowMode::Minimized { .. } => {
                 dst_ws.focused_window = Some(id);
             }
@@ -1040,6 +1062,7 @@ impl WorkspaceModel {
                 return Ok(());
             }
             WindowMode::Tiling => {}
+            WindowMode::NativeFullscreen { .. } => return Ok(()),
             _ => {
                 if !promote && let Some(adj) = self.adjacent_monitor(monitor, direction) {
                     let workspace = (self.monitors[adj].active_workspace + 1) as u8;
@@ -1092,6 +1115,12 @@ impl WorkspaceModel {
         let focused = self.monitors[m_idx].workspaces[ws_idx]
             .focused_window
             .ok_or(LayoutError::NoFocusedWindow)?;
+        if matches!(
+            self.windows.get(&focused).map(|w| w.mode),
+            Some(WindowMode::NativeFullscreen { .. })
+        ) {
+            return Ok(());
+        }
 
         // Snapshot weights/dwindle before applying so minimum-size refusal can roll back cleanly.
         let prev_ws = self.monitors[m_idx].workspaces[ws_idx].clone();
@@ -1252,13 +1281,63 @@ impl WorkspaceModel {
                     previous_was_floating: false,
                 }
             }
-            WindowMode::Minimized { .. } => managed.mode,
+            WindowMode::NativeFullscreen { .. } | WindowMode::Minimized { .. } => managed.mode,
         };
 
         if let Some(entry) = self.windows.get_mut(&id) {
             entry.mode = new_mode;
         }
         Ok(())
+    }
+
+    pub fn set_native_fullscreen(
+        &mut self,
+        window: WindowId,
+        active: bool,
+    ) -> Result<bool, ModelError> {
+        let managed = self
+            .windows
+            .get_mut(&window)
+            .ok_or(LayoutError::WindowNotFound(window))?;
+        let next_mode = if active {
+            match managed.mode {
+                WindowMode::Tiling => WindowMode::NativeFullscreen {
+                    previous: NativeFullscreenPrevious::Tiling,
+                },
+                WindowMode::Floating {
+                    rect,
+                    centered,
+                    topmost,
+                } => WindowMode::NativeFullscreen {
+                    previous: NativeFullscreenPrevious::Floating {
+                        rect,
+                        centered,
+                        topmost,
+                    },
+                },
+                WindowMode::NativeFullscreen { .. }
+                | WindowMode::Fullscreen { .. }
+                | WindowMode::Minimized { .. } => return Ok(false),
+            }
+        } else {
+            match managed.mode {
+                WindowMode::NativeFullscreen { previous } => match previous {
+                    NativeFullscreenPrevious::Tiling => WindowMode::Tiling,
+                    NativeFullscreenPrevious::Floating {
+                        rect,
+                        centered,
+                        topmost,
+                    } => WindowMode::Floating {
+                        rect,
+                        centered,
+                        topmost,
+                    },
+                },
+                _ => return Ok(false),
+            }
+        };
+        managed.mode = next_mode;
+        Ok(true)
     }
 
     pub fn toggle_minimized(&mut self) -> Result<(), ModelError> {
@@ -1321,6 +1400,22 @@ impl WorkspaceModel {
                 previous_was_floating,
             } => {
                 ws.fullscreen = None;
+                ws.ensure_focus();
+                WindowMode::Minimized {
+                    previous_was_floating,
+                }
+            }
+            WindowMode::NativeFullscreen { previous } => {
+                let previous_was_floating = match previous {
+                    NativeFullscreenPrevious::Tiling => {
+                        ws.remove_tiled(id);
+                        false
+                    }
+                    NativeFullscreenPrevious::Floating { .. } => {
+                        ws.floating.retain(|&w| w != id);
+                        true
+                    }
+                };
                 ws.ensure_focus();
                 WindowMode::Minimized {
                     previous_was_floating,
@@ -1461,18 +1556,38 @@ impl WorkspaceModel {
             return;
         }
 
+        let start = out.len();
         ws.emit_tiles(m_idx, ws_num, mon.usable_rect, mon.inner_gap_px, out);
+        for p in &mut out[start..] {
+            if matches!(
+                self.windows.get(&p.window).map(|w| w.mode),
+                Some(WindowMode::NativeFullscreen { .. })
+            ) {
+                p.rect = mon.spec.monitor_rect;
+            }
+        }
 
         for &fl_id in &ws.floating {
-            if let Some(managed) = self.windows.get(&fl_id)
-                && let WindowMode::Floating { rect, .. } = managed.mode
-            {
-                out.push(TilePlacement {
-                    window: fl_id,
-                    monitor: m_idx,
-                    workspace: ws_num,
-                    rect,
-                });
+            if let Some(managed) = self.windows.get(&fl_id) {
+                match managed.mode {
+                    WindowMode::Floating { rect, .. } => {
+                        out.push(TilePlacement {
+                            window: fl_id,
+                            monitor: m_idx,
+                            workspace: ws_num,
+                            rect,
+                        });
+                    }
+                    WindowMode::NativeFullscreen { .. } => {
+                        out.push(TilePlacement {
+                            window: fl_id,
+                            monitor: m_idx,
+                            workspace: ws_num,
+                            rect: mon.spec.monitor_rect,
+                        });
+                    }
+                    _ => {}
+                }
             }
         }
     }

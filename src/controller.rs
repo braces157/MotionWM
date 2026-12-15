@@ -413,6 +413,21 @@ impl<B: PlatformBackend> Controller<B> {
                 self.recovery.record_visible(fp);
             }
         }
+        if let ManagerCommand::SetNativeFullscreen { window, active } = command {
+            if active {
+                self.settle_queue.remove(&window);
+                self.remove_source(window);
+            }
+            self.previews[0].cancel();
+            if let Some(area) = self
+                .model
+                .window(window)
+                .and_then(|w| self.model.monitor_spec(w.monitor))
+                .map(|s| s.work_rect)
+            {
+                self.cancel_preview(Some(area));
+            }
+        }
         if transition.reflow_suppressed_by_drag || self.model.is_paused() {
             return Ok(transition);
         }
@@ -431,7 +446,9 @@ impl<B: PlatformBackend> Controller<B> {
             tile.rect = frame;
         }
         let duration_ms = self.timeline().duration_ms(kind);
-        let mut tracks = if duration_ms == 0 {
+        let mut tracks = if matches!(command, ManagerCommand::SetNativeFullscreen { .. }) {
+            Vec::new()
+        } else if duration_ms == 0 {
             // Focus-only events must not interrupt a running slide.
             if transition.before != transition.after || slide.is_some_and(|(_, dir)| dir != 0) {
                 self.cancel_previews();
@@ -590,6 +607,7 @@ impl<B: PlatformBackend> Controller<B> {
             let bounds_changed = transferred || before_p.is_none_or(|b| b.rect != after_p.rect);
 
             if let Some(managed) = self.model.window(after_p.window)
+                && !matches!(managed.mode, WindowMode::NativeFullscreen { .. })
                 && let Some(fp) = managed.handle
             {
                 if !self.backend.is_window_valid(fp) {
@@ -727,7 +745,13 @@ impl<B: PlatformBackend> Controller<B> {
                 let _ = event_generation < self.last_command_generation;
             }
             ExternalWindowEvent::LateAppResize { window } => {
-                if self.model.is_paused() || self.model.dragging_window() == Some(window) {
+                if self.model.is_paused()
+                    || self.model.dragging_window() == Some(window)
+                    || matches!(
+                        self.model.window(window).map(|w| w.mode),
+                        Some(WindowMode::NativeFullscreen { .. })
+                    )
+                {
                     return;
                 }
                 let mut visible = Vec::new();

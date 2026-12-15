@@ -447,19 +447,41 @@ pub mod live {
                 _ => None,
             };
             let now_ns = origin.elapsed().as_nanos() as u64;
-            if controller
-                .execute_command(
-                    ManagerCommand::OpenWindow {
-                        window: win_id,
-                        handle: Some(win.fingerprint),
-                        monitor: Some(mon_idx),
-                        workspace: Some(1),
-                        floating: floating_rect,
-                    },
-                    now_ns,
-                )
-                .is_ok()
-            {
+            let already_fullscreen =
+                is_managed_window_fullscreen(&controller, win.fingerprint.hwnd, mon_idx);
+            let opened = if already_fullscreen {
+                if controller
+                    .model_mut()
+                    .open_window(
+                        win_id,
+                        Some(win.fingerprint),
+                        Some(mon_idx),
+                        Some(1),
+                        floating_rect,
+                    )
+                    .is_ok()
+                {
+                    let _ = controller.model_mut().set_native_fullscreen(win_id, true);
+                    let _ = controller.model_mut().bump_generation();
+                    true
+                } else {
+                    false
+                }
+            } else {
+                controller
+                    .execute_command(
+                        ManagerCommand::OpenWindow {
+                            window: win_id,
+                            handle: Some(win.fingerprint),
+                            monitor: Some(mon_idx),
+                            workspace: Some(1),
+                            floating: floating_rect,
+                        },
+                        now_ns,
+                    )
+                    .is_ok()
+            };
+            if opened {
                 hwnd_by_win.insert(win_id, win.fingerprint.hwnd);
                 by_hwnd.insert(
                     win.fingerprint.hwnd,
@@ -474,6 +496,9 @@ pub mod live {
                         },
                     },
                 );
+                if already_fullscreen {
+                    reapply_visible_bounds(&mut controller, &by_hwnd, &config);
+                }
             }
         }
         // Discovery has no presenter. Do not retarget the first live command from a fictitious opening pose.
@@ -1184,6 +1209,12 @@ pub mod live {
         model.collect_visible_placements(&mut placements);
         let visible: Vec<(WindowId, isize, Rect)> = placements
             .into_iter()
+            .filter(|p| {
+                !matches!(
+                    model.window(p.window).map(|w| w.mode),
+                    Some(WindowMode::NativeFullscreen { .. })
+                )
+            })
             .filter_map(|p| {
                 hwnd_by_win
                     .get(&p.window)
@@ -1376,6 +1407,9 @@ pub mod live {
         if let ManagerCommand::OpenWindow { window, .. } = command
             && Some(window) != transition.focused_window_after
         {
+            schedule_decorate(window, controller);
+        }
+        if let ManagerCommand::SetNativeFullscreen { window, .. } = command {
             schedule_decorate(window, controller);
         }
 
@@ -1652,13 +1686,9 @@ pub mod live {
                     if win.is_minimized || controller.model().is_paused() {
                         return;
                     }
-                    let command = ManagerCommand::OpenWindow {
-                        window: win_id,
-                        handle: Some(win.fingerprint),
-                        monitor: mon_idx,
-                        workspace: None,
-                        floating,
-                    };
+                    let resolved_mon = mon_idx.unwrap_or_else(|| controller.model().focused_monitor());
+                    let already_fullscreen =
+                        is_managed_window_fullscreen(controller, hwnd, resolved_mon);
                     hwnd_by_win.insert(win_id, hwnd);
                     by_hwnd.insert(
                         hwnd,
@@ -1673,21 +1703,48 @@ pub mod live {
                             },
                         },
                     );
-                    execute_and_animate(
-                        controller,
-                        renderer,
-                        pacer,
-                        hwnd_by_win,
-                        by_hwnd,
-                        config,
-                        bar_ws,
-                        in_resize_mode,
-                        command,
-                        now_ns,
-                        pending_focus,
-                        pending_decorations,
-                        last_foreground,
-                    );
+                    if already_fullscreen {
+                        if controller
+                            .model_mut()
+                            .open_window(win_id, Some(win.fingerprint), mon_idx, None, floating)
+                            .is_ok()
+                        {
+                            let _ = controller.model_mut().set_native_fullscreen(win_id, true);
+                            let _ = controller.model_mut().bump_generation();
+                            reapply_visible_bounds(controller, by_hwnd, config);
+                            sync_visible_windows(controller.model(), renderer);
+                            if let Some(ws) = bar_ws {
+                                ws.update_snapshot(build_bar_snapshot(
+                                    controller.model(),
+                                    in_resize_mode,
+                                    by_hwnd,
+                                ));
+                            }
+                        }
+                    } else {
+                        let command = ManagerCommand::OpenWindow {
+                            window: win_id,
+                            handle: Some(win.fingerprint),
+                            monitor: mon_idx,
+                            workspace: None,
+                            floating,
+                        };
+                        execute_and_animate(
+                            controller,
+                            renderer,
+                            pacer,
+                            hwnd_by_win,
+                            by_hwnd,
+                            config,
+                            bar_ws,
+                            in_resize_mode,
+                            command,
+                            now_ns,
+                            pending_focus,
+                            pending_decorations,
+                            last_foreground,
+                        );
+                    }
                     if controller.model().window(win_id).is_none() {
                         hwnd_by_win.remove(&win_id);
                         by_hwnd.remove(&hwnd);
@@ -1823,12 +1880,52 @@ pub mod live {
                     && controller.model().dragging_window() != Some(meta.window_id)
                     && controller.backend().is_revealed(meta.fingerprint)
                 {
-                    controller.handle_external_event(
-                        ExternalWindowEvent::LateAppResize {
-                            window: meta.window_id,
-                        },
-                        now_ms,
-                    );
+                    let win_id = meta.window_id;
+                    let (was_fs, mon_idx) = controller
+                        .model()
+                        .window(win_id)
+                        .map(|w| {
+                            (
+                                matches!(w.mode, WindowMode::NativeFullscreen { .. }),
+                                w.monitor,
+                            )
+                        })
+                        .unwrap_or((false, 0));
+                    let is_fs = is_managed_window_fullscreen(controller, hwnd, mon_idx);
+                    if is_fs != was_fs {
+                        renderer.hide_preview(None);
+                        if let Some(area) = controller
+                            .model()
+                            .monitor_spec(mon_idx)
+                            .map(|s| s.work_rect)
+                        {
+                            renderer.hide_preview(Some(area));
+                            controller.cancel_preview(Some(area));
+                        }
+                        execute_and_animate(
+                            controller,
+                            renderer,
+                            pacer,
+                            hwnd_by_win,
+                            by_hwnd,
+                            config,
+                            bar_ws,
+                            in_resize_mode,
+                            ManagerCommand::SetNativeFullscreen {
+                                window: win_id,
+                                active: is_fs,
+                            },
+                            now_ns,
+                            pending_focus,
+                            pending_decorations,
+                            last_foreground,
+                        );
+                    } else if !is_fs && !was_fs {
+                        controller.handle_external_event(
+                            ExternalWindowEvent::LateAppResize { window: win_id },
+                            now_ms,
+                        );
+                    }
                 }
             }
             SystemEvent::DisplayChanged => {
@@ -1988,11 +2085,38 @@ pub mod live {
         }
     }
 
+    fn is_managed_window_fullscreen(
+        controller: &Controller<Win32Backend>,
+        hwnd: isize,
+        fallback_monitor: usize,
+    ) -> bool {
+        let mon_idx = Win32Backend::raw_window_rect(hwnd)
+            .and_then(|r| monitor_for_rect(controller.model(), r))
+            .unwrap_or(fallback_monitor);
+        controller
+            .model()
+            .monitor_spec(mon_idx)
+            .is_some_and(|spec| {
+                controller
+                    .backend()
+                    .is_window_fullscreen(hwnd, spec.monitor_rect, spec.work_rect)
+            })
+    }
+
     fn decorate(
         controller: &mut Controller<Win32Backend>,
         meta: &ManagedMeta,
         config: &MotionConfig,
     ) {
+        if matches!(
+            controller.model().window(meta.window_id).map(|w| w.mode),
+            Some(WindowMode::NativeFullscreen { .. })
+        ) {
+            let _ = controller
+                .backend_mut()
+                .apply_decorations(meta.fingerprint, None, false);
+            return;
+        }
         let color = if controller.model().focused_window() == Some(meta.window_id) {
             &config.appearance.focused_border_hex
         } else {
@@ -2014,6 +2138,7 @@ pub mod live {
         controller.model().collect_visible_placements(&mut visible);
         for p in visible {
             if let Some(managed) = controller.model().window(p.window)
+                && !matches!(managed.mode, WindowMode::NativeFullscreen { .. })
                 && let Some(fp) = managed.handle
             {
                 let _ = controller.backend_mut().set_bounds(fp, p.rect);

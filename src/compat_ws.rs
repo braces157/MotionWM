@@ -138,7 +138,9 @@ impl BarStateSnapshot {
                     let state_type = match managed.mode {
                         WindowMode::Tiling => "tiling",
                         WindowMode::Floating { .. } => "floating",
-                        WindowMode::Fullscreen { .. } => "fullscreen",
+                        WindowMode::Fullscreen { .. } | WindowMode::NativeFullscreen { .. } => {
+                            "fullscreen"
+                        }
                         WindowMode::Minimized { .. } => "minimized",
                     };
                     let meta = meta_lookup(managed.id);

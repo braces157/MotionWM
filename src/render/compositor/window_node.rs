@@ -468,6 +468,8 @@ mod win_node {
         pub was_uncloaked: bool,
         pub needs_snapshot_sync: bool,
         pub validated_ready_at_ns: Option<u64>,
+        reshape_cut_ns: Option<u64>,
+        pub(crate) last_composed_ns: Option<u64>,
         pub blend_committed_ns: Option<u64>,
         pub validated_reason: Option<HandoffReason>,
         pub has_validated_gpu_surface: bool,
@@ -644,6 +646,8 @@ mod win_node {
                 was_uncloaked: false,
                 needs_snapshot_sync: false,
                 validated_ready_at_ns: None,
+                reshape_cut_ns: None,
+                last_composed_ns: None,
                 blend_committed_ns: None,
                 validated_reason: None,
                 has_validated_gpu_surface: false,
@@ -776,6 +780,8 @@ mod win_node {
             self.validated_ready_at_ns = None;
             self.blend_committed_ns = None;
             self.validated_reason = None;
+            self.reshape_cut_ns = None;
+            self.last_composed_ns = None;
             self.has_validated_gpu_surface = false;
             self.authoritative = AuthoritativeContent::None;
             self.source_content_size = (0, 0);
@@ -881,6 +887,8 @@ mod win_node {
             self.validated_fade = None;
             self.validated_surface = None;
             self.staged_shrink = None;
+            self.reshape_cut_ns = None;
+            self.last_composed_ns = None;
             self.has_validated_gpu_surface = false;
             self.authoritative = if self.source_covers_end {
                 AuthoritativeContent::CachedDestination
@@ -1050,6 +1058,8 @@ mod win_node {
             self.validated_fade = None;
             self.validated_surface = None;
             self.staged_shrink = None;
+            self.reshape_cut_ns = None;
+            self.last_composed_ns = None;
             self.has_validated_gpu_surface = false;
             self.authoritative = authoritative_content;
             self.validated_ready_at_ns = None;
@@ -1406,6 +1416,11 @@ mod win_node {
             Ok(())
         }
 
+        pub(crate) fn before_reshape_cut(&self, now_ns: u64) -> bool {
+            self.reshape_cut_ns
+                .is_some_and(|cut| self.last_composed_ns.unwrap_or(now_ns) < cut)
+        }
+
         pub(crate) fn schedule_reshape(
             &mut self,
             device: &IDCompositionDesktopDevice,
@@ -1414,12 +1429,17 @@ mod win_node {
             timing: SlideTiming,
             begin_qpc: i64,
         ) -> Result<()> {
+            if size.0 < self.end_pose.rect.width || size.1 < self.end_pose.rect.height {
+                return Err(E_FAIL.into());
+            }
             self.preserve_source_edges()?;
-            self.schedule_shrink_cut(device, begin_qpc, timing.duration_ns / 2, Some(surface))?;
+            let delay = timing.duration_ns / 2;
+            self.schedule_shrink_cut(device, begin_qpc, delay, Some(surface))?;
+            // Keep the dimensions of the visible source intact until the scheduled cut.
+            self.reshape_cut_ns = Some(timing.start_ns.saturating_add(delay));
+            self.last_composed_ns = None;
             self.authoritative = AuthoritativeContent::ValidatedDestination;
             self.has_validated_gpu_surface = true;
-            self.source_covers_end = true;
-            self.source_content_size = size;
             Ok(())
         }
 
@@ -1496,7 +1516,6 @@ mod win_node {
                     self.validated_visual.SetContent(surface.as_ref())?;
                 }
                 self.validated_surface = Some(surface);
-                self.source_content_size = dest_size;
                 return Ok(());
             }
             unsafe {
@@ -1620,6 +1639,25 @@ mod win_node {
             let begin = win_sched::begin_qpc_at(&device, Instant::now(), 0).unwrap();
             node.commit_gpu_animations(&device, area, from, to, timing, begin)
                 .unwrap();
+
+            let cut = timing.start_ns + timing.duration_ns / 2;
+            node.source_content_size = (from.rect.width, from.rect.height);
+            node.schedule_reshape(
+                &device,
+                Rc::new(node.backdrop_surface.clone()),
+                (to.rect.width, to.rect.height),
+                timing,
+                begin,
+            )
+            .unwrap();
+            node.last_composed_ns = Some(cut - 1);
+            assert!(node.before_reshape_cut(cut + 1));
+            assert_eq!(
+                node.source_content_size,
+                (from.rect.width, from.rect.height)
+            );
+            node.last_composed_ns = Some(cut);
+            assert!(!node.before_reshape_cut(cut + 1));
 
             // Verify X, Y, width, and height share identical normalized progress at every knot.
             for i in 0..ANIMATION_SEGMENTS {

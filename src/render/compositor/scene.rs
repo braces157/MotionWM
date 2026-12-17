@@ -1064,6 +1064,7 @@ mod win_scene {
                         if !node.sm.is_active() {
                             continue;
                         }
+                        node.last_composed_ns = Some(last_ns);
                         let p = timeline.track_progress(win);
                         if let Some(path) = node.local_path {
                             node.current_pose = Pose::new(path.sample(p), node.current_pose.alpha);
@@ -1270,14 +1271,21 @@ mod win_scene {
                         && local_path.is_none()
                         && !divider
                         && !is_popin;
-                    // During a deferred launch the HWND already has its requested bounds.
-                    // The visible snapshot still belongs to the previous layout.
+                    // The HWND may already have the next layout while the prior
+                    // image is still visible behind a moving clip.
+                    let before_cut = node.before_reshape_cut(now_ns) && node.has_reflow_backdrop();
                     let retain_source = local_reflow
-                        && interrupted_wait
                         && was_active
-                        && node.authoritative == AuthoritativeContent::SourceSnapshot
+                        && node.hwnd == hwnd
+                        && node.pid == pid
                         && node.has_source_backing()
-                        && covers_destination(node.effective_source_span(), start_pose.rect);
+                        && (before_cut
+                            || (interrupted_wait
+                                && node.authoritative == AuthoritativeContent::SourceSnapshot
+                                && covers_destination(
+                                    node.effective_source_span(),
+                                    start_pose.rect,
+                                )));
                     let source_frame = if retain_source {
                         node.source_frame
                     } else {
@@ -1298,8 +1306,9 @@ mod win_scene {
                     // Keep the old layout for the first frame of a local reshape.
                     let live_move =
                         local_reflow && initial_shape == TileTransitionShape::ConstantSize;
-                    let defer_destination = local_reflow
-                        && matches!(initial_shape, TileTransitionShape::Reshape { .. });
+                    let defer_destination = (retain_source && before_cut)
+                        || (local_reflow
+                            && matches!(initial_shape, TileTransitionShape::Reshape { .. }));
                     let current_title_hash = if live_move {
                         0
                     } else {
@@ -2134,6 +2143,11 @@ mod win_scene {
                                             staged_surfaces.insert(key, (surface, size));
                                         }
                                     }
+                                    if node.has_reflow_backdrop() {
+                                        // Keep the source eligible even if the cached
+                                        // destination gets revoked before launch.
+                                        continue;
+                                    }
                                 } else if mode == LaunchMode::Normal {
                                     mode = LaunchMode::CoveredReflow;
                                 }
@@ -2144,7 +2158,7 @@ mod win_scene {
                 }
             }
 
-            if !waiting_windows.is_empty() {
+            if !waiting_windows.is_empty() || mode == LaunchMode::LocalReshape {
                 let base_timing = timeline.resize_timing().expect("checked resize_timing");
                 let probe_start_ns = now_ns.saturating_add(MAX_TRANSACTION_WAIT_NS);
                 let deadline_ns =
@@ -2316,22 +2330,7 @@ mod win_scene {
                 timeline.defer_launch();
                 let required_wait_keys = waiting_windows.clone();
                 waiting_windows.retain(|key| !staged_surfaces.contains_key(key));
-                // With a native snapshot and measured edge colors, start the
-                // whole group immediately. Captures only update the content.
-                let ready = mode == LaunchMode::LocalReshape
-                    && self
-                        .stages
-                        .iter()
-                        .filter(|stage| stage.visible && !stage.is_workspace_slide)
-                        .flat_map(|stage| stage.nodes.values())
-                        .filter(|n| n.sm.is_active())
-                        .all(|n| {
-                            matches!(n.shape, TileTransitionShape::Reshape { .. })
-                                && n.has_reflow_backdrop()
-                        });
-                if ready {
-                    waiting_windows.clear();
-                }
+                let ready = mode == LaunchMode::LocalReshape && waiting_windows.is_empty();
                 self.pending_launch = Some(PendingLaunch {
                     generation: timeline.generation(),
                     deadline_ns,
@@ -2622,6 +2621,9 @@ mod win_scene {
                 return false;
             }
             timeline.launch_deferred(now_ns);
+            if reshape {
+                timeline.use_native_reflow();
+            }
             let Some(base_timing) = timeline.resize_timing() else {
                 for stage in &mut self.stages {
                     if stage.visible && !stage.is_workspace_slide {
@@ -2659,9 +2661,6 @@ mod win_scene {
                     let native_reflow = reshape
                         && matches!(node.shape, TileTransitionShape::Reshape { .. })
                         && node.has_reflow_backdrop();
-                    if native_reflow {
-                        timeline.use_native_reflow(node.window);
-                    }
                     let tile_timing = timeline
                         .track_resize_timing(node.window)
                         .unwrap_or(base_timing);
@@ -2693,8 +2692,7 @@ mod win_scene {
                             stage.monitor_id,
                             node.authoritative.as_str(),
                         );
-                    } else if strict && !native_reflow && pending.required_wait_keys.contains(&key)
-                    {
+                    } else if strict && pending.required_wait_keys.contains(&key) {
                         timeline.cancel();
                         return false;
                     }

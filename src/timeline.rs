@@ -462,12 +462,14 @@ impl MotionTimeline {
     }
 
     #[cfg(windows)]
-    pub(crate) fn use_native_reflow(&mut self, window: WindowId) {
-        if self.motion.window_easing == Easing::EaseOut
-            && let Some(track) = self.tracks.iter_mut().find(|t| t.window == window)
-            && matches!(track.curve, SlideCurve::Preset(Easing::EaseOut))
-        {
-            track.curve = SlideCurve::Reflow;
+    pub(crate) fn use_native_reflow(&mut self) {
+        // A shrink may share a moving edge with a reshape. Use the same
+        // continuation slope and easing for every track in the transaction.
+        if matches!(self.slide_curve, SlideCurve::Preset(Easing::EaseOut)) {
+            self.slide_curve = SlideCurve::Reflow;
+        }
+        for track in &mut self.tracks {
+            track.curve = self.slide_curve;
         }
     }
 
@@ -1731,7 +1733,7 @@ fn native_reflow_keeps_the_outer_corner_fixed_through_reversal() {
             timeline.evaluate_frame(90_000_000, &mut frames);
             assert_eq!(frames[0].pose, start);
             timeline.launch_deferred(140_000_000);
-            timeline.use_native_reflow(window);
+            timeline.use_native_reflow();
             let timing = timeline.track_resize_timing(window).unwrap();
             let mut last = start.rect;
             for ms in 0..=180 {
@@ -1758,7 +1760,7 @@ fn native_reflow_keeps_the_outer_corner_fixed_through_reversal() {
             }
             assert_eq!(last, end.rect);
             timeline.start_or_retarget(2, 350_000_000, TransitionKind::ReflowOrSwap, &[target]);
-            timeline.use_native_reflow(window);
+            timeline.use_native_reflow();
             timeline.sync_composed_pose(440_000_000, 440_000_000);
             timeline.start_or_retarget(
                 3,
@@ -1773,5 +1775,41 @@ fn native_reflow_keeps_the_outer_corner_fixed_through_reversal() {
             let mid = timeline.slide_targets().next().unwrap().start.rect;
             assert_eq!(mid, Rect::new(807, 472, 2041, 1296));
         }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn mixed_reflow_keeps_the_shared_edge_aligned() {
+    let mut timeline = MotionTimeline::with_capacity(2);
+    timeline.set_motion(MotionSection {
+        compositor_slides: true,
+        reflow_or_swap_ms: 240,
+        ..Default::default()
+    });
+    let track = |id, from, to| TrackTarget {
+        window: WindowId(id),
+        start: Pose::opaque(from),
+        end: Pose::opaque(to),
+        native_scale: true,
+    };
+    timeline.start_or_retarget(
+        1,
+        0,
+        TransitionKind::ReflowOrSwap,
+        &[
+            track(1, Rect::new(600, 0, 600, 450), Rect::new(0, 300, 1200, 300)),
+            track(
+                2,
+                Rect::new(0, 450, 1200, 450),
+                Rect::new(0, 600, 1200, 300),
+            ),
+        ],
+    );
+    timeline.use_native_reflow();
+    let mut frames = Vec::new();
+    for ms in 0..=240 {
+        timeline.evaluate_frame(ms * 1_000_000, &mut frames);
+        assert_eq!(frames[0].pose.rect.bottom(), frames[1].pose.rect.top());
     }
 }

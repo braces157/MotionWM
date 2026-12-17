@@ -2820,19 +2820,16 @@ mod win_worker {
                                     && let Some(target) =
                                         expired.target.resting_after_reshape(now_ns)
                                     && let Some(ctx) = capture_ctx.as_mut()
+                                    && let Some(session) =
+                                        WgcSession::open(ctx, &target, None, &shared)
                                 {
                                     s.release_in_flight(&mut ctx.validator);
-                                    drop(s);
-                                    if let Some(session) =
-                                        WgcSession::open(ctx, &target, None, &shared)
-                                    {
-                                        active.push(ActiveEntry {
-                                            target,
-                                            started_at: Instant::now(),
-                                            phase: EntryPhase::Validating,
-                                            tracker: Tracker::Wgc(Box::new(session)),
-                                        });
-                                    }
+                                    active.push(ActiveEntry {
+                                        target,
+                                        started_at: Instant::now(),
+                                        phase: EntryPhase::Validating,
+                                        tracker: Tracker::Wgc(Box::new(session)),
+                                    });
                                     continue;
                                 }
                                 // If the window stayed completely clean through the entire

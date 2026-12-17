@@ -49,6 +49,13 @@ sealed class MotionWMTray : ApplicationContext
         pause.Click += delegate { Command("pause"); };
         reload.Click += delegate { Command("reload"); };
         menu.MenuItems.AddRange(new[] { tiling, pause, reload });
+        menu.MenuItems.Add("Settings...", delegate {
+            try {
+                Process.Start(Path.Combine(Application.StartupPath, "MotionWMSettings.exe"), "--config \"" + Config + "\"");
+            } catch (Exception ex) {
+                tray.ShowBalloonTip(5000, "Could not open settings", ex.Message, ToolTipIcon.Error);
+            }
+        });
         menu.MenuItems.Add("Edit config", EditConfig);
         menu.MenuItems.Add("-");
         var startup = menu.MenuItems.Add("Start with Windows", ToggleStartup);

@@ -25,6 +25,9 @@ if (Get-Process -Name motionwm -ErrorAction SilentlyContinue) {
 if ($EngineOnly -and !(Test-Path -LiteralPath $tray -PathType Leaf)) {
     throw 'Install the MotionWM tray app before using -EngineOnly.'
 }
+if (!$EngineOnly -and (Get-Process -Name MotionWMSettings -ErrorAction SilentlyContinue)) {
+    throw 'Close Settings and allow the stack bar helper to exit before updating.'
+}
 if (!$EngineOnly -and (Get-Process -Name MotionWMTray -ErrorAction SilentlyContinue)) {
     throw 'Choose Exit in the tray to replace the tray app, or use -EngineOnly to update tiling.'
 }
@@ -56,6 +59,8 @@ if (Test-Path -LiteralPath $icon -PathType Leaf) {
 if ($LASTEXITCODE -ne 0) {
     throw 'Tray compilation failed.'
 }
+& (Join-Path $PSScriptRoot 'build-settings.ps1') -Destination (Join-Path $installDir 'MotionWMSettings.new.exe')
+Move-Item -LiteralPath (Join-Path $installDir 'MotionWMSettings.new.exe') -Destination (Join-Path $installDir 'MotionWMSettings.exe') -Force
 Copy-Item -LiteralPath $engine -Destination (Join-Path $installDir 'motionwm.exe') -Force
 Move-Item -LiteralPath (Join-Path $installDir 'MotionWMTray.new.exe') -Destination $tray -Force
 

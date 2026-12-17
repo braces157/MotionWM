@@ -38,11 +38,17 @@ Build the release above, then exit any running MotionWM session. Disable competi
 .\desktop\install.ps1 -StartWithWindows
 ```
 
-Open **MotionWM** from Start. You can close the terminal and your editor. Right-click the MotionWM icon in the system tray to pause tiling, edit or reload the configuration, or exit. Clear **Start with Windows** to disable automatic launch at sign-in. To install without enabling automatic launch, omit `-StartWithWindows`.
+Open **MotionWM** from Start. You can close the terminal and your editor. Right-click the MotionWM icon and choose **Settings** to change layouts, appearance, animation timing and input. The tray also offers pause, reload and exit. Clear **Start with Windows** to disable automatic launch at sign-in. To install without enabling automatic launch, omit `-StartWithWindows`.
 
 The installer copies the app to `%LOCALAPPDATA%\Programs\MotionWM`. It creates `%APPDATA%\MotionWM\config.toml` from the example on first install. Updates preserve this file.
 
 Choose **Stop tiling** to restore your windows while keeping Left Win available for Wincast. Choose **Start tiling** or reopen MotionWM from Start to resume. Choose **Exit** to close the tray and release the shortcut.
+
+### Restarting and changing displays
+
+On a clean stop, MotionWM saves the current workspace on each display, tile order, split sizes, floating positions and focus. The tray installation stores this in `%APPDATA%\MotionWM\config.session.json` beside the configuration. For a fresh layout, stop tiling, rename the session file, then start tiling again. The session contains window identifiers and layout data. It omits window titles and screenshots.
+
+MotionWM restores matching windows that are still open. It checks the window handle, process ID, process start time and window class. It skips closed or minimized apps and does not launch programs. On a display disconnect, MotionWM moves windows to the primary display. If the display returns during the same session, MotionWM returns surviving windows that stayed on their fallback workspace. It uses the display's hardware ID when available.
 
 You can build the Rust engine while the installed copy runs. To update only the engine, choose **Stop tiling**, run `.\desktop\install.ps1 -EngineOnly`, then choose **Start tiling**. For a full tray update, choose **Exit** and run the original install command.
 
@@ -63,11 +69,18 @@ Use the **left** Windows key for MotionWM. Right Win keeps its Windows behavior.
 
 | Shortcut | Action |
 | --- | --- |
-| Win + 1–4 | Switch to a workspace on this monitor |
-| Win + Shift + 1–4 | Move the focused window to that workspace and follow it |
+| Win + 1–9 / 0 | Switch to a workspace on this monitor |
+| Win + Shift + 1–9 / 0 | Move the focused window to that workspace and follow it |
+| Win + Alt + 1–9 / 0 | Send the focused window and stay here |
+| Win + Backspace | Return to the last workspace on this monitor |
+| Win + Alt + arrow | Group the focused window with its neighbor |
+| Win + Alt + [ / ] | Show the previous or next window in the group |
+| Win + Alt + U | Give the current group member its own tile |
+| Win + Alt + Shift + arrow | Choose the next split direction and switch to Dwindle |
 | Win + H / J / K / L | Focus left / down / up / right |
 | Win + arrow | Move the tile or cross to the adjacent monitor |
-| Win + [ / ] | Cycle through the eight layouts |
+| Win + Alt + S | Use scrolling columns on this workspace |
+| Win + [ / ] | Cycle through the nine layouts |
 | Alt + T | Toggle floating |
 | Alt + Shift + E | Enter resize mode. Use arrows, then Escape to finish |
 | Alt + P | Pause or resume tiling |
@@ -75,6 +88,8 @@ Use the **left** Windows key for MotionWM. Right Win keeps its Windows behavior.
 | Alt + Shift + Q | Stop tiling and restore windows |
 
 **Alt + Tab** follows the selected app to its workspace. **Win + V** and **Win + Tab** stay available to Windows. A bare Left Win tap targets the optional Wincast launcher. Use Right Win to open Start.
+
+The **0** key selects workspace 10. The default starts with four workspaces per monitor and opens more on demand. See [workspace controls](docs/workspace-controls.md) for custom shortcuts, modes, app rules, automatic layouts and live rule inspection.
 
 See [tiling profiles and drag controls](docs/tiling-profiles.md) for the full layout list and workspace defaults.
 

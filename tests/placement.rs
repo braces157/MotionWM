@@ -33,6 +33,7 @@ struct MockBackend {
     desktop_focus_calls: usize,
     event_log: Vec<String>,
     reject_visibility: bool,
+    reject_bounds: bool,
     denied_handles: Vec<isize>,
     journal_path: Option<std::path::PathBuf>,
     visibility_log: Vec<(isize, bool, usize)>,
@@ -111,6 +112,9 @@ impl PlatformBackend for MockBackend {
         };
         if w.pid != fp.pid {
             return Err(PlatformError::HandleInvalidOrReused(fp));
+        }
+        if self.reject_bounds {
+            return Err(PlatformError::AccessDenied(fp.hwnd));
         }
         w.set_bounds_calls += 1;
         self.event_log.push(format!("bounds:{}", fp.hwnd));
@@ -194,6 +198,29 @@ fn controller() -> Controller<MockBackend> {
         MockBackend::default(),
         RecoveryJournal::in_memory(),
     )
+}
+
+#[test]
+fn placement_reports_native_bounds_failure_to_the_caller() {
+    let mut ctrl = controller();
+    open(&mut ctrl, 1, 1, 0);
+    ctrl.backend_mut().reject_bounds = true;
+    let result = ctrl.execute_command(
+        ManagerCommand::OpenWindow {
+            window: WindowId(2),
+            handle: None,
+            monitor: Some(1),
+            workspace: None,
+            floating: None,
+        },
+        1,
+    );
+    assert!(matches!(
+        result,
+        Err(motionwm::controller::ControllerError::Platform(
+            PlatformError::AccessDenied(1)
+        ))
+    ));
 }
 
 fn switch(workspace: u8) -> ManagerCommand {

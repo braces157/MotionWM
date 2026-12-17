@@ -1,6 +1,8 @@
 using System;
 using System.IO;
 using System.Reflection;
+using System.Text;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 using MotionWM.Desktop;
 
@@ -66,14 +68,47 @@ static class SettingsSmoke
             try { ConfigStore.Validate(path, original + "x", doc.Text, true).GetAwaiter().GetResult(); }
             catch (IOException) { conflict = true; }
             Check(conflict && File.ReadAllText(path) == original, "preserve concurrent edits");
-            string temp = path + ".race.tmp";
-            File.WriteAllText(temp, original);
+            byte[] bytes = Encoding.UTF8.GetBytes("# \u2603");
             File.WriteAllText(path, "concurrent");
             conflict = false;
-            try { ConfigStore.ReplaceChecked(temp, path, original); }
+            try { ConfigStore.Save(path, original, bytes, null).GetAwaiter().GetResult(); }
             catch (IOException) { conflict = true; }
-            Check(conflict && File.ReadAllText(temp + ".bak") == "concurrent", "preserve and report late edits");
-            File.Delete(temp + ".bak");
+            Check(conflict && File.ReadAllText(path) == "concurrent", "preserve a late edit in the active file");
+            string request = null;
+            string warning = ConfigStore.Save(path, "concurrent", bytes, delegate(string command)
+            {
+                request = command;
+                using (var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (var reader = new StreamReader(file))
+                    Check(reader.ReadToEnd() == "# \u2603", "the engine can read the complete revision while reloading");
+                bool blocked = false;
+                try { File.WriteAllText(path, "late writer"); }
+                catch (IOException) { blocked = true; }
+                Check(blocked, "block competing writes during reload");
+                blocked = false;
+                try { File.Delete(path); }
+                catch (IOException) { blocked = true; }
+                Check(blocked, "block file removal during reload");
+                return Task.FromResult("applied");
+            }).GetAwaiter().GetResult();
+            Check(warning == null && request == "reload --expect \"" + Path.GetFullPath(path) +
+                "\" fc7b4ca8b67174c25bee55661051ee1a5a0bfad66af4cfc131fbbbba2577657a",
+                "request the saved path and exact UTF-8 revision");
+            Check(File.ReadAllText(path) == "# \u2603" && File.ReadAllText(path + ".bak") == "concurrent",
+                "save the new value and preserve previous bytes");
+            conflict = false;
+            using (var busy = File.OpenRead(path + ".bak"))
+            {
+                try { ConfigStore.Save(path, "# \u2603", Encoding.UTF8.GetBytes(original), null).GetAwaiter().GetResult(); }
+                catch (IOException) { conflict = true; }
+            }
+            Check(conflict && File.ReadAllText(path) == "# \u2603", "leave the active file intact when backup fails");
+            warning = ConfigStore.Save(path, "# \u2603", Encoding.UTF8.GetBytes(original), delegate
+            {
+                throw new InvalidDataException("placement failed");
+            }).GetAwaiter().GetResult();
+            Check(warning == "placement failed" && File.ReadAllText(path) == original &&
+                File.ReadAllText(path + ".bak") == "# \u2603", "surface failed placement after a successful save");
         }
     }
 }

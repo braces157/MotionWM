@@ -107,6 +107,9 @@ namespace MotionWM.Desktop
                     try
                     {
                         ws.Options.Proxy = null;
+                        string token = Environment.GetEnvironmentVariable("MOTIONWM_BAR_TOKEN");
+                        if (!String.IsNullOrEmpty(token))
+                            ws.Options.SetRequestHeader("Authorization", "Bearer " + token);
                         using (var timeout = new CancellationTokenSource(2500))
                             await ws.ConnectAsync(Endpoint(path, address), timeout.Token);
                         requested = dirty = false;

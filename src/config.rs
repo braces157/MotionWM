@@ -320,6 +320,9 @@ pub struct BarCompatSection {
     pub enabled: bool,
     #[serde(default = "default_bar_compat_bind")]
     pub bind_addr: String,
+    /// Exact executable paths for local bars without bearer header support.
+    #[serde(default)]
+    pub trusted_clients: Vec<std::path::PathBuf>,
 }
 
 fn default_bar_compat_bind() -> String {
@@ -331,6 +334,7 @@ impl Default for BarCompatSection {
         Self {
             enabled: true,
             bind_addr: default_bar_compat_bind(),
+            trusted_clients: Vec::new(),
         }
     }
 }
@@ -404,6 +408,27 @@ impl MotionConfig {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.bar_compat.enabled
+            && !self
+                .bar_compat
+                .bind_addr
+                .parse::<std::net::SocketAddr>()
+                .is_ok_and(|addr| addr.ip().is_loopback())
+        {
+            return Err(ConfigError::Validation(
+                "bar_compat.bind_addr must be a loopback IP and port".into(),
+            ));
+        }
+        if self
+            .bar_compat
+            .trusted_clients
+            .iter()
+            .any(|path| !path.is_absolute())
+        {
+            return Err(ConfigError::Validation(
+                "bar_compat.trusted_clients requires absolute executable paths".into(),
+            ));
+        }
         if !(1..=MAX_LOCAL_WORKSPACES).contains(&self.layout.local_workspaces_per_monitor) {
             return Err(ConfigError::Validation(format!(
                 "local_workspaces_per_monitor must be in 1..={MAX_LOCAL_WORKSPACES} (got {})",

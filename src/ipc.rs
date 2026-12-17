@@ -12,8 +12,14 @@ pub const DEFAULT_INSTANCE_MUTEX: &str = "Local\\MotionWM_SingleInstance_V1";
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum IpcRequest {
     Status,
-    Explain { hwnd: Option<isize> },
+    Explain {
+        hwnd: Option<isize>,
+    },
     Reload,
+    ReloadChecked {
+        path: std::path::PathBuf,
+        sha256: String,
+    },
     TogglePause,
     Stop,
     Recover,

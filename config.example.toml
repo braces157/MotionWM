@@ -87,6 +87,10 @@ resize_step_percent = 2
 # Runs off the animation frame path on a dedicated background thread.
 enabled = true
 bind_addr = "127.0.0.1:6123"
+# External bars need their exact Windows executable path, including case.
+# Each grant permits reading window titles and sending control commands.
+# Restart MotionWM after changing this section. The built-in bar needs no grant.
+# trusted_clients = ['C:\Program Files\MyBar\MyBar.exe']
 
 # Example application rules (Caelestia, Wincast, League of Legends / Riot, and MotionWM lab
 # surfaces are already excluded by built-in safety rules).

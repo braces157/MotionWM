@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -35,7 +36,7 @@ namespace MotionWM.Desktop
             }
 
             bool first;
-            using (var mutex = new Mutex(true, bars ? @"Local\MotionWM_StackBars" : @"Local\MotionWM_Settings", out first))
+            using (var mutex = new Mutex(true, bars ? @"Local\MotionWM_StackBars" + Environment.GetEnvironmentVariable("MOTIONWM_BAR_PID") : @"Local\MotionWM_Settings", out first))
             {
                 if (bars)
                 {
@@ -200,35 +201,83 @@ namespace MotionWM.Desktop
             }
         }
 
-        internal static void ReplaceChecked(string temp, string path, string oldText)
+        static void WriteBytes(FileStream file, byte[] bytes)
         {
-            // Inspect the exact file displaced by this save, even if another editor
-            // wrote it after our initial check. Never roll back over a newer edit.
-            string displaced = temp + ".bak";
-            File.Replace(temp, path, displaced);
-            if (Read(displaced) != oldText)
-                throw new IOException("Saved, but another edit raced this save. Compare your file with " + displaced + " before reloading.");
-            string backup = path + ".bak";
-            if (File.Exists(backup)) File.Replace(displaced, backup, null);
-            else File.Move(displaced, backup);
+            file.Position = 0;
+            file.Write(bytes, 0, bytes.Length);
+            file.SetLength(bytes.Length);
+            file.Flush(true);
         }
 
-        public static async Task<string> Validate(string path, string oldText, string newText, bool save)
+        static void Backup(string path, byte[] original)
         {
             string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
             {
-                File.WriteAllText(temp, newText, new UTF8Encoding(false));
-                string result = await Engine("config-check \"" + temp + "\"");
-                if (!save) return result;
-                if (Read(path) != oldText)
-                    throw new IOException("This configuration changed on disk. Reload it before saving.");
-                ReplaceChecked(temp, path, oldText);
+                using (var file = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    WriteBytes(file, original);
+                if (File.Exists(path)) File.Replace(temp, path, null);
+                else File.Move(temp, path);
             }
             finally { if (File.Exists(temp)) File.Delete(temp); }
+        }
 
-            try { await Engine("reload"); return null; }
-            catch (Exception ex) { return ex.Message; }
+        internal static async Task<string> Save(string path, string oldText, byte[] bytes, Func<string, Task<string>> reload)
+        {
+            path = Path.GetFullPath(path);
+            string digest;
+            using (var sha = SHA256.Create())
+                digest = BitConverter.ToString(sha.ComputeHash(bytes)).Replace("-", "").ToLowerInvariant();
+
+            // Keep the same handle from comparison through acknowledgement. The
+            // engine can read the revision, but writers and renames must wait.
+            using (var file = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.Read))
+            {
+                byte[] original;
+                using (var snapshot = new MemoryStream())
+                {
+                    file.CopyTo(snapshot);
+                    original = snapshot.ToArray();
+                    snapshot.Position = 0;
+                    using (var reader = new StreamReader(snapshot, new UTF8Encoding(false, true)))
+                        if (reader.ReadToEnd() != oldText)
+                            throw new IOException("This configuration changed on disk. Reload it before saving.");
+                }
+                Backup(path + ".bak", original);
+                // Block shared readers from seeing a partially written revision.
+                file.Lock(0, Int64.MaxValue);
+                try
+                {
+                    WriteBytes(file, bytes);
+                }
+                catch (IOException)
+                {
+                    try { WriteBytes(file, original); }
+                    catch (IOException ex)
+                    {
+                        throw new IOException("Unable to restore the configuration. Recover it from " + path + ".bak", ex);
+                    }
+                    throw;
+                }
+                finally { file.Unlock(0, Int64.MaxValue); }
+
+                try { await reload("reload --expect \"" + path + "\" " + digest); return null; }
+                catch (Exception ex) { return ex.Message; }
+            }
+        }
+
+        public static async Task<string> Validate(string path, string oldText, string newText, bool save)
+        {
+            byte[] bytes = new UTF8Encoding(false, true).GetBytes(newText);
+            string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                File.WriteAllBytes(temp, bytes);
+                string result = await Engine("config-check \"" + temp + "\"");
+                if (!save) return result;
+            }
+            finally { if (File.Exists(temp)) File.Delete(temp); }
+            return await Save(path, oldText, bytes, Engine);
         }
     }
 }

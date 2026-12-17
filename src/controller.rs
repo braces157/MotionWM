@@ -228,6 +228,14 @@ impl<B: PlatformBackend> Controller<B> {
             .any(|preview| preview.lifecycle.is_visible())
     }
 
+    #[cfg(windows)]
+    pub(crate) fn pending_bounds(&self) -> Vec<(HandleFingerprint, Rect)> {
+        self.settle_queue
+            .iter()
+            .filter_map(|(&id, target)| Some((self.model.window(id)?.handle?, target.target_rect)))
+            .collect()
+    }
+
     pub fn has_pending_settle(&self) -> bool {
         (!self.settle_queue.is_empty() || !self.hidden_reflows.is_empty())
             && !self.model.is_paused()
@@ -829,7 +837,7 @@ impl<B: PlatformBackend> Controller<B> {
             .record_hidden_batch(outgoing.iter().map(|&(_, fp)| fp))
             .map_err(|e| ControllerError::Journal(e.kind()))?;
         let mut released = Vec::new();
-        let mut visibility_error = None;
+        let mut placement_error = None;
 
         // The preview is latched. Give returning windows their split bounds
         // while still cloaked to avoid painting the previous full layout first.
@@ -853,7 +861,9 @@ impl<B: PlatformBackend> Controller<B> {
                             .is_some_and(|fp| self.recovery.contains(fp))
                 }));
         if place_before_reveal {
-            self.place_visible(&transition.before, &transition.after, kind, now_ms);
+            let bounds_error =
+                self.place_visible(&transition.before, &transition.after, kind, now_ms);
+            placement_error = placement_error.or(bounds_error);
         }
 
         // Reveal incoming windows and switch OS focus BEFORE cloaking outgoing windows
@@ -867,7 +877,7 @@ impl<B: PlatformBackend> Controller<B> {
                 match self.backend.set_cloaked(fp, false) {
                     Ok(()) => released.push(fp),
                     Err(err) => {
-                        visibility_error.get_or_insert(err);
+                        placement_error.get_or_insert(err);
                     }
                 }
             }
@@ -894,17 +904,19 @@ impl<B: PlatformBackend> Controller<B> {
                 if added.contains(&fp) {
                     released.push(fp);
                 }
-                visibility_error.get_or_insert(err);
+                placement_error.get_or_insert(err);
             }
             self.settle_queue.remove(&window);
         }
         self.recovery.record_visible_batch(&released);
 
         if !place_before_reveal {
-            self.place_visible(&transition.before, &transition.after, kind, now_ms);
+            let bounds_error =
+                self.place_visible(&transition.before, &transition.after, kind, now_ms);
+            placement_error = placement_error.or(bounds_error);
         }
 
-        match visibility_error {
+        match placement_error {
             Some(err) => Err(err.into()),
             None => Ok(()),
         }
@@ -916,7 +928,8 @@ impl<B: PlatformBackend> Controller<B> {
         after: &[TilePlacement],
         kind: TransitionKind,
         now_ms: u64,
-    ) {
+    ) -> Option<PlatformError> {
+        let mut first_error = None;
         for after_p in after {
             self.hidden_reflows
                 .remove(&(after_p.monitor, after_p.workspace));
@@ -959,10 +972,13 @@ impl<B: PlatformBackend> Controller<B> {
                             .monitor_usable_rect(p.monitor)
                             .map(|area| (area, p.rect))
                     });
-                if floating && transferred {
-                    let _ = self.backend.set_float_bounds(fp, after_p.rect);
+                let placement = if floating && transferred {
+                    self.backend.set_float_bounds(fp, after_p.rect)
                 } else {
-                    let _ = self.backend.set_bounds(fp, after_p.rect);
+                    self.backend.set_bounds(fp, after_p.rect)
+                };
+                if let Err(err) = placement {
+                    first_error.get_or_insert(err);
                 }
                 let delay = if transferred {
                     TRANSFER_SETTLE_DELAY_MS
@@ -982,6 +998,7 @@ impl<B: PlatformBackend> Controller<B> {
                 );
             }
         }
+        first_error
     }
 
     fn place_background(&mut self, bg_mon: usize, bg_ws: u8) {
@@ -1154,6 +1171,13 @@ impl<B: PlatformBackend> Controller<B> {
         })
     }
 
+    pub(crate) fn bounds_match(target: Rect, observed: Rect) -> bool {
+        target.x.abs_diff(observed.x) <= SETTLE_TOLERANCE_PX
+            && target.y.abs_diff(observed.y) <= SETTLE_TOLERANCE_PX
+            && target.width.abs_diff(observed.width) <= SETTLE_TOLERANCE_PX
+            && target.height.abs_diff(observed.height) <= SETTLE_TOLERANCE_PX
+    }
+
     fn observed_placement(
         &self,
         window: WindowId,
@@ -1224,7 +1248,7 @@ impl<B: PlatformBackend> Controller<B> {
             })
             .map(|p| p.window)
             .collect();
-        self.place_visible(&before, &after, TransitionKind::ReflowOrSwap, now_ms);
+        let _ = self.place_visible(&before, &after, TransitionKind::ReflowOrSwap, now_ms);
         for sibling in pending_transfers {
             if let Some(s) = self.settle_queue.get_mut(&sibling) {
                 s.transferred = true;
@@ -1313,11 +1337,7 @@ impl<B: PlatformBackend> Controller<B> {
                 }
             }
             let target = entry.target_rect;
-            if target.x.abs_diff(observed.x) <= SETTLE_TOLERANCE_PX
-                && target.y.abs_diff(observed.y) <= SETTLE_TOLERANCE_PX
-                && target.width.abs_diff(observed.width) <= SETTLE_TOLERANCE_PX
-                && target.height.abs_diff(observed.height) <= SETTLE_TOLERANCE_PX
-            {
+            if Self::bounds_match(target, observed) {
                 if entry.transferred && !entry.corrected_once && !entry.rechecked_transfer {
                     entry.rechecked_transfer = true;
                     entry.due_ms = now_ms.saturating_add(TRANSFER_RECHECK_DELAY_MS);

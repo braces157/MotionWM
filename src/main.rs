@@ -33,7 +33,23 @@ fn main() -> ExitCode {
             cmd_ipc(IpcRequest::Explain { hwnd })
         }
         Some("status") => cmd_ipc(IpcRequest::Status),
-        Some("reload") => cmd_ipc(IpcRequest::Reload),
+        Some("reload") => match &args[1..] {
+            [] => cmd_ipc(IpcRequest::Reload),
+            [flag, path, sha256]
+                if flag == "--expect"
+                    && sha256.len() == 64
+                    && sha256.bytes().all(|b| b.is_ascii_hexdigit()) =>
+            {
+                cmd_ipc(IpcRequest::ReloadChecked {
+                    path: path.into(),
+                    sha256: sha256.to_ascii_lowercase(),
+                })
+            }
+            _ => {
+                eprintln!("usage: motionwm reload [--expect <config-path> <sha256>]");
+                ExitCode::FAILURE
+            }
+        },
         Some("pause") => cmd_ipc(IpcRequest::TogglePause),
         Some("stop") => cmd_stop(),
         Some("recover") => cmd_recover(),

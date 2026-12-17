@@ -248,9 +248,37 @@ pub mod live {
         }
     }
 
+    struct PendingReload {
+        reply: Sender<IpcResponse>,
+        deadline_ms: u64,
+        targets: Vec<(HandleFingerprint, Rect)>,
+    }
+
+    impl PendingReload {
+        fn result(
+            &self,
+            now_ms: u64,
+            mut frame: impl FnMut(HandleFingerprint) -> Option<Rect>,
+        ) -> Option<IpcResponse> {
+            if self.targets.iter().all(|&(fp, target)| {
+                frame(fp)
+                    .is_some_and(|bounds| Controller::<Win32Backend>::bounds_match(target, bounds))
+            }) {
+                Some(IpcResponse::ok("reloaded configuration"))
+            } else if now_ms >= self.deadline_ms {
+                Some(IpcResponse::err(
+                    "Configuration loaded, but Windows did not confirm all requested window bounds.",
+                ))
+            } else {
+                None
+            }
+        }
+    }
+
     struct IpcDrainOutcome {
         reset_previews: bool,
         reloaded: bool,
+        reload_reply: Option<Sender<IpcResponse>>,
     }
 
     // Terminal's dark background can be indistinguishable from a blank WGC
@@ -789,6 +817,7 @@ pub mod live {
                 &config.bar_compat.bind_addr,
                 initial_snap,
                 Some(compat_tx),
+                &config.bar_compat.trusted_clients,
                 move || ws_wake(),
             ) {
                 Ok(server) => {
@@ -810,7 +839,7 @@ pub mod live {
         let mut bars_started = false;
         if let Some(ws) = &bar_ws {
             ws.set_appearance(&config.appearance);
-            bars_started = start_bars(&config, ws.local_addr());
+            bars_started = start_bars(&config, ws);
             if bars_started && config.appearance.stack_tabs {
                 controller.model_mut().configure_profiles(&config, true);
                 reapply_visible_bounds(&mut controller, &by_hwnd, initial_highlighted, &config);
@@ -856,6 +885,7 @@ pub mod live {
         let mut last_foreground = controller.backend().foreground_hwnd();
         let mut refresh_at = None;
         let mut placement_pending = false;
+        let mut pending_reload: Option<PendingReload> = None;
         let mut launcher_focus: Option<LauncherFocus> = None;
         let mut pending_focus: Option<PendingFocus> = None;
         let mut last_settle_poll = Instant::now();
@@ -1410,6 +1440,11 @@ pub mod live {
             let reset_previews = ipc_outcome.reset_previews;
 
             if ipc_outcome.reloaded {
+                if let Some(previous) = pending_reload.take() {
+                    let _ = previous
+                        .reply
+                        .send(IpcResponse::err("Superseded by another reload."));
+                }
                 for meta in by_hwnd.values_mut() {
                     let id = meta.identity();
                     meta.float_options = float_options(rules.evaluate(&id), &id, rules.rules());
@@ -1451,7 +1486,8 @@ pub mod live {
             }
 
             let layout_changed = ipc_outcome.reloaded
-                && (previous.layout != config.layout
+                && (placement_pending
+                    || previous.layout != config.layout
                     || previous.auto_layouts != config.auto_layouts
                     || previous.gaps != config.gaps
                     || previous.workspaces != config.workspaces
@@ -1476,19 +1512,33 @@ pub mod live {
             {
                 ws.set_appearance(&config.appearance);
                 if !bars_started {
-                    bars_started = start_bars(&config, ws.local_addr());
+                    bars_started = start_bars(&config, ws);
                 }
             }
+            let mut placement_error = None;
             if layout_changed {
                 let mut next = controller.model().clone();
                 apply_layout_defaults(&mut next, Some(&previous.layout), &config);
                 next.configure_profiles(&config, bars_started && config.appearance.stack_tabs);
-                if let Err(err) = controller.install_desktop(next, config.motion, now_ns, false) {
+                let placement = controller.install_desktop(next, config.motion, now_ns, false);
+                placement_pending = placement.is_err();
+                if let Err(err) = placement {
                     eprintln!("Reload placement failed: {err}");
-                    placement_pending = true;
+                    placement_error = Some(err);
                     refresh_at = Some(now_ms.saturating_add(1000));
                 }
                 sync_visible_windows(controller.model(), &mut renderer);
+            }
+            if let Some(reply) = ipc_outcome.reload_reply {
+                if layout_changed && placement_error.is_none() {
+                    pending_reload = Some(PendingReload {
+                        reply,
+                        deadline_ms: now_ms.saturating_add(1200),
+                        targets: controller.pending_bounds(),
+                    });
+                } else {
+                    let _ = reply.send(reload_response(placement_error));
+                }
             }
             if (ipc_outcome.reloaded || previous_paused != controller.model().is_paused())
                 && let Some(ws) = &bar_ws
@@ -1653,6 +1703,18 @@ pub mod live {
             if last_settle_poll.elapsed() >= Duration::from_millis(settle_interval_ms) {
                 last_settle_poll = Instant::now();
                 let settled = controller.poll_settle_checks(now_ms);
+                if let Some(pending) = &pending_reload
+                    && let Some(result) = pending.result(now_ms, |fp| {
+                        let backend = controller.backend();
+                        if !backend.is_window_valid(fp) {
+                            return None;
+                        }
+                        backend.extended_frame_bounds(fp.hwnd)
+                    })
+                {
+                    let _ = pending.reply.send(result);
+                    pending_reload = None;
+                }
                 for action in &settled {
                     if let crate::controller::SettleAction::RefusedSize { window, observed } =
                         *action
@@ -1809,6 +1871,11 @@ pub mod live {
                 .map_or(wait_ms, |due| {
                     u64::from(wait_ms).min(due - now_wait_ms) as u32
                 });
+            let wait_ms = if pending_reload.is_some() {
+                wait_ms.min(25)
+            } else {
+                wait_ms
+            };
             let wait_ms = pending_hides.wait_ms(now_wait_ms, wait_ms);
             let wait_ms = if controller.model().is_paused() || renderer.is_visible() {
                 wait_ms
@@ -2844,6 +2911,7 @@ pub mod live {
     ) -> IpcDrainOutcome {
         let mut reset_previews = false;
         let mut reloaded = false;
+        let mut reload_reply = None;
         let requests = reload_requested
             .then_some((IpcRequest::Reload, None))
             .into_iter()
@@ -2916,20 +2984,25 @@ pub mod live {
                     controller.model_mut().set_paused(next);
                     IpcResponse::ok(format!("paused={next}"))
                 }
-                IpcRequest::Reload => match load_or_default_config(config_path) {
-                    Ok(new_cfg) => match new_cfg.build_rule_engine() {
-                        Ok(new_rules) => {
-                            kb_hook.configure(&new_cfg);
-                            controller.set_motion(new_cfg.motion);
-                            *config = new_cfg;
-                            *rules = new_rules;
-                            reloaded = true;
-                            IpcResponse::ok("reloaded configuration")
-                        }
-                        Err(err) => IpcResponse::err(format!("reload rule error: {err}")),
-                    },
-                    Err(err) => IpcResponse::err(format!("reload rejected: {err}")),
-                },
+                IpcRequest::Reload | IpcRequest::ReloadChecked { .. } => {
+                    match reload_config(config_path, &req) {
+                        Ok(new_cfg) if new_cfg.bar_compat != config.bar_compat => IpcResponse::err(
+                            "bar access or listener changed. Restart MotionWM to apply this file.",
+                        ),
+                        Ok(new_cfg) => match new_cfg.build_rule_engine() {
+                            Ok(new_rules) => {
+                                kb_hook.configure(&new_cfg);
+                                controller.set_motion(new_cfg.motion);
+                                *config = new_cfg;
+                                *rules = new_rules;
+                                reloaded = true;
+                                IpcResponse::ok("reloaded configuration")
+                            }
+                            Err(err) => IpcResponse::err(format!("reload rule error: {err}")),
+                        },
+                        Err(err) => IpcResponse::err(format!("reload rejected: {err}")),
+                    }
+                }
                 IpcRequest::Recover => {
                     let rep = controller.recover_windows();
                     IpcResponse::ok(format!(
@@ -2944,6 +3017,12 @@ pub mod live {
             };
             reset_previews |=
                 resp.ok && !matches!(req, IpcRequest::Status | IpcRequest::Explain { .. });
+            if resp.ok && matches!(req, IpcRequest::Reload | IpcRequest::ReloadChecked { .. }) {
+                // One accepted revision per placement pass. Leave subsequent requests
+                // queued so a later reload cannot acknowledge different bytes.
+                reload_reply = reply;
+                break;
+            }
             if let Some(reply) = reply {
                 let _ = reply.send(resp);
             } else if !resp.ok {
@@ -2953,6 +3032,7 @@ pub mod live {
         IpcDrainOutcome {
             reset_previews,
             reloaded,
+            reload_reply,
         }
     }
 
@@ -2964,7 +3044,8 @@ pub mod live {
             .expect("active workspace")
     }
 
-    fn start_bars(config: &MotionConfig, endpoint: std::net::SocketAddr) -> bool {
+    fn start_bars(config: &MotionConfig, server: &CompatWsServer) -> bool {
+        let endpoint = server.local_addr();
         use std::os::windows::process::CommandExt;
         if !endpoint.ip().is_loopback()
             || endpoint.port() == 0
@@ -2980,7 +3061,9 @@ pub mod live {
             return false;
         }
         let mut cmd = std::process::Command::new(ui);
-        cmd.arg("--bars")
+        cmd.env("MOTIONWM_BAR_PID", std::process::id().to_string())
+            .env("MOTIONWM_BAR_TOKEN", server.session_token())
+            .arg("--bars")
             .arg("--endpoint")
             .arg(endpoint.to_string())
             .creation_flags(0x08000000);
@@ -3208,6 +3291,40 @@ pub mod live {
         None
     }
 
+    fn reload_response(error: Option<crate::controller::ControllerError>) -> IpcResponse {
+        match error {
+            Some(err) => IpcResponse::err(format!(
+                "Configuration loaded, but window placement failed. MotionWM will retry. {err}"
+            )),
+            None => IpcResponse::ok("reloaded configuration"),
+        }
+    }
+
+    fn reload_config(
+        path: Option<&Path>,
+        request: &IpcRequest,
+    ) -> Result<Arc<MotionConfig>, String> {
+        use sha2::{Digest, Sha256};
+        let IpcRequest::ReloadChecked {
+            path: expected,
+            sha256,
+        } = request
+        else {
+            return load_or_default_config(path);
+        };
+        let active = path.ok_or("the session uses built-in defaults")?;
+        // Resolve paths lexically. Never open a path supplied by an IPC client.
+        let absolute = |p: &Path| std::path::absolute(p).map_err(|e| e.to_string());
+        if absolute(active)? != absolute(expected)? {
+            return Err("the session is using a different configuration file".into());
+        }
+        let contents = std::fs::read_to_string(active).map_err(|e| e.to_string())?;
+        if &crate::hex_bytes(&Sha256::digest(contents.as_bytes())) != sha256 {
+            return Err("configuration changed after save. Reload the file in Settings.".into());
+        }
+        MotionConfig::from_toml_str(&contents).map_err(|e| e.to_string())
+    }
+
     fn load_or_default_config(path: Option<&Path>) -> Result<Arc<MotionConfig>, String> {
         match path {
             Some(p) => MotionConfig::load_file(p).map_err(|e| e.to_string()),
@@ -3267,6 +3384,60 @@ pub mod live {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn checked_reload_requires_the_active_file_and_exact_revision() {
+            let path =
+                std::env::temp_dir().join(format!("motionwm-reload-{}.toml", std::process::id()));
+            std::fs::write(&path, "").unwrap();
+            let req = IpcRequest::ReloadChecked {
+                path: path.clone(),
+                sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
+            };
+            assert!(reload_config(None, &req).is_err());
+            assert!(
+                reload_config(Some(Path::new("other.toml")), &req)
+                    .unwrap_err()
+                    .contains("different")
+            );
+            assert!(reload_config(Some(&path), &req).is_ok());
+            std::fs::write(&path, "# another revision").unwrap();
+            assert!(
+                reload_config(Some(&path), &req)
+                    .unwrap_err()
+                    .contains("changed")
+            );
+            assert!(reload_config(Some(&path), &IpcRequest::Reload).is_ok());
+            std::fs::remove_file(path).unwrap();
+        }
+
+        #[test]
+        fn reload_waits_until_windows_reports_the_requested_frame() {
+            let fp = HandleFingerprint { hwnd: 41, pid: 22 };
+            let target = Rect::new(0, 0, 1200, 600);
+            let check = PendingReload {
+                reply: mpsc::channel().0,
+                targets: vec![(fp, target)],
+                deadline_ms: 1200,
+            };
+            assert!(
+                check
+                    .result(40, |_| Some(Rect::new(0, 0, 600, 600)))
+                    .is_none()
+            );
+            assert!(check.result(100, |_| Some(target)).unwrap().ok);
+            assert!(!check.result(1200, |_| None).unwrap().ok);
+        }
+
+        #[test]
+        fn reload_fails_when_placement_needs_a_retry() {
+            let error =
+                crate::controller::ControllerError::Journal(std::io::ErrorKind::PermissionDenied);
+            let response = reload_response(Some(error));
+            assert!(!response.ok);
+            assert!(response.message.contains("retry"));
+            assert!(reload_response(None).ok);
+        }
 
         #[test]
         fn queued_local_moves_match_individual_moves_and_stop_before_an_edge_or_other_action() {

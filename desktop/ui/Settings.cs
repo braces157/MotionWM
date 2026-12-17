@@ -181,9 +181,9 @@ namespace MotionWM.Desktop
                 {
                     original = document.Text;
                     save.Enabled = false;
-                    status.Text = response == null ? "Saved. Reload acknowledged" : "Saved to disk";
+                    status.Text = response == null ? "Saved and applied" : "Saved to disk";
                     if (response != null)
-                        MessageBox.Show(this, "File saved. MotionWM could not reload it.\n\n" + response,
+                        MessageBox.Show(this, "File saved. MotionWM could not confirm the update.\n\n" + response,
                             Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 }
             }

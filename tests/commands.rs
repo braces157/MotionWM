@@ -97,6 +97,36 @@ fn replay_4_to_2_to_4_and_rapid_alternating_moves_leave_other_monitor_untouched(
 }
 
 #[test]
+fn resize_can_improve_a_deficit_that_placement_already_fits() {
+    let area = Rect::new(0, 0, 1200, 800);
+    let mut model = WorkspaceModel::new(
+        vec![MonitorSpec {
+            monitor_rect: area,
+            work_rect: area,
+            dpi: 96,
+            inner_gap_logical_px: 0,
+            outer_gap_logical_px: 0,
+            ..dual_specs().remove(1)
+        }],
+        0,
+    )
+    .unwrap();
+    for id in [WindowId(1), WindowId(2)] {
+        model.open_window(id, None, None, None, None).unwrap();
+    }
+    model.focus_window(WindowId(1)).unwrap();
+    model.set_min_size(WindowId(2), Some((700, 400))).unwrap();
+    model.resize_focused(ResizeAxis::Width, -2).unwrap();
+    let mut placed = Vec::new();
+    model.collect_visible_placements(&mut placed);
+    assert!(
+        placed
+            .iter()
+            .any(|p| p.window == WindowId(2) && p.rect.width >= 700)
+    );
+}
+
+#[test]
 fn minimum_size_refusal_handle_reuse_drag_and_monitor_removal() {
     let mut model = WorkspaceModel::new(dual_specs(), 1).unwrap();
     let fp1 = HandleFingerprint {

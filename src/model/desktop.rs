@@ -34,8 +34,8 @@ pub(crate) struct Session {
 
 #[derive(Default)]
 pub(crate) struct Disconnected {
-    // Retain placements only for windows still on the fallback workspace.
-    screens: HashMap<String, (String, Screen)>,
+    screens: HashMap<String, Screen>,
+    fallback: HashMap<WindowId, (String, u8, WindowMode)>,
 }
 
 impl Session {
@@ -69,13 +69,28 @@ impl Session {
         }
     }
 
+    // Detached layouts retain their presets, but only the live session
+    // may move a window back from a fallback workspace.
+    pub fn with_detached(mut self, disconnected: &Disconnected) -> Self {
+        for screen in disconnected.screens.values() {
+            let mut saved = screen.clone();
+            saved.modes.clear();
+            self.screens.push(saved);
+        }
+        self
+    }
+
     pub fn save(&self, path: &Path) -> io::Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
         let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, serde_json::to_vec(self)?)?;
-        fs::rename(tmp, path)
+        let data = serde_json::to_vec(self)?;
+        let result = fs::write(&tmp, data).and_then(|()| fs::rename(&tmp, path));
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
     }
 
     pub fn load(path: &Path) -> Option<Self> {
@@ -86,12 +101,15 @@ impl Session {
         (session.version == 1).then_some(session)
     }
 
+    /// Restore workspace metadata even on a fresh login. Only request
+    /// foreground activation when a live window was actually restored.
     pub fn restore(
         self,
         model: &mut WorkspaceModel,
         keys: &[String],
         identities: HashMap<WindowId, Identity>,
         routed: &[WindowId],
+        disconnected: &mut Disconnected,
     ) -> bool {
         let live: HashMap<_, _> = identities.into_iter().map(|(id, key)| (key, id)).collect();
         let ids: HashMap<_, _> = self
@@ -103,9 +121,16 @@ impl Session {
                     .then_some((old, id))
             })
             .collect();
-        if ids.is_empty() {
-            return false;
-        }
+        let detached: Vec<_> = self
+            .screens
+            .iter()
+            .filter(|s| {
+                !keys.contains(&s.key)
+                    && s.active < s.workspaces.len()
+                    && s.workspaces.len() <= MAX_LOCAL_WORKSPACES
+            })
+            .cloned()
+            .collect();
         let mut next = model.clone();
         next.windows.clear();
         for monitor in &mut next.monitors {
@@ -115,6 +140,10 @@ impl Session {
         }
         if !self.populate(&mut next, keys, model, &ids, true) {
             return false;
+        }
+        let restored_windows = !next.windows.is_empty();
+        if !restored_windows {
+            next.focused_monitor = model.focused_monitor;
         }
         let mut extra: Vec<_> = model
             .all_windows()
@@ -140,7 +169,11 @@ impl Session {
         }
         next.refresh_layouts();
         *model = next;
-        true
+        for mut screen in detached {
+            screen.modes.clear();
+            disconnected.screens.insert(screen.key.clone(), screen);
+        }
+        restored_windows
     }
 
     // 'next' has the new physical displays and configured workspace defaults.
@@ -160,11 +193,24 @@ impl Session {
             if !assigned.insert(index)
                 || screen.active >= screen.workspaces.len()
                 || screen.workspaces.len() > MAX_LOCAL_WORKSPACES
-                || screen.area.is_empty()
+                || (restart && screen.area.is_empty() && !screen.modes.is_empty())
             {
                 return false;
             }
             let mon = &mut next.monitors[index];
+            if !restart {
+                let occupied = screen
+                    .workspaces
+                    .iter()
+                    .rposition(|ws| {
+                        !ws.equal_tiles.is_empty()
+                            || !ws.floating.is_empty()
+                            || ws.fullscreen.is_some()
+                            || ws.preset.is_some()
+                    })
+                    .map_or(0, |i| i + 1);
+                mon.max_workspaces = mon.max_workspaces.max(occupied).max(screen.active + 1);
+            }
             let count = screen.workspaces.len().min(mon.max_workspaces);
             mon.active_workspace = screen.active.min(count - 1);
             mon.recent = screen.recent.filter(|&n| {
@@ -305,9 +351,6 @@ impl Session {
                 }
             }
         }
-        if restart && next.windows.is_empty() {
-            return false;
-        }
         if let Some(index) = keys.iter().position(|k| k == &self.focused) {
             next.focused_monitor = index;
         }
@@ -326,45 +369,35 @@ impl Disconnected {
         let primary = next.focused_monitor;
         let mut layout = Session::capture(old, old_keys, HashMap::new());
         let ids = old.all_windows().map(|w| (w.id, w.id)).collect();
-        // Reconnected panels claim their surviving windows before fallback
-        // workspaces. Do not move back an app the user has reassigned.
-        let mut returning = Vec::new();
-        for key in keys {
-            if let Some((fallback, mut screen)) = self.screens.remove(key) {
-                for (i, ws) in screen.workspaces.iter().enumerate() {
-                    for id in ws
-                        .equal_tiles
-                        .iter()
-                        .map(|tile| tile.id)
-                        .chain(ws.stacks.iter().flat_map(|s| s.iter().skip(1).copied()))
-                        .chain(ws.floating.iter().copied())
-                        .chain(ws.fullscreen)
-                    {
-                        if old.window(id).is_none_or(|w| {
-                            old_keys[w.monitor] != fallback
-                                || usize::from(w.workspace) != i + 1
-                                || w.mode != *screen.modes.get(&id).unwrap_or(&w.mode)
-                                    && !matches!(
-                                        (w.mode, screen.modes.get(&id)),
-                                        (
-                                            WindowMode::Floating { .. },
-                                            Some(WindowMode::Floating { .. })
-                                        )
-                                    )
-                        }) {
-                            screen.modes.remove(&id);
-                        }
-                    }
-                }
-                returning.push(screen);
-            }
+        // Stage the new cache until the complete display set passes validation.
+        let mut cached = self.screens.clone();
+        for screen in cached.values_mut() {
+            screen.modes.retain(|id, _| {
+                let Some(w) = old.window(*id) else {
+                    return false;
+                };
+                self.fallback.get(id).is_some_and(|(key, workspace, mode)| {
+                    *key == old_keys[w.monitor]
+                        && *workspace == w.workspace
+                        && (*mode == w.mode
+                            || matches!(
+                                (mode, w.mode),
+                                (WindowMode::Floating { .. }, WindowMode::Floating { .. })
+                            ))
+                })
+            });
         }
-        for screen in layout.screens {
+        let mut returning: Vec<_> = keys.iter().filter_map(|key| cached.remove(key)).collect();
+        for mut screen in layout.screens {
             if keys.contains(&screen.key) {
                 returning.push(screen);
             } else {
-                self.screens
-                    .insert(screen.key.clone(), (keys[primary].clone(), screen));
+                // A second disconnect must not overwrite a window's original home.
+                screen.modes.retain(|id, _| {
+                    !cached.values().any(|s| s.modes.contains_key(id))
+                        && !returning.iter().any(|s| s.modes.contains_key(id))
+                });
+                cached.insert(screen.key.clone(), screen);
             }
         }
         layout.screens = returning;
@@ -401,6 +434,15 @@ impl Disconnected {
             next.collapse_trailing_empty(index);
         }
         next.refresh_layouts();
+        self.fallback = cached
+            .values()
+            .flat_map(|s| s.modes.keys())
+            .filter_map(|&id| {
+                let w = next.window(id)?;
+                Some((id, (keys[w.monitor].clone(), w.workspace, w.mode)))
+            })
+            .collect();
+        self.screens = cached;
         Some(next)
     }
 }
@@ -542,6 +584,33 @@ mod tests {
     }
 
     #[test]
+    fn empty_workspace_and_detached_preset_survive_a_clean_restart() {
+        let mut m = screens();
+        m.switch_workspace(Some(0), 8).unwrap();
+        m.set_workspace_layout_mode(0, 8, LayoutMode::Rows).unwrap();
+        m.save_layout();
+        m.switch_workspace(Some(0), 2).unwrap();
+        m.switch_workspace(Some(1), 3).unwrap();
+        let single = || WorkspaceModel::new(vec![spec("main", 0, 2880, 1800, 168)], 0).unwrap();
+        let only = ["main".to_owned()];
+        let mut cache = Disconnected::default();
+        let single_model = cache.reconcile(&m, &keys(), single(), &only).unwrap();
+        let saved = Session::capture(&single_model, &only, HashMap::new()).with_detached(&cache);
+        let mut restarted = single();
+        let mut cache = Disconnected::default();
+        assert!(!saved.restore(&mut restarted, &only, HashMap::new(), &[], &mut cache));
+        assert_eq!(restarted.active_workspace(0), Some(3));
+        let mut back = cache
+            .reconcile(&restarted, &only, screens(), &keys())
+            .unwrap();
+        back.switch_workspace(Some(0), 8).unwrap();
+        back.set_workspace_layout_mode(0, 8, LayoutMode::Grid)
+            .unwrap();
+        back.load_layout();
+        assert_eq!(back.workspace_layout_mode(0, 8), Some(LayoutMode::Rows));
+    }
+
+    #[test]
     fn hotplug_restores_survivors_and_respects_manual_moves_while_detached() {
         let mut m = screens();
         open(&mut m, 1, 1, 1, None);
@@ -616,7 +685,13 @@ mod tests {
                 open(&mut fresh, i, 1, 1, None);
             }
             let live = ids(&fresh);
-            assert!(Session::capture(&m, &keys(), ids(&m)).restore(&mut fresh, &keys(), live, &[]));
+            assert!(Session::capture(&m, &keys(), ids(&m)).restore(
+                &mut fresh,
+                &keys(),
+                live,
+                &[],
+                &mut Disconnected::default()
+            ));
             assert_eq!(
                 visible(&fresh).iter().map(|p| p.1).collect::<Vec<_>>(),
                 original.iter().map(|p| p.1).collect::<Vec<_>>()
@@ -670,11 +745,13 @@ mod tests {
                     .unwrap();
             }
             let live = ids(&fresh);
-            assert!(
-                Session::load(&path)
-                    .unwrap()
-                    .restore(&mut fresh, &keys(), live, &[])
-            );
+            assert!(Session::load(&path).unwrap().restore(
+                &mut fresh,
+                &keys(),
+                live,
+                &[],
+                &mut Disconnected::default()
+            ));
             assert_eq!(fresh.active_workspace(0), Some(3));
             assert_eq!(fresh.active_workspace(1), Some(5));
             assert_eq!(fresh.focused_window(), Some(WindowId(3)));
@@ -689,11 +766,13 @@ mod tests {
             open(&mut changed, 3, 1, 1, None);
             let mut live = ids(&changed);
             live.get_mut(&WindowId(2)).unwrap().started += 1;
-            assert!(
-                Session::load(&path)
-                    .unwrap()
-                    .restore(&mut changed, &keys(), live, &[])
-            );
+            assert!(Session::load(&path).unwrap().restore(
+                &mut changed,
+                &keys(),
+                live,
+                &[],
+                &mut Disconnected::default()
+            ));
             assert_eq!(changed.window(WindowId(2)).unwrap().workspace, 5);
             assert_eq!(visible(&changed).len(), 2);
             assert_eq!(changed.all_windows().count(), 2);

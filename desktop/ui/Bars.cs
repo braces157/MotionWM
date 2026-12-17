@@ -64,7 +64,7 @@ namespace MotionWM.Desktop
         }
         sealed class State { public string type { get; set; } }
 
-        readonly string path;
+        readonly string path, address;
         readonly JavaScriptSerializer json = new JavaScriptSerializer();
         readonly Dictionary<IntPtr, Overlay> tabs = new Dictionary<IntPtr, Overlay>();
         readonly Dictionary<IntPtr, Overlay> frames = new Dictionary<IntPtr, Overlay>();
@@ -73,16 +73,17 @@ namespace MotionWM.Desktop
         Theme theme;
         bool paused, requested, dirty;
 
-        internal Bars(string config)
+        internal Bars(string config, string endpoint)
         {
             path = config;
+            address = endpoint;
             Application.Idle += Start;
         }
 
-        internal static Uri Endpoint(string config)
+        internal static Uri Endpoint(string config, string address = null)
         {
-            var doc = new Document(ConfigStore.Read(config));
-            string address = doc.Get("bar_compat", "bind_addr", "127.0.0.1:6123");
+            if (address == null)
+                address = new Document(ConfigStore.Read(config)).Get("bar_compat", "bind_addr", "127.0.0.1:6123");
             var endpoint = new Uri("ws://" + address + "/");
             IPAddress ip;
             if (!IPAddress.TryParse(endpoint.DnsSafeHost, out ip) || !IPAddress.IsLoopback(ip) ||
@@ -107,7 +108,7 @@ namespace MotionWM.Desktop
                     {
                         ws.Options.Proxy = null;
                         using (var timeout = new CancellationTokenSource(2500))
-                            await ws.ConnectAsync(Endpoint(path), timeout.Token);
+                            await ws.ConnectAsync(Endpoint(path, address), timeout.Token);
                         requested = dirty = false;
                         await Send(ws, "sub -e all");
                         await Refresh(ws);

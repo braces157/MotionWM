@@ -26,6 +26,7 @@ struct MockWindow {
 
 #[derive(Default)]
 struct MockBackend {
+    minimums: HashMap<isize, (i32, i32)>,
     fixed_size: bool,
     windows: HashMap<isize, MockWindow>,
     foreground: Option<isize>,
@@ -94,6 +95,10 @@ impl PlatformBackend for MockBackend {
 
     fn extended_frame_bounds(&self, hwnd: isize) -> Option<Rect> {
         self.windows.get(&hwnd).map(|w| w.bounds)
+    }
+
+    fn minimum_size(&self, fp: HandleFingerprint) -> Option<(i32, i32)> {
+        self.minimums.get(&fp.hwnd).copied()
     }
 
     fn set_bounds(
@@ -2104,6 +2109,41 @@ fn fixed_float_transfer_corrects_frame_padding_once_then_accepts_the_native_size
 }
 
 #[test]
+fn delayed_transfer_refits_the_destination_before_testing_for_refusal() {
+    use motionwm::layout::Direction;
+    let mut ctrl = controller();
+    open(&mut ctrl, 2, 0, 0);
+    open(&mut ctrl, 1, 1, 0);
+    ctrl.poll_settle_checks(500);
+    let source = ctrl.backend().windows[&1].bounds;
+    ctrl.execute_command(
+        ManagerCommand::MoveDirection {
+            direction: Direction::Left,
+        },
+        1_000_000_000,
+    )
+    .unwrap();
+    let target = ctrl.backend().windows[&1].bounds;
+    assert!(target.width < 650);
+    ctrl.backend_mut().windows.get_mut(&1).unwrap().bounds = source;
+    ctrl.poll_settle_checks(1040);
+    ctrl.backend_mut().minimums.insert(1, (650, 200));
+    ctrl.backend_mut().windows.get_mut(&1).unwrap().bounds =
+        Rect::new(target.x, target.y, 650, target.height);
+    let actions = ctrl.poll_settle_checks(1080);
+    assert!(actions.contains(&SettleAction::LayoutAdjusted {
+        window: WindowId(1)
+    }));
+    assert_eq!(ctrl.backend().windows[&1].bounds.width, 650);
+    assert_eq!(ctrl.backend().windows[&2].bounds.width, 327);
+    assert!(
+        ctrl.poll_settle_checks(1500)
+            .iter()
+            .all(|a| matches!(a, SettleAction::Matched { .. }))
+    );
+}
+
+#[test]
 fn transfer_still_on_source_monitor_does_not_spend_the_dpi_correction() {
     let mut ctrl = controller();
     open(&mut ctrl, 1, 1, 0);
@@ -2333,6 +2373,27 @@ fn native_fullscreen_preserves_tile_slot_skips_bounds_keeps_siblings_and_restore
         w1_calls_before + 1
     );
     assert!(!ctrl.has_active_previews());
+}
+
+#[test]
+fn a_background_route_preserves_unmanaged_foreground() {
+    let mut ctrl = controller();
+    open(&mut ctrl, 1, 1, 1);
+    let fp = HandleFingerprint { hwnd: 2, pid: 2 };
+    ctrl.backend_mut().register(fp, Rect::new(0, 0, 400, 300));
+    ctrl.backend_mut().foreground = Some(999);
+    ctrl.execute_command(
+        ManagerCommand::RouteWindow {
+            window: WindowId(2),
+            handle: fp,
+            monitor: 1,
+            workspace: 2,
+        },
+        2,
+    )
+    .unwrap();
+    assert!(ctrl.recovery().contains(fp));
+    assert_eq!(ctrl.backend().foreground, Some(999));
 }
 
 #[test]

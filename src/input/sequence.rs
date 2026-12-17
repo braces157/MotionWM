@@ -16,15 +16,20 @@ enum Batch {
 
 /// Only trusted, local hotkeys can produce a batch containing a launch.
 #[derive(Clone, Debug)]
-pub struct KeyboardInput(Batch);
+pub struct KeyboardInput(Batch, Option<super::ModeChange>);
 
 impl KeyboardInput {
     pub(super) fn single(action: InputAction) -> Self {
-        Self(Batch::Single(action))
+        Self(Batch::Single(action), None)
     }
 
     pub(super) fn sequence(steps: Vec<Step>) -> Self {
-        Self(Batch::Sequence(steps.into()))
+        Self(Batch::Sequence(steps.into()), None)
+    }
+
+    pub(super) fn with_end_mode(mut self, mode: Option<super::ModeChange>) -> Self {
+        self.1 = mode;
+        self
     }
 
     /// Peeking must never run a launch or look through a sequence boundary.
@@ -41,27 +46,37 @@ impl KeyboardInput {
         self.dispatch(|program, args| {
             if let Err(err) = Command::new(program).args(args).spawn() {
                 eprintln!("MotionWM could not launch {program:?}: {err}");
+                return false;
             }
+            true
         })
     }
 
     fn dispatch(
         self,
-        mut launch: impl FnMut(&str, &[String]),
+        mut launch: impl FnMut(&str, &[String]) -> bool,
     ) -> impl Iterator<Item = InputAction> {
-        let count = match &self.0 {
-            Batch::Single(_) => 1,
-            Batch::Sequence(steps) => steps.len(),
-        };
-        (0..count).filter_map(move |i| match &self.0 {
-            Batch::Single(action) => Some(*action),
-            Batch::Sequence(steps) => match &steps[i] {
-                Step::Dispatch(action) => Some(*action),
-                Step::Launch { program, args } => {
-                    launch(program, args);
-                    None
+        let mut index = 0;
+        let mut end = self.1;
+        std::iter::from_fn(move || {
+            loop {
+                let i = index;
+                index += 1;
+                match &self.0 {
+                    Batch::Single(action) => return (i == 0).then_some(*action),
+                    Batch::Sequence(steps) => match steps.get(i) {
+                        Some(Step::Dispatch(action)) => return Some(*action),
+                        Some(Step::Launch { program, args }) => {
+                            if !launch(program, args) {
+                                end = None;
+                                index = steps.len();
+                                return None;
+                            }
+                        }
+                        None => return end.take().map(InputAction::FinishMode),
+                    },
                 }
-            },
+            }
         })
     }
 }
@@ -176,11 +191,18 @@ mod tests {
             is_key_down: false,
         };
         assert!(router.route_input(up).0.consume(false));
+        let mut failed = input.clone().unwrap().dispatch(|_, _| false);
+        assert!(matches!(
+            failed.next(),
+            Some(InputAction::Command(M::SwitchWorkspace { .. }))
+        ));
+        assert_eq!(failed.next(), None);
         let launched = Cell::new(false);
         let mut actions = input.unwrap().dispatch(|program, args| {
             assert!(!launched.replace(true));
             assert_eq!(program, r"C:\Tools with spaces\wt.exe");
             assert_eq!(args, ["--title", "test ; \"ok\"", "", "&"]);
+            true
         });
         assert_eq!(
             actions.next(),
@@ -223,9 +245,13 @@ mod tests {
         }
         let (_, input) = router.route_input(down(vk::KEY_T));
         assert!(router.route_input(down(vk::KEY_T)).1.is_none());
-        assert_eq!(router.mode_name(), None);
+        assert_eq!(router.mode_name(), Some("tools"));
+        let mut actions = input.unwrap().into_actions().collect::<Vec<_>>();
+        let Some(InputAction::FinishMode(change)) = actions.pop() else {
+            panic!("missing terminal mode")
+        };
         assert_eq!(
-            input.unwrap().into_actions().collect::<Vec<_>>(),
+            actions,
             [
                 InputAction::Command(M::SendToWorkspace {
                     monitor: None,
@@ -235,6 +261,13 @@ mod tests {
                 InputAction::Command(M::LoadLayout),
             ]
         );
+        let mut reloaded = router.clone();
+        reloaded.configure(&cfg).unwrap();
+        reloaded.change_mode(super::super::bindings::Mode::Custom(Some(0)));
+        reloaded.finish_mode(change);
+        assert_eq!(reloaded.mode_name(), Some("tools"));
+        router.finish_mode(change);
+        assert_eq!(router.mode_name(), None);
     }
 
     #[test]

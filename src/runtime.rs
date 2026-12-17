@@ -765,6 +765,7 @@ pub mod live {
                 &display_keys(&last_displays),
                 window_identities(&by_hwnd),
                 &routed,
+                &mut disconnected,
             )
         });
         if let Err(err) = controller.install_desktop(
@@ -781,7 +782,7 @@ pub mod live {
         apply_all_decorations(&mut controller, &by_hwnd, initial_highlighted, &config);
 
         // Start GlazeWM-compatible WebSocket server for YASB / Caelestia / Zebar / custom bars.
-        let initial_snap = build_bar_snapshot(controller.model(), false, &by_hwnd);
+        let initial_snap = build_bar_snapshot(controller.model(), &by_hwnd);
         let bar_ws = if config.bar_compat.enabled {
             let ws_wake = Arc::clone(&wake_fn);
             match CompatWsServer::start_with_wake(
@@ -809,11 +810,11 @@ pub mod live {
         let mut bars_started = false;
         if let Some(ws) = &bar_ws {
             ws.set_appearance(&config.appearance);
-            bars_started = start_bars(&config, config_path.as_deref());
+            bars_started = start_bars(&config, ws.local_addr());
             if bars_started && config.appearance.stack_tabs {
                 controller.model_mut().configure_profiles(&config, true);
                 reapply_visible_bounds(&mut controller, &by_hwnd, initial_highlighted, &config);
-                ws.update_snapshot(build_bar_snapshot(controller.model(), false, &by_hwnd));
+                ws.update_snapshot(build_bar_snapshot(controller.model(), &by_hwnd));
                 ws.publish_event("workspace_updated", json!({}));
             }
         }
@@ -851,9 +852,10 @@ pub mod live {
             renderer.mode().as_str()
         );
 
-        let mut last_binding_mode = (false, None);
+        let mut last_binding_mode = ((false, None), None);
         let mut last_foreground = controller.backend().foreground_hwnd();
         let mut refresh_at = None;
+        let mut placement_pending = false;
         let mut launcher_focus: Option<LauncherFocus> = None;
         let mut pending_focus: Option<PendingFocus> = None;
         let mut last_settle_poll = Instant::now();
@@ -978,7 +980,6 @@ pub mod live {
                         &by_hwnd,
                         &config,
                         bar_ws.as_ref(),
-                        kb_hook.in_resize_mode(),
                         ManagerCommand::FocusWindow {
                             window: meta.window_id,
                         },
@@ -1062,7 +1063,6 @@ pub mod live {
                                     &by_hwnd,
                                     &config,
                                     bar_ws.as_ref(),
-                                    kb_hook.in_resize_mode(),
                                     ManagerCommand::SwitchWorkspace {
                                         monitor: Some(mon_idx),
                                         workspace: ws,
@@ -1088,7 +1088,14 @@ pub mod live {
                                 launcher_focus = None;
                             }
                         }
+                        InputAction::FinishMode(change) => KeyboardHookGuard::finish_mode(change),
                         InputAction::Command(cmd) => {
+                            if !single
+                                && controller.model().is_paused()
+                                && cmd != ManagerCommand::TogglePause
+                            {
+                                break;
+                            }
                             let cmd = if single {
                                 batch_moves(controller.model(), cmd, &mut inputs, |i| {
                                     i.single_command()
@@ -1097,7 +1104,7 @@ pub mod live {
                                 cmd
                             };
                             let old_focus = controller.model().focused_window();
-                            execute_and_animate(
+                            if !execute_and_animate(
                                 &mut controller,
                                 &mut renderer,
                                 &pacer,
@@ -1105,14 +1112,15 @@ pub mod live {
                                 &by_hwnd,
                                 &config,
                                 bar_ws.as_ref(),
-                                kb_hook.in_resize_mode(),
                                 cmd,
                                 command_start_ns(cmd, now_ns, origin),
                                 &mut pending_focus,
                                 &mut pending_decorations,
                                 &mut hover,
                                 &mut last_foreground,
-                            );
+                            ) {
+                                break;
+                            }
                             if config.layout.mouse_follows_focus
                                 && !mouse_pressed()
                                 && !controller.model().is_paused()
@@ -1155,12 +1163,17 @@ pub mod live {
                 }
             }
             // Detect binding mode changes for YASB/Zebar binding mode widgets.
-            let in_resize = kb_hook.in_resize_mode();
-            let binding_mode = kb_hook.mode_id();
+            let binding_mode = KeyboardHookGuard::mode_snapshot();
+            let ((in_resize, _), _) = binding_mode;
             if binding_mode != last_binding_mode {
                 last_binding_mode = binding_mode;
                 if let Some(ws) = &bar_ws {
-                    let snap = build_bar_snapshot(controller.model(), in_resize, &by_hwnd);
+                    let snap = bar_snapshot_for_mode(
+                        controller.model(),
+                        in_resize,
+                        last_binding_mode.1.clone(),
+                        &by_hwnd,
+                    );
                     let modes = snap.binding_modes_json();
                     ws.update_snapshot(snap);
                     ws.publish_event("binding_modes_changed", modes);
@@ -1179,7 +1192,7 @@ pub mod live {
                     CompatCommand::SendToWorkspace { ref name }
                     | CompatCommand::FocusWorkspace { ref name }
                     | CompatCommand::MoveToWorkspace { ref name } => {
-                        let snap = build_bar_snapshot(model, in_resize, &by_hwnd);
+                        let snap = build_bar_snapshot(model, &by_hwnd);
                         let Some((mon, workspace)) = config
                             .workspaces
                             .iter()
@@ -1279,7 +1292,6 @@ pub mod live {
                     &by_hwnd,
                     &config,
                     bar_ws.as_ref(),
-                    in_resize,
                     command,
                     command_start_ns(command, now_ns, origin),
                     &mut pending_focus,
@@ -1305,7 +1317,6 @@ pub mod live {
                     &rules,
                     &config,
                     bar_ws.as_ref(),
-                    in_resize,
                     &mut next_win_id,
                     &mut by_hwnd,
                     &mut hwnd_by_win,
@@ -1323,14 +1334,21 @@ pub mod live {
             {
                 refresh_at = None;
                 match inspect_displays(config.gap_config()) {
-                    Ok(report) if report.displays == last_displays => {}
+                    Ok(report) if report.displays == last_displays && !placement_pending => {}
                     Ok(report) if let Some(next) = desktop_model(&report.displays, &config) => {
-                        if let Some(mut model) = disconnected.reconcile(
-                            controller.model(),
-                            &display_keys(&last_displays),
-                            next,
-                            &display_keys(&report.displays),
-                        ) {
+                        let reconciled = if report.displays == last_displays {
+                            // Installation committed the model before placement failed.
+                            // Keep intervening user changes and the reconnect cache.
+                            Some(controller.model().clone())
+                        } else {
+                            disconnected.reconcile(
+                                controller.model(),
+                                &display_keys(&last_displays),
+                                next,
+                                &display_keys(&report.displays),
+                            )
+                        };
+                        if let Some(mut model) = reconciled {
                             model.configure_profiles(
                                 &config,
                                 bars_started && config.appearance.stack_tabs,
@@ -1345,25 +1363,30 @@ pub mod live {
                                 .backend()
                                 .foreground_hwnd()
                                 .is_some_and(|h| by_hwnd.contains_key(&h));
-                            if let Err(err) =
-                                controller.install_desktop(model, config.motion, now_ns, focus)
-                            {
+                            let placement =
+                                controller.install_desktop(model, config.motion, now_ns, focus);
+                            placement_pending = placement.is_err();
+                            if let Err(err) = placement {
                                 eprintln!("Display placement failed: {err}");
+                                refresh_at = Some(now_ms.saturating_add(1000));
                             }
-                            last_displays = report.displays;
-                            renderer.rebuild(&last_displays, &config);
+                            if last_displays != report.displays {
+                                last_displays = report.displays;
+                                renderer.rebuild(&last_displays, &config);
+                            }
                             sync_visible_windows(controller.model(), &mut renderer);
                             let focused = controller.model().focused_window();
                             apply_all_decorations(&mut controller, &by_hwnd, focused, &config);
                             last_foreground = controller.backend().foreground_hwnd();
-                            if let Some(ws) = bar_ws.as_ref() {
+                            if !placement_pending && let Some(ws) = bar_ws.as_ref() {
                                 ws.update_snapshot(build_bar_snapshot(
                                     controller.model(),
-                                    in_resize,
                                     &by_hwnd,
                                 ));
                                 ws.publish_event("monitor_updated", json!({}));
                             }
+                        } else {
+                            refresh_at = Some(now_ms.saturating_add(1000));
                         }
                     }
                     _ => refresh_at = Some(now_ms.saturating_add(1000)),
@@ -1413,7 +1436,6 @@ pub mod live {
                         &mut hwnd_by_win,
                         &config,
                         bar_ws.as_ref(),
-                        in_resize,
                         now_ns,
                         &mut pending_focus,
                         &mut pending_decorations,
@@ -1454,7 +1476,7 @@ pub mod live {
             {
                 ws.set_appearance(&config.appearance);
                 if !bars_started {
-                    bars_started = start_bars(&config, config_path.as_deref());
+                    bars_started = start_bars(&config, ws.local_addr());
                 }
             }
             if layout_changed {
@@ -1463,17 +1485,15 @@ pub mod live {
                 next.configure_profiles(&config, bars_started && config.appearance.stack_tabs);
                 if let Err(err) = controller.install_desktop(next, config.motion, now_ns, false) {
                     eprintln!("Reload placement failed: {err}");
+                    placement_pending = true;
+                    refresh_at = Some(now_ms.saturating_add(1000));
                 }
                 sync_visible_windows(controller.model(), &mut renderer);
             }
             if (ipc_outcome.reloaded || previous_paused != controller.model().is_paused())
                 && let Some(ws) = &bar_ws
             {
-                ws.update_snapshot(build_bar_snapshot(
-                    controller.model(),
-                    kb_hook.in_resize_mode(),
-                    &by_hwnd,
-                ));
+                ws.update_snapshot(build_bar_snapshot(controller.model(), &by_hwnd));
                 ws.publish_event("workspace_updated", json!({}));
             }
 
@@ -1490,7 +1510,8 @@ pub mod live {
                 && !controller.model().is_paused()
                 && controller.model().dragging_window().is_none()
                 && !renderer.is_visible()
-                && launcher_focus.is_none();
+                && launcher_focus.is_none()
+                && (!config.layout.focus_follows_cursor || pending_focus.is_none());
             if hover_dirty && hover_poll_eligible && hover.can_poll(now_ms) {
                 hover_dirty = false;
                 let fg_allows_hover = foreground.is_none_or(|fg| {
@@ -1532,7 +1553,6 @@ pub mod live {
                             &by_hwnd,
                             &config,
                             bar_ws.as_ref(),
-                            in_resize,
                             ManagerCommand::FocusWindow { window },
                             now_ns,
                             &mut pending_focus,
@@ -1645,7 +1665,6 @@ pub mod live {
                             &by_hwnd,
                             &config,
                             bar_ws.as_ref(),
-                            in_resize,
                             ManagerCommand::FloatRefusing {
                                 window,
                                 actual: observed,
@@ -1658,12 +1677,15 @@ pub mod live {
                         );
                     }
                 }
-                if settled
-                    .iter()
-                    .any(|a| matches!(a, crate::controller::SettleAction::FloatAdjusted { .. }))
-                    && let Some(ws) = bar_ws.as_ref()
+                if settled.iter().any(|a| {
+                    matches!(
+                        a,
+                        crate::controller::SettleAction::FloatAdjusted { .. }
+                            | crate::controller::SettleAction::LayoutAdjusted { .. }
+                    )
+                }) && let Some(ws) = bar_ws.as_ref()
                 {
-                    ws.update_snapshot(build_bar_snapshot(controller.model(), in_resize, &by_hwnd));
+                    ws.update_snapshot(build_bar_snapshot(controller.model(), &by_hwnd));
                     ws.publish_event("workspace_updated", json!({}));
                 }
                 if !controller.has_active_previews() && renderer.has_post_slide_hold() {
@@ -1720,7 +1742,6 @@ pub mod live {
                             &mut renderer,
                             &mut by_hwnd,
                             bar_ws.as_ref(),
-                            in_resize,
                         );
                         if title_refreshed
                             && by_hwnd.get(&fg_hwnd).is_some_and(|meta| {
@@ -1737,7 +1758,6 @@ pub mod live {
                                 &mut hwnd_by_win,
                                 &config,
                                 bar_ws.as_ref(),
-                                in_resize,
                                 now_ns,
                                 &mut pending_focus,
                                 &mut pending_decorations,
@@ -1800,7 +1820,8 @@ pub mod live {
                 && !controller.model().is_paused()
                 && controller.model().dragging_window().is_none()
                 && !renderer.is_visible()
-                && launcher_focus.is_none();
+                && launcher_focus.is_none()
+                && (!config.layout.focus_follows_cursor || pending_focus.is_none());
             let wait_ms = if hover_wait_eligible {
                 hover.wait_ms(now_wait_ms, wait_ms)
             } else {
@@ -1820,15 +1841,16 @@ pub mod live {
             controller.model(),
             &display_keys(&last_displays),
             window_identities(&by_hwnd),
-        );
-        controller.backend_mut().restore_styles();
+        )
+        .with_detached(&disconnected);
+        let unrestored_styles = controller.backend_mut().restore_styles();
         let report = controller.emergency_stop_and_restore();
         if let Err(err) = saved.save(&session_path) {
             eprintln!("Could not save session: {err}");
         }
         println!(
-            "MotionWM session exited cleanly (restored={}, skipped_stale={}, failed={}).",
-            report.restored, report.skipped_stale, report.failed
+            "MotionWM session ended (restored={}, skipped_stale={}, failed={}, unrestored_styles={}).",
+            report.restored, report.skipped_stale, report.failed, unrestored_styles
         );
         Ok(())
     }
@@ -1970,14 +1992,15 @@ pub mod live {
         by_hwnd: &HashMap<isize, ManagedMeta>,
         config: &MotionConfig,
         bar_ws: Option<&CompatWsServer>,
-        in_resize_mode: bool,
         command: ManagerCommand,
         now_ns: u64,
         pending_focus: &mut Option<PendingFocus>,
         pending_decorations: &mut PendingDecorations,
         hover: &mut HoverHighlight,
         last_foreground: &mut Option<isize>,
-    ) {
+    ) -> bool {
+        let background_route = matches!(command, ManagerCommand::RouteWindow { handle, .. }
+            if controller.backend().foreground_hwnd() != Some(handle.hwnd));
         if matches!(command, ManagerCommand::ToggleMinimized) {
             clear_hover_highlight(
                 hover,
@@ -1999,7 +2022,7 @@ pub mod live {
                 renderer.clear_capture();
                 let _ = unsafe { ShowWindowAsync(HWND(fp.hwnd as *mut _), SW_MINIMIZE) };
             }
-            return;
+            return true;
         }
         if matches!(command, ManagerCommand::CloseWindow { window: None }) {
             clear_hover_highlight(
@@ -2021,7 +2044,7 @@ pub mod live {
                     PostMessageW(Some(HWND(hwnd as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0))
                 };
             }
-            return;
+            return true;
         }
         let prev_hovered = hover.clear();
         let workspace_area = command
@@ -2090,7 +2113,7 @@ pub mod live {
                         }
                     }
                 }
-                return;
+                return false;
             }
         };
 
@@ -2210,7 +2233,7 @@ pub mod live {
         }
 
         if let Some(ws) = bar_ws {
-            let snap = build_bar_snapshot(controller.model(), in_resize_mode, by_hwnd);
+            let snap = build_bar_snapshot(controller.model(), by_hwnd);
             let event_name = match command {
                 ManagerCommand::DropTile { .. }
                     if transition.before.iter().any(|p| {
@@ -2261,7 +2284,8 @@ pub mod live {
             {
                 ws.publish_event("tiling_direction_changed", json!({}));
             }
-            if event_name == "focused_container_moved"
+            if (event_name == "focused_container_moved"
+                || matches!(command, ManagerCommand::CycleStack { .. }))
                 && (transition.focused_monitor_before != transition.focused_monitor_after
                     || transition.focused_window_before != transition.focused_window_after)
             {
@@ -2270,28 +2294,8 @@ pub mod live {
             ws.publish_event(event_name, payload);
         }
 
-        if matches!(
-            command,
-            ManagerCommand::SwitchWorkspace { .. }
-                | ManagerCommand::MoveWorkspace { .. }
-                | ManagerCommand::RecentWorkspace
-                | ManagerCommand::SendToWorkspace { .. }
-                | ManagerCommand::CycleStack { .. }
-                | ManagerCommand::RouteWindow { .. }
-                | ManagerCommand::MoveAndFollow { .. }
-                | ManagerCommand::FocusDirection { .. }
-                | ManagerCommand::MoveDirection { .. }
-                | ManagerCommand::MoveToSlot { .. }
-                | ManagerCommand::SwapDirection { .. }
-                | ManagerCommand::DropTile { .. }
-                | ManagerCommand::ToggleFloating
-                | ManagerCommand::ToggleFullscreen
-                | ManagerCommand::ToggleMinimized
-                | ManagerCommand::CloseWindow { .. }
-                | ManagerCommand::MinimizeWindow { .. }
-        ) && (transition.focused_window_after != transition.focused_window_before
-            || transition.focused_monitor_after != transition.focused_monitor_before
-            || matches!(
+        if !background_route
+            && matches!(
                 command,
                 ManagerCommand::SwitchWorkspace { .. }
                     | ManagerCommand::MoveWorkspace { .. }
@@ -2300,7 +2304,29 @@ pub mod live {
                     | ManagerCommand::CycleStack { .. }
                     | ManagerCommand::RouteWindow { .. }
                     | ManagerCommand::MoveAndFollow { .. }
-            ))
+                    | ManagerCommand::FocusDirection { .. }
+                    | ManagerCommand::MoveDirection { .. }
+                    | ManagerCommand::MoveToSlot { .. }
+                    | ManagerCommand::SwapDirection { .. }
+                    | ManagerCommand::DropTile { .. }
+                    | ManagerCommand::ToggleFloating
+                    | ManagerCommand::ToggleFullscreen
+                    | ManagerCommand::ToggleMinimized
+                    | ManagerCommand::CloseWindow { .. }
+                    | ManagerCommand::MinimizeWindow { .. }
+            )
+            && (transition.focused_window_after != transition.focused_window_before
+                || transition.focused_monitor_after != transition.focused_monitor_before
+                || matches!(
+                    command,
+                    ManagerCommand::SwitchWorkspace { .. }
+                        | ManagerCommand::MoveWorkspace { .. }
+                        | ManagerCommand::RecentWorkspace
+                        | ManagerCommand::SendToWorkspace { .. }
+                        | ManagerCommand::CycleStack { .. }
+                        | ManagerCommand::RouteWindow { .. }
+                        | ManagerCommand::MoveAndFollow { .. }
+                ))
         {
             let target_win = transition.focused_window_after;
             let target_hwnd = target_win.and_then(|id| hwnd_by_win.get(&id).copied());
@@ -2311,6 +2337,7 @@ pub mod live {
             ));
         }
         *last_foreground = controller.backend().foreground_hwnd();
+        true
     }
 
     fn refresh_window_title(
@@ -2319,7 +2346,6 @@ pub mod live {
         renderer: &mut ActiveRenderer,
         by_hwnd: &mut HashMap<isize, ManagedMeta>,
         bar_ws: Option<&CompatWsServer>,
-        in_resize_mode: bool,
     ) -> bool {
         let Some(meta) = by_hwnd.get_mut(&hwnd) else {
             return false;
@@ -2337,11 +2363,7 @@ pub mod live {
         meta.bar_meta.title = new_title;
         renderer.invalidate_user_content(wid);
         if let Some(ws) = bar_ws {
-            ws.update_snapshot(build_bar_snapshot(
-                controller.model(),
-                in_resize_mode,
-                by_hwnd,
-            ));
+            ws.update_snapshot(build_bar_snapshot(controller.model(), by_hwnd));
             let event = if controller.model().focused_window() == Some(wid) {
                 "focus_changed"
             } else {
@@ -2363,7 +2385,6 @@ pub mod live {
         hwnd_by_win: &mut HashMap<WindowId, isize>,
         config: &MotionConfig,
         bar_ws: Option<&CompatWsServer>,
-        in_resize_mode: bool,
         now_ns: u64,
         pending_focus: &mut Option<PendingFocus>,
         pending_decorations: &mut PendingDecorations,
@@ -2390,7 +2411,6 @@ pub mod live {
             by_hwnd,
             config,
             bar_ws,
-            in_resize_mode,
             ManagerCommand::CloseWindow { window: Some(id) },
             now_ns,
             pending_focus,
@@ -2412,7 +2432,6 @@ pub mod live {
         rules: &RuleEngine,
         config: &MotionConfig,
         bar_ws: Option<&CompatWsServer>,
-        in_resize_mode: bool,
         next_win_id: &mut u32,
         by_hwnd: &mut HashMap<isize, ManagedMeta>,
         hwnd_by_win: &mut HashMap<WindowId, isize>,
@@ -2447,7 +2466,6 @@ pub mod live {
                     hwnd_by_win,
                     config,
                     bar_ws,
-                    in_resize_mode,
                     now_ns,
                     pending_focus,
                     pending_decorations,
@@ -2475,7 +2493,6 @@ pub mod live {
                             by_hwnd,
                             config,
                             bar_ws,
-                            in_resize_mode,
                             ManagerCommand::FocusWindow {
                                 window: meta.window_id,
                             },
@@ -2561,11 +2578,7 @@ pub mod live {
                             reapply_visible_bounds(controller, by_hwnd, highlighted, config);
                             sync_visible_windows(controller.model(), renderer);
                             if let Some(ws) = bar_ws {
-                                ws.update_snapshot(build_bar_snapshot(
-                                    controller.model(),
-                                    in_resize_mode,
-                                    by_hwnd,
-                                ));
+                                ws.update_snapshot(build_bar_snapshot(controller.model(), by_hwnd));
                             }
                         }
                     } else {
@@ -2595,7 +2608,6 @@ pub mod live {
                             by_hwnd,
                             config,
                             bar_ws,
-                            in_resize_mode,
                             command,
                             now_ns,
                             pending_focus,
@@ -2613,7 +2625,7 @@ pub mod live {
                 }
             }
             SystemEvent::WindowTitleChanged { hwnd } => {
-                if refresh_window_title(hwnd, controller, renderer, by_hwnd, bar_ws, in_resize_mode)
+                if refresh_window_title(hwnd, controller, renderer, by_hwnd, bar_ws)
                     && by_hwnd.get(&hwnd).is_some_and(|meta| {
                         matches!(rules.evaluate(&meta.identity()), WindowRuleAction::Ignore)
                     })
@@ -2628,7 +2640,6 @@ pub mod live {
                         hwnd_by_win,
                         config,
                         bar_ws,
-                        in_resize_mode,
                         now_ns,
                         pending_focus,
                         pending_decorations,
@@ -2652,7 +2663,6 @@ pub mod live {
                         by_hwnd,
                         config,
                         bar_ws,
-                        in_resize_mode,
                         ManagerCommand::MinimizeWindow {
                             window: meta.window_id,
                         },
@@ -2736,7 +2746,6 @@ pub mod live {
                         by_hwnd,
                         config,
                         bar_ws,
-                        in_resize_mode,
                         command,
                         now_ns,
                         pending_focus,
@@ -2768,7 +2777,7 @@ pub mod live {
                     if is_fs
                         && !was_fs
                         && matches!(managed.mode, WindowMode::Tiling)
-                        && !had_caption
+                        && (!had_caption || Win32Backend::caption_hidden_by_manager(hwnd))
                         && tile_covers_monitor(controller.model(), win_id, mon_idx)
                     {
                         is_fs = false;
@@ -2791,7 +2800,6 @@ pub mod live {
                             by_hwnd,
                             config,
                             bar_ws,
-                            in_resize_mode,
                             ManagerCommand::SetNativeFullscreen {
                                 window: win_id,
                                 active: is_fs,
@@ -2956,13 +2964,10 @@ pub mod live {
             .expect("active workspace")
     }
 
-    fn start_bars(config: &MotionConfig, path: Option<&Path>) -> bool {
+    fn start_bars(config: &MotionConfig, endpoint: std::net::SocketAddr) -> bool {
         use std::os::windows::process::CommandExt;
-        if !config
-            .bar_compat
-            .bind_addr
-            .parse::<std::net::SocketAddr>()
-            .is_ok_and(|a| a.ip().is_loopback() && a.port() != 0)
+        if !endpoint.ip().is_loopback()
+            || endpoint.port() == 0
             || !(config.appearance.stack_tabs || config.appearance.border_width > 0)
         {
             return false;
@@ -2975,10 +2980,10 @@ pub mod live {
             return false;
         }
         let mut cmd = std::process::Command::new(ui);
-        cmd.arg("--bars").creation_flags(0x08000000);
-        if let Some(path) = path {
-            cmd.arg("--config").arg(path);
-        }
+        cmd.arg("--bars")
+            .arg("--endpoint")
+            .arg(endpoint.to_string())
+            .creation_flags(0x08000000);
         cmd.spawn().is_ok()
     }
 
@@ -3155,11 +3160,7 @@ pub mod live {
                 && !matches!(managed.mode, WindowMode::NativeFullscreen { .. })
                 && let Some(fp) = managed.handle
             {
-                if matches!(managed.mode, WindowMode::Floating { .. }) {
-                    let _ = controller.backend_mut().set_float_bounds(fp, p.rect);
-                } else {
-                    let _ = controller.backend_mut().set_bounds(fp, p.rect);
-                }
+                let _ = controller.backend_mut().set_bounds(fp, p.rect);
             }
         }
         apply_all_decorations(controller, by_hwnd, highlighted, config);
@@ -3167,7 +3168,16 @@ pub mod live {
 
     fn build_bar_snapshot(
         model: &WorkspaceModel,
+        by_hwnd: &HashMap<isize, ManagedMeta>,
+    ) -> BarStateSnapshot {
+        let ((resize, _), name) = KeyboardHookGuard::mode_snapshot();
+        bar_snapshot_for_mode(model, resize, name, by_hwnd)
+    }
+
+    fn bar_snapshot_for_mode(
+        model: &WorkspaceModel,
         in_resize_mode: bool,
+        name: Option<String>,
         by_hwnd: &HashMap<isize, ManagedMeta>,
     ) -> BarStateSnapshot {
         let mut snapshot = BarStateSnapshot::from_model(model, in_resize_mode, &|win_id| {
@@ -3176,7 +3186,7 @@ pub mod live {
                 .find(|m| m.window_id == win_id)
                 .map(|m| m.bar_meta.clone())
         });
-        snapshot.custom_mode = KeyboardHookGuard::mode_name();
+        snapshot.custom_mode = name;
         snapshot
     }
 

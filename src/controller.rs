@@ -4,7 +4,7 @@ use std::fmt;
 use crate::commands::{CommandDispatcher, ManagerCommand};
 use crate::config::MotionSection;
 use crate::lab::{LifecycleAction, PreviewLifecycle};
-use crate::layout::{Rect, Visibility, WindowId};
+use crate::layout::{Rect, TilePlacement, Visibility, WindowId};
 use crate::model::{HandleFingerprint, ModelError, ModelTransition, WindowMode, WorkspaceModel};
 use crate::recovery::{RecoveryJournal, RecoveryReport};
 use crate::timeline::{MotionTimeline, Pose, TrackTarget, TransitionKind};
@@ -74,6 +74,9 @@ struct SettleTarget {
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum SettleAction {
+    LayoutAdjusted {
+        window: WindowId,
+    },
     FloatAdjusted {
         window: WindowId,
     },
@@ -641,6 +644,7 @@ impl<B: PlatformBackend> Controller<B> {
         let moved_tile = matches!(command, ManagerCommand::DropTile { .. })
             && kind != TransitionKind::SmallAdjustment;
         let should_focus = moved_tile
+            || matches!(command, ManagerCommand::RouteWindow { handle, .. } if self.backend.foreground_hwnd() == Some(handle.hwnd))
             || matches!(
                 command,
                 ManagerCommand::SwitchWorkspace { .. }
@@ -650,7 +654,6 @@ impl<B: PlatformBackend> Controller<B> {
                     | ManagerCommand::CycleStack { .. }
                     | ManagerCommand::Stack(_)
                     | ManagerCommand::Unstack
-                    | ManagerCommand::RouteWindow { .. }
                     | ManagerCommand::MoveAndFollow { .. }
                     | ManagerCommand::FocusDirection { .. }
                     | ManagerCommand::MoveDirection { .. }
@@ -771,7 +774,11 @@ impl<B: PlatformBackend> Controller<B> {
         self.cancel_previews();
         self.settle_queue.clear();
         self.hidden_reflows.clear();
-        self.drag_start = None;
+        if model.dragging_window().is_none()
+            || model.dragging_window() != self.model.dragging_window()
+        {
+            self.drag_start = None;
+        }
         self.current = 0;
         self.previews = Self::previews_for(&model);
         self.model = model;
@@ -846,7 +853,7 @@ impl<B: PlatformBackend> Controller<B> {
                             .is_some_and(|fp| self.recovery.contains(fp))
                 }));
         if place_before_reveal {
-            self.place_visible(transition, kind, now_ms);
+            self.place_visible(&transition.before, &transition.after, kind, now_ms);
         }
 
         // Reveal incoming windows and switch OS focus BEFORE cloaking outgoing windows
@@ -894,7 +901,7 @@ impl<B: PlatformBackend> Controller<B> {
         self.recovery.record_visible_batch(&released);
 
         if !place_before_reveal {
-            self.place_visible(transition, kind, now_ms);
+            self.place_visible(&transition.before, &transition.after, kind, now_ms);
         }
 
         match visibility_error {
@@ -903,17 +910,20 @@ impl<B: PlatformBackend> Controller<B> {
         }
     }
 
-    fn place_visible(&mut self, transition: &ModelTransition, kind: TransitionKind, now_ms: u64) {
-        for after_p in &transition.after {
+    fn place_visible(
+        &mut self,
+        before: &[TilePlacement],
+        after: &[TilePlacement],
+        kind: TransitionKind,
+        now_ms: u64,
+    ) {
+        for after_p in after {
             self.hidden_reflows
                 .remove(&(after_p.monitor, after_p.workspace));
             if self.model.dragging_window() == Some(after_p.window) {
                 continue;
             }
-            let before_p = transition
-                .before
-                .iter()
-                .find(|b| b.window == after_p.window);
+            let before_p = before.iter().find(|b| b.window == after_p.window);
             let transferred = before_p.is_some_and(|b| b.monitor != after_p.monitor);
             let bounds_changed = transferred || before_p.is_none_or(|b| b.rect != after_p.rect);
 
@@ -949,7 +959,7 @@ impl<B: PlatformBackend> Controller<B> {
                             .monitor_usable_rect(p.monitor)
                             .map(|area| (area, p.rect))
                     });
-                if floating {
+                if floating && transferred {
                     let _ = self.backend.set_float_bounds(fp, after_p.rect);
                 } else {
                     let _ = self.backend.set_bounds(fp, after_p.rect);
@@ -1175,6 +1185,54 @@ impl<B: PlatformBackend> Controller<B> {
         Ok((fp, frame))
     }
 
+    fn refresh_transfer_minimum(
+        &mut self,
+        id: WindowId,
+        fp: HandleFingerprint,
+        now_ms: u64,
+    ) -> bool {
+        let Some(win) = self
+            .model
+            .window(id)
+            .copied()
+            .filter(|w| w.mode == WindowMode::Tiling)
+        else {
+            return false;
+        };
+        let minimum = self.backend.minimum_size(fp);
+        if minimum == win.min_size {
+            return false;
+        }
+        let mut before = Vec::new();
+        self.model
+            .collect_workspace_placements(win.monitor, win.workspace, &mut before);
+        if self.model.set_min_size(id, minimum).is_err() {
+            return false;
+        }
+        let mut after = Vec::new();
+        self.model
+            .collect_workspace_placements(win.monitor, win.workspace, &mut after);
+        if before == after {
+            return false;
+        }
+        let pending_transfers: Vec<_> = after
+            .iter()
+            .filter(|p| {
+                self.settle_queue
+                    .get(&p.window)
+                    .is_some_and(|s| s.transferred)
+            })
+            .map(|p| p.window)
+            .collect();
+        self.place_visible(&before, &after, TransitionKind::ReflowOrSwap, now_ms);
+        for sibling in pending_transfers {
+            if let Some(s) = self.settle_queue.get_mut(&sibling) {
+                s.transferred = true;
+            }
+        }
+        before.iter().find(|p| p.window == id) != after.iter().find(|p| p.window == id)
+    }
+
     /// Runs bounded settle verification after placement/transfer settles.
     /// Allows at most ONE correction per unchanged target (never causes a redraw loop).
     pub fn poll_settle_checks(&mut self, now_ms: u64) -> Vec<SettleAction> {
@@ -1202,6 +1260,13 @@ impl<B: PlatformBackend> Controller<B> {
         let mut actions = Vec::with_capacity(due_ids.len());
 
         for id in due_ids {
+            if self
+                .settle_queue
+                .get(&id)
+                .is_some_and(|s| s.due_ms > now_ms)
+            {
+                continue;
+            }
             let Some(mut entry) = self.settle_queue.remove(&id) else {
                 continue;
             };
@@ -1213,8 +1278,12 @@ impl<B: PlatformBackend> Controller<B> {
                 }
             };
             let target = entry.target_rect;
-            if entry.transferred && !entry.rechecked_transfer && target.overlaps(observed) {
-                let _ = self.model.set_min_size(id, self.backend.minimum_size(fp));
+            if entry.transferred
+                && target.overlaps(observed)
+                && self.refresh_transfer_minimum(id, fp, now_ms)
+            {
+                actions.push(SettleAction::LayoutAdjusted { window: id });
+                continue;
             }
             // With SWP_ASYNCWINDOWPOS the first observation can still be on
             // the old display. Its frame padding belongs to the old DPI.
@@ -1285,10 +1354,11 @@ impl<B: PlatformBackend> Controller<B> {
             }
 
             // Bounded single retry: apply final bounds once and mark `corrected_once = true`.
-            let result = if matches!(
-                self.model.window(id).map(|w| w.mode),
-                Some(WindowMode::Floating { .. })
-            ) {
+            let result = if entry.transferred
+                && matches!(
+                    self.model.window(id).map(|w| w.mode),
+                    Some(WindowMode::Floating { .. })
+                ) {
                 self.backend.set_float_bounds(fp, entry.target_rect)
             } else {
                 self.backend.set_bounds(fp, entry.target_rect)

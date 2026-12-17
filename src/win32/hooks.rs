@@ -166,36 +166,33 @@ impl KeyboardHookGuard {
         Ok(Self { hook })
     }
 
-    pub fn mode_id(&self) -> (bool, Option<usize>) {
-        KEYBOARD_STATE
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|s| s.router.custom_mode_id()))
-            .unwrap_or_default()
+    pub fn finish_mode(change: crate::input::ModeChange) {
+        if let Ok(mut guard) = KEYBOARD_STATE.lock()
+            && let Some(state) = guard.as_mut()
+        {
+            state.router.finish_mode(change);
+        }
     }
-    pub fn mode_name() -> Option<String> {
-        KEYBOARD_STATE
-            .lock()
-            .ok()?
-            .as_ref()?
-            .router
-            .mode_name()
-            .map(str::to_owned)
+
+    pub fn mode_snapshot() -> ((bool, Option<usize>), Option<String>) {
+        let Ok(guard) = KEYBOARD_STATE.lock() else {
+            return Default::default();
+        };
+        let Some(state) = guard.as_ref() else {
+            return Default::default();
+        };
+        (
+            state.router.custom_mode_id(),
+            state.router.mode_name().map(str::to_owned),
+        )
     }
+
     pub fn configure(&self, cfg: &crate::config::MotionConfig) {
         if let Ok(mut guard) = KEYBOARD_STATE.lock()
             && let Some(state) = guard.as_mut()
         {
             state.router.configure(cfg).expect("validated bindings");
         }
-    }
-
-    pub fn in_resize_mode(&self) -> bool {
-        KEYBOARD_STATE
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|s| s.router.in_resize_mode()))
-            .unwrap_or(false)
     }
 }
 

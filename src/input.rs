@@ -3,6 +3,7 @@ mod sequence;
 use crate::commands::ManagerCommand;
 use crate::layout::{Direction, ResizeAxis};
 pub(crate) use bindings::Bindings;
+pub use bindings::ModeChange;
 pub use sequence::KeyboardInput;
 use std::time::{Duration, Instant};
 
@@ -78,6 +79,8 @@ pub enum InputAction {
     ReloadConfig,
     /// Exit MotionWM cleanly and restore all hidden windows (Alt + Shift + Q).
     ExitManager,
+    /// Last step of a local binding, delivered only after its earlier actions.
+    FinishMode(ModeChange),
 }
 
 /// Mask Start only when MotionWM owns the shortcut. Windows always sees Left Win down.
@@ -134,6 +137,7 @@ enum KeyState {
 pub struct HotkeyRouter {
     bindings: Bindings,
     pending_binding: Option<KeyboardInput>,
+    mode_epoch: u64,
     custom_mode: Option<usize>,
     win: WinGesture,
     keys: [KeyState; 256],
@@ -153,6 +157,7 @@ impl HotkeyRouter {
         Self {
             bindings: Bindings::default(),
             pending_binding: None,
+            mode_epoch: 0,
             custom_mode: None,
             win: WinGesture::Up,
             keys: [KeyState::Up; 256],
@@ -175,7 +180,9 @@ impl HotkeyRouter {
 
     pub fn reset_modifiers(&mut self) {
         let bindings = std::mem::take(&mut self.bindings);
+        let epoch = self.mode_epoch;
         *self = Self::new(self.resize_step_percent);
+        self.mode_epoch = epoch.wrapping_add(1);
         self.bindings = bindings;
     }
 
@@ -230,7 +237,11 @@ impl HotkeyRouter {
         self.pending_binding = None;
         let pass = KeyDecision::plain(InputAction::PassThrough);
         if !ev.is_key_down
-            && (matches!(ev.vk, vk::LWIN | vk::SHIFT | vk::LSHIFT | vk::RSHIFT)
+            && (ev.vk == vk::LWIN
+                || (matches!(ev.vk, vk::SHIFT | vk::LSHIFT | vk::RSHIFT)
+                    && ![vk::SHIFT, vk::LSHIFT, vk::RSHIFT].iter().any(|&key| {
+                        key != ev.vk && self.keys[usize::from(key)] == KeyState::Passed
+                    }))
                 || self.held_direction.is_some_and(|(key, _, _)| key == ev.vk))
         {
             self.held_direction = None;
@@ -345,8 +356,7 @@ impl HotkeyRouter {
         let shift = held(vk::SHIFT) || held(vk::LSHIFT) || held(vk::RSHIFT);
         let alt = held(vk::ALT) || held(vk::LALT) || held(vk::RALT);
         if alt && key == vk::TAB {
-            self.custom_mode = None;
-            self.resize_mode = false;
+            self.change_mode(bindings::Mode::Custom(None));
             return InputAction::PassThrough;
         }
         let ctrl = held(vk::CTRL) || held(vk::LCTRL) || held(vk::RCTRL);
@@ -457,7 +467,7 @@ impl HotkeyRouter {
             let step = self.resize_step_percent;
             return match key {
                 vk::ESCAPE | vk::RETURN => {
-                    self.resize_mode = false;
+                    self.change_mode(bindings::Mode::Custom(None));
                     InputAction::Consume
                 }
                 vk::KEY_H | vk::LEFT => InputAction::Command(ManagerCommand::Resize {
@@ -495,8 +505,7 @@ impl HotkeyRouter {
                         delta_percent: -step,
                     }),
                     vk::KEY_E => {
-                        self.custom_mode = None;
-                        self.resize_mode = true;
+                        self.change_mode(bindings::Mode::Resize);
                         InputAction::Consume
                     }
                     vk::KEY_R => InputAction::Redraw,
@@ -647,9 +656,13 @@ mod tests {
             send(vk::LWIN, true, 0);
             if shifted {
                 send(vk::LSHIFT, true, 0);
+                send(vk::RSHIFT, true, 0);
             }
             let action = InputAction::Command(command);
             assert_eq!(send(key, true, 0).action, action);
+            if shifted {
+                send(vk::RSHIFT, false, 50);
+            }
             assert_eq!(send(key, true, 300), KeyDecision::plain(action));
             assert_eq!(send(key, true, 330).action, InputAction::Consume);
             assert_eq!(send(key, true, 400).action, action);

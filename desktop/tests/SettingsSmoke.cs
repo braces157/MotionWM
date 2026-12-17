@@ -22,6 +22,12 @@ static class SettingsSmoke
     {
         Application.EnableVisualStyles();
         string path = args[0], original = File.ReadAllText(path);
+        Check(!new Document("[layout]\n\"smart_gaps\" = true").CanEdit &&
+            !new Document("layout.smart_gaps = true").CanEdit &&
+            !new Document("['layout']\nsmart_gaps = true").CanEdit &&
+            new Document("[bindings]\n'Alt+T' = 'launch wt'").CanEdit, "guard unsupported TOML keys");
+        var escaped = new Document("[input]\nbare_win_message = \"a\\\\b\\\"c\\u0021\"");
+        Check(escaped.Get("input", "bare_win_message", "") == "a\\b\"c!", "decode escaped TOML strings");
         using (var f = new Settings(path))
         {
             var field = typeof(Settings).GetField("document", BindingFlags.Instance | BindingFlags.NonPublic);
@@ -60,6 +66,14 @@ static class SettingsSmoke
             try { ConfigStore.Validate(path, original + "x", doc.Text, true).GetAwaiter().GetResult(); }
             catch (IOException) { conflict = true; }
             Check(conflict && File.ReadAllText(path) == original, "preserve concurrent edits");
+            string temp = path + ".race.tmp";
+            File.WriteAllText(temp, original);
+            File.WriteAllText(path, "concurrent");
+            conflict = false;
+            try { ConfigStore.ReplaceChecked(temp, path, original); }
+            catch (IOException) { conflict = true; }
+            Check(conflict && File.ReadAllText(temp + ".bak") == "concurrent", "preserve and report late edits");
+            File.Delete(temp + ".bak");
         }
     }
 }

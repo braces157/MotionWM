@@ -96,7 +96,7 @@ See [tiling profiles and drag controls](docs/tiling-profiles.md) for the full la
 ## Motion and integrations
 
 - **Animations.** Set durations and easing in `[motion]`. The example enables experimental DirectComposition previews on Windows 11 x64 builds 22000 and later when the shared-thumbnail interface is available. We tested build 26300. An app that redraws slowly can briefly show an unpainted edge during expansion. See [animation settings](docs/motion.md).
-- **Status bars.** The example enables a subset of the GlazeWM WebSocket protocol for bars such as YASB, Caelestia and Zebar. The endpoint at `ws://127.0.0.1:6123` exposes window metadata and accepts control commands. Keep it on loopback. If you don’t use a bar, set `enabled = false` in `[bar_compat]` before starting the session.
+- **Status bars.** The example enables a subset of the GlazeWM WebSocket protocol for bars such as YASB, Caelestia and Zebar. The endpoint at `ws://127.0.0.1:6123` exposes window metadata. Any connected client can control windows, overwrite a saved workspace layout or exit MotionWM. The server does not authenticate clients. Keep it on loopback and enable it only if you trust other local apps. If you don’t use a bar, set `enabled = false` in `[bar_compat]` before starting the session.
 
 ## Development
 

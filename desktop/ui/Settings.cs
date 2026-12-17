@@ -181,7 +181,7 @@ namespace MotionWM.Desktop
                 {
                     original = document.Text;
                     save.Enabled = false;
-                    status.Text = response == null ? "Saved and applied" : "Saved to disk";
+                    status.Text = response == null ? "Saved. Reload acknowledged" : "Saved to disk";
                     if (response != null)
                         MessageBox.Show(this, "File saved. MotionWM could not reload it.\n\n" + response,
                             Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
@@ -217,7 +217,7 @@ namespace MotionWM.Desktop
             if (index != 4 && !document.CanEdit)
             {
                 if (page != 4) Navigate(4);
-                status.Text = "Multiline strings require the editor";
+                status.Text = "Use the TOML editor for this file";
                 return;
             }
             page = index;
@@ -339,7 +339,8 @@ namespace MotionWM.Desktop
 
         static string Quote(string s)
         {
-            return "\"" + s.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";
+            return "\"" + s.Replace("\\", "\\\\").Replace("\"", "\\\"")
+                .Replace("\r", "\\r").Replace("\n", "\\n").Replace("\t", "\\t") + "\"";
         }
 
         void Number(string section, string key, string label, int low, int high, int fallback)

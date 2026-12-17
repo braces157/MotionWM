@@ -67,6 +67,22 @@ impl AuthoritativeMonitor {
         }
     }
     pub(super) fn emit(&self, index: usize, i: usize, out: &mut Vec<TilePlacement>) {
+        let start = out.len();
+        self.emit_slots(index, i, out);
+        let ws = &self.workspaces[i];
+        if self.options.tabs && !ws.stacks.is_empty() {
+            for tile in &mut out[start..] {
+                let h = self.reserved_tab_height(ws, tile);
+                tile.rect.y += h;
+                tile.rect.height -= h;
+            }
+        }
+    }
+    fn reserved_tab_height(&self, ws: &AuthoritativeWorkspace, tile: &TilePlacement) -> i32 {
+        let h = self.tab_height(ws, tile.window);
+        if tile.rect.height > 2 * h { h } else { 0 }
+    }
+    fn emit_slots(&self, index: usize, i: usize, out: &mut Vec<TilePlacement>) {
         let ws = &self.workspaces[i];
         let profile = self.options.profile(i);
         let scale = |n| scale_logical_px(n, self.spec.dpi);
@@ -83,17 +99,7 @@ impl AuthoritativeMonitor {
         let gap = profile
             .and_then(|p| p.inner_logical_px)
             .map_or(self.inner_gap_px, scale);
-        let start = out.len();
         ws.emit_tiles(index, (i + 1) as u8, area, gap, out);
-        if self.options.tabs && !ws.stacks.is_empty() {
-            for tile in &mut out[start..] {
-                let h = self.tab_height(ws, tile.window);
-                if tile.rect.height > 2 * h {
-                    tile.rect.y += h;
-                    tile.rect.height -= h;
-                }
-            }
-        }
     }
 }
 
@@ -148,7 +154,17 @@ impl WorkspaceModel {
         if w.mode != WindowMode::Tiling {
             return 0;
         }
-        mon.tab_height(&mon.workspaces[usize::from(w.workspace - 1)], id)
+        let i = usize::from(w.workspace - 1);
+        let h = mon.tab_height(&mon.workspaces[i], id);
+        if h == 0 {
+            return 0;
+        }
+        let mut tiles = Vec::new();
+        mon.emit_slots(w.monitor, i, &mut tiles);
+        tiles
+            .iter()
+            .find(|t| t.window == id)
+            .map_or(0, |tile| mon.reserved_tab_height(&mon.workspaces[i], tile))
     }
 
     pub(crate) fn scroll_step(&self, direction: Direction) -> Option<(usize, i32)> {
@@ -254,8 +270,14 @@ impl WorkspaceModel {
         }
         let [left, right] = self.monitors.get_disjoint_mut([src, dest]).unwrap();
         std::mem::swap(&mut left.workspaces[a], &mut right.workspaces[b]);
-        left.workspaces[a].scrolling_columns = left.options.columns(a);
-        right.workspaces[b].scrolling_columns = right.options.columns(b);
+        for (monitor, slot) in [(left, a), (right, b)] {
+            let mode = monitor.default_mode_for(slot);
+            let ws = &mut monitor.workspaces[slot];
+            ws.scrolling_columns = monitor.options.columns(slot);
+            if !ws.manual_layout {
+                ws.mode = mode;
+            }
+        }
         self.focused_monitor = dest;
         Ok(())
     }

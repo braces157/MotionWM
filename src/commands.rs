@@ -179,7 +179,6 @@ impl CommandDispatcher {
         match command {
             ManagerCommand::MoveWorkspace { monitor } => model.move_workspace(monitor)?,
             ManagerCommand::SaveLayout => model.save_layout(),
-            ManagerCommand::LoadLayout => model.load_layout(),
             ManagerCommand::FloatRefusing { window, actual } => {
                 model.float_refusing_window(window, actual);
             }
@@ -208,10 +207,16 @@ impl CommandDispatcher {
             | ManagerCommand::Unstack
             | ManagerCommand::CycleStack { .. }
             | ManagerCommand::Preselect(_)
+            | ManagerCommand::LoadLayout
+            | ManagerCommand::Layout(_)
+            | ManagerCommand::CycleLayout { .. }
+            | ManagerCommand::SetLayoutMode { .. }
+            | ManagerCommand::ToggleSplitAxis
                 if model.dragging_window().is_some() =>
             {
                 reflow_suppressed_by_drag = true
             }
+            ManagerCommand::LoadLayout => model.load_layout(),
             ManagerCommand::Stack(direction) => model.stack(direction)?,
             ManagerCommand::CycleStack { reverse } => model.cycle_stack(reverse)?,
             ManagerCommand::Unstack => model.unstack()?,

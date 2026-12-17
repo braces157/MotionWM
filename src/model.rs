@@ -431,13 +431,6 @@ impl AuthoritativeMonitor {
         Ok(idx)
     }
 
-    fn slots(&self, index: usize) -> Vec<TilePlacement> {
-        let ws = &self.workspaces[self.active_workspace];
-        let mut tiles = Vec::with_capacity(ws.equal_tiles.len());
-        self.emit(index, self.active_workspace, &mut tiles);
-        tiles
-    }
-
     fn promotion_edge(&self, x: i32, y: i32) -> Option<Direction> {
         let area = self.usable_rect;
         let band =
@@ -792,6 +785,7 @@ impl WorkspaceModel {
             let idx = len - 1;
             let ws_num = (idx + 1) as u8;
             let occupied = active_ws == idx
+                || mon.workspaces[idx].preset.is_some()
                 || self
                     .windows
                     .values()
@@ -1163,7 +1157,7 @@ impl WorkspaceModel {
         if source.monitor != dest {
             return self.transfer_tile(window, dest, x, y);
         }
-        let mut slots = mon.slots(dest);
+        let mut slots = self.fitted_slots(dest);
         if slots.len() < 2 {
             return Ok(());
         }
@@ -1202,8 +1196,8 @@ impl WorkspaceModel {
         }
         ws.focused_window = ws.equal_tiles.last().map(|t| t.id);
         self.move_and_follow(Some(window), Some(dest), workspace)?;
+        let mut slots = self.fitted_slots(dest);
         let mon = &mut self.monitors[dest];
-        let mut slots = mon.slots(dest);
         let from = slot_of(&slots, window)?;
         let to = closest_slot(&slots, x, y);
         mon.workspaces[mon.active_workspace].rearrange(&mut slots, from, SlotChange::Insert(to));
@@ -1239,8 +1233,8 @@ impl WorkspaceModel {
             return Ok(());
         }
         let index = self.focused_monitor;
+        let mut slots = self.fitted_slots(index);
         let mon = &mut self.monitors[index];
-        let mut slots = mon.slots(index);
         if slots.len() == len {
             mon.workspaces[mon.active_workspace].rearrange(
                 &mut slots,
@@ -1299,7 +1293,7 @@ impl WorkspaceModel {
             ws.scroll_start = ws.viewport().start;
             return Ok(());
         }
-        let mut slots = mon.slots(monitor);
+        let mut slots = self.fitted_slots(monitor);
         let from = slot_of(&slots, focused)?;
         let rect = slots[from].rect;
         if let Some(other) = neighbor(&slots, monitor, rect, direction) {
@@ -1355,6 +1349,8 @@ impl WorkspaceModel {
 
         // Snapshot weights/dwindle before applying so minimum-size refusal can roll back cleanly.
         let prev_ws = self.monitors[m_idx].workspaces[ws_idx].clone();
+        let mut previous = Vec::new();
+        self.monitors[m_idx].emit(m_idx, ws_idx, &mut previous);
 
         let ws = &mut self.monitors[m_idx].workspaces[ws_idx];
         let Some(index) = ws.equal_tiles.iter().position(|t| t.id == focused) else {
@@ -1406,13 +1402,27 @@ impl WorkspaceModel {
         }
 
         // Enforce minimum-size constraints: roll back if any window falls below its min_size.
-        let mut placements = Vec::new();
-        self.monitors[m_idx].emit(m_idx, ws_idx, &mut placements);
-        for p in &placements {
+        let mut requested = Vec::new();
+        self.monitors[m_idx].emit(m_idx, ws_idx, &mut requested);
+        let fitted = self.fitted_slots(m_idx);
+        // A key step may improve a pre-existing constraint even while the
+        // raw weights still fall short. Refuse steps that worsen a deficit.
+        for p in &requested {
             if let Some(managed) = self.windows.get(&p.window)
                 && let Some((min_w, min_h)) = managed.min_size
                 && (p.rect.width < min_w || p.rect.height < min_h)
             {
+                if previous.iter().any(|old| {
+                    old.window == p.window
+                        && old.rect.width.min(min_w) <= p.rect.width
+                        && old.rect.height.min(min_h) <= p.rect.height
+                }) && fitted.iter().any(|placed| {
+                    placed.window == p.window
+                        && placed.rect.width >= min_w
+                        && placed.rect.height >= min_h
+                }) {
+                    continue;
+                }
                 self.monitors[m_idx].workspaces[ws_idx] = prev_ws;
                 return Err(ModelError::MinSizeRefused {
                     window: p.window,
@@ -1765,6 +1775,15 @@ impl WorkspaceModel {
     pub fn bump_generation(&mut self) -> u64 {
         self.generation += 1;
         self.generation
+    }
+
+    fn fitted_slots(&self, index: usize) -> Vec<TilePlacement> {
+        let mon = &self.monitors[index];
+        let ws = &mon.workspaces[mon.active_workspace];
+        let mut tiles = Vec::with_capacity(ws.equal_tiles.len());
+        mon.emit(index, mon.active_workspace, &mut tiles);
+        self.fit_native_minima(&mut tiles, ws.mode);
+        tiles
     }
 
     pub fn collect_workspace_placements(

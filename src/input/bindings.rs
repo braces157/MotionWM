@@ -10,8 +10,14 @@ enum Action {
     Sequence(KeyboardInput),
 }
 
-#[derive(Debug, Clone, Copy)]
-enum Mode {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModeChange {
+    epoch: u64,
+    mode: Mode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
     Custom(Option<usize>),
     Resize,
 }
@@ -203,11 +209,26 @@ impl HotkeyRouter {
         self.bindings = Bindings::compile(cfg)?;
         self.pending_binding = None;
         self.set_resize_step_percent(cfg.input.resize_step_percent);
-        self.custom_mode = None;
-        self.resize_mode = false;
+        self.change_mode(Mode::Custom(None));
         self.held_direction = None;
         Ok(())
     }
+    pub(super) fn change_mode(&mut self, mode: Mode) {
+        self.mode_epoch = self.mode_epoch.wrapping_add(1);
+        self.resize_mode = matches!(mode, Mode::Resize);
+        self.custom_mode = match mode {
+            Mode::Custom(id) => id,
+            Mode::Resize => None,
+        };
+    }
+
+    pub fn finish_mode(&mut self, change: ModeChange) {
+        // A reload, Escape, or a newer mode switch supersedes queued input.
+        if self.mode_epoch == change.epoch {
+            self.change_mode(change.mode);
+        }
+    }
+
     pub fn mode_name(&self) -> Option<&str> {
         if self.resize_mode {
             Some("resize")
@@ -227,7 +248,7 @@ impl HotkeyRouter {
             | (u8::from(alt) << 2)
             | (u8::from(ctrl) << 3);
         if self.custom_mode.is_some() && mods == 0 && key == vk::ESCAPE {
-            self.custom_mode = None;
+            self.change_mode(Mode::Custom(None));
             return Some(InputAction::Consume);
         }
         let binding = self
@@ -244,23 +265,21 @@ impl HotkeyRouter {
             self.keys[usize::from(key)],
             KeyState::Up | KeyState::PreviousArrow
         );
-        if first_press && let Some(mode) = binding.end_mode {
-            match mode {
-                Mode::Custom(mode) => {
-                    self.custom_mode = mode;
-                    self.resize_mode = false;
-                }
-                Mode::Resize => {
-                    self.custom_mode = None;
-                    self.resize_mode = true;
-                }
-            }
-        }
         match &binding.action {
-            Action::Send(action) => Some(*action),
+            Action::Send(action) => {
+                let action = *action;
+                if first_press && let Some(mode) = binding.end_mode {
+                    self.change_mode(mode);
+                }
+                Some(action)
+            }
             Action::Sequence(steps) => {
                 if first_press {
-                    self.pending_binding = Some(steps.clone());
+                    let end = binding.end_mode.map(|mode| ModeChange {
+                        mode,
+                        epoch: self.mode_epoch,
+                    });
+                    self.pending_binding = Some(steps.clone().with_end_mode(end));
                 }
                 Some(InputAction::Consume)
             }

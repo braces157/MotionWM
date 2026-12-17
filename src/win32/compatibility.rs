@@ -326,10 +326,11 @@ impl Win32Backend {
         self.apply_style(fp, false, 100, None);
     }
 
-    pub fn restore_styles(&mut self) {
-        for fp in std::mem::take(&mut self.styled) {
+    pub fn restore_styles(&mut self) -> usize {
+        for fp in self.styled.iter().copied().collect::<Vec<_>>() {
             self.restore_style(fp);
         }
+        self.styled.len()
     }
 }
 

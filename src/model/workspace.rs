@@ -90,8 +90,7 @@ impl WorkspaceModel {
 
     pub fn stack(&mut self, direction: Direction) -> Result<(), ModelError> {
         let index = self.focused_monitor;
-        let mon = &self.monitors[index];
-        let slots = mon.slots(index);
+        let slots = self.fitted_slots(index);
         let Some(origin) = slots
             .iter()
             .find(|p| Some(p.window) == self.focused_window())

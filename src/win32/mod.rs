@@ -259,6 +259,10 @@ impl Win32Backend {
         Some(Rect::from_ltrb(r.left, r.top, r.right, r.bottom))
     }
 
+    pub fn caption_hidden_by_manager(hwnd: isize) -> bool {
+        compatibility::caption_hidden(windows::Win32::Foundation::HWND(hwnd as *mut _))
+    }
+
     pub fn window_has_caption(hwnd: isize) -> bool {
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongW, WS_CAPTION};
@@ -676,8 +680,7 @@ impl PlatformBackend for Win32Backend {
             return false;
         }
         let style = unsafe { GetWindowLongW(h, GWL_STYLE) } as u32;
-        let borderless =
-            (style & WS_CAPTION.0) != WS_CAPTION.0 && !compatibility::caption_hidden(h);
+        let borderless = (style & WS_CAPTION.0) != WS_CAPTION.0;
         borderless || (!self.is_window_maximized(hwnd) && monitor_rect != work_rect)
     }
 

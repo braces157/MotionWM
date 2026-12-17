@@ -246,7 +246,7 @@ mod win_node {
     use crate::render::compositor::scheduler::{LocalTransferPath, win_sched};
     use crate::render::compositor::state::{HandoffReason, WindowStateMachine};
     use crate::render::compositor::validation::{
-        ClientEngineHint, GRID_DIM, SafeEdgeBands, TransitionCategory,
+        ClientEngineHint, GRID_DIM, REFLOW_DIM, SafeEdgeBands, TransitionCategory,
     };
     use crate::render::d3d11::D3d11Context;
     use crate::timeline::{Pose, SlideTiming};
@@ -489,6 +489,7 @@ mod win_node {
         backdrop_surface: IDCompositionSurface,
         right_bands_surface: IDCompositionSurface,
         bottom_bands_surface: IDCompositionSurface,
+        reflow_surface: IDCompositionSurface,
         backdrop_scale: IDCompositionScaleTransform,
         backdrop_bgra: [u8; 4],
         current_edge_bands: Option<SafeEdgeBands>,
@@ -553,6 +554,14 @@ mod win_node {
                 device.CreateSurface(
                     GRID_DIM as u32,
                     1,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                    DXGI_ALPHA_MODE_PREMULTIPLIED,
+                )?
+            };
+            let reflow_surface = unsafe {
+                device.CreateSurface(
+                    REFLOW_DIM as u32,
+                    REFLOW_DIM as u32,
                     DXGI_FORMAT_B8G8R8A8_UNORM,
                     DXGI_ALPHA_MODE_PREMULTIPLIED,
                 )?
@@ -649,6 +658,7 @@ mod win_node {
                 backdrop_surface,
                 right_bands_surface,
                 bottom_bands_surface,
+                reflow_surface,
                 backdrop_scale,
                 backdrop_bgra: DEFAULT_BACKDROP_BGRA,
                 current_edge_bands: None,
@@ -699,6 +709,13 @@ mod win_node {
                     GRID_DIM as u32,
                     1,
                     &bands.bottom_bands,
+                )?;
+                fill_band_surface(
+                    gpu,
+                    &self.reflow_surface,
+                    REFLOW_DIM as u32,
+                    REFLOW_DIM as u32,
+                    &bands.reflow_colors,
                 )?;
                 self.current_edge_bands = Some(bands);
             }
@@ -771,6 +788,14 @@ mod win_node {
             self.was_uncloaked = false;
         }
 
+        pub(crate) fn has_reflow_backdrop(&self) -> bool {
+            self.has_source_backing()
+                && self.current_edge_bands.is_some()
+                && self.was_uncloaked
+                && self.source_dpi == self.target_dpi
+                && self.local_path.is_none()
+        }
+
         pub fn has_source_backing(&self) -> bool {
             self.source_backing.is_some()
         }
@@ -838,10 +863,8 @@ mod win_node {
             )
         }
 
-        /// Fast-path divider repeat retarget: keeps the original crisp pre-burst
-        /// `source_backing` intact so rapid 40-50 ms key repeats never freeze a
-        /// half-painted intermediate window or stall on `WaitForCommitCompletion`.
-        pub fn retarget_divider_poses(
+        /// Keep the displayed source across a divider repeat or interrupted reflow.
+        pub fn retarget_source_poses(
             &mut self,
             gpu: &D3d11Context,
             device: &IDCompositionDesktopDevice,
@@ -934,7 +957,20 @@ mod win_node {
                     self.backdrop_scale.SetScaleY2(0.0)?;
                     return Ok(());
                 }
-                if grow_x && !grow_y && self.current_edge_bands.is_some() {
+                if matches!(self.shape, TileTransitionShape::Reshape { .. })
+                    && self.was_uncloaked
+                    && self.source_dpi == self.target_dpi
+                    && self.current_edge_bands.is_some()
+                {
+                    self.backdrop_visual.SetBitmapInterpolationMode(
+                        DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    )?;
+                    self.backdrop_visual.SetContent(&self.reflow_surface)?;
+                    self.backdrop_scale
+                        .SetScaleX2(max_w as f32 / REFLOW_DIM as f32)?;
+                    self.backdrop_scale
+                        .SetScaleY2(max_h as f32 / REFLOW_DIM as f32)?;
+                } else if grow_x && !grow_y && self.current_edge_bands.is_some() {
                     // Horizontal grow or column->row reshape: continue uniform horizontal bands
                     // (titlebar, editor canvas, status bar) aligned vertically with Layer 2.
                     self.backdrop_visual.SetBitmapInterpolationMode(
@@ -1370,6 +1406,23 @@ mod win_node {
             Ok(())
         }
 
+        pub(crate) fn schedule_reshape(
+            &mut self,
+            device: &IDCompositionDesktopDevice,
+            surface: Rc<IDCompositionSurface>,
+            size: (i32, i32),
+            timing: SlideTiming,
+            begin_qpc: i64,
+        ) -> Result<()> {
+            self.preserve_source_edges()?;
+            self.schedule_shrink_cut(device, begin_qpc, timing.duration_ns / 2, Some(surface))?;
+            self.authoritative = AuthoritativeContent::ValidatedDestination;
+            self.has_validated_gpu_surface = true;
+            self.source_covers_end = true;
+            self.source_content_size = size;
+            Ok(())
+        }
+
         /// Bind both images before motion starts. The two step functions share the
         /// clip clock, so only one layout is visible even when the UI thread stalls.
         pub fn schedule_shrink_cut(
@@ -1429,6 +1482,23 @@ mod win_node {
             surface: Rc<IDCompositionSurface>,
             dest_size: (i32, i32),
         ) -> Result<()> {
+            // A fresher capture may replace the destination, but must preserve
+            // the scheduled image switch and the independent geometry clock.
+            if self.has_validated_gpu_surface
+                && self.has_source_backing()
+                && matches!(self.shape, TileTransitionShape::Reshape { .. })
+            {
+                if dest_size.0 < self.end_pose.rect.width || dest_size.1 < self.end_pose.rect.height
+                {
+                    return Err(E_FAIL.into());
+                }
+                unsafe {
+                    self.validated_visual.SetContent(surface.as_ref())?;
+                }
+                self.validated_surface = Some(surface);
+                self.source_content_size = dest_size;
+                return Ok(());
+            }
             unsafe {
                 // Attach the complete destination texture opaque (0 ms atomic cut — avoids
                 // double-button crossfade ghosting between incompatible layouts) and detach

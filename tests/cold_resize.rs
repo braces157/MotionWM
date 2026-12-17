@@ -50,6 +50,23 @@ fn paint(hwnd: HWND, rect: Rect, painted_width: i32) {
 #[test]
 #[ignore = "displays a small nonactivating test window on a Windows 11 x64 build 26300 desktop"]
 fn cold_move_and_follow_waits_for_real_pixels() {
+    check_cold_resize(TransitionKind::MoveAndFollow, false);
+}
+
+#[test]
+#[ignore = "displays a small nonactivating test window on a Windows 11 x64 desktop"]
+fn cold_reshape_never_exposes_the_unpainted_right_side() {
+    check_cold_resize(TransitionKind::ReflowOrSwap, false);
+}
+
+#[test]
+#[ignore = "uses a small nonactivating window and compositor on a Windows desktop"]
+fn workspace_switch_interrupts_pending_growth_without_inheriting_its_timeout() {
+    check_cold_resize(TransitionKind::MoveAndFollow, true);
+}
+
+fn check_cold_resize(kind: TransitionKind, interrupt: bool) {
+    let reshape = kind == TransitionKind::ReflowOrSwap;
     let mut display = inspect_displays(GapConfig::default())
         .unwrap()
         .displays
@@ -57,8 +74,8 @@ fn cold_move_and_follow_waits_for_real_pixels() {
         .find(|display| display.is_primary)
         .unwrap();
     let full = Rect::new(display.work_rect.x + 72, display.work_rect.y + 72, 720, 216);
-    let split = Rect::new(full.x, full.y, 350, full.height);
-    display.work_rect = full;
+    let split = Rect::new(full.x, full.y, 350, if reshape { 360 } else { full.height });
+    display.work_rect = Rect::new(full.x, full.y, full.width, split.height);
     let origin = Instant::now();
     let mut scene = match HybridCompositor::new(&[display], origin, Default::default()) {
         Ok(scene) => scene,
@@ -113,10 +130,10 @@ fn cold_move_and_follow_waits_for_real_pixels() {
         compositor_slides: true,
         window_easing: Easing::Glide,
         move_and_follow_ms: 180,
+        reflow_or_swap_ms: 180,
         ..MotionSection::DEFAULT
     });
     let now = || origin.elapsed().as_nanos() as u64;
-    let kind = TransitionKind::MoveAndFollow;
     assert_eq!(scene.pool_stats().active_entries, 0);
     timeline.start_or_retarget(1, now(), kind, &targets);
     assert!(scene.prepare_transition(
@@ -154,6 +171,49 @@ fn cold_move_and_follow_waits_for_real_pixels() {
     paint(hwnd, full, split.width);
     let probes = scene.after_placement(&mut timeline, &handles, &[], |_, _, _, base| base);
     assert_eq!(probes.len(), 1);
+    if interrupt {
+        assert!(scene.has_pending_launch());
+        let mut slide = MotionTimeline::with_capacity(1);
+        slide.set_motion(MotionSection {
+            compositor_slides: true,
+            workspace_switch_ms: 195,
+            ..MotionSection::DEFAULT
+        });
+        let start = now();
+        let kind = TransitionKind::WorkspaceSwitch;
+        let outgoing = [TrackTarget {
+            window,
+            start: Pose::opaque(full),
+            end: Pose::opaque(Rect::new(
+                full.x - full.width,
+                full.y,
+                full.width,
+                full.height,
+            )),
+            native_scale: false,
+        }];
+        slide.start_or_retarget(2, start, kind, &outgoing);
+        assert!(scene.prepare_transition(
+            &mut slide,
+            start,
+            Some(full),
+            &outgoing,
+            &handles,
+            None,
+            kind,
+            false
+        ));
+        scene.present_frame(&mut slide, start + 220_000_000, Some(full));
+        assert!(!slide.is_active());
+        assert!(!scene.has_pending_launch());
+        assert!(
+            !scene.is_visible(),
+            "a cancelled resize kept the workspace overlay visible"
+        );
+        assert_eq!(scene.diagnostics_summary().timeout_handoffs, 0);
+        source.hide();
+        return;
+    }
     let start = Instant::now();
     capture.track(1, probes);
     let mut painted_full_ns: Option<u64> = None;
@@ -259,11 +319,12 @@ fn cold_move_and_follow_waits_for_real_pixels() {
         && painted(edge)
         && !painted(middle)
         && !painted(right)));
+    let intermediate_width = samples
+        .iter()
+        .any(|&(_, _, middle, right)| painted(middle) && !painted(right));
     assert!(
-        samples
-            .iter()
-            .any(|&(_, _, middle, right)| painted(middle) && !painted(right)),
-        "the painted window must expand through an intermediate width"
+        intermediate_width,
+        "expected visible growth after paint, got a jump for {kind:?}: {samples:?}"
     );
     assert!(samples.iter().any(|&(_, _, _, right)| painted(right)));
 }
@@ -332,6 +393,8 @@ fn warm_wgc_session_retargets_after_cache_warm_with_zero_startup() {
     let warm_t0 = Instant::now();
     let mut got_warm_snapshot = false;
     while warm_t0.elapsed() < Duration::from_millis(800) && !got_warm_snapshot {
+        // A late presentation tick must not cancel a resting snapshot.
+        capture.finish();
         for event in receiver.try_iter() {
             let frame = match event {
                 CaptureEvent::CacheSnapshotReady { frame_token, .. } => {

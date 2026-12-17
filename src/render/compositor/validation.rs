@@ -19,6 +19,7 @@ use crate::render::compositor::diagnostics::RejectReason;
 
 pub const GRID_DIM: usize = 16;
 pub const GRID_CELLS: usize = GRID_DIM * GRID_DIM;
+pub(super) const REFLOW_DIM: usize = GRID_DIM / 2;
 pub const STRIP_CELLS: usize = GRID_DIM;
 /// 256 full-grid cells + 16 right outer-edge/strip + 16 bottom outer-edge/strip
 /// + 16 right seam-band + 16 bottom seam-band = 320 cells (5 KiB per slot).
@@ -139,6 +140,7 @@ impl TileCell {
 pub struct SafeEdgeBands {
     pub right_bands: [[u8; 4]; GRID_DIM],
     pub bottom_bands: [[u8; 4]; GRID_DIM],
+    pub reflow_colors: [[u8; 4]; REFLOW_DIM * REFLOW_DIM],
 }
 
 /// Complete structural summary derived from a 16x16 frame grid plus exposed bands.
@@ -187,10 +189,8 @@ impl FrameAnalysis {
         !self.worst_band_is_seam && self.has_painted_quadrants()
     }
 
-    pub(super) fn painted_oled_preview(&self) -> bool {
-        self.large_horizontal_growth
-            && !self.large_vertical_growth
-            && self.exposed_opaque_ratio >= 0.99
+    fn painted_oled_content(&self) -> bool {
+        self.exposed_opaque_ratio >= 0.99
             && self.worst_band_opaque_ratio >= 0.99
             && self
                 .unexposed_bg_bgr
@@ -198,14 +198,34 @@ impl FrameAnalysis {
             && self
                 .worst_band_dark_bgr
                 .is_some_and(|bg| bg.iter().all(|&c| c <= 6))
+            && !self.worst_band_is_seam
+            && self.exposed_flat_ratio <= 0.55
+            && self.quadrant_edges.iter().all(|&q| q >= 2.)
+    }
+
+    pub(super) fn painted_oled_preview(&self) -> bool {
+        self.large_horizontal_growth
+            && !self.large_vertical_growth
+            && self.painted_oled_content()
             && self.seam_dark_cols == 0
             && self.seam_dark_rows == 0
-            && !self.worst_band_is_seam
             && self.max_contiguous_dark_px <= self.exposed_span_px / 6
             && self.exposed_non_black_ratio >= 0.05
-            && self.exposed_flat_ratio <= 0.55
             && self.exposed_edge_density >= 2.
-            && self.quadrant_edges.iter().all(|&q| q >= 2.)
+    }
+
+    // A tall OLED page can have very little nonblack area along a text
+    // baseline. Require detail in every row and quadrant, including content
+    // in the darkest strip. A blank bottom pane or solid seam fails here.
+    pub(super) fn painted_tall_browser_preview(&self) -> bool {
+        self.large_vertical_growth
+            && !self.large_horizontal_growth
+            && self.painted_oled_content()
+            && self.worst_band_non_black_ratio > 0.
+            && self.dark_rows == 0
+            && self.max_contiguous_dark_px == 0
+            && self.exposed_non_black_ratio >= 0.08
+            && self.exposed_edge_density >= 4.
     }
 
     pub(super) fn painted_wide_browser_preview(&self) -> bool {
@@ -414,9 +434,28 @@ pub fn extract_safe_edge_bands(
     smooth_spikes(&mut right_bands);
     smooth_spikes(&mut bottom_bands);
 
+    // Average 2x2 blocks from the existing readback. The reflow backdrop
+    // carries only broad colors, never a second copy of the UI.
+    let reflow_colors = std::array::from_fn(|i| {
+        let tl = (i / REFLOW_DIM) * 2 * GRID_DIM + (i % REFLOW_DIM) * 2;
+        let colors = [tl, tl + 1, tl + GRID_DIM, tl + GRID_DIM + 1].map(|n| {
+            if cells[n].opaque_count() >= 30 {
+                cells[n].avg_bgra()
+            } else {
+                fallback
+            }
+        });
+        let mut color = fallback;
+        for c in 0..3 {
+            let avg = colors.iter().map(|p| u16::from(p[c])).sum::<u16>() / 4;
+            color[c] = ((avg + u16::from(fallback[c])) / 2) as u8;
+        }
+        color
+    });
     SafeEdgeBands {
         right_bands,
         bottom_bands,
+        reflow_colors,
     }
 }
 
@@ -3258,6 +3297,32 @@ mod tests {
     }
 
     #[test]
+    fn tall_oled_preview_requires_painted_rows_and_nonempty_seam() {
+        let grid = make_grid(|_, _| rich_cell([23, 17, 13, 255]));
+        let mut a = analyze_tile_grid(&grid, 2729, 858, 1354, 1736);
+        a.unexposed_bg_bgr = Some([0; 3]);
+        a.worst_band_dark_bgr = a.unexposed_bg_bgr;
+        a.worst_band_non_black_ratio = 0.005;
+        a.exposed_non_black_ratio = 0.11;
+        a.exposed_flat_ratio = 0.42;
+        a.exposed_edge_density = 9.2;
+        a.quadrant_edges = [4.7, 9.7, 5.8, 14.6];
+        a.seam_dark_rows = 0x100;
+        assert!(a.painted_tall_browser_preview());
+        a.worst_band_non_black_ratio = 0.;
+        assert!(!a.painted_tall_browser_preview());
+        a.worst_band_non_black_ratio = 0.005;
+        a.worst_band_is_seam = true;
+        assert!(!a.painted_tall_browser_preview());
+        a.worst_band_is_seam = false;
+        a.dark_rows = 0xff00;
+        assert!(!a.painted_tall_browser_preview());
+        a.dark_rows = 0;
+        a.quadrant_edges[3] = 0.;
+        assert!(!a.painted_tall_browser_preview());
+    }
+
+    #[test]
     fn mixed_dpi_grid_preview_accepts_painted_margins_but_not_the_unpainted_pane() {
         let grid = make_grid(|_, _| rich_cell([23, 17, 13, 255]));
         let mut a = analyze_tile_grid(&grid, 685, 2632, 2729, 858);
@@ -4342,6 +4407,18 @@ mod tests {
             !p.is_multi_stage_app(502),
             "instability score should decay after sustained clean fast frames"
         );
+    }
+
+    #[test]
+    fn reflow_colors_are_opaque_and_ignore_empty_samples() {
+        let bg = [36, 50, 22, 255];
+        let mut grid = [TileCell::from_stats(0, 0, 0, 0, [0; 4], 0, 0, 0); GRID_CELLS];
+        grid[GRID_CELLS - 1] =
+            TileCell::from_stats(36, 36, 0, 0, [116, 130, 102, 255], 102, 130, 0);
+        let bands = extract_safe_edge_bands(&grid, bg);
+        let (last, rest) = bands.reflow_colors.split_last().unwrap();
+        assert_eq!(*last, [46, 60, 32, 255]);
+        assert!(rest.iter().all(|p| *p == bg));
     }
 
     #[test]

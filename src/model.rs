@@ -3,6 +3,13 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(any(windows, test))]
+pub(crate) mod desktop;
+mod profiles;
+mod workspace;
+use profiles::{LayoutPreset, MonitorOptions};
+pub use workspace::AutoLayout;
+
 use crate::layout::dwindle::{
     DEFAULT_SPLIT_RATIO_BPS, DwindleTree, InsertionSide, MAX_SPLIT_RATIO_BPS, MIN_SPLIT_RATIO_BPS,
     directional_score, split_rect,
@@ -26,10 +33,11 @@ pub enum LayoutMode {
     RightMainVerticalStack,
     BottomMainHorizontalStack,
     Dwindle,
+    Scrolling,
 }
 
 impl LayoutMode {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::EqualColumns,
         Self::Rows,
         Self::Grid,
@@ -38,6 +46,7 @@ impl LayoutMode {
         Self::RightMainVerticalStack,
         Self::BottomMainHorizontalStack,
         Self::Dwindle,
+        Self::Scrolling,
     ];
 
     pub fn cycle(self, reverse: bool) -> Self {
@@ -56,6 +65,7 @@ impl LayoutMode {
             Self::RightMainVerticalStack => "right_main_vertical_stack",
             Self::BottomMainHorizontalStack => "bottom_main_horizontal_stack",
             Self::Dwindle => "dwindle",
+            Self::Scrolling => "scrolling",
         }
     }
 
@@ -71,7 +81,7 @@ impl LayoutMode {
 
     fn toggled(self) -> Self {
         match self {
-            Self::EqualColumns | Self::Grid | Self::Dwindle => Self::Rows,
+            Self::EqualColumns | Self::Grid | Self::Dwindle | Self::Scrolling => Self::Rows,
             Self::Rows => Self::EqualColumns,
             Self::VerticalStack => Self::HorizontalStack,
             Self::HorizontalStack => Self::VerticalStack,
@@ -81,7 +91,7 @@ impl LayoutMode {
     }
 }
 
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
 pub enum NativeFullscreenPrevious {
     Tiling,
     Floating {
@@ -91,7 +101,7 @@ pub enum NativeFullscreenPrevious {
     },
 }
 
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
 pub enum WindowMode {
     Tiling,
     Floating {
@@ -111,7 +121,7 @@ pub enum WindowMode {
 }
 
 /// Captures OS handle ownership so reused native `HWND`s are detected before any write.
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Serialize, Deserialize)]
 pub struct HandleFingerprint {
     pub hwnd: isize,
     pub pid: u32,
@@ -127,16 +137,30 @@ pub struct ManagedWindow {
     pub min_size: Option<(i32, i32)>,
 }
 
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
 struct EqualTile {
     id: WindowId,
     weight: u32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct AuthoritativeWorkspace {
+    #[serde(default)]
+    preset: Option<LayoutPreset>,
+    #[serde(default)]
+    scroll_start: usize,
+    #[serde(skip, default = "profiles::two")]
+    scrolling_columns: usize,
     mode: LayoutMode,
     main_ratio_bps: u16,
+    #[serde(default)]
+    stacks: Vec<Vec<WindowId>>,
+    #[serde(skip)]
+    preselect: Option<Direction>,
+    #[serde(default)]
+    manual_layout: bool,
+    #[serde(default)]
+    automatic_layout: bool,
     equal_tiles: Vec<EqualTile>,
     dwindle: DwindleTree,
     floating: Vec<WindowId>,
@@ -147,8 +171,15 @@ struct AuthoritativeWorkspace {
 impl Default for AuthoritativeWorkspace {
     fn default() -> Self {
         Self {
+            preset: None,
+            scroll_start: 0,
+            scrolling_columns: 2,
             mode: LayoutMode::EqualColumns,
             main_ratio_bps: DEFAULT_SPLIT_RATIO_BPS,
+            stacks: Vec::new(),
+            preselect: None,
+            manual_layout: false,
+            automatic_layout: false,
             equal_tiles: Vec::new(),
             dwindle: DwindleTree::new(InsertionSide::Second),
             floating: Vec::new(),
@@ -181,7 +212,7 @@ impl AuthoritativeWorkspace {
         usable: Rect,
         inner_gap: i32,
     ) -> Result<(), ModelError> {
-        if self.tiling_contains(id) {
+        if self.tiling_contains(id) || self.stacks.iter().any(|s| s.contains(&id)) {
             return Err(ModelError::Layout(LayoutError::DuplicateWindow(id)));
         }
         let insert_idx = self
@@ -198,12 +229,21 @@ impl AuthoritativeWorkspace {
         if let Some(focused) = self.focused_window {
             let _ = self.dwindle.set_focus(focused);
         }
-        let _ = self.dwindle.open(id, usable, inner_gap);
+        let direction = if self.equal_tiles.len() > 1 {
+            self.preselect.take()
+        } else {
+            None
+        };
+        let _ = self.dwindle.open_directed(id, usable, inner_gap, direction);
         self.focused_window = Some(id);
+        self.scroll_start = self.viewport().start;
         Ok(())
     }
 
     fn remove_tiled(&mut self, id: WindowId) -> bool {
+        if self.detach_member(id) {
+            return true;
+        }
         let Some(idx) = self.equal_tiles.iter().position(|t| t.id == id) else {
             return false;
         };
@@ -229,22 +269,23 @@ impl AuthoritativeWorkspace {
             SlotChange::Insert(to) => slots[to..=from].rotate_right(1),
         }
         // Reassign occupants only. Preserve slot weights and Dwindle's split tree.
-        for (tile, slot) in self.equal_tiles.iter_mut().zip(slots.iter()) {
+        let range = self.viewport();
+        for (tile, slot) in self.equal_tiles[range].iter_mut().zip(slots.iter()) {
             tile.id = slot.window;
         }
-        self.dwindle.reorder(slots.iter().map(|slot| slot.window));
+        self.dwindle.reorder(self.equal_tiles.iter().map(|t| t.id));
         self.focused_window = Some(focused);
         let _ = self.dwindle.set_focus(focused);
     }
 
     fn promote(&mut self, slots: &mut [TilePlacement], from: usize, edge: Direction) {
         self.rearrange(slots, from, SlotChange::Insert(0));
-        self.mode = match edge {
+        self.set_manual(match edge {
             Direction::Up => LayoutMode::HorizontalStack,
             Direction::Down => LayoutMode::BottomMainHorizontalStack,
             Direction::Left => LayoutMode::VerticalStack,
             Direction::Right => LayoutMode::RightMainVerticalStack,
-        };
+        });
         self.main_ratio_bps = DEFAULT_SPLIT_RATIO_BPS;
     }
 
@@ -264,7 +305,7 @@ impl AuthoritativeWorkspace {
                 rect,
             })
         };
-        let tiles = &self.equal_tiles;
+        let tiles = &self.equal_tiles[self.viewport()];
         if tiles.is_empty() || usable.is_empty() {
             return;
         }
@@ -281,7 +322,7 @@ impl AuthoritativeWorkspace {
                     emit(window, rect);
                 }
             }
-            LayoutMode::EqualColumns | LayoutMode::Rows => {
+            LayoutMode::EqualColumns | LayoutMode::Scrolling | LayoutMode::Rows => {
                 partition(
                     usable,
                     gap,
@@ -354,6 +395,7 @@ impl AuthoritativeWorkspace {
 
 #[derive(Clone, Debug)]
 struct AuthoritativeMonitor {
+    options: MonitorOptions,
     spec: MonitorSpec,
     usable_rect: Rect,
     inner_gap_px: i32,
@@ -361,15 +403,17 @@ struct AuthoritativeMonitor {
     max_workspaces: usize,
     default_mode: LayoutMode,
     workspace_modes: Vec<LayoutMode>,
+    recent: Option<u8>,
     active_workspace: usize,
     workspaces: Vec<AuthoritativeWorkspace>,
 }
 
 impl AuthoritativeMonitor {
     fn default_mode_for(&self, ws_idx: usize) -> LayoutMode {
-        self.workspace_modes
-            .get(ws_idx)
-            .copied()
+        self.options
+            .profile(ws_idx)
+            .and_then(|p| p.mode)
+            .or_else(|| self.workspace_modes.get(ws_idx).copied())
             .unwrap_or(self.default_mode)
     }
 
@@ -380,8 +424,9 @@ impl AuthoritativeMonitor {
         let idx = usize::from(workspace - 1);
         while self.workspaces.len() <= idx {
             let mode = self.default_mode_for(self.workspaces.len());
-            self.workspaces
-                .push(AuthoritativeWorkspace::with_mode(mode));
+            let mut ws = AuthoritativeWorkspace::with_mode(mode);
+            ws.scrolling_columns = self.options.columns(self.workspaces.len());
+            self.workspaces.push(ws);
         }
         Ok(idx)
     }
@@ -389,13 +434,7 @@ impl AuthoritativeMonitor {
     fn slots(&self, index: usize) -> Vec<TilePlacement> {
         let ws = &self.workspaces[self.active_workspace];
         let mut tiles = Vec::with_capacity(ws.equal_tiles.len());
-        ws.emit_tiles(
-            index,
-            (self.active_workspace + 1) as u8,
-            self.usable_rect,
-            self.inner_gap_px,
-            &mut tiles,
-        );
+        self.emit(index, self.active_workspace, &mut tiles);
         tiles
     }
 
@@ -411,6 +450,48 @@ impl AuthoritativeMonitor {
             _ => None,
         }
     }
+}
+
+impl WindowMode {
+    fn relocate_float(&mut self, from: Rect, to: Rect) {
+        let rect = match self {
+            Self::Floating { rect, .. }
+            | Self::NativeFullscreen {
+                previous: NativeFullscreenPrevious::Floating { rect, .. },
+            } => rect,
+            _ => return,
+        };
+        *rect = float_destination(from, to, *rect, *rect);
+    }
+}
+
+// Fraction of free space stays constant even when Windows scales the client.
+pub(crate) fn float_destination(from: Rect, to: Rect, original: Rect, mut size: Rect) -> Rect {
+    let axis = |p: i32, old: i32, travel: i32, start: i32, space: i32| {
+        let space = space.max(0);
+        let offset = if travel <= 0 {
+            space / 2
+        } else {
+            let pos = p.saturating_sub(old).clamp(0, travel);
+            ((i64::from(pos) * i64::from(space) + i64::from(travel / 2)) / i64::from(travel)) as i32
+        };
+        start.saturating_add(offset)
+    };
+    size.x = axis(
+        original.x,
+        from.x,
+        from.width.saturating_sub(original.width),
+        to.x,
+        to.width.saturating_sub(size.width),
+    );
+    size.y = axis(
+        original.y,
+        from.y,
+        from.height.saturating_sub(original.height),
+        to.y,
+        to.height.saturating_sub(size.height),
+    );
+    size
 }
 
 #[derive(Clone, Eq, PartialEq, Debug)]
@@ -482,6 +563,7 @@ pub struct ModelTransition {
 /// window modes, handle fingerprints, focus history, drag state, and layout modes.
 #[derive(Clone, Debug)]
 pub struct WorkspaceModel {
+    auto_layouts: Vec<AutoLayout>,
     monitors: Vec<AuthoritativeMonitor>,
     windows: HashMap<WindowId, ManagedWindow>,
     focused_monitor: usize,
@@ -511,6 +593,7 @@ impl WorkspaceModel {
             let active_workspace = (spec.initial_workspace - 1) as usize;
             let ws_count = LOCAL_WORKSPACES.max(spec.initial_workspace as usize);
             monitors.push(AuthoritativeMonitor {
+                options: MonitorOptions::default(),
                 spec,
                 usable_rect,
                 inner_gap_px,
@@ -518,6 +601,7 @@ impl WorkspaceModel {
                 max_workspaces: MAX_LOCAL_WORKSPACES,
                 default_mode: LayoutMode::EqualColumns,
                 workspace_modes: Vec::new(),
+                recent: None,
                 active_workspace,
                 workspaces: (0..ws_count)
                     .map(|_| AuthoritativeWorkspace::default())
@@ -526,6 +610,7 @@ impl WorkspaceModel {
         }
 
         Ok(Self {
+            auto_layouts: Vec::new(),
             monitors,
             windows: HashMap::new(),
             focused_monitor: initial_focused_monitor,
@@ -561,6 +646,65 @@ impl WorkspaceModel {
 
     pub fn end_user_drag(&mut self) {
         self.dragging_window = None;
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn float_flags(&mut self, id: WindowId, (center, above): (bool, bool)) {
+        if let Some(ManagedWindow {
+            mode: WindowMode::Floating {
+                centered, topmost, ..
+            },
+            ..
+        }) = self.windows.get_mut(&id)
+        {
+            *centered = center;
+            *topmost = above;
+        }
+    }
+
+    pub(crate) fn accept_float_bounds(&mut self, id: WindowId, bounds: Rect) -> bool {
+        let Some(win) = self.windows.get_mut(&id) else {
+            return false;
+        };
+        if let WindowMode::Floating { rect, .. } = &mut win.mode
+            && !bounds.is_empty()
+            && bounds.overlaps(self.monitors[win.monitor].spec.monitor_rect)
+        {
+            *rect = bounds;
+            return true;
+        }
+        false
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn record_float_drop(&mut self, id: WindowId, bounds: Rect) {
+        if bounds.is_empty()
+            || !matches!(
+                self.window(id).map(|w| w.mode),
+                Some(WindowMode::Floating { .. })
+            )
+        {
+            return;
+        }
+        let x = bounds.x + bounds.width / 2;
+        let y = bounds.y + bounds.height / 2;
+        if let Some(dest) = self
+            .monitors
+            .iter()
+            .position(|mon| contains_point(mon.spec.monitor_rect, x, y))
+            && self.windows[&id].monitor != dest
+        {
+            let ws = (self.monitors[dest].active_workspace + 1) as u8;
+            let _ = self.move_and_follow(Some(id), Some(dest), ws);
+        }
+        if let Some(ManagedWindow {
+            mode: WindowMode::Floating { rect, centered, .. },
+            ..
+        }) = self.windows.get_mut(&id)
+        {
+            *rect = bounds;
+            *centered = false;
+        }
     }
 
     pub fn monitor_count(&self) -> usize {
@@ -679,7 +823,7 @@ impl WorkspaceModel {
             .get_mut(monitor)
             .ok_or(LayoutError::InvalidMonitor(monitor))?;
         let ws_idx = mon.ensure_workspace(workspace)?;
-        mon.workspaces[ws_idx].mode = mode;
+        mon.workspaces[ws_idx].set_manual(mode);
         Ok(())
     }
 
@@ -726,6 +870,18 @@ impl WorkspaceModel {
         workspace: Option<u8>,
         floating: Option<Rect>,
     ) -> Result<(), ModelError> {
+        self.open_at(window, handle, monitor, workspace, floating, true)
+    }
+
+    pub(crate) fn open_at(
+        &mut self,
+        window: WindowId,
+        handle: Option<HandleFingerprint>,
+        monitor: Option<usize>,
+        workspace: Option<u8>,
+        floating: Option<Rect>,
+        follow: bool,
+    ) -> Result<(), ModelError> {
         if self.windows.contains_key(&window) {
             return Err(LayoutError::DuplicateWindow(window).into());
         }
@@ -740,7 +896,9 @@ impl WorkspaceModel {
         };
         let usable = mon.usable_rect;
         let gap = mon.inner_gap_px;
-        mon.active_workspace = ws_idx;
+        if follow {
+            mon.activate(ws_idx);
+        }
 
         let mode = match floating {
             Some(rect) => {
@@ -758,7 +916,11 @@ impl WorkspaceModel {
             }
         };
 
-        self.focused_monitor = target_mon;
+        if follow {
+            self.focused_monitor = target_mon;
+        } else if let Some(full) = mon.workspaces[ws_idx].fullscreen {
+            mon.workspaces[ws_idx].focused_window = Some(full);
+        }
         self.windows.insert(
             window,
             ManagedWindow {
@@ -810,7 +972,7 @@ impl WorkspaceModel {
             return Err(LayoutError::InvalidMonitor(target_mon).into());
         }
         let ws_idx = self.monitors[target_mon].ensure_workspace(workspace)?;
-        self.monitors[target_mon].active_workspace = ws_idx;
+        self.monitors[target_mon].activate(ws_idx);
         self.monitors[target_mon].workspaces[ws_idx].ensure_focus();
         self.collapse_trailing_empty(target_mon);
         self.focused_monitor = target_mon;
@@ -824,10 +986,18 @@ impl WorkspaceModel {
         monitor: Option<usize>,
         workspace: u8,
     ) -> Result<(), ModelError> {
-        let id = match window {
-            Some(w) => w,
-            None => self.focused_window().ok_or(LayoutError::NoFocusedWindow)?,
-        };
+        self.move_to(window, monitor, workspace, true)
+    }
+    pub(crate) fn move_to(
+        &mut self,
+        window: Option<WindowId>,
+        monitor: Option<usize>,
+        workspace: u8,
+        follow: bool,
+    ) -> Result<(), ModelError> {
+        let id = window
+            .or_else(|| self.focused_window())
+            .ok_or(LayoutError::NoFocusedWindow)?;
         let managed = *self
             .windows
             .get(&id)
@@ -840,10 +1010,9 @@ impl WorkspaceModel {
         let src_ws_idx = (managed.workspace - 1) as usize;
 
         if managed.monitor == dst_mon && src_ws_idx == dst_ws_idx {
-            self.monitors[dst_mon].active_workspace = dst_ws_idx;
-            self.monitors[dst_mon].workspaces[dst_ws_idx].focused_window = Some(id);
-            self.collapse_trailing_empty(dst_mon);
-            self.focused_monitor = dst_mon;
+            if follow {
+                self.focus_window(id)?;
+            }
             return Ok(());
         }
 
@@ -859,6 +1028,7 @@ impl WorkspaceModel {
         }
 
         // Insert into destination workspace and activate/focus it atomically.
+        let src_usable = self.monitors[managed.monitor].usable_rect;
         let dst_usable = self.monitors[dst_mon].usable_rect;
         let dst_gap = self.monitors[dst_mon].inner_gap_px;
         let dst_ws = &mut self.monitors[dst_mon].workspaces[dst_ws_idx];
@@ -887,10 +1057,17 @@ impl WorkspaceModel {
                 dst_ws.focused_window = Some(id);
             }
         }
-        self.monitors[dst_mon].active_workspace = dst_ws_idx;
-        self.focused_monitor = dst_mon;
+        if follow {
+            self.monitors[dst_mon].activate(dst_ws_idx);
+            self.focused_monitor = dst_mon;
+        } else if let Some(full) = dst_ws.fullscreen {
+            dst_ws.focused_window = Some(full);
+        }
 
         if let Some(entry) = self.windows.get_mut(&id) {
+            if managed.monitor != dst_mon {
+                entry.mode.relocate_float(src_usable, dst_usable);
+            }
             entry.monitor = dst_mon;
             entry.workspace = workspace;
         }
@@ -908,7 +1085,7 @@ impl WorkspaceModel {
             .ok_or(LayoutError::WindowNotFound(window))?;
         let ws_idx = (managed.workspace - 1) as usize;
         self.focused_monitor = managed.monitor;
-        self.monitors[managed.monitor].active_workspace = ws_idx;
+        self.monitors[managed.monitor].activate(ws_idx);
         if let Some(fullscreen) = self.monitors[managed.monitor].workspaces[ws_idx].fullscreen
             && fullscreen != window
         {
@@ -919,7 +1096,9 @@ impl WorkspaceModel {
             self.toggle_minimized_window(window)?;
         }
         let ws = &mut self.monitors[managed.monitor].workspaces[ws_idx];
+        ws.select_member(window);
         ws.focused_window = Some(window);
+        ws.scroll_start = ws.viewport().start;
         if ws.mode == LayoutMode::Dwindle {
             let _ = ws.dwindle.set_focus(window);
         }
@@ -929,6 +1108,9 @@ impl WorkspaceModel {
 
     pub fn focus_direction(&mut self, direction: Direction) -> Result<(), ModelError> {
         let monitor = self.focused_monitor;
+        if let Some((_, _, id)) = self.scroll_neighbor(direction) {
+            return self.focus_window(id);
+        }
         let mut placements = Vec::new();
         self.collect_visible_placements(&mut placements);
         let current = self
@@ -1028,6 +1210,47 @@ impl WorkspaceModel {
         Ok(())
     }
 
+    /// Only a flat row/column can fold adjacent swaps into a single insertion.
+    pub(crate) fn linear_slot(&self) -> Option<(SplitAxis, usize, usize)> {
+        if self.paused || self.dragging_window.is_some() {
+            return None;
+        }
+        let mon = &self.monitors[self.focused_monitor];
+        let ws = &mon.workspaces[mon.active_workspace];
+        if !matches!(ws.mode, LayoutMode::EqualColumns | LayoutMode::Rows)
+            || ws.fullscreen.is_some()
+            || !ws.stacks.is_empty()
+        {
+            return None;
+        }
+        let id = ws.focused_window?;
+        if self.window(id)?.mode != WindowMode::Tiling {
+            return None;
+        }
+        let i = ws.equal_tiles.iter().position(|t| t.id == id)?;
+        Some((ws.mode.axis(), i, ws.equal_tiles.len()))
+    }
+
+    pub(crate) fn move_to_slot(&mut self, slot: usize) -> Result<(), ModelError> {
+        let Some((_, from, len)) = self.linear_slot() else {
+            return Ok(());
+        };
+        if slot >= len || slot == from {
+            return Ok(());
+        }
+        let index = self.focused_monitor;
+        let mon = &mut self.monitors[index];
+        let mut slots = mon.slots(index);
+        if slots.len() == len {
+            mon.workspaces[mon.active_workspace].rearrange(
+                &mut slots,
+                from,
+                SlotChange::Insert(slot),
+            );
+        }
+        Ok(())
+    }
+
     /// Both arrow commands cross at monitor edges. Plain arrows also promote
     /// a tile to a new main pane when the requested edge has no neighbor.
     pub fn move_direction(&mut self, direction: Direction) -> Result<(), ModelError> {
@@ -1068,6 +1291,14 @@ impl WorkspaceModel {
                 return Ok(());
             }
         }
+        if let Some((a, b, _)) = self.scroll_neighbor(direction) {
+            let mon = &mut self.monitors[monitor];
+            let ws = &mut mon.workspaces[mon.active_workspace];
+            ws.equal_tiles.swap(a, b);
+            ws.dwindle.reorder(ws.equal_tiles.iter().map(|t| t.id));
+            ws.scroll_start = ws.viewport().start;
+            return Ok(());
+        }
         let mut slots = mon.slots(monitor);
         let from = slot_of(&slots, focused)?;
         let rect = slots[from].rect;
@@ -1086,7 +1317,10 @@ impl WorkspaceModel {
                 Direction::Up => (cx, dest.bottom() - 1),
             };
             self.transfer_tile(focused, adj, x, y)?;
-        } else if promote && slots.len() > 1 {
+        } else if promote
+            && slots.len() > 1
+            && mon.workspaces[mon.active_workspace].mode != LayoutMode::Scrolling
+        {
             let spans_edge = match direction {
                 Direction::Up | Direction::Down => rect.width == usable.width,
                 Direction::Left | Direction::Right => rect.height == usable.height,
@@ -1141,6 +1375,13 @@ impl WorkspaceModel {
             LayoutMode::EqualColumns | LayoutMode::Rows if split == ws.mode.axis() => {
                 resize_weights(&mut ws.equal_tiles, index, delta_percent);
             }
+            LayoutMode::Scrolling => {
+                let range = ws.viewport();
+                if axis == ResizeAxis::Width && range.len() > 1 {
+                    let offset = index - range.start;
+                    resize_weights(&mut ws.equal_tiles[range], offset, delta_percent);
+                }
+            }
             LayoutMode::Grid if axis == ResizeAxis::Width => {
                 let cols = grid_columns(ws.equal_tiles.len());
                 let start = index / cols * cols;
@@ -1166,8 +1407,8 @@ impl WorkspaceModel {
 
         // Enforce minimum-size constraints: roll back if any window falls below its min_size.
         let mut placements = Vec::new();
-        self.collect_visible_placements(&mut placements);
-        for p in placements.iter().filter(|p| p.monitor == m_idx) {
+        self.monitors[m_idx].emit(m_idx, ws_idx, &mut placements);
+        for p in &placements {
             if let Some(managed) = self.windows.get(&p.window)
                 && let Some((min_w, min_h)) = managed.min_size
                 && (p.rect.width < min_w || p.rect.height < min_h)
@@ -1429,7 +1670,7 @@ impl WorkspaceModel {
     pub fn toggle_split_axis(&mut self) {
         let mon = &mut self.monitors[self.focused_monitor];
         let ws = &mut mon.workspaces[mon.active_workspace];
-        ws.mode = ws.mode.toggled();
+        ws.set_manual(ws.mode.toggled());
     }
 
     /// Removes a disconnected monitor and migrates all its managed windows to a surviving monitor.
@@ -1486,9 +1727,19 @@ impl WorkspaceModel {
                 }
                 migrated += 1;
             }
+            for stack in ws.stacks {
+                for id in stack.iter().skip(1) {
+                    if let Some(w) = self.windows.get_mut(id) {
+                        w.monitor = fallback_idx;
+                        migrated += 1;
+                    }
+                }
+                dst_ws.stacks.push(stack);
+            }
             for fl in ws.floating {
                 dst_ws.floating.push(fl);
                 if let Some(w) = self.windows.get_mut(&fl) {
+                    w.mode.relocate_float(removed.usable_rect, fallback_usable);
                     w.monitor = fallback_idx;
                 }
                 migrated += 1;
@@ -1561,7 +1812,8 @@ impl WorkspaceModel {
         }
 
         let start = out.len();
-        ws.emit_tiles(m_idx, ws_num, mon.usable_rect, mon.inner_gap_px, out);
+        mon.emit(m_idx, ws_idx, out);
+        self.fit_native_minima(&mut out[start..], ws.mode);
         for p in &mut out[start..] {
             if matches!(
                 self.windows.get(&p.window).map(|w| w.mode),

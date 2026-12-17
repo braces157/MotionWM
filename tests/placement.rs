@@ -26,6 +26,7 @@ struct MockWindow {
 
 #[derive(Default)]
 struct MockBackend {
+    fixed_size: bool,
     windows: HashMap<isize, MockWindow>,
     foreground: Option<isize>,
     desktop_focus_calls: usize,
@@ -58,6 +59,9 @@ impl MockBackend {
 }
 
 impl PlatformBackend for MockBackend {
+    fn fixed_size(&self, _: isize) -> bool {
+        self.fixed_size
+    }
     fn is_window_valid(&self, fp: HandleFingerprint) -> bool {
         self.windows.get(&fp.hwnd).is_some_and(|w| w.pid == fp.pid)
     }
@@ -104,6 +108,7 @@ impl PlatformBackend for MockBackend {
             return Err(PlatformError::HandleInvalidOrReused(fp));
         }
         w.set_bounds_calls += 1;
+        self.event_log.push(format!("bounds:{}", fp.hwnd));
         self.changes.set(self.changes.get() + 1);
         w.bounds = w.refuse_resize_override.unwrap_or(target_extended);
         Ok(())
@@ -1828,8 +1833,7 @@ fn swaps_move_each_app_once_with_focus_above_and_reverse_in_place() {
     }
 }
 
-#[test]
-fn move_and_follow_resizes_hidden_workspace_survivor_immediately_so_switch_back_needs_no_resize() {
+fn move_out_of_split() -> Controller<MockBackend> {
     let mut ctrl = controller();
     ctrl.execute_command(switch(2), 0).unwrap();
     open(&mut ctrl, 1, 1, 100_000_000);
@@ -1847,8 +1851,22 @@ fn move_and_follow_resizes_hidden_workspace_survivor_immediately_so_switch_back_
     )
     .unwrap();
     assert!(ctrl.backend().windows[&1].shell_cloaked);
+    assert_eq!(ctrl.backend().windows[&1].bounds.width, 1354);
+    ctrl
+}
+
+#[test]
+fn background_reflow_runs_once_after_the_foreground_paint_budget() {
+    let mut ctrl = move_out_of_split();
+    let calls = ctrl.backend().windows[&1].set_bounds_calls;
+    ctrl.poll_settle_checks(1499);
+    assert_eq!(ctrl.backend().windows[&1].set_bounds_calls, calls);
+    ctrl.poll_settle_checks(1500);
+    ctrl.poll_settle_checks(1800);
+    assert!(ctrl.backend().windows[&1].shell_cloaked);
     assert_eq!(ctrl.backend().windows[&1].bounds.width, 2729);
     let calls_before_switch_back = ctrl.backend().windows[&1].set_bounds_calls;
+    assert_eq!(calls_before_switch_back, calls + 1);
 
     ctrl.execute_command(switch(2), 2_000_000_000).unwrap();
     assert!(!ctrl.backend().windows[&1].shell_cloaked);
@@ -1857,6 +1875,64 @@ fn move_and_follow_resizes_hidden_workspace_survivor_immediately_so_switch_back_
         ctrl.backend().windows[&1].set_bounds_calls,
         calls_before_switch_back
     );
+}
+
+#[test]
+fn fast_return_keeps_the_original_split_and_cancels_hidden_growth() {
+    let mut ctrl = move_out_of_split();
+    let calls = ctrl.backend().windows[&1].set_bounds_calls;
+    ctrl.execute_command(
+        ManagerCommand::MoveAndFollow {
+            window: Some(WindowId(2)),
+            monitor: None,
+            workspace: 2,
+        },
+        1_120_000_000,
+    )
+    .unwrap();
+    ctrl.poll_settle_checks(1800);
+    assert!(!ctrl.backend().windows[&1].shell_cloaked);
+    assert_eq!(ctrl.backend().windows[&1].bounds.width, 1354);
+    assert_eq!(ctrl.backend().windows[&1].set_bounds_calls, calls);
+}
+
+#[test]
+fn a_return_after_background_growth_requests_the_split_before_reveal() {
+    let mut ctrl = move_out_of_split();
+    ctrl.poll_settle_checks(1600);
+    assert_eq!(ctrl.backend().windows[&1].bounds.width, 2729);
+    ctrl.backend_mut().event_log.clear();
+    ctrl.execute_command(
+        ManagerCommand::MoveAndFollow {
+            window: Some(WindowId(2)),
+            monitor: None,
+            workspace: 2,
+        },
+        2_000_000_000,
+    )
+    .unwrap();
+    let events = &ctrl.backend().event_log;
+    let resize = events.iter().position(|e| e == "bounds:1").unwrap();
+    let reveal = events.iter().position(|e| e == "cloak:1:false").unwrap();
+    assert!(resize < reveal, "{events:?}");
+    assert_eq!(events.iter().filter(|e| *e == "bounds:1").count(), 1);
+    assert_eq!(ctrl.backend().windows[&1].bounds.width, 1354);
+}
+
+#[test]
+fn an_early_switch_resizes_the_survivor_before_uncloaking() {
+    let mut ctrl = move_out_of_split();
+    let calls = ctrl.backend().windows[&1].set_bounds_calls;
+    ctrl.backend_mut().event_log.clear();
+    ctrl.execute_command(switch(2), 1_100_000_000).unwrap();
+    let events = &ctrl.backend().event_log;
+    let resize = events.iter().position(|e| e == "bounds:1").unwrap();
+    let reveal = events.iter().position(|e| e == "cloak:1:false").unwrap();
+    assert!(resize < reveal, "{events:?}");
+    assert_eq!(ctrl.backend().windows[&1].bounds.width, 2729);
+    assert!(!ctrl.backend().windows[&1].shell_cloaked);
+    ctrl.poll_settle_checks(1800);
+    assert_eq!(ctrl.backend().windows[&1].set_bounds_calls, calls + 1);
 }
 
 #[test]
@@ -1959,6 +2035,72 @@ fn closing_or_minimizing_focused_window_focuses_surviving_sibling() {
     )
     .unwrap();
     assert_eq!(ctrl.backend().foreground, Some(4));
+}
+
+#[test]
+fn windows_scaled_dialog_uses_its_new_size_to_preserve_relative_position() {
+    let mut ctrl = controller();
+    ctrl.backend_mut().fixed_size = true;
+    open(&mut ctrl, 1, 1, 0);
+    ctrl.execute_command(ManagerCommand::ToggleFloating, 500_000_000)
+        .unwrap();
+    ctrl.execute_command(
+        ManagerCommand::SwapDirection {
+            direction: motionwm::layout::Direction::Left,
+        },
+        1_000_000_000,
+    )
+    .unwrap();
+    assert!(!ctrl.has_active_previews());
+    let w = ctrl.backend_mut().windows.get_mut(&1).unwrap();
+    w.bounds.width = 600;
+    w.bounds.height = 720;
+    ctrl.poll_settle_checks(1040);
+    let rect = ctrl.backend().windows[&1].bounds;
+    assert_eq!(rect.width, 600);
+    assert_eq!(rect.height, 720);
+    assert!(
+        rect.x.abs_diff(-816) <= 1 && rect.y.abs_diff(600) <= 2,
+        "{rect:?}"
+    );
+    let mut placements = vec![];
+    ctrl.model().collect_visible_placements(&mut placements);
+    assert_eq!(placements[0].rect, rect);
+}
+
+#[test]
+fn fixed_float_transfer_corrects_frame_padding_once_then_accepts_the_native_size() {
+    let mut ctrl = controller();
+    open(&mut ctrl, 1, 1, 0);
+    ctrl.execute_command(ManagerCommand::ToggleFloating, 500_000_000)
+        .unwrap();
+    ctrl.execute_command(
+        ManagerCommand::SwapDirection {
+            direction: motionwm::layout::Direction::Left,
+        },
+        1_000_000_000,
+    )
+    .unwrap();
+    let target = ctrl.backend().windows[&1].bounds;
+    assert!(target.x < 0);
+    let actual = Rect::new(target.x - 3, target.y, target.width + 6, target.height + 3);
+    let w = ctrl.backend_mut().windows.get_mut(&1).unwrap();
+    w.bounds = actual;
+    w.refuse_resize_override = Some(actual);
+    let calls = w.set_bounds_calls;
+    assert!(matches!(
+        ctrl.poll_settle_checks(1040).as_slice(),
+        [SettleAction::Corrected { .. }]
+    ));
+    assert!(matches!(
+        ctrl.poll_settle_checks(1350).as_slice(),
+        [SettleAction::FloatAdjusted { .. }]
+    ));
+    assert_eq!(ctrl.backend().windows[&1].set_bounds_calls, calls + 1);
+    let mut placements = vec![];
+    ctrl.model().collect_visible_placements(&mut placements);
+    assert_eq!(placements[0].rect, actual);
+    assert!(ctrl.poll_settle_checks(2000).is_empty());
 }
 
 #[test]
@@ -2191,4 +2333,255 @@ fn native_fullscreen_preserves_tile_slot_skips_bounds_keeps_siblings_and_restore
         w1_calls_before + 1
     );
     assert!(!ctrl.has_active_previews());
+}
+
+#[test]
+fn send_and_route_journal_even_a_window_never_visible_in_the_model() {
+    let mut ctrl = controller();
+    open(&mut ctrl, 1, 1, 1);
+    let original = ctrl.model().active_workspace(1).unwrap();
+    let other = if original == 2 { 3 } else { 2 };
+    let fp = HandleFingerprint { hwnd: 2, pid: 2 };
+    ctrl.backend_mut().register(fp, Rect::new(0, 0, 400, 300));
+    ctrl.backend_mut().foreground = Some(2);
+    ctrl.execute_command(
+        ManagerCommand::RouteWindow {
+            window: WindowId(2),
+            handle: fp,
+            monitor: 1,
+            workspace: other,
+        },
+        2,
+    )
+    .unwrap();
+    assert_eq!(ctrl.backend().foreground, Some(1));
+    assert!(ctrl.recovery().contains(fp));
+    assert_eq!(ctrl.model().active_workspace(1), Some(original));
+    ctrl.execute_command(
+        ManagerCommand::SendToWorkspace {
+            monitor: None,
+            workspace: other,
+        },
+        3,
+    )
+    .unwrap();
+    assert_eq!(ctrl.recovery().hidden_count(), 2);
+    assert_eq!(ctrl.backend().foreground, None);
+    ctrl.execute_command(switch(other), 4).unwrap();
+    assert_eq!(ctrl.recovery().hidden_count(), 0);
+    assert_eq!(ctrl.backend().foreground, Some(1));
+    ctrl.execute_command(ManagerCommand::RecentWorkspace, 5)
+        .unwrap();
+    assert_eq!(ctrl.model().active_workspace(1), Some(original));
+    assert_eq!(ctrl.backend().foreground, None);
+}
+
+#[test]
+fn cycling_stack_transfers_the_recovery_obligation() {
+    use motionwm::layout::Direction;
+    let mut ctrl = controller();
+    for id in 1..=3 {
+        open(&mut ctrl, id, 1, id as u64);
+    }
+    ctrl.execute_command(ManagerCommand::Stack(Direction::Left), 4)
+        .unwrap();
+    assert_eq!(ctrl.recovery().hidden_count(), 1);
+    assert!(
+        ctrl.recovery()
+            .contains(HandleFingerprint { hwnd: 2, pid: 2 })
+    );
+    let t = ctrl
+        .execute_command(ManagerCommand::CycleStack { reverse: false }, 5)
+        .unwrap();
+    assert_eq!(t.before[1].rect, t.after[1].rect);
+    assert!(!ctrl.timeline().is_active());
+    assert_eq!(ctrl.backend().foreground, Some(2));
+    assert_eq!(ctrl.recovery().hidden_count(), 1);
+    assert!(
+        ctrl.recovery()
+            .contains(HandleFingerprint { hwnd: 3, pid: 3 })
+    );
+    ctrl.execute_command(ManagerCommand::Unstack, 6).unwrap();
+    assert_eq!(ctrl.recovery().hidden_count(), 0);
+}
+
+#[test]
+fn scrolling_cloaks_only_columns_outside_viewport_and_releases_them_on_exit() {
+    use motionwm::{layout::Direction, model::LayoutMode};
+    let mut ctrl = controller();
+    ctrl.execute_command(ManagerCommand::Layout(Some(LayoutMode::Scrolling)), 1)
+        .unwrap();
+    for n in 1..=5 {
+        open(&mut ctrl, n, 1, 100 * u64::from(n));
+    }
+    assert_eq!(ctrl.recovery().hidden_count(), 3);
+    for n in (1..=4).rev() {
+        ctrl.execute_command(
+            ManagerCommand::FocusDirection {
+                direction: Direction::Left,
+            },
+            800,
+        )
+        .unwrap();
+        assert_eq!(ctrl.backend().foreground, Some(n));
+        assert_eq!(ctrl.recovery().hidden_count(), 3);
+        assert!(!ctrl.recovery().contains(HandleFingerprint {
+            hwnd: n,
+            pid: n as u32
+        }));
+    }
+    ctrl.execute_command(ManagerCommand::Layout(None), 900)
+        .unwrap();
+    assert_eq!(ctrl.recovery().hidden_count(), 0);
+}
+
+#[test]
+fn scrolling_one_column_uses_three_unique_tracks_on_one_monitor() {
+    use motionwm::{layout::Direction, model::LayoutMode};
+    let mut ctrl = controller();
+    ctrl.execute_command(ManagerCommand::Layout(Some(LayoutMode::Scrolling)), 1)
+        .unwrap();
+    for n in 1..=4 {
+        open(&mut ctrl, n, 1, 100 * u64::from(n));
+    }
+    let left = ManagerCommand::FocusDirection {
+        direction: Direction::Left,
+    };
+    ctrl.execute_command(left, 1_000_000_000).unwrap();
+    let mut ids = Vec::new();
+    ctrl.execute_with_preview_meta(left, 2_000_000_000, |_, tracks, _, _| {
+        for t in tracks {
+            ids.push(t.window.0);
+            assert!(t.start.rect.x < t.end.rect.x);
+        }
+    })
+    .unwrap();
+    ids.sort_unstable();
+    assert_eq!(ids, [2, 3, 4]);
+}
+
+#[test]
+fn a_repeated_oversize_refusal_floats_only_the_app_that_ignored_the_retry() {
+    let mut ctrl = controller();
+    open(&mut ctrl, 1, 1, 1);
+    open(&mut ctrl, 2, 1, 2);
+    let id = WindowId(1);
+    let actual = ctrl.backend().windows[&1].bounds;
+    let actual = Rect::new(actual.x, actual.y, actual.width + 100, actual.height);
+    ctrl.model_mut().set_min_size(id, Some((200, 200))).unwrap();
+    let win = ctrl.backend_mut().windows.get_mut(&1).unwrap();
+    win.bounds = actual;
+    win.refuse_resize_override = Some(actual);
+    let first = ctrl.poll_settle_checks(1000);
+    assert!(
+        first
+            .iter()
+            .any(|a| matches!(a,SettleAction::Corrected{window,..} if *window==id))
+    );
+    assert_eq!(
+        ctrl.poll_settle_checks(2000),
+        [SettleAction::RefusedSize {
+            window: id,
+            observed: actual
+        }]
+    );
+    let t = ctrl
+        .execute_command(
+            ManagerCommand::FloatRefusing { window: id, actual },
+            2_100_000_000,
+        )
+        .unwrap();
+    assert_eq!(ctrl.model().focused_window(), Some(WindowId(2)));
+    assert!(
+        matches!(ctrl.model().window(id).unwrap().mode,motionwm::model::WindowMode::Floating{rect,..} if rect==actual)
+    );
+    assert_eq!(
+        t.after
+            .iter()
+            .find(|t| t.window == WindowId(2))
+            .unwrap()
+            .rect,
+        ctrl.model().monitor_usable_rect(1).unwrap()
+    );
+    assert!(
+        !ctrl
+            .poll_settle_checks(3000)
+            .iter()
+            .any(|s| matches!(s, SettleAction::RefusedSize { .. }))
+    );
+}
+
+#[test]
+fn position_swap_uses_short_timing_without_shortening_resize_or_open() {
+    use motionwm::config::MotionSection;
+    use motionwm::layout::Direction;
+    use motionwm::model::LayoutMode;
+    let mut c = controller();
+    let settings = MotionSection {
+        swap_ms: Some(110),
+        reflow_or_swap_ms: 180,
+        open_ms: 170,
+        ..Default::default()
+    };
+    c.set_motion(settings);
+    open(&mut c, 1, 1, 0);
+    open(&mut c, 2, 1, 1_000_000_000);
+    let ends_at = |c: &mut Controller<MockBackend>, ms: u64| {
+        let mut frame = Vec::new();
+        c.timeline_mut()
+            .evaluate_frame(ms * 1_000_000 - 1, &mut frame);
+        assert!(c.timeline().is_active());
+        c.timeline_mut().evaluate_frame(ms * 1_000_000, &mut frame);
+        assert!(!c.timeline().is_active());
+    };
+    ends_at(&mut c, 1170);
+    c.execute_command(
+        ManagerCommand::MoveDirection {
+            direction: Direction::Left,
+        },
+        2_000_000_000,
+    )
+    .unwrap();
+    ends_at(&mut c, 2110);
+    c.execute_command(
+        ManagerCommand::Layout(Some(LayoutMode::Rows)),
+        3_000_000_000,
+    )
+    .unwrap();
+    ends_at(&mut c, 3180);
+    c.set_motion(MotionSection {
+        swap_ms: Some(0),
+        ..settings
+    });
+    c.execute_command(
+        ManagerCommand::SwapDirection {
+            direction: Direction::Down,
+        },
+        4_000_000_000,
+    )
+    .unwrap();
+    assert!(!c.timeline().is_active());
+    assert!(motionwm::config::MotionConfig::from_toml_str("[motion]\nswap_ms=2001").is_err());
+}
+
+#[test]
+fn queued_swap_updates_only_the_final_changed_slots() {
+    let mut c = controller();
+    for id in 1..=4 {
+        open(&mut c, id, 1, u64::from(id) * 1_000_000_000);
+    }
+    let before: Vec<_> = (1..=4)
+        .map(|id| c.backend().windows[&id].set_bounds_calls)
+        .collect();
+    let t = c
+        .execute_command(ManagerCommand::MoveToSlot { slot: 1 }, 6_000_000_000)
+        .unwrap();
+    assert_eq!(
+        t.after.iter().map(|p| p.window.0).collect::<Vec<_>>(),
+        [1, 4, 2, 3]
+    );
+    let delta: Vec<_> = (1..=4)
+        .map(|id| c.backend().windows[&id].set_bounds_calls - before[id as usize - 1])
+        .collect();
+    assert_eq!(delta, [0, 1, 1, 1]);
 }

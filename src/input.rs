@@ -1,5 +1,10 @@
+mod bindings;
+mod sequence;
 use crate::commands::ManagerCommand;
 use crate::layout::{Direction, ResizeAxis};
+pub(crate) use bindings::Bindings;
+pub use sequence::KeyboardInput;
+use std::time::{Duration, Instant};
 
 /// Win32 virtual key codes used by the native keyboard router (matching docs/DESKTOP.md).
 pub mod vk {
@@ -127,10 +132,14 @@ enum KeyState {
 /// Remember which side owned each key down until its matching release.
 #[derive(Clone, Debug)]
 pub struct HotkeyRouter {
+    bindings: Bindings,
+    pending_binding: Option<KeyboardInput>,
+    custom_mode: Option<usize>,
     win: WinGesture,
     keys: [KeyState; 256],
     resize_mode: bool,
     resize_step_percent: i32,
+    held_direction: Option<(u16, InputAction, Instant)>,
 }
 
 impl Default for HotkeyRouter {
@@ -142,13 +151,20 @@ impl Default for HotkeyRouter {
 impl HotkeyRouter {
     pub fn new(resize_step_percent: i32) -> Self {
         Self {
+            bindings: Bindings::default(),
+            pending_binding: None,
+            custom_mode: None,
             win: WinGesture::Up,
             keys: [KeyState::Up; 256],
             resize_mode: false,
             resize_step_percent: resize_step_percent.clamp(1, 25),
+            held_direction: None,
         }
     }
 
+    pub fn custom_mode_id(&self) -> (bool, Option<usize>) {
+        (self.resize_mode, self.custom_mode)
+    }
     pub fn in_resize_mode(&self) -> bool {
         self.resize_mode
     }
@@ -158,7 +174,9 @@ impl HotkeyRouter {
     }
 
     pub fn reset_modifiers(&mut self) {
+        let bindings = std::mem::take(&mut self.bindings);
         *self = Self::new(self.resize_step_percent);
+        self.bindings = bindings;
     }
 
     pub fn win_down(&self) -> bool {
@@ -179,6 +197,7 @@ impl HotkeyRouter {
     pub fn sync_passed_keys(&mut self, is_physically_down: impl Fn(u16) -> bool) {
         if self.win_down() && !is_physically_down(vk::LWIN) {
             self.win = WinGesture::Up;
+            self.held_direction = None;
         }
         for (vk_idx, state) in self.keys.iter_mut().enumerate() {
             if *state == KeyState::Passed && !is_physically_down(vk_idx as u16) {
@@ -192,7 +211,30 @@ impl HotkeyRouter {
     }
 
     pub fn route(&mut self, ev: KeyEvent) -> KeyDecision {
+        self.route_at(ev, Instant::now())
+    }
+
+    /// Freeze the selected binding before releasing the hook lock. A later
+    /// reload cannot redirect an already queued key press to another program.
+    pub fn route_input(&mut self, ev: KeyEvent) -> (KeyDecision, Option<KeyboardInput>) {
+        let decision = self.route(ev);
+        let input = match decision.action {
+            InputAction::PassThrough => None,
+            InputAction::Consume => self.pending_binding.take(),
+            action => Some(KeyboardInput::single(action)),
+        };
+        (decision, input)
+    }
+
+    fn route_at(&mut self, ev: KeyEvent, now: Instant) -> KeyDecision {
+        self.pending_binding = None;
         let pass = KeyDecision::plain(InputAction::PassThrough);
+        if !ev.is_key_down
+            && (matches!(ev.vk, vk::LWIN | vk::SHIFT | vk::LSHIFT | vk::RSHIFT)
+                || self.held_direction.is_some_and(|(key, _, _)| key == ev.vk))
+        {
+            self.held_direction = None;
+        }
         if ev.vk == vk::LWIN {
             if ev.is_key_down {
                 if !self.win_down() {
@@ -245,7 +287,18 @@ impl HotkeyRouter {
 
         match state {
             KeyState::Passed => return pass,
-            KeyState::Consumed => return KeyDecision::plain(InputAction::Consume),
+            KeyState::Consumed => {
+                // Only OS repeats of the original chord may advance a held direction.
+                if let Some((key, action, last)) = self.held_direction
+                    && key == ev.vk
+                    && now.saturating_duration_since(last) >= Duration::from_millis(90)
+                    && self.binding(key) == action
+                {
+                    self.held_direction = Some((key, action, now));
+                    return KeyDecision::plain(action);
+                }
+                return KeyDecision::plain(InputAction::Consume);
+            }
             KeyState::Resize => {
                 let action = self.binding(ev.vk);
                 return KeyDecision::plain(
@@ -263,6 +316,14 @@ impl HotkeyRouter {
         }
 
         let action = self.binding(ev.vk);
+        self.held_direction = match action {
+            InputAction::Command(
+                ManagerCommand::MoveDirection { .. }
+                | ManagerCommand::SwapDirection { .. }
+                | ManagerCommand::FocusDirection { .. },
+            ) => Some((ev.vk, action, now)),
+            _ => None,
+        };
         self.keys[index] = match action {
             InputAction::PassThrough => KeyState::Passed,
             InputAction::Command(ManagerCommand::Resize { .. }) => KeyState::Resize,
@@ -284,13 +345,12 @@ impl HotkeyRouter {
         let shift = held(vk::SHIFT) || held(vk::LSHIFT) || held(vk::RSHIFT);
         let alt = held(vk::ALT) || held(vk::LALT) || held(vk::RALT);
         if alt && key == vk::TAB {
+            self.custom_mode = None;
             self.resize_mode = false;
             return InputAction::PassThrough;
         }
+        let ctrl = held(vk::CTRL) || held(vk::LCTRL) || held(vk::RCTRL);
         if held(vk::RWIN)
-            || held(vk::CTRL)
-            || held(vk::LCTRL)
-            || held(vk::RCTRL)
             || matches!(
                 key,
                 vk::CTRL
@@ -308,8 +368,42 @@ impl HotkeyRouter {
             return InputAction::PassThrough;
         }
 
+        if let Some(a) = self.configured(key, shift, alt, ctrl) {
+            return a;
+        }
+        if ctrl {
+            return InputAction::PassThrough;
+        }
         if self.win_down() {
             if alt {
+                if let Some(direction) = vk_arrow_direction(key) {
+                    return InputAction::Command(if shift {
+                        ManagerCommand::Preselect(Some(direction))
+                    } else {
+                        ManagerCommand::Stack(direction)
+                    });
+                }
+                if !shift {
+                    if let Some(workspace) = vk_to_local_workspace(key) {
+                        return InputAction::Command(ManagerCommand::SendToWorkspace {
+                            monitor: None,
+                            workspace,
+                        });
+                    }
+                    if matches!(key, vk::OEM_4 | vk::OEM_6) {
+                        return InputAction::Command(ManagerCommand::CycleStack {
+                            reverse: key == vk::OEM_4,
+                        });
+                    }
+                    if key == 0x53 {
+                        return InputAction::Command(ManagerCommand::Layout(Some(
+                            crate::model::LayoutMode::Scrolling,
+                        )));
+                    }
+                    if key == 0x55 {
+                        return InputAction::Command(ManagerCommand::Unstack);
+                    }
+                }
                 return InputAction::PassThrough;
             }
             if let Some(ws) = vk_to_local_workspace(key) {
@@ -340,6 +434,7 @@ impl HotkeyRouter {
                     return InputAction::Command(ManagerCommand::FocusDirection { direction: dir });
                 }
                 match key {
+                    8 => return InputAction::Command(ManagerCommand::RecentWorkspace),
                     vk::OEM_4 | vk::OEM_6 => {
                         return InputAction::Command(ManagerCommand::CycleLayout {
                             reverse: key == vk::OEM_4,
@@ -400,6 +495,7 @@ impl HotkeyRouter {
                         delta_percent: -step,
                     }),
                     vk::KEY_E => {
+                        self.custom_mode = None;
                         self.resize_mode = true;
                         InputAction::Consume
                     }
@@ -509,4 +605,80 @@ pub fn cursor_position() -> Option<(i32, i32)> {
     let mut pt = POINT::default();
     unsafe { GetCursorPos(&mut pt) }.ok()?;
     Some((pt.x, pt.y))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn held_directions_repeat_at_a_bounded_rate_and_taps_are_immediate() {
+        for (key, shifted, command) in [
+            (
+                vk::RIGHT,
+                false,
+                ManagerCommand::MoveDirection {
+                    direction: Direction::Right,
+                },
+            ),
+            (
+                vk::LEFT,
+                true,
+                ManagerCommand::SwapDirection {
+                    direction: Direction::Left,
+                },
+            ),
+            (
+                vk::KEY_J,
+                false,
+                ManagerCommand::FocusDirection {
+                    direction: Direction::Down,
+                },
+            ),
+        ] {
+            let mut router = HotkeyRouter::default();
+            let start = Instant::now();
+            let mut send = |vk, is_key_down, ms| {
+                router.route_at(
+                    KeyEvent { vk, is_key_down },
+                    start + Duration::from_millis(ms),
+                )
+            };
+            send(vk::LWIN, true, 0);
+            if shifted {
+                send(vk::LSHIFT, true, 0);
+            }
+            let action = InputAction::Command(command);
+            assert_eq!(send(key, true, 0).action, action);
+            assert_eq!(send(key, true, 300), KeyDecision::plain(action));
+            assert_eq!(send(key, true, 330).action, InputAction::Consume);
+            assert_eq!(send(key, true, 400).action, action);
+            assert_eq!(send(key, false, 401).action, InputAction::Consume);
+            assert_eq!(send(key, true, 402).action, action);
+            send(if shifted { vk::LSHIFT } else { vk::LWIN }, false, 410);
+            assert_eq!(send(key, true, 700).action, InputAction::Consume);
+            assert_eq!(send(key, false, 720).action, InputAction::Consume);
+        }
+    }
+
+    #[test]
+    fn holding_close_never_repeats() {
+        let mut router = HotkeyRouter::default();
+        let now = Instant::now();
+        let down = |vk| KeyEvent {
+            vk,
+            is_key_down: true,
+        };
+        router.route_at(down(vk::LWIN), now);
+        assert!(matches!(
+            router.route_at(down(vk::KEY_Q), now).action,
+            InputAction::Command(ManagerCommand::CloseWindow { .. })
+        ));
+        assert_eq!(
+            router
+                .route_at(down(vk::KEY_Q), now + Duration::from_secs(2))
+                .action,
+            InputAction::Consume
+        );
+    }
 }

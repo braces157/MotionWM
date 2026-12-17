@@ -1,0 +1,111 @@
+# Workspace controls
+
+Use Left Win for MotionWM. Right Win remains available to Windows. Workspaces are numbered 1 through 10 on each monitor, with 0 on the keyboard selecting 10. Configured limits still apply.
+
+## Move a window and keep working
+
+With Chrome and T3 on workspace 1, focus T3 and press **Win + Alt + 2**. Chrome fills workspace 1 and keeps focus. Press **Win + 2** to visit T3, then **Win + Backspace** to go back. Each monitor remembers its own previous workspace. **Win + Shift + 2** still moves and follows.
+
+## Share one tile
+
+Press **Win + Alt + Left** to join the focused window to its left neighbor. The focused window stays on top. Use **Win + Alt + [** and **Win + Alt + ]** to cycle, or **Win + Alt + U** to separate the current member. Only one member owns the tile. Its weight and split position stay the same when you cycle. Moving a member to another workspace, floating it, minimizing it or closing it promotes the next member.
+
+The desktop installation shows a clickable tab strip above each group. Selecting a tab gives its window focus. The strip reserves 26 logical pixels and follows monitor scaling. Set `stack_tabs = false` in `[appearance]` to give that space back. Keyboard cycling works independently of the bar. A clean session restart restores surviving members.
+
+## Use scrolling columns
+
+Press **Win + Alt + S** to switch to scrolling on the current workspace. Open four terminals and move focus with **Win + H** or **Win + L**. Two columns fit by default. When focus reaches the edge the next column slides in. Other columns are hidden through the same recovery mechanism as inactive workspaces. If an incoming window still has an incompatible size, MotionWM places it directly. Press **Win + ]** to return to equal columns.
+
+The following example names local workspace 3 on monitor 1. The first display is monitor 0. Leave out `monitor` for a profile shared by all monitors. Set `scrolling_columns` from 1 through 8. With `smart_gaps` enabled a single visible tile fills the work area. Floats do not count as tiles.
+
+```toml
+[[workspaces]]
+name = "dev"
+workspace = 3
+monitor = 1
+mode = "scrolling"
+scrolling_columns = 2
+smart_gaps = true
+inner_logical_px = 10
+outer_logical_px = 8
+```
+
+The profile supplies defaults. A manual layout takes priority until `layout auto`. The bar keeps its numbered workspace IDs and uses the name as the display label. Commands can target the name even before the workspace has opened.
+
+## Move a workspace and save proportions
+
+`move-workspace --monitor 0` exchanges the current workspace contents with the active slot on monitor 0. Focus follows your windows. The destination’s apps move to the old slot, including any groups and minimized members. Workspace numbers and profile names stay with their displays. Native fullscreen or a live drag prevents the exchange.
+
+`save-layout` stores the active layout, slot weights, main split and Dwindle tree on this workspace. `load-layout` restores the proportions with the current occupants. If the tile count changed, only the mode and main split are restored. A new save replaces the previous preset. Clean shutdown persists it with the session.
+
+## Choose a split
+
+**Win + Alt + Shift + arrow** selects Dwindle for this workspace and places the next tile on the chosen side of the focused tile. Floating windows leave the selection pending. On an empty workspace, the first tile supplies the starting point. The next one consumes the selection. Use `preselect cancel` to clear a pending direction. Use `layout auto` to resume the configured layout.
+
+## Customize the configuration
+
+Open **MotionWM → Settings** in the tray. **Save & apply** validates changes, keeps the previous file as `config.toml.bak` and requests a reload. Changes made by another editor are detected before replacement. For files containing multiline TOML strings, use the TOML editor. The optional examples at the end of [config.example.toml](../config.example.toml) can be copied into your config. Check changes with `motionwm config-check <path>` and use **Alt + Shift + O** to reload. Invalid bindings or rules reject the new configuration and leave the previous one active.
+
+- **App routing** uses the first matching rule. Set `action = "route"`, a local `workspace` number, and optionally a zero-based `monitor`. Omit the monitor to use the window’s display. If the selected monitor is missing, the source display is used. A matching saved placement takes priority on restart. Routing runs at discovery. Moving an app afterward is allowed. Fixed-size windows keep floating and native fullscreen stays under Windows control.
+- **Automatic layouts** use `[[auto_layouts]]` entries. Each specifies `workspace`, `min_tiles`, `mode` and optionally `monitor`. The highest matching threshold wins. At equal thresholds, the monitor-specific entry wins. A group counts as one tile. Below all thresholds, the configured workspace layout applies. Picking a layout manually overrides these rules until `layout auto`.
+- **Pointer focus** follows the cursor over managed windows when `focus_follows_cursor = true` in `[layout]`. It is off by default. **Empty workspaces** keep the configured starting count by default. With `persistent_empty_workspaces = false`, trailing unused workspaces collapse down to the active or highest occupied number, with a minimum of one.
+- **Bindings** use chords such as `"Win+Alt+D" = "mode panes"` under `[bindings]`. Use `unbind` to pass a shortcut to Windows. Global bindings require at least one of Win, Ctrl or Alt. Shift is optional. Keys include letters, digits, arrows, F1 through F24, brackets, plus, minus, Enter, Tab, Space and Backspace.
+- **Modes** use tables such as `[modes.panes]`. Single keys are allowed here. Escape and Alt + Tab leave the mode. Unmapped plain keys are consumed while in a mode. Use `mode default` to exit or `mode resize` for built-in resizing. Alt + Tab and the emergency exit **Alt + Shift + Q** are reserved.
+
+## Appearance and window compatibility
+
+Under `[appearance]`, a `border_width` of 0 keeps Windows borders. Values from 1 to 12 draw a custom frame in logical pixels. Custom frames and tabs use the installed helper and require the bar server on a numeric loopback address. The helper reconnects after a quick restart. A standalone engine build can add it by running `./desktop/build-settings.ps1` after building the release binary.
+
+`focused_opacity` and `unfocused_opacity` accept percentages from 10 through 100. Apps that already own a layered surface or disable redirection keep their own opacity. `hide_title_bars` applies to standard resizable captioned tiles. Apps drawing their own title bars can look different. These settings default to opaque windows with normal titles. Use `mouse_follows_focus = true` under `[layout]` to move the pointer after keyboard navigation.
+
+MotionWM queries minimum sizes with a bounded wait. Equal columns, scrolling and rows redistribute space when a minimum can be met. Manual resizing respects known minimums. If an eligible app still exceeds the assigned size after correction, MotionWM can float that window at its actual size. A slow or inaccessible app may provide no usable minimum.
+
+Rule patterns use case-insensitive Rust regexes. Supply `process_regex`, `class_regex` or `title_regex` alongside optional `exclude_process_regex`, `exclude_class_regex` or `exclude_title_regex`. All positive matchers must match. Any exclusion skips that rule. At least one positive matcher is required. For example, a video popup can float without moving your browser.
+
+```toml
+[[rules]]
+name = "video-overlay"
+process_regex = '^(chrome|firefox)$'
+title_regex = 'picture.in.picture'
+exclude_title_regex = 'settings'
+action = "float"
+centered = false
+topmost = true
+```
+
+## Launch and chain commands
+
+Add these entries to your `[bindings]` table with the `dev` profile above.
+
+```toml
+[bindings]
+"Win+Alt+T" = 'focus --workspace dev ; launch wt.exe -w new'
+"Win+Alt+F5" = "save-layout"
+"Win+Alt+F6" = "load-layout"
+"Win+Alt+F7" = "move-workspace --monitor 0"
+"Win+Alt+F8" = "move-workspace --monitor 1"
+```
+
+Separate up to 16 commands with semicolons. Use double quotes around paths with spaces. `launch` starts a native executable directly, without waiting for its window. Mode changes and config reload belong at the end. `unbind` stands alone. Launching programs and chaining are local hotkey features. Only load bindings from sources you trust.
+
+## Inspect a window
+
+Run `motionwm explain` for the foreground window or `motionwm explain 0x12345` for a specific native handle. Decimal handles work too. The response includes process, class, resizability, matched rule, current mode, monitor and local workspace when managed. Window titles are omitted. An unmanaged hidden or owned window may be excluded before rule matching.
+
+## Bar and binding commands
+
+Use the commands below as binding values. On the bar WebSocket, prefix them with `command `. Bindings use local workspace numbers. Bars can use the global workspace name from `query workspaces` or pass an explicit monitor and local number, such as `command send --monitor 1 --workspace 3`.
+
+| Command | Effect |
+| --- | --- |
+| `focus --workspace 3`, `focus --recent-workspace` | Switch workspace |
+| `move --workspace 3`, `send --workspace 3` | Move with or without following |
+| `focus --direction left`, `move --direction left`, `swap --direction left` | Navigate, move or swap |
+| `stack --direction left`, `cycle-stack next`, `cycle-stack previous`, `unstack` | Manage a group |
+| `preselect up`, `preselect cancel` | Choose or cancel the next split |
+| `layout grid`, `layout next`, `layout previous`, `layout auto` | Select a layout or resume automatic selection |
+| `resize --width 5`, `resize --height -5` | Adjust size in percentage points |
+
+Directions accept left, right, up and down. Bindings also support `toggle-floating`, `toggle-fullscreen`, `toggle-minimized`, `toggle-tiling-direction`, `close`, `wm-toggle-pause`, `wm-redraw` and `wm-reload-config`. The bar accepts `save-layout`, `load-layout`, `move-workspace --monitor 0` and `focus --window win-7`. Window IDs are session-local.
+
+Each window in `query windows` has a `stack` array of window IDs in cycling order, active first. Ungrouped windows have an empty array. Use `isStackActive` to tell which group member owns the slot. Use `isVisible` for the current viewport and `stackBarHeight` for the reserved height in physical pixels. `query binding-modes` reports the current custom or resize mode.

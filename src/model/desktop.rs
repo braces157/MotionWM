@@ -1,0 +1,705 @@
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::{fs, io};
+
+use super::*;
+
+// WindowId is local to one run. Only the identity table crosses a process
+// boundary, and only freshly discovered windows can receive a saved slot.
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub(crate) struct Identity {
+    pub handle: HandleFingerprint,
+    pub started: u64,
+    pub class: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Screen {
+    key: String,
+    area: Rect,
+    active: usize,
+    #[serde(default)]
+    recent: Option<u8>,
+    workspaces: Vec<AuthoritativeWorkspace>,
+    modes: HashMap<WindowId, WindowMode>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Session {
+    version: u8,
+    focused: String,
+    screens: Vec<Screen>,
+    identities: HashMap<WindowId, Identity>,
+}
+
+#[derive(Default)]
+pub(crate) struct Disconnected {
+    // Retain placements only for windows still on the fallback workspace.
+    screens: HashMap<String, (String, Screen)>,
+}
+
+impl Session {
+    pub fn capture(
+        model: &WorkspaceModel,
+        keys: &[String],
+        identities: HashMap<WindowId, Identity>,
+    ) -> Self {
+        let screens = model
+            .monitors
+            .iter()
+            .enumerate()
+            .map(|(index, mon)| Screen {
+                key: keys[index].clone(),
+                area: mon.usable_rect,
+                active: mon.active_workspace,
+                recent: mon.recent,
+                workspaces: mon.workspaces.clone(),
+                modes: model
+                    .all_windows()
+                    .filter(|w| w.monitor == index)
+                    .map(|w| (w.id, w.mode))
+                    .collect(),
+            })
+            .collect();
+        Self {
+            version: 1,
+            focused: keys[model.focused_monitor].clone(),
+            screens,
+            identities,
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, serde_json::to_vec(self)?)?;
+        fs::rename(tmp, path)
+    }
+
+    pub fn load(path: &Path) -> Option<Self> {
+        if fs::metadata(path).ok()?.len() > 4 * 1024 * 1024 {
+            return None;
+        }
+        let session: Self = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+        (session.version == 1).then_some(session)
+    }
+
+    pub fn restore(
+        self,
+        model: &mut WorkspaceModel,
+        keys: &[String],
+        identities: HashMap<WindowId, Identity>,
+        routed: &[WindowId],
+    ) -> bool {
+        let live: HashMap<_, _> = identities.into_iter().map(|(id, key)| (key, id)).collect();
+        let ids: HashMap<_, _> = self
+            .identities
+            .iter()
+            .filter_map(|(&old, key)| {
+                let id = *live.get(key)?;
+                (model.window(id)?.handle == Some(key.handle) && key.started != 0)
+                    .then_some((old, id))
+            })
+            .collect();
+        if ids.is_empty() {
+            return false;
+        }
+        let mut next = model.clone();
+        next.windows.clear();
+        for monitor in &mut next.monitors {
+            for ws in &mut monitor.workspaces {
+                *ws = AuthoritativeWorkspace::with_mode(ws.mode);
+            }
+        }
+        if !self.populate(&mut next, keys, model, &ids, true) {
+            return false;
+        }
+        let mut extra: Vec<_> = model
+            .all_windows()
+            .filter(|w| !next.windows.contains_key(&w.id))
+            .copied()
+            .collect();
+        extra.sort_by_key(|w| w.id);
+        for w in extra {
+            let index = w.monitor;
+            next.append_unmatched(
+                w,
+                index,
+                if routed.contains(&w.id) {
+                    w.workspace
+                } else {
+                    next.active_workspace(index).unwrap()
+                },
+                model.monitors[index].usable_rect,
+            );
+        }
+        for index in 0..next.monitor_count() {
+            next.collapse_trailing_empty(index);
+        }
+        next.refresh_layouts();
+        *model = next;
+        true
+    }
+
+    // 'next' has the new physical displays and configured workspace defaults.
+    fn populate(
+        self,
+        next: &mut WorkspaceModel,
+        keys: &[String],
+        live: &WorkspaceModel,
+        ids: &HashMap<WindowId, WindowId>,
+        restart: bool,
+    ) -> bool {
+        let mut assigned = HashSet::new();
+        for screen in self.screens {
+            let Some(index) = keys.iter().position(|k| k == &screen.key) else {
+                continue;
+            };
+            if !assigned.insert(index)
+                || screen.active >= screen.workspaces.len()
+                || screen.workspaces.len() > MAX_LOCAL_WORKSPACES
+                || screen.area.is_empty()
+            {
+                return false;
+            }
+            let mon = &mut next.monitors[index];
+            let count = screen.workspaces.len().min(mon.max_workspaces);
+            mon.active_workspace = screen.active.min(count - 1);
+            mon.recent = screen.recent.filter(|&n| {
+                n > 0
+                    && usize::from(n) <= mon.max_workspaces
+                    && usize::from(n) != mon.active_workspace + 1
+            });
+            for (i, mut ws) in screen.workspaces.into_iter().take(count).enumerate() {
+                let mut remap = HashMap::new();
+                let members = ws
+                    .equal_tiles
+                    .iter()
+                    .map(|tile| tile.id)
+                    .chain(ws.stacks.iter().flat_map(|s| s.iter().skip(1).copied()))
+                    .chain(ws.floating.iter().copied())
+                    .chain(ws.fullscreen);
+                for old in members {
+                    let Some(&id) = ids.get(&old) else { continue };
+                    let Some(mut win) = live.window(id).copied() else {
+                        continue;
+                    };
+                    if next.windows.contains_key(&id) {
+                        continue;
+                    }
+                    let Some(mut mode) = screen.modes.get(&old).copied() else {
+                        continue;
+                    };
+                    if restart {
+                        // Native fullscreen and fixed-size exclusions are authoritative now.
+                        if matches!(
+                            mode,
+                            WindowMode::NativeFullscreen { .. } | WindowMode::Minimized { .. }
+                        ) || matches!(win.mode, WindowMode::NativeFullscreen { .. })
+                            || matches!(win.mode, WindowMode::Floating { .. })
+                                && !matches!(mode, WindowMode::Floating { .. })
+                        {
+                            continue;
+                        }
+                        if let WindowMode::Floating { rect, .. } = &mut mode {
+                            if rect.width <= 0
+                                || rect.height <= 0
+                                || rect.width > 65536
+                                || rect.height > 65536
+                            {
+                                return false;
+                            }
+                            if let WindowMode::Floating { rect: current, .. } = win.mode {
+                                rect.width = current.width;
+                                rect.height = current.height;
+                            }
+                        }
+                    }
+                    let valid_slot = match mode {
+                        WindowMode::Tiling
+                        | WindowMode::NativeFullscreen {
+                            previous: NativeFullscreenPrevious::Tiling,
+                        } => ws.tiling_contains(old) || ws.stacks.iter().any(|s| s.contains(&old)),
+                        WindowMode::Floating { .. }
+                        | WindowMode::NativeFullscreen {
+                            previous: NativeFullscreenPrevious::Floating { .. },
+                        } => ws.floating.contains(&old),
+                        WindowMode::Fullscreen { .. } => ws.fullscreen == Some(old),
+                        WindowMode::Minimized { .. } => false,
+                    };
+                    if !valid_slot {
+                        return false;
+                    }
+                    mode.relocate_float(screen.area, mon.usable_rect);
+                    win.mode = mode;
+                    win.monitor = index;
+                    win.workspace = (i + 1) as u8;
+                    next.windows.insert(id, win);
+                    remap.insert(old, id);
+                }
+                let mut slots = remap.clone();
+                let mut grouped = std::collections::HashSet::new();
+                for stack in &mut ws.stacks {
+                    let Some(&first) = stack.first() else {
+                        return false;
+                    };
+                    if !ws.equal_tiles.iter().any(|t| t.id == first)
+                        || stack.iter().any(|&id| !grouped.insert(id))
+                        || stack
+                            .iter()
+                            .skip(1)
+                            .any(|&id| ws.equal_tiles.iter().any(|t| t.id == id))
+                    {
+                        return false;
+                    }
+                    *stack = stack
+                        .iter()
+                        .filter_map(|id| remap.get(id).copied())
+                        .collect();
+                    if let Some(&next) = stack.first() {
+                        slots.insert(first, next);
+                    }
+                }
+                ws.stacks.retain(|s| s.len() > 1);
+                ws.equal_tiles.retain_mut(|tile| {
+                    let Some(&id) = slots.get(&tile.id) else {
+                        return false;
+                    };
+                    tile.id = id;
+                    tile.weight = tile.weight.max(MIN_TILE_WEIGHT);
+                    true
+                });
+                ws.floating = ws
+                    .floating
+                    .iter()
+                    .filter_map(|w| remap.get(w).copied())
+                    .collect();
+                ws.fullscreen = ws.fullscreen.and_then(|w| remap.get(&w).copied());
+                ws.focused_window = ws.focused_window.and_then(|w| remap.get(&w).copied());
+                ws.main_ratio_bps = ws
+                    .main_ratio_bps
+                    .clamp(MIN_SPLIT_RATIO_BPS, MAX_SPLIT_RATIO_BPS);
+                ws.dwindle.remap(&slots);
+                if ws.equal_tiles.len()
+                    + ws.stacks.iter().map(|s| s.len() - 1).sum::<usize>()
+                    + ws.floating.len()
+                    + usize::from(ws.fullscreen.is_some())
+                    != remap.len()
+                    || ws.dwindle.len() != ws.equal_tiles.len()
+                    || ws.equal_tiles.iter().any(|t| !ws.dwindle.contains(t.id))
+                {
+                    return false;
+                }
+                ws.ensure_focus();
+                if !ws.manual_layout
+                    && let Some(mode) = mon.options.profile(i).and_then(|p| p.mode)
+                {
+                    ws.mode = mode;
+                }
+                if i < mon.workspaces.len() {
+                    mon.workspaces[i] = ws;
+                } else {
+                    mon.workspaces.push(ws);
+                }
+            }
+        }
+        if restart && next.windows.is_empty() {
+            return false;
+        }
+        if let Some(index) = keys.iter().position(|k| k == &self.focused) {
+            next.focused_monitor = index;
+        }
+        true
+    }
+}
+
+impl Disconnected {
+    pub fn reconcile(
+        &mut self,
+        old: &WorkspaceModel,
+        old_keys: &[String],
+        mut next: WorkspaceModel,
+        keys: &[String],
+    ) -> Option<WorkspaceModel> {
+        let primary = next.focused_monitor;
+        let mut layout = Session::capture(old, old_keys, HashMap::new());
+        let ids = old.all_windows().map(|w| (w.id, w.id)).collect();
+        // Reconnected panels claim their surviving windows before fallback
+        // workspaces. Do not move back an app the user has reassigned.
+        let mut returning = Vec::new();
+        for key in keys {
+            if let Some((fallback, mut screen)) = self.screens.remove(key) {
+                for (i, ws) in screen.workspaces.iter().enumerate() {
+                    for id in ws
+                        .equal_tiles
+                        .iter()
+                        .map(|tile| tile.id)
+                        .chain(ws.stacks.iter().flat_map(|s| s.iter().skip(1).copied()))
+                        .chain(ws.floating.iter().copied())
+                        .chain(ws.fullscreen)
+                    {
+                        if old.window(id).is_none_or(|w| {
+                            old_keys[w.monitor] != fallback
+                                || usize::from(w.workspace) != i + 1
+                                || w.mode != *screen.modes.get(&id).unwrap_or(&w.mode)
+                                    && !matches!(
+                                        (w.mode, screen.modes.get(&id)),
+                                        (
+                                            WindowMode::Floating { .. },
+                                            Some(WindowMode::Floating { .. })
+                                        )
+                                    )
+                        }) {
+                            screen.modes.remove(&id);
+                        }
+                    }
+                }
+                returning.push(screen);
+            }
+        }
+        for screen in layout.screens {
+            if keys.contains(&screen.key) {
+                returning.push(screen);
+            } else {
+                self.screens
+                    .insert(screen.key.clone(), (keys[primary].clone(), screen));
+            }
+        }
+        layout.screens = returning;
+        if !layout.populate(&mut next, keys, old, &ids, false) {
+            return None;
+        }
+        let mut extra: Vec<_> = old
+            .all_windows()
+            .filter(|w| !next.windows.contains_key(&w.id))
+            .copied()
+            .collect();
+        extra.sort_by_key(|w| (w.monitor, w.workspace, w.id));
+        for w in extra {
+            let index = keys
+                .iter()
+                .position(|k| k == &old_keys[w.monitor])
+                .unwrap_or(primary);
+            next.append_unmatched(w, index, w.workspace, old.monitors[w.monitor].usable_rect);
+        }
+        if let Some(focused) = old.focused_window()
+            && let Some(win) = next.window(focused).copied()
+            && !matches!(win.mode, WindowMode::Minimized { .. })
+        {
+            next.focused_monitor = win.monitor;
+            let mon = &mut next.monitors[win.monitor];
+            mon.active_workspace = usize::from(win.workspace - 1);
+            let ws = &mut mon.workspaces[mon.active_workspace];
+            ws.select_member(focused);
+            ws.focused_window = ws.fullscreen.or(Some(focused));
+        }
+        next.paused = old.paused;
+        next.generation = old.generation + 1;
+        for index in 0..next.monitor_count() {
+            next.collapse_trailing_empty(index);
+        }
+        next.refresh_layouts();
+        Some(next)
+    }
+}
+
+impl WorkspaceModel {
+    fn append_unmatched(
+        &mut self,
+        mut win: ManagedWindow,
+        monitor: usize,
+        workspace: u8,
+        from: Rect,
+    ) {
+        let mon = &mut self.monitors[monitor];
+        let workspace = workspace.min(mon.max_workspaces as u8);
+        let i = mon
+            .ensure_workspace(workspace)
+            .expect("valid local workspace");
+        let ws = &mut mon.workspaces[i];
+        let prev = ws.focused_window;
+        win.mode.relocate_float(from, mon.usable_rect);
+        win.monitor = monitor;
+        win.workspace = workspace;
+        match win.mode {
+            WindowMode::Minimized { .. } => {}
+            WindowMode::Floating { .. }
+            | WindowMode::NativeFullscreen {
+                previous: NativeFullscreenPrevious::Floating { .. },
+            } => ws.floating.push(win.id),
+            WindowMode::Fullscreen { .. } if ws.fullscreen.is_none() => {
+                ws.fullscreen = Some(win.id);
+            }
+            _ => {
+                if matches!(win.mode, WindowMode::Fullscreen { .. }) {
+                    win.mode = WindowMode::Tiling;
+                }
+                ws.focused_window = ws.equal_tiles.last().map(|tile| tile.id);
+                ws.insert_tiled(win.id, mon.usable_rect, mon.inner_gap_px)
+                    .expect("new member");
+            }
+        }
+        ws.focused_window = ws.fullscreen.or(prev).or(Some(win.id));
+        ws.ensure_focus();
+        self.windows.insert(win.id, win);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn spec(name: &str, x: i32, w: i32, h: i32, dpi: u32) -> MonitorSpec {
+        MonitorSpec {
+            id: name.into(),
+            monitor_rect: Rect::new(x, 0, w, h),
+            work_rect: Rect::new(x, 0, w, h - 40),
+            dpi,
+            inner_gap_logical_px: 12,
+            outer_gap_logical_px: 8,
+            initial_workspace: 1,
+        }
+    }
+
+    fn screens() -> WorkspaceModel {
+        WorkspaceModel::new(
+            vec![
+                spec("portrait", -1080, 1080, 1920, 120),
+                spec("main", 0, 2880, 1800, 168),
+            ],
+            1,
+        )
+        .unwrap()
+    }
+
+    fn open(m: &mut WorkspaceModel, id: u32, mon: usize, ws: u8, rect: Option<Rect>) {
+        m.open_window(
+            WindowId(id),
+            Some(HandleFingerprint {
+                hwnd: 100 + id as isize,
+                pid: 42,
+            }),
+            Some(mon),
+            Some(ws),
+            rect,
+        )
+        .unwrap();
+    }
+
+    fn keys() -> Vec<String> {
+        vec!["portrait".into(), "main".into()]
+    }
+    fn visible(m: &WorkspaceModel) -> Vec<(WindowId, Rect)> {
+        let mut v = vec![];
+        m.collect_visible_placements(&mut v);
+        v.into_iter().map(|p| (p.window, p.rect)).collect()
+    }
+    fn ids(m: &WorkspaceModel) -> HashMap<WindowId, Identity> {
+        m.all_windows()
+            .map(|w| {
+                (
+                    w.id,
+                    Identity {
+                        handle: w.handle.unwrap(),
+                        started: 999,
+                        class: "test".into(),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn dragged_float_keeps_its_user_position_and_moves_to_the_active_workspace() {
+        let mut m = screens();
+        m.switch_workspace(Some(0), 3).unwrap();
+        open(&mut m, 1, 1, 1, Some(Rect::new(300, 200, 720, 510)));
+        let moved = Rect::new(-900, 270, 720, 510);
+        m.record_float_drop(WindowId(1), moved);
+        assert_eq!(m.window(WindowId(1)).unwrap().workspace, 3);
+        assert_eq!(m.window(WindowId(1)).unwrap().monitor, 0);
+        assert_eq!(visible(&m), [(WindowId(1), moved)]);
+    }
+
+    #[test]
+    fn fixed_floats_stay_reachable_on_negative_origins_and_after_removal() {
+        for path in 0..3 {
+            let mut m = screens();
+            open(&mut m, 1, 1, 1, Some(Rect::new(600, 300, 800, 600)));
+            match path {
+                0 => m.move_and_follow(None, Some(0), 2).unwrap(),
+                1 => m.swap_direction(Direction::Left).unwrap(),
+                _ => {
+                    m.remove_monitor(1).unwrap();
+                }
+            }
+            let rect = visible(&m)[0].1;
+            assert_eq!((rect.width, rect.height), (800, 600));
+            assert!(rect.left() >= -1080 && rect.right() <= 0);
+            assert_eq!(m.window(WindowId(1)).unwrap().monitor, 0);
+        }
+    }
+
+    #[test]
+    fn hotplug_restores_survivors_and_respects_manual_moves_while_detached() {
+        let mut m = screens();
+        open(&mut m, 1, 1, 1, None);
+        open(&mut m, 2, 0, 2, None);
+        open(&mut m, 3, 0, 2, None);
+        open(&mut m, 4, 0, 2, Some(Rect::new(-850, 310, 520, 400)));
+        m.set_workspace_layout_mode(0, 2, LayoutMode::Rows).unwrap();
+        let mut cache = Disconnected::default();
+        let single = WorkspaceModel::new(vec![spec("changed", 0, 2880, 1800, 168)], 0).unwrap();
+        let only = ["main".to_owned()];
+        let mut detached = cache.reconcile(&m, &keys(), single, &only).unwrap();
+        assert_eq!(detached.monitor_count(), 1);
+        assert_eq!(detached.active_workspace(0), Some(2));
+        assert_eq!(detached.focused_window(), Some(WindowId(4)));
+        assert!(visible(&detached).iter().all(|(_, r)| r.left() >= 0));
+        detached.close_window(Some(WindowId(3))).unwrap();
+        detached
+            .move_and_follow(Some(WindowId(2)), Some(0), 3)
+            .unwrap();
+        let m = cache
+            .reconcile(&detached, &only, screens(), &keys())
+            .unwrap();
+        assert_eq!(m.window(WindowId(2)).unwrap().monitor, 1);
+        assert_eq!(m.active_workspace(1), Some(3));
+        assert_eq!(m.window(WindowId(4)).unwrap().monitor, 0);
+        assert_eq!(m.active_workspace(0), Some(2));
+        assert_eq!(m.workspace_layout_mode(0, 2), Some(LayoutMode::Rows));
+        assert!(m.window(WindowId(3)).is_none());
+        assert_eq!(m.all_windows().count(), 3);
+        assert!(visible(&m).contains(&(WindowId(4), Rect::new(-850, 310, 520, 400))));
+    }
+
+    #[test]
+    fn reordered_displays_use_new_dpi_work_areas_and_keep_focus() {
+        let mut m = screens();
+        open(&mut m, 1, 0, 3, None);
+        open(&mut m, 2, 1, 2, None);
+        let target = WorkspaceModel::new(
+            vec![
+                spec("display3", -2560, 2560, 1440, 144),
+                spec("display1", 0, 1440, 2560, 192),
+            ],
+            0,
+        )
+        .unwrap();
+        let m = Disconnected::default()
+            .reconcile(&m, &keys(), target, &["main".into(), "portrait".into()])
+            .unwrap();
+        assert_eq!(m.focused_monitor(), 0);
+        assert_eq!(m.active_workspace(1), Some(3));
+        assert_eq!(m.window(WindowId(1)).unwrap().monitor, 1);
+        assert_eq!(
+            visible(&m)[0],
+            (WindowId(2), Rect::new(-2548, 12, 2536, 1376))
+        );
+        assert_eq!(visible(&m)[1], (WindowId(1), Rect::new(16, 16, 1408, 2488)));
+    }
+
+    #[test]
+    fn restart_keeps_stacks_and_promotes_survivors_in_place() {
+        let mut m = screens();
+        for i in 1..=3 {
+            open(&mut m, i, 1, 1, None);
+        }
+        m.stack(Direction::Left).unwrap();
+        m.set_workspace_layout_mode(1, 1, LayoutMode::Dwindle)
+            .unwrap();
+        let original = visible(&m);
+        for count in [3, 2] {
+            let mut fresh = screens();
+            for i in 1..=count {
+                open(&mut fresh, i, 1, 1, None);
+            }
+            let live = ids(&fresh);
+            assert!(Session::capture(&m, &keys(), ids(&m)).restore(&mut fresh, &keys(), live, &[]));
+            assert_eq!(
+                visible(&fresh).iter().map(|p| p.1).collect::<Vec<_>>(),
+                original.iter().map(|p| p.1).collect::<Vec<_>>()
+            );
+            if count == 3 {
+                assert_eq!(
+                    fresh.stack_members(WindowId(2)),
+                    Some([WindowId(3), WindowId(2)].as_slice())
+                );
+                fresh.cycle_stack(false).unwrap();
+                assert_eq!(fresh.focused_window(), Some(WindowId(2)));
+            } else {
+                assert!(fresh.stack_members(WindowId(2)).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn saved_layout_round_trips_with_changed_discovery_order_and_partial_survival() {
+        for layout in [
+            LayoutMode::EqualColumns,
+            LayoutMode::VerticalStack,
+            LayoutMode::Dwindle,
+        ] {
+            let mut m = screens();
+            open(&mut m, 1, 0, 3, Some(Rect::new(-820, 220, 520, 540)));
+            open(&mut m, 2, 1, 1, None);
+            for id in 3..=5 {
+                open(&mut m, id, 1, 5, None);
+            }
+            m.set_workspace_layout_mode(1, 5, layout).unwrap();
+            m.focus_window(WindowId(3)).unwrap();
+            m.resize_focused(ResizeAxis::Width, 8).unwrap();
+            let snap = Session::capture(&m, &keys(), ids(&m));
+            let path = std::env::temp_dir().join(format!(
+                "motionwm-restore-{}-{layout:?}.json",
+                std::process::id()
+            ));
+            snap.save(&path).unwrap();
+            snap.save(&path).unwrap();
+            let mut fresh = screens();
+            for id in (1..=5).rev() {
+                fresh
+                    .open_window(
+                        WindowId(6 - id),
+                        m.window(WindowId(id)).unwrap().handle,
+                        Some(1),
+                        Some(1),
+                        None,
+                    )
+                    .unwrap();
+            }
+            let live = ids(&fresh);
+            assert!(
+                Session::load(&path)
+                    .unwrap()
+                    .restore(&mut fresh, &keys(), live, &[])
+            );
+            assert_eq!(fresh.active_workspace(0), Some(3));
+            assert_eq!(fresh.active_workspace(1), Some(5));
+            assert_eq!(fresh.focused_window(), Some(WindowId(3)));
+            let expected: Vec<_> = visible(&m)
+                .into_iter()
+                .map(|(w, r)| (WindowId(6 - w.0), r))
+                .collect();
+            assert_eq!(visible(&fresh), expected);
+            // A reused HWND and PID must not inherit an earlier process's hidden slot.
+            let mut changed = screens();
+            open(&mut changed, 2, 1, 1, None);
+            open(&mut changed, 3, 1, 1, None);
+            let mut live = ids(&changed);
+            live.get_mut(&WindowId(2)).unwrap().started += 1;
+            assert!(
+                Session::load(&path)
+                    .unwrap()
+                    .restore(&mut changed, &keys(), live, &[])
+            );
+            assert_eq!(changed.window(WindowId(2)).unwrap().workspace, 5);
+            assert_eq!(visible(&changed).len(), 2);
+            assert_eq!(changed.all_windows().count(), 2);
+            fs::write(&path, b"{broken").unwrap();
+            assert!(Session::load(&path).is_none());
+            fs::remove_file(path).unwrap();
+        }
+    }
+}

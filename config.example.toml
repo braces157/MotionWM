@@ -5,7 +5,7 @@
 [layout]
 # Left Win + [ or ] cycles profiles for the current workspace.
 # Choose equal_columns, rows, grid, vertical_stack, horizontal_stack,
-# right_main_vertical_stack, bottom_main_horizontal_stack or dwindle.
+# right_main_vertical_stack, bottom_main_horizontal_stack, dwindle or scrolling.
 default_mode = "equal_columns"
 # Optional starting profiles for local workspaces (length between local and max workspaces).
 # workspace_modes = ["equal_columns", "grid", "vertical_stack", "dwindle"]
@@ -13,6 +13,9 @@ local_workspaces_per_monitor = 4
 max_workspaces_per_monitor = 10
 persistent_empty_workspaces = true
 focus_follows_cursor = false
+mouse_follows_focus = false
+smart_gaps = false
+scrolling_columns = 2
 
 [gaps]
 # DPI-scaled logical pixel gaps at 96 DPI:
@@ -26,6 +29,13 @@ focused_border_hex = "#ceb8f8"
 unfocused_border_hex = "#47434f"
 rounded_corners = true
 hover_highlight = true
+# Tabs and custom frames use the desktop helper with a loopback bar connection.
+stack_tabs = true
+# Width 0 keeps native borders. Other values are logical pixels from 1 to 12.
+border_width = 0
+focused_opacity = 100
+unfocused_opacity = 100
+hide_title_bars = false
 
 [motion]
 # Set enabled to false for instant placement everywhere, or set any duration
@@ -62,6 +72,8 @@ move_and_follow_ms = 180
 monitor_transfer_ms = 320
 open_ms = 280
 small_adjustment_ms = 95
+# Optional separate duration for same-size swaps. Other reflows keep the value below.
+# swap_ms = 110
 reflow_or_swap_ms = 330
 
 [input]
@@ -81,6 +93,16 @@ bind_addr = "127.0.0.1:6123"
 # Available matchers (case-insensitive; trailing ".exe" is stripped automatically):
 #   process_equals, process_prefix, process_contains,
 #   class_equals, class_prefix, title_equals, title_contains
+#   process_regex, class_regex, title_regex and their exclude_ variants.
+# [[rules]]
+# name = "video-overlay"
+# process_regex = '^(chrome|firefox)$'
+# title_regex = 'picture.in.picture'
+# exclude_title_regex = 'settings'
+# action = "float"
+# centered = false
+# topmost = true
+
 [[rules]]
 name = "float-task-manager"
 process_equals = "Taskmgr"
@@ -97,3 +119,45 @@ action = "ignore"
 # name = "ignore-valorant"
 # process_prefix = "VALORANT-Win64"
 # action = "ignore"
+
+# Optional workspace controls. See docs/workspace-controls.md.
+# A monitor index starts at 0. A local workspace number starts at 1.
+# [[rules]]
+# name = "terminal-workspace"
+# process_equals = "WindowsTerminal"
+# action = "route"
+# workspace = 3
+
+# [[workspaces]]
+# name = "dev"
+# monitor = 1
+# workspace = 3
+# mode = "scrolling"
+# scrolling_columns = 2
+# smart_gaps = true
+# inner_logical_px = 10
+# outer_logical_px = 8
+
+# [[auto_layouts]]
+# workspace = 3
+# min_tiles = 3
+# mode = "vertical_stack"
+
+# [bindings]
+# "Win+Alt+D" = "mode panes"
+# With the dev workspace defined above, open a terminal there.
+# "Win+Alt+T" = "focus --workspace dev ; launch wt.exe -w new"
+# "Win+Alt+F5" = "save-layout"
+# "Win+Alt+F6" = "load-layout"
+# "Win+Alt+F7" = "move-workspace --monitor 0"
+# "Win+Alt+F8" = "move-workspace --monitor 1"
+# "Win+Q" = "unbind"
+
+# [modes.panes]
+# h = "stack --direction left"
+# l = "stack --direction right"
+# j = "cycle-stack next"
+# k = "cycle-stack previous"
+# u = "unstack"
+# a = "layout auto"
+# enter = "mode default"

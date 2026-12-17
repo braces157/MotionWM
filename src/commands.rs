@@ -5,6 +5,33 @@ use crate::model::{
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum ManagerCommand {
+    FloatRefusing {
+        window: WindowId,
+        actual: Rect,
+    },
+    RecentWorkspace,
+    MoveWorkspace {
+        monitor: usize,
+    },
+    SaveLayout,
+    LoadLayout,
+    SendToWorkspace {
+        monitor: Option<usize>,
+        workspace: u8,
+    },
+    RouteWindow {
+        window: WindowId,
+        handle: HandleFingerprint,
+        monitor: usize,
+        workspace: u8,
+    },
+    Stack(Direction),
+    CycleStack {
+        reverse: bool,
+    },
+    Unstack,
+    Preselect(Option<Direction>),
+    Layout(Option<LayoutMode>),
     OpenWindow {
         window: WindowId,
         handle: Option<HandleFingerprint>,
@@ -20,6 +47,10 @@ pub enum ManagerCommand {
     },
     FocusDirection {
         direction: Direction,
+    },
+    /// Final slot of a queued run of adjacent swaps on one row or column.
+    MoveToSlot {
+        slot: usize,
     },
     MoveDirection {
         direction: Direction,
@@ -76,9 +107,18 @@ pub enum ManagerCommand {
 }
 
 impl ManagerCommand {
+    pub(crate) fn scroll_step(self, model: &WorkspaceModel) -> Option<(usize, i32)> {
+        match self {
+            Self::FocusDirection { direction } => model.scroll_step(direction),
+            _ => None,
+        }
+    }
     /// A native foreground change can select an exact window on an inactive workspace.
     pub fn workspace_switch(self, model: &WorkspaceModel) -> Option<(usize, u8)> {
         match self {
+            Self::RecentWorkspace => model
+                .recent_workspace()
+                .map(|n| (model.focused_monitor(), n)),
             Self::SwitchWorkspace { monitor, workspace } => Some((
                 monitor.unwrap_or_else(|| model.focused_monitor()),
                 workspace,
@@ -137,6 +177,54 @@ impl CommandDispatcher {
         }
 
         match command {
+            ManagerCommand::MoveWorkspace { monitor } => model.move_workspace(monitor)?,
+            ManagerCommand::SaveLayout => model.save_layout(),
+            ManagerCommand::LoadLayout => model.load_layout(),
+            ManagerCommand::FloatRefusing { window, actual } => {
+                model.float_refusing_window(window, actual);
+            }
+            ManagerCommand::RecentWorkspace => {
+                if let Some(n) = model.recent_workspace() {
+                    model.switch_workspace(None, n)?;
+                }
+            }
+            ManagerCommand::SendToWorkspace { monitor, workspace } => {
+                model.move_to(None, monitor, workspace, false)?
+            }
+            ManagerCommand::RouteWindow {
+                window,
+                handle,
+                monitor,
+                workspace,
+            } => model.open_at(
+                window,
+                Some(handle),
+                Some(monitor),
+                Some(workspace),
+                None,
+                false,
+            )?,
+            ManagerCommand::Stack(_)
+            | ManagerCommand::Unstack
+            | ManagerCommand::CycleStack { .. }
+            | ManagerCommand::Preselect(_)
+                if model.dragging_window().is_some() =>
+            {
+                reflow_suppressed_by_drag = true
+            }
+            ManagerCommand::Stack(direction) => model.stack(direction)?,
+            ManagerCommand::CycleStack { reverse } => model.cycle_stack(reverse)?,
+            ManagerCommand::Unstack => model.unstack()?,
+            ManagerCommand::Preselect(direction) => model.preselect(direction),
+            ManagerCommand::Layout(mode) => {
+                let m = model.focused_monitor();
+                let n = model.active_workspace(m).unwrap();
+                if let Some(mode) = mode {
+                    model.set_workspace_layout_mode(m, n, mode)?;
+                } else {
+                    model.reset_layout(m, n);
+                }
+            }
             ManagerCommand::OpenWindow {
                 window,
                 handle,
@@ -154,6 +242,13 @@ impl CommandDispatcher {
             }
             ManagerCommand::FocusDirection { direction } => {
                 model.focus_direction(direction)?;
+            }
+            ManagerCommand::MoveToSlot { slot } => {
+                if model.dragging_window().is_some() {
+                    reflow_suppressed_by_drag = true;
+                } else {
+                    model.move_to_slot(slot)?;
+                }
             }
             ManagerCommand::MoveDirection { direction } => {
                 if model.dragging_window().is_some() {
@@ -243,10 +338,21 @@ impl CommandDispatcher {
             }
         }
 
+        model.refresh_layouts();
         let generation = model.bump_generation();
         let mut after = Vec::new();
         model.collect_visible_placements(&mut after);
-        let visibility_changes = diff_visibility(&before, &after);
+        let mut visibility_changes = diff_visibility(&before, &after);
+        if let ManagerCommand::RouteWindow { window, .. } = command
+            && !after.iter().any(|p| p.window == window)
+        {
+            use crate::layout::{Visibility, VisibilityChange};
+            visibility_changes.push(VisibilityChange {
+                window,
+                before: Visibility::Visible,
+                after: Visibility::Hidden,
+            });
+        }
 
         Ok(ModelTransition {
             generation,

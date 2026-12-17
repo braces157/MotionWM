@@ -378,6 +378,21 @@ impl SlideTiming {
     pub fn derivative(self, t: f64) -> f64 {
         self.curve.derivative(t)
     }
+    /// Switch layouts halfway across the screen. With a fast easing the
+    /// clip can already be almost fully open halfway through the duration.
+    pub(crate) fn reshape_cut_delay_ns(self) -> u64 {
+        let (mut lo, mut hi) = (0.0, 1.0);
+        for _ in 0..16 {
+            let mid = (lo + hi) * 0.5;
+            if self.sample(mid) < 0.5 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        (hi * self.duration_ns as f64) as u64
+    }
+
     pub(crate) fn with_reshape_axis(self, shrinking: bool) -> Self {
         if self.shared_axes {
             return self;

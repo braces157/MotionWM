@@ -1433,7 +1433,7 @@ mod win_node {
                 return Err(E_FAIL.into());
             }
             self.preserve_source_edges()?;
-            let delay = timing.duration_ns / 2;
+            let delay = timing.reshape_cut_delay_ns();
             self.schedule_shrink_cut(device, begin_qpc, delay, Some(surface))?;
             // Keep the dimensions of the visible source intact until the scheduled cut.
             self.reshape_cut_ns = Some(timing.start_ns.saturating_add(delay));
@@ -1640,7 +1640,9 @@ mod win_node {
             node.commit_gpu_animations(&device, area, from, to, timing, begin)
                 .unwrap();
 
-            let cut = timing.start_ns + timing.duration_ns / 2;
+            let delay = timing.reshape_cut_delay_ns();
+            assert!((timing.sample(delay as f64 / timing.duration_ns as f64) - 0.5).abs() < 0.0001);
+            let cut = timing.start_ns + delay;
             node.source_content_size = (from.rect.width, from.rect.height);
             node.schedule_reshape(
                 &device,

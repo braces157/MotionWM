@@ -17,8 +17,39 @@ fn main() -> ExitCode {
         Some("replay") => cmd_replay(&args[1..]),
         Some("config-check") => cmd_config_check(&args[1..]),
         Some("session") => cmd_session(&args[1..]),
+        Some("explain") => {
+            let hwnd = match &args[1..] {
+                [] => None,
+                [raw] => raw
+                    .strip_prefix("0x")
+                    .map_or_else(|| raw.parse().ok(), |v| isize::from_str_radix(v, 16).ok())
+                    .filter(|&v| v > 0),
+                _ => None,
+            };
+            if hwnd.is_none() && args.len() > 1 {
+                eprintln!("expected a decimal or hexadecimal HWND");
+                return ExitCode::FAILURE;
+            }
+            cmd_ipc(IpcRequest::Explain { hwnd })
+        }
         Some("status") => cmd_ipc(IpcRequest::Status),
-        Some("reload") => cmd_ipc(IpcRequest::Reload),
+        Some("reload") => match &args[1..] {
+            [] => cmd_ipc(IpcRequest::Reload),
+            [flag, path, sha256]
+                if flag == "--expect"
+                    && sha256.len() == 64
+                    && sha256.bytes().all(|b| b.is_ascii_hexdigit()) =>
+            {
+                cmd_ipc(IpcRequest::ReloadChecked {
+                    path: path.into(),
+                    sha256: sha256.to_ascii_lowercase(),
+                })
+            }
+            _ => {
+                eprintln!("usage: motionwm reload [--expect <config-path> <sha256>]");
+                ExitCode::FAILURE
+            }
+        },
         Some("pause") => cmd_ipc(IpcRequest::TogglePause),
         Some("stop") => cmd_stop(),
         Some("recover") => cmd_recover(),
@@ -36,6 +67,7 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     println!("motionwm — standalone Windows 11 tiling window manager (P01–P07)");
+    println!("  motionwm explain [HWND]                       Inspect live rules and placement");
     println!();
     println!("Usage:");
     println!(

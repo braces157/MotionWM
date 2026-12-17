@@ -14,3 +14,12 @@ pub mod rules;
 pub mod runtime;
 pub mod timeline;
 pub mod win32;
+
+pub(crate) fn hex_bytes(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(hex, "{byte:02x}").unwrap();
+    }
+    hex
+}

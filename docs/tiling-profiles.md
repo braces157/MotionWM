@@ -51,6 +51,7 @@ An app can close its window, hide in the notification area, or decline a close r
 | `right_main_vertical_stack` | Main tile on the right. |
 | `bottom_main_horizontal_stack` | Main tile at the bottom. |
 | `dwindle` | Nested splits around the focused tile. |
+| `scrolling` | Show a configurable number of columns. Focus left or right to reveal the rest. |
 
 ## Starting profiles
 

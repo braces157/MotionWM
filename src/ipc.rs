@@ -12,7 +12,14 @@ pub const DEFAULT_INSTANCE_MUTEX: &str = "Local\\MotionWM_SingleInstance_V1";
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum IpcRequest {
     Status,
+    Explain {
+        hwnd: Option<isize>,
+    },
     Reload,
+    ReloadChecked {
+        path: std::path::PathBuf,
+        sha256: String,
+    },
     TogglePause,
     Stop,
     Recover,
@@ -116,11 +123,14 @@ impl Drop for SingleInstanceGuard {
 #[cfg(windows)]
 pub fn send_request(pipe_name: &str, request: &IpcRequest) -> Result<IpcResponse, IpcError> {
     use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::Foundation::ERROR_MORE_DATA;
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
         FILE_SHARE_NONE, OPEN_EXISTING, ReadFile, WriteFile,
     };
-    use windows::Win32::System::Pipes::WaitNamedPipeW;
+    use windows::Win32::System::Pipes::{
+        PIPE_READMODE_MESSAGE, SetNamedPipeHandleState, WaitNamedPipeW,
+    };
     use windows::core::PCWSTR;
 
     let wide: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
@@ -139,21 +149,32 @@ pub fn send_request(pipe_name: &str, request: &IpcRequest) -> Result<IpcResponse
     }
     .map_err(|e| IpcError::ConnectFailed(e.to_string()))?;
 
-    let payload = serde_json::to_vec(request).map_err(|e| IpcError::Codec(e.to_string()))?;
-    let mut written = 0u32;
-    let write_res = unsafe { WriteFile(handle, Some(&payload), Some(&mut written), None) };
-    if let Err(e) = write_res {
-        let _ = unsafe { CloseHandle(handle) };
-        return Err(IpcError::Io(e.to_string()));
-    }
-
-    let mut buf = vec![0u8; 8192];
-    let mut read_bytes = 0u32;
-    let read_res = unsafe { ReadFile(handle, Some(&mut buf), Some(&mut read_bytes), None) };
+    let result = (|| {
+        let payload = serde_json::to_vec(request).map_err(|e| IpcError::Codec(e.to_string()))?;
+        let mut written = 0u32;
+        unsafe {
+            SetNamedPipeHandleState(handle, Some(&PIPE_READMODE_MESSAGE), None, None)
+                .map_err(|e| IpcError::Io(e.to_string()))?;
+            WriteFile(handle, Some(&payload), Some(&mut written), None)
+                .map_err(|e| IpcError::Io(e.to_string()))?;
+        }
+        // Explain can include long window titles. Read the entire message before decoding.
+        let mut response = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            let mut read = 0;
+            let result = unsafe { ReadFile(handle, Some(&mut chunk), Some(&mut read), None) };
+            response.extend_from_slice(&chunk[..read as usize]);
+            match result {
+                Ok(()) => break,
+                Err(e) if e.code() == ERROR_MORE_DATA.to_hresult() && read > 0 => continue,
+                Err(e) => return Err(IpcError::Io(e.to_string())),
+            }
+        }
+        serde_json::from_slice(&response).map_err(|e| IpcError::Codec(e.to_string()))
+    })();
     let _ = unsafe { CloseHandle(handle) };
-    read_res.map_err(|e| IpcError::Io(e.to_string()))?;
-
-    serde_json::from_slice(&buf[..read_bytes as usize]).map_err(|e| IpcError::Codec(e.to_string()))
+    result
 }
 
 /// Serves one synchronous request on a named pipe instance (useful for both the IPC server loop

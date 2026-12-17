@@ -246,7 +246,7 @@ mod win_node {
     use crate::render::compositor::scheduler::{LocalTransferPath, win_sched};
     use crate::render::compositor::state::{HandoffReason, WindowStateMachine};
     use crate::render::compositor::validation::{
-        ClientEngineHint, GRID_DIM, SafeEdgeBands, TransitionCategory,
+        ClientEngineHint, GRID_DIM, REFLOW_DIM, SafeEdgeBands, TransitionCategory,
     };
     use crate::render::d3d11::D3d11Context;
     use crate::timeline::{Pose, SlideTiming};
@@ -468,6 +468,8 @@ mod win_node {
         pub was_uncloaked: bool,
         pub needs_snapshot_sync: bool,
         pub validated_ready_at_ns: Option<u64>,
+        reshape_cut_ns: Option<u64>,
+        pub(crate) last_composed_ns: Option<u64>,
         pub blend_committed_ns: Option<u64>,
         pub validated_reason: Option<HandoffReason>,
         pub has_validated_gpu_surface: bool,
@@ -489,6 +491,7 @@ mod win_node {
         backdrop_surface: IDCompositionSurface,
         right_bands_surface: IDCompositionSurface,
         bottom_bands_surface: IDCompositionSurface,
+        reflow_surface: IDCompositionSurface,
         backdrop_scale: IDCompositionScaleTransform,
         backdrop_bgra: [u8; 4],
         current_edge_bands: Option<SafeEdgeBands>,
@@ -553,6 +556,14 @@ mod win_node {
                 device.CreateSurface(
                     GRID_DIM as u32,
                     1,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                    DXGI_ALPHA_MODE_PREMULTIPLIED,
+                )?
+            };
+            let reflow_surface = unsafe {
+                device.CreateSurface(
+                    REFLOW_DIM as u32,
+                    REFLOW_DIM as u32,
                     DXGI_FORMAT_B8G8R8A8_UNORM,
                     DXGI_ALPHA_MODE_PREMULTIPLIED,
                 )?
@@ -635,6 +646,8 @@ mod win_node {
                 was_uncloaked: false,
                 needs_snapshot_sync: false,
                 validated_ready_at_ns: None,
+                reshape_cut_ns: None,
+                last_composed_ns: None,
                 blend_committed_ns: None,
                 validated_reason: None,
                 has_validated_gpu_surface: false,
@@ -649,6 +662,7 @@ mod win_node {
                 backdrop_surface,
                 right_bands_surface,
                 bottom_bands_surface,
+                reflow_surface,
                 backdrop_scale,
                 backdrop_bgra: DEFAULT_BACKDROP_BGRA,
                 current_edge_bands: None,
@@ -699,6 +713,13 @@ mod win_node {
                     GRID_DIM as u32,
                     1,
                     &bands.bottom_bands,
+                )?;
+                fill_band_surface(
+                    gpu,
+                    &self.reflow_surface,
+                    REFLOW_DIM as u32,
+                    REFLOW_DIM as u32,
+                    &bands.reflow_colors,
                 )?;
                 self.current_edge_bands = Some(bands);
             }
@@ -759,6 +780,8 @@ mod win_node {
             self.validated_ready_at_ns = None;
             self.blend_committed_ns = None;
             self.validated_reason = None;
+            self.reshape_cut_ns = None;
+            self.last_composed_ns = None;
             self.has_validated_gpu_surface = false;
             self.authoritative = AuthoritativeContent::None;
             self.source_content_size = (0, 0);
@@ -769,6 +792,14 @@ mod win_node {
             self.engine_hint = ClientEngineHint::Unknown;
             self.category = TransitionCategory::SmallAdjustment;
             self.was_uncloaked = false;
+        }
+
+        pub(crate) fn has_reflow_backdrop(&self) -> bool {
+            self.has_source_backing()
+                && self.current_edge_bands.is_some()
+                && self.was_uncloaked
+                && self.source_dpi == self.target_dpi
+                && self.local_path.is_none()
         }
 
         pub fn has_source_backing(&self) -> bool {
@@ -838,10 +869,8 @@ mod win_node {
             )
         }
 
-        /// Fast-path divider repeat retarget: keeps the original crisp pre-burst
-        /// `source_backing` intact so rapid 40-50 ms key repeats never freeze a
-        /// half-painted intermediate window or stall on `WaitForCommitCompletion`.
-        pub fn retarget_divider_poses(
+        /// Keep the displayed source across a divider repeat or interrupted reflow.
+        pub fn retarget_source_poses(
             &mut self,
             gpu: &D3d11Context,
             device: &IDCompositionDesktopDevice,
@@ -858,6 +887,8 @@ mod win_node {
             self.validated_fade = None;
             self.validated_surface = None;
             self.staged_shrink = None;
+            self.reshape_cut_ns = None;
+            self.last_composed_ns = None;
             self.has_validated_gpu_surface = false;
             self.authoritative = if self.source_covers_end {
                 AuthoritativeContent::CachedDestination
@@ -934,7 +965,20 @@ mod win_node {
                     self.backdrop_scale.SetScaleY2(0.0)?;
                     return Ok(());
                 }
-                if grow_x && !grow_y && self.current_edge_bands.is_some() {
+                if matches!(self.shape, TileTransitionShape::Reshape { .. })
+                    && self.was_uncloaked
+                    && self.source_dpi == self.target_dpi
+                    && self.current_edge_bands.is_some()
+                {
+                    self.backdrop_visual.SetBitmapInterpolationMode(
+                        DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    )?;
+                    self.backdrop_visual.SetContent(&self.reflow_surface)?;
+                    self.backdrop_scale
+                        .SetScaleX2(max_w as f32 / REFLOW_DIM as f32)?;
+                    self.backdrop_scale
+                        .SetScaleY2(max_h as f32 / REFLOW_DIM as f32)?;
+                } else if grow_x && !grow_y && self.current_edge_bands.is_some() {
                     // Horizontal grow or column->row reshape: continue uniform horizontal bands
                     // (titlebar, editor canvas, status bar) aligned vertically with Layer 2.
                     self.backdrop_visual.SetBitmapInterpolationMode(
@@ -1014,6 +1058,8 @@ mod win_node {
             self.validated_fade = None;
             self.validated_surface = None;
             self.staged_shrink = None;
+            self.reshape_cut_ns = None;
+            self.last_composed_ns = None;
             self.has_validated_gpu_surface = false;
             self.authoritative = authoritative_content;
             self.validated_ready_at_ns = None;
@@ -1370,6 +1416,33 @@ mod win_node {
             Ok(())
         }
 
+        pub(crate) fn before_reshape_cut(&self, now_ns: u64) -> bool {
+            self.reshape_cut_ns
+                .is_some_and(|cut| self.last_composed_ns.unwrap_or(now_ns) < cut)
+        }
+
+        pub(crate) fn schedule_reshape(
+            &mut self,
+            device: &IDCompositionDesktopDevice,
+            surface: Rc<IDCompositionSurface>,
+            size: (i32, i32),
+            timing: SlideTiming,
+            begin_qpc: i64,
+        ) -> Result<()> {
+            if size.0 < self.end_pose.rect.width || size.1 < self.end_pose.rect.height {
+                return Err(E_FAIL.into());
+            }
+            self.preserve_source_edges()?;
+            let delay = timing.reshape_cut_delay_ns();
+            self.schedule_shrink_cut(device, begin_qpc, delay, Some(surface))?;
+            // Keep the dimensions of the visible source intact until the scheduled cut.
+            self.reshape_cut_ns = Some(timing.start_ns.saturating_add(delay));
+            self.last_composed_ns = None;
+            self.authoritative = AuthoritativeContent::ValidatedDestination;
+            self.has_validated_gpu_surface = true;
+            Ok(())
+        }
+
         /// Bind both images before motion starts. The two step functions share the
         /// clip clock, so only one layout is visible even when the UI thread stalls.
         pub fn schedule_shrink_cut(
@@ -1429,6 +1502,22 @@ mod win_node {
             surface: Rc<IDCompositionSurface>,
             dest_size: (i32, i32),
         ) -> Result<()> {
+            // A fresher capture may replace the destination, but must preserve
+            // the scheduled image switch and the independent geometry clock.
+            if self.has_validated_gpu_surface
+                && self.has_source_backing()
+                && matches!(self.shape, TileTransitionShape::Reshape { .. })
+            {
+                if dest_size.0 < self.end_pose.rect.width || dest_size.1 < self.end_pose.rect.height
+                {
+                    return Err(E_FAIL.into());
+                }
+                unsafe {
+                    self.validated_visual.SetContent(surface.as_ref())?;
+                }
+                self.validated_surface = Some(surface);
+                return Ok(());
+            }
             unsafe {
                 // Attach the complete destination texture opaque (0 ms atomic cut — avoids
                 // double-button crossfade ghosting between incompatible layouts) and detach
@@ -1550,6 +1639,27 @@ mod win_node {
             let begin = win_sched::begin_qpc_at(&device, Instant::now(), 0).unwrap();
             node.commit_gpu_animations(&device, area, from, to, timing, begin)
                 .unwrap();
+
+            let delay = timing.reshape_cut_delay_ns();
+            assert!((timing.sample(delay as f64 / timing.duration_ns as f64) - 0.5).abs() < 0.0001);
+            let cut = timing.start_ns + delay;
+            node.source_content_size = (from.rect.width, from.rect.height);
+            node.schedule_reshape(
+                &device,
+                Rc::new(node.backdrop_surface.clone()),
+                (to.rect.width, to.rect.height),
+                timing,
+                begin,
+            )
+            .unwrap();
+            node.last_composed_ns = Some(cut - 1);
+            assert!(node.before_reshape_cut(cut + 1));
+            assert_eq!(
+                node.source_content_size,
+                (from.rect.width, from.rect.height)
+            );
+            node.last_composed_ns = Some(cut);
+            assert!(!node.before_reshape_cut(cut + 1));
 
             // Verify X, Y, width, and height share identical normalized progress at every knot.
             for i in 0..ANIMATION_SEGMENTS {

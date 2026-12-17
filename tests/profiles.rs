@@ -96,7 +96,14 @@ fn every_profile_fits_one_through_five_tiles_and_survives_closes() {
                 .into_iter()
                 .filter(|p| p.monitor == 1)
                 .collect();
-            assert_eq!(tiles.len(), count);
+            assert_eq!(
+                tiles.len(),
+                if mode == LayoutMode::Scrolling {
+                    count.min(2)
+                } else {
+                    count
+                }
+            );
             for (i, t) in tiles.iter().enumerate() {
                 let r = t.rect;
                 assert!(
@@ -187,7 +194,7 @@ fn focus_and_swap_follow_geometry_in_every_layout() {
             LayoutMode::RightMainVerticalStack => (Direction::Left, 3),
             LayoutMode::VerticalStack => (Direction::Right, 3),
             LayoutMode::EqualColumns => (Direction::Right, 2),
-            LayoutMode::Dwindle => (Direction::Right, 2),
+            LayoutMode::Dwindle | LayoutMode::Scrolling => (Direction::Right, 2),
         };
         let destination = tile(&model, target);
         model.focus_direction(direction).unwrap();
@@ -672,4 +679,154 @@ fn invalid_drops_and_local_singletons_leave_the_model_unchanged() {
     let before = placements(&model);
     model.drop_tile(WindowId(99), 550, 550).unwrap();
     assert_eq!(placements(&model), before);
+}
+
+#[test]
+fn scroll_focus_advances_at_edge_and_never_crosses_another_monitor_early() {
+    let mut m = setup(LayoutMode::Scrolling, 5);
+    let viewport = |model: &WorkspaceModel| {
+        placements(model)
+            .into_iter()
+            .filter(|p| p.monitor == 1)
+            .map(|p| p.window.0)
+            .collect::<Vec<_>>()
+    };
+    for (id, visible) in [
+        (5, [4, 5]),
+        (4, [4, 5]),
+        (3, [3, 4]),
+        (2, [2, 3]),
+        (1, [1, 2]),
+    ] {
+        assert_eq!(m.focused_window(), Some(WindowId(id)));
+        assert_eq!(viewport(&m), visible);
+        if id > 1 {
+            m.focus_direction(Direction::Left).unwrap();
+        }
+    }
+    m.swap_direction(Direction::Right).unwrap();
+    m.swap_direction(Direction::Right).unwrap();
+    assert_eq!(viewport(&m), [3, 1]);
+    m.set_workspace_layout_mode(1, 1, LayoutMode::EqualColumns)
+        .unwrap();
+    assert_eq!(viewport(&m), [2, 3, 1, 4, 5]);
+}
+
+#[test]
+fn save_load_preserves_weights_and_dwindle_geometry_after_replacing_a_member() {
+    for mode in [
+        LayoutMode::Dwindle,
+        LayoutMode::EqualColumns,
+        LayoutMode::VerticalStack,
+    ] {
+        let mut m = setup(mode, 3);
+        m.focus_window(WindowId(1)).unwrap();
+        m.resize_focused(ResizeAxis::Width, 8).unwrap();
+        let a = tile(&m, 1);
+        m.save_layout();
+        m.resize_focused(ResizeAxis::Width, -5).unwrap();
+        m.set_workspace_layout_mode(1, 1, LayoutMode::Grid).unwrap();
+        m.load_layout();
+        assert_eq!(tile(&m, 1), a);
+        let before = placements(&m);
+        m.close_window(Some(WindowId(3))).unwrap();
+        m.focus_window(WindowId(2)).unwrap();
+        m.open_window(WindowId(4), None, None, None, None).unwrap();
+        m.load_layout();
+        for t in before {
+            let id = if t.window.0 == 3 { 4 } else { t.window.0 };
+            assert_eq!(tile(&m, id), t.rect);
+        }
+    }
+}
+
+#[test]
+fn move_entire_workspace_across_occupied_monitor_keeps_groups_and_minimized_members() {
+    let mut m = setup(LayoutMode::EqualColumns, 4);
+    m.minimize_window(WindowId(1)).unwrap();
+    m.stack(Direction::Left).unwrap();
+    let before = placements(&m);
+    m.move_workspace(0).unwrap();
+    assert_eq!(m.focused_monitor(), 0);
+    for i in 1..=4 {
+        assert_eq!(m.window(WindowId(i)).unwrap().monitor, 0);
+    }
+    assert_eq!(m.window(WindowId(99)).unwrap().monitor, 1);
+    assert_eq!(
+        m.stack_members(WindowId(3)).unwrap(),
+        [WindowId(4), WindowId(3)]
+    );
+    m.move_workspace(1).unwrap();
+    assert_eq!(before, placements(&m));
+}
+
+#[test]
+fn smart_gaps_named_profiles_tabs_and_minimums_use_real_slots() {
+    use motionwm::config::MotionConfig;
+    let cfg = MotionConfig::from_toml_str(
+        r#"
+    [[workspaces]]
+    name="code"
+    monitor=1
+    workspace=1
+    smart_gaps=true
+    inner_logical_px=10
+    outer_logical_px=5
+    "#,
+    )
+    .unwrap();
+    let mut m = setup(LayoutMode::EqualColumns, 1);
+    m.configure_profiles(&cfg, true);
+    assert_eq!(m.workspace_name(1, 1), Some("code"));
+    assert_eq!(tile(&m, 1), Rect::new(0, 0, 1220, 820));
+    m.open_window(WindowId(2), None, None, None, None).unwrap();
+    m.set_min_size(WindowId(2), Some((700, 210))).unwrap();
+    assert_eq!(tile(&m, 2).width, 700);
+    assert_eq!(tile(&m, 1).width, 500);
+    assert_eq!(tile(&m, 1).right() + 10, tile(&m, 2).left());
+    m.stack(Direction::Left).unwrap();
+    assert_eq!(tile(&m, 2), Rect::new(0, 26, 1220, 794));
+    m.cycle_stack(false).unwrap();
+    assert_eq!(tile(&m, 1), Rect::new(0, 26, 1220, 794));
+    m.configure_profiles(&cfg, false);
+    assert_eq!(tile(&m, 1), Rect::new(0, 0, 1220, 820));
+}
+
+#[test]
+fn regex_rules_combine_exclusions_and_reject_malformed_expressions() {
+    use motionwm::{
+        config::MotionConfig,
+        rules::{WindowIdentity, WindowRuleAction},
+    };
+    let text = r#"
+        [[rules]]
+        name="test"
+        process_regex='^(chrome|firefox)$'
+        title_regex='picture.+picture'
+        exclude_class_regex='^Chrome_Browser'
+        action="float"
+        centered=false
+        topmost=false
+    "#;
+    let rules = MotionConfig::from_toml_str(text)
+        .unwrap()
+        .build_rule_engine()
+        .unwrap();
+    let mut id = WindowIdentity {
+        title: "Picture-in-Picture".into(),
+        process_name: "CHROME".into(),
+        is_resizable: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        rules.evaluate(&id),
+        WindowRuleAction::Float {
+            centered: false,
+            topmost: false
+        }
+    );
+    id.class_name = "Chrome_Browser_window".into();
+    assert_eq!(rules.evaluate(&id), WindowRuleAction::Tile);
+    assert!(MotionConfig::from_toml_str(&text.replace("picture.+picture", "[")).is_err());
+    assert!(MotionConfig::from_toml_str("[layout]\nscrolling_columns=0").is_err());
 }

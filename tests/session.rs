@@ -370,12 +370,14 @@ fn duplicate_startup_guard_blocks_second_instance_until_released() {
 fn local_named_pipe_ipc_roundtrip_status_and_stop() {
     let pipe_name = format!(r"\\.\pipe\motionwm-test-ipc-{}", std::process::id());
     let server_pipe = pipe_name.clone();
+    let message = "running \u{2605}".repeat(3000);
+    let expected = message.clone();
 
     let handle = std::thread::spawn(move || {
         serve_one_request(&server_pipe, |req| match req {
             IpcRequest::Status => IpcResponse {
                 ok: true,
-                message: "running".to_owned(),
+                message,
                 paused: Some(false),
                 generation: Some(42),
                 managed_windows: Some(4),
@@ -389,6 +391,7 @@ fn local_named_pipe_ipc_roundtrip_status_and_stop() {
     std::thread::sleep(std::time::Duration::from_millis(25));
     let resp = send_request(&pipe_name, &IpcRequest::Status).expect("IPC client roundtrip");
     assert!(resp.ok);
+    assert_eq!(resp.message, expected);
     assert_eq!(resp.generation, Some(42));
     assert_eq!(resp.managed_windows, Some(4));
 

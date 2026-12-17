@@ -97,6 +97,36 @@ fn replay_4_to_2_to_4_and_rapid_alternating_moves_leave_other_monitor_untouched(
 }
 
 #[test]
+fn resize_can_improve_a_deficit_that_placement_already_fits() {
+    let area = Rect::new(0, 0, 1200, 800);
+    let mut model = WorkspaceModel::new(
+        vec![MonitorSpec {
+            monitor_rect: area,
+            work_rect: area,
+            dpi: 96,
+            inner_gap_logical_px: 0,
+            outer_gap_logical_px: 0,
+            ..dual_specs().remove(1)
+        }],
+        0,
+    )
+    .unwrap();
+    for id in [WindowId(1), WindowId(2)] {
+        model.open_window(id, None, None, None, None).unwrap();
+    }
+    model.focus_window(WindowId(1)).unwrap();
+    model.set_min_size(WindowId(2), Some((700, 400))).unwrap();
+    model.resize_focused(ResizeAxis::Width, -2).unwrap();
+    let mut placed = Vec::new();
+    model.collect_visible_placements(&mut placed);
+    assert!(
+        placed
+            .iter()
+            .any(|p| p.window == WindowId(2) && p.rect.width >= 700)
+    );
+}
+
+#[test]
 fn minimum_size_refusal_handle_reuse_drag_and_monitor_removal() {
     let mut model = WorkspaceModel::new(dual_specs(), 1).unwrap();
     let fp1 = HandleFingerprint {
@@ -253,9 +283,66 @@ fn rules_engine_excludes_shell_wincast_lab_and_validates_user_rules() {
         class_prefix: None,
         title_equals: None,
         title_contains: None,
+        patterns: Default::default(),
         action: WindowRuleAction::Ignore,
     };
     assert!(RuleEngine::with_builtin_defaults(vec![bad]).is_err());
+}
+
+#[test]
+fn rules_float_fixed_size_apps_and_tile_resizable_popups() {
+    let engine = RuleEngine::default();
+    let mut app = WindowIdentity {
+        process_name: "FixedSizeApp".into(),
+        is_resizable: false,
+        ..Default::default()
+    };
+    assert!(matches!(
+        engine.evaluate(&app),
+        WindowRuleAction::Float { .. }
+    ));
+
+    app.is_tool_window = true;
+    assert_eq!(engine.evaluate(&app), WindowRuleAction::Ignore);
+    assert_eq!(
+        engine.evaluate(&WindowIdentity {
+            is_popup: true,
+            is_resizable: true,
+            ..Default::default()
+        }),
+        WindowRuleAction::Tile
+    );
+}
+
+#[test]
+fn tile_rule_overrides_fixed_size_default_but_cannot_capture_reticle_or_start() {
+    let engine = RuleEngine::with_builtin_defaults(vec![WindowRule {
+        name: "tile-by-class".into(),
+        process_equals: None,
+        process_prefix: None,
+        process_contains: None,
+        class_equals: Some("TestWindow".into()),
+        class_prefix: None,
+        title_equals: None,
+        title_contains: None,
+        patterns: Default::default(),
+        action: WindowRuleAction::Tile,
+    }])
+    .unwrap();
+
+    for (process, expected) in [
+        ("FixedSizeApp", WindowRuleAction::Tile),
+        ("reticle", WindowRuleAction::Ignore),
+        ("StartMenuExperienceHost", WindowRuleAction::Ignore),
+    ] {
+        let window = WindowIdentity {
+            process_name: process.into(),
+            class_name: "TestWindow".into(),
+            is_resizable: false,
+            ..Default::default()
+        };
+        assert_eq!(engine.evaluate(&window), expected, "{process}");
+    }
 }
 
 #[test]
@@ -311,6 +398,7 @@ fn game_ignore_rules_exe_normalization_extra_matchers_and_inaccessible_fallback(
             class_prefix: None,
             title_equals: None,
             title_contains: None,
+            patterns: Default::default(),
             action: WindowRuleAction::Float {
                 centered: true,
                 topmost: false,
@@ -325,6 +413,7 @@ fn game_ignore_rules_exe_normalization_extra_matchers_and_inaccessible_fallback(
             class_prefix: None,
             title_equals: None,
             title_contains: None,
+            patterns: Default::default(),
             action: WindowRuleAction::Ignore,
         },
         WindowRule {
@@ -336,6 +425,7 @@ fn game_ignore_rules_exe_normalization_extra_matchers_and_inaccessible_fallback(
             class_prefix: None,
             title_equals: None,
             title_contains: None,
+            patterns: Default::default(),
             action: WindowRuleAction::Ignore,
         },
         WindowRule {
@@ -347,6 +437,7 @@ fn game_ignore_rules_exe_normalization_extra_matchers_and_inaccessible_fallback(
             class_prefix: None,
             title_equals: Some("Game Launcher".to_owned()),
             title_contains: None,
+            patterns: Default::default(),
             action: WindowRuleAction::Ignore,
         },
     ];
@@ -382,6 +473,7 @@ fn game_ignore_rules_exe_normalization_extra_matchers_and_inaccessible_fallback(
         class_prefix: None,
         title_equals: None,
         title_contains: None,
+        patterns: Default::default(),
         action: WindowRuleAction::Ignore,
     }])
     .unwrap();
@@ -413,6 +505,7 @@ fn game_ignore_rules_exe_normalization_extra_matchers_and_inaccessible_fallback(
             class_prefix: None,
             title_equals: None,
             title_contains: None,
+            patterns: Default::default(),
             action: WindowRuleAction::Ignore,
         },
         WindowRule {
@@ -424,6 +517,7 @@ fn game_ignore_rules_exe_normalization_extra_matchers_and_inaccessible_fallback(
             class_prefix: None,
             title_equals: None,
             title_contains: None,
+            patterns: Default::default(),
             action: WindowRuleAction::Ignore,
         },
         WindowRule {
@@ -435,6 +529,7 @@ fn game_ignore_rules_exe_normalization_extra_matchers_and_inaccessible_fallback(
             class_prefix: None,
             title_equals: None,
             title_contains: None,
+            patterns: Default::default(),
             action: WindowRuleAction::Ignore,
         },
     ] {
@@ -557,4 +652,194 @@ fn thirty_two_window_command_latency_under_budget() {
         p95 <= 2_000_000,
         "32-window command p95 {p95} ns exceeded 2 ms budget"
     );
+}
+
+#[test]
+fn stack_survives_swap_select_send_and_hidden_closure() {
+    use ManagerCommand as M;
+    let mut model = WorkspaceModel::new(dual_specs(), 1).unwrap();
+    for i in 1..=4 {
+        model
+            .open_window(WindowId(i), None, None, None, None)
+            .unwrap();
+    }
+    model.stack(Direction::Left).unwrap();
+    model.stack(Direction::Left).unwrap();
+    assert_eq!(
+        model.stack_members(WindowId(4)).unwrap(),
+        [WindowId(4), WindowId(2)]
+    );
+    model.focus_window(WindowId(3)).unwrap();
+    model.stack(Direction::Left).unwrap();
+    assert_eq!(model.stack_members(WindowId(3)).unwrap().len(), 3);
+    model.swap_direction(Direction::Left).unwrap();
+    model.focus_window(WindowId(2)).unwrap();
+    assert_eq!(model.stack_members(WindowId(4)).unwrap()[0], WindowId(2));
+    model.close_window(Some(WindowId(3))).unwrap();
+    let t = CommandDispatcher::dispatch(
+        &mut model,
+        M::SendToWorkspace {
+            monitor: Some(0),
+            workspace: 3,
+        },
+        1,
+    )
+    .unwrap();
+    assert_eq!(t.focused_monitor_after, 1);
+    assert_eq!(t.focused_window_after, Some(WindowId(4)));
+    assert_eq!(t.after.len(), 2);
+    assert_eq!(model.active_workspace(0), Some(2));
+    assert!(model.stack_members(WindowId(4)).is_none());
+    assert_eq!(model.recent_workspace(), None);
+}
+
+#[test]
+fn previous_workspace_toggles_per_display_and_reopens_collapsed_slots() {
+    let mut m = WorkspaceModel::new(dual_specs(), 1).unwrap();
+    for (mon, n) in [(0, 6), (1, 9), (1, 4), (1, 4)] {
+        m.switch_workspace(Some(mon), n).unwrap();
+    }
+    assert_eq!(m.open_workspace_count(1), 4);
+    for n in [9, 4, 9] {
+        CommandDispatcher::dispatch(&mut m, ManagerCommand::RecentWorkspace, 1).unwrap();
+        assert_eq!(m.active_workspace(1), Some(n));
+        assert_eq!(m.active_workspace(0), Some(6));
+    }
+    m.switch_workspace(Some(0), 6).unwrap();
+    assert_eq!(m.recent_workspace(), Some(2));
+}
+
+#[test]
+fn automatic_layout_counts_slots_and_respects_manual_override() {
+    use ManagerCommand as M;
+    let mut model = WorkspaceModel::new(dual_specs(), 1).unwrap();
+    let cfg = motionwm::config::MotionConfig::from_toml_str(
+        r#"
+        [[auto_layouts]]
+        workspace=4
+        min_tiles=2
+        mode="rows"
+        [[auto_layouts]]
+        workspace=4
+        monitor=1
+        min_tiles=3
+        mode="vertical_stack"
+    "#,
+    )
+    .unwrap();
+    model.configure_auto_layouts(&cfg.auto_layouts);
+    let mut apply = |command| {
+        CommandDispatcher::dispatch(&mut model, command, 0).unwrap();
+        model.workspace_layout_mode(1, 4).unwrap()
+    };
+    let open = |n| M::OpenWindow {
+        window: WindowId(n),
+        handle: None,
+        monitor: None,
+        workspace: None,
+        floating: None,
+    };
+    assert_eq!(apply(open(1)), LayoutMode::EqualColumns);
+    assert_eq!(apply(open(2)), LayoutMode::Rows);
+    assert_eq!(apply(open(3)), LayoutMode::VerticalStack);
+    assert_eq!(apply(M::Stack(Direction::Up)), LayoutMode::Rows);
+    assert_eq!(apply(M::Layout(Some(LayoutMode::Grid))), LayoutMode::Grid);
+    assert_eq!(apply(M::Unstack), LayoutMode::Grid);
+    assert_eq!(apply(M::Layout(None)), LayoutMode::VerticalStack);
+    assert_eq!(apply(M::CloseWindow { window: None }), LayoutMode::Rows);
+    assert_eq!(
+        apply(M::CloseWindow { window: None }),
+        LayoutMode::EqualColumns
+    );
+}
+
+#[test]
+fn preselect_forces_one_split_and_ignores_floats() {
+    for direction in [
+        Direction::Left,
+        Direction::Right,
+        Direction::Up,
+        Direction::Down,
+    ] {
+        let mut m = WorkspaceModel::new(dual_specs(), 1).unwrap();
+        m.open_window(WindowId(1), None, None, None, None).unwrap();
+        m.preselect(Some(direction));
+        m.open_window(
+            WindowId(2),
+            None,
+            None,
+            None,
+            Some(Rect::new(0, 0, 320, 200)),
+        )
+        .unwrap();
+        m.open_window(WindowId(3), None, None, None, None).unwrap();
+        let mut tiles = Vec::new();
+        m.collect_visible_placements(&mut tiles);
+        let tile = |n| tiles.iter().find(|t| t.window == WindowId(n)).unwrap().rect;
+        let (a, b) = (tile(1), tile(3));
+        assert!(match direction {
+            Direction::Left => b.right() < a.left(),
+            Direction::Right => a.right() < b.left(),
+            Direction::Up => b.bottom() < a.top(),
+            Direction::Down => a.bottom() < b.top(),
+        });
+        m.open_window(WindowId(4), None, None, None, None).unwrap();
+        tiles.clear();
+        m.collect_visible_placements(&mut tiles);
+        let c = tiles.iter().find(|t| t.window == WindowId(4)).unwrap().rect;
+        assert!(c.x > b.x || c.y > b.y);
+    }
+}
+
+#[test]
+fn route_is_explainable_and_preserves_fixed_size_and_shell_exclusions() {
+    let cfg = motionwm::config::MotionConfig::from_toml_str(
+        r#"
+        [[rules]]
+        name="tools"
+        process_equals="demo.exe"
+        action="route"
+        workspace=3
+        monitor=1
+    "#,
+    )
+    .unwrap();
+    let rules = cfg.build_rule_engine().unwrap();
+    let mut id = WindowIdentity {
+        process_name: "demo".into(),
+        is_resizable: true,
+        ..Default::default()
+    };
+    let (action, reason) = rules.explain(&id);
+    assert_eq!(reason, "tools");
+    assert_eq!(action.destination(0, 2), Some((1, 3)));
+    assert_eq!(action.destination(0, 1), Some((0, 3)));
+    id.is_resizable = false;
+    assert!(matches!(
+        rules.evaluate(&id),
+        WindowRuleAction::Float { .. }
+    ));
+    id.is_tool_window = true;
+    assert_eq!(rules.evaluate(&id), WindowRuleAction::Ignore);
+    id.process_name = "Reticle".into();
+    assert_eq!(rules.explain(&id).1, "builtin-reticle");
+}
+
+#[test]
+fn search_shell_and_settings_never_enter_the_tiling_model() {
+    let rules = RuleEngine::default();
+    for name in [
+        "SearchHost",
+        "ShellExperienceHost",
+        "StartMenuExperienceHost",
+        "ShellHost",
+        "MotionWMSettings",
+    ] {
+        let id = WindowIdentity {
+            process_name: name.into(),
+            is_resizable: true,
+            ..Default::default()
+        };
+        assert_eq!(rules.evaluate(&id), WindowRuleAction::Ignore);
+    }
 }

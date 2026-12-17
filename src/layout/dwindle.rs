@@ -18,7 +18,7 @@ pub enum InsertionSide {
     First,
 }
 
-#[derive(Clone, Eq, PartialEq, Debug)]
+#[derive(Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
 enum DwindleNode {
     Leaf(WindowId),
     Split {
@@ -74,14 +74,15 @@ impl DwindleNode {
         area: Rect,
         inner_gap: i32,
         side: InsertionSide,
+        forced: Option<SplitAxis>,
     ) -> bool {
         match self {
             Self::Leaf(id) if *id == target => {
-                let axis = if area.width >= area.height {
+                let axis = forced.unwrap_or(if area.width >= area.height {
                     SplitAxis::Horizontal
                 } else {
                     SplitAxis::Vertical
-                };
+                });
                 let existing = Box::new(Self::Leaf(*id));
                 let inserted = Box::new(Self::Leaf(new_window));
                 let (first, second) = match side {
@@ -104,8 +105,8 @@ impl DwindleNode {
                 second,
             } => {
                 let (r1, r2) = split_rect(area, *axis, *ratio_bps, inner_gap);
-                first.split_leaf(target, new_window, r1, inner_gap, side)
-                    || second.split_leaf(target, new_window, r2, inner_gap, side)
+                first.split_leaf(target, new_window, r1, inner_gap, side, forced)
+                    || second.split_leaf(target, new_window, r2, inner_gap, side, forced)
             }
         }
     }
@@ -245,7 +246,7 @@ impl DwindleNode {
 }
 
 /// Optional Hyprland-style nested binary split tree (Dwindle layout, P07).
-#[derive(Clone, Eq, PartialEq, Debug, Default)]
+#[derive(Clone, Eq, PartialEq, Debug, Default, Serialize, Deserialize)]
 pub struct DwindleTree {
     root: Option<DwindleNode>,
     focused: Option<WindowId>,
@@ -285,6 +286,37 @@ impl DwindleTree {
         self.root.as_ref().is_some_and(|n| n.contains(window))
     }
 
+    pub(crate) fn remap(&mut self, ids: &std::collections::HashMap<WindowId, WindowId>) {
+        fn prune(
+            node: DwindleNode,
+            ids: &std::collections::HashMap<WindowId, WindowId>,
+        ) -> Option<DwindleNode> {
+            use DwindleNode::{Leaf, Split};
+            match node {
+                Leaf(id) => ids.get(&id).copied().map(Leaf),
+                Split {
+                    axis,
+                    ratio_bps,
+                    first,
+                    second,
+                } => match (prune(*first, ids), prune(*second, ids)) {
+                    (Some(a), Some(b)) => Some(Split {
+                        axis,
+                        ratio_bps: ratio_bps.clamp(MIN_SPLIT_RATIO_BPS, MAX_SPLIT_RATIO_BPS),
+                        first: Box::new(a),
+                        second: Box::new(b),
+                    }),
+                    (a, b) => a.or(b),
+                },
+            }
+        }
+        self.root = self.root.take().and_then(|root| prune(root, ids));
+        self.focused = self
+            .focused
+            .and_then(|id| ids.get(&id).copied())
+            .or_else(|| self.root.as_ref().map(DwindleNode::first_leaf));
+    }
+
     pub fn set_focus(&mut self, window: WindowId) -> Result<(), LayoutError> {
         if self.contains(window) {
             self.focused = Some(window);
@@ -294,12 +326,39 @@ impl DwindleTree {
         }
     }
 
+    pub(crate) fn replace_leaf(&mut self, old: WindowId, new: WindowId) {
+        debug_assert!(self.contains(old) && !self.contains(new));
+        if let Some(root) = self.root.as_mut() {
+            root.swap_ids(old, new);
+        }
+        if self.focused == Some(old) {
+            self.focused = Some(new);
+        }
+    }
+
     pub fn open(
         &mut self,
         window: WindowId,
         usable: Rect,
         inner_gap: i32,
     ) -> Result<(), LayoutError> {
+        self.open_directed(window, usable, inner_gap, None)
+    }
+
+    pub(crate) fn open_directed(
+        &mut self,
+        window: WindowId,
+        usable: Rect,
+        inner_gap: i32,
+        direction: Option<Direction>,
+    ) -> Result<(), LayoutError> {
+        let (side, axis) = match direction {
+            Some(Direction::Left) => (InsertionSide::First, Some(SplitAxis::Horizontal)),
+            Some(Direction::Right) => (InsertionSide::Second, Some(SplitAxis::Horizontal)),
+            Some(Direction::Up) => (InsertionSide::First, Some(SplitAxis::Vertical)),
+            Some(Direction::Down) => (InsertionSide::Second, Some(SplitAxis::Vertical)),
+            None => (self.insertion_side, None),
+        };
         if self.contains(window) {
             return Err(LayoutError::DuplicateWindow(window));
         }
@@ -326,8 +385,7 @@ impl DwindleTree {
                     })
                     .unwrap_or_else(|| root.first_leaf());
 
-                let inserted =
-                    root.split_leaf(target, window, usable, inner_gap, self.insertion_side);
+                let inserted = root.split_leaf(target, window, usable, inner_gap, side, axis);
                 debug_assert!(inserted);
                 self.focused = Some(window);
             }

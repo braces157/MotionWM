@@ -74,6 +74,38 @@ impl CaptureTarget {
         }
     }
 
+    // A resting snapshot needs its own validation. The resize probe keeps
+    // comparing a dark margin to the old seam even after the page has settled.
+    fn resting_after_reshape(self, now_ns: u64) -> Option<Self> {
+        if self.cache_only
+            || self.source_dpi != self.target_dpi
+            || self.pair != PairCapture::None
+            || !matches!(
+                self.category,
+                TransitionCategory::LayoutReshape | TransitionCategory::RapidReversal
+            )
+            || !((self.old_width > self.target_width && self.old_height < self.target_height)
+                || (self.old_width < self.target_width && self.old_height > self.target_height))
+        {
+            return None;
+        }
+        Some(Self {
+            generation: 0,
+            cache_only: true,
+            old_width: self.target_width,
+            old_height: self.target_height,
+            not_before_ns: now_ns,
+            deadline_ns: now_ns.saturating_add(1_500_000_000),
+            monitor_deadline_ns: 0,
+            is_reversed_growth: false,
+            was_uncloaked_resize: false,
+            previous_content_hash: None,
+            adaptive_protection: false,
+            category: TransitionCategory::SmallAdjustment,
+            ..self
+        })
+    }
+
     fn is_shrink(&self) -> bool {
         self.target_width <= self.old_width && self.target_height <= self.old_height
     }
@@ -86,6 +118,7 @@ impl CaptureTarget {
 
 /// Validated GPU-resident window frame produced on the shared D3D11 device.
 #[cfg(windows)]
+#[derive(Clone)]
 pub struct ValidatedGpuFrame {
     pub generation: u64,
     pub window: WindowId,
@@ -463,6 +496,7 @@ struct WorkerCommandState {
     targets: Vec<CaptureTarget>,
     warm_targets: Vec<CaptureTarget>,
     handoff_committed: Vec<(u64, WindowId, u32)>,
+    transition_active: bool,
     finish_active: bool,
     #[cfg(windows)]
     submitted_100ns: Option<i64>,
@@ -663,6 +697,12 @@ impl HybridCaptureManager {
     /// within the configured adaptive retention window.
     pub fn finish(&self) {
         let mut guard = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        // The final pacer tick can arrive after idle warming has started.
+        // Finish each transition once, even if the worker already drained
+        // its targets and consumed the first finish notification.
+        if !std::mem::take(&mut guard.transition_active) {
+            return;
+        }
         guard.batch_seq = guard.batch_seq.wrapping_add(1);
         guard.targets.clear();
         guard.finish_active = true;
@@ -717,6 +757,7 @@ impl HybridCaptureManager {
         }
         #[cfg(not(windows))]
         let _ = invalidate;
+        guard.transition_active = !targets.is_empty();
         guard.targets = targets;
         guard.warm_targets.clear();
         guard.finish_active = false;
@@ -774,9 +815,9 @@ mod win_worker {
     use super::{
         CaptureEvent, CapturePoolConfig, CaptureShared, CaptureTarget, CompletionDisposition,
         FrameSequencer, POST_HANDOFF_WATCH_MS, PROBE_ACTIVE_WAIT_MS, PairCapture,
-        SETTLE_TOLERANCE_PX, ValidatedGpuFrame, compute_confirmation_requirements,
-        frame_is_invalidating_size, is_inflight_stale_after_invalidation,
-        should_monitor_until_handoff,
+        SETTLE_TOLERANCE_PX, TransitionCategory, ValidatedGpuFrame,
+        compute_confirmation_requirements, frame_is_invalidating_size,
+        is_inflight_stale_after_invalidation, should_monitor_until_handoff,
     };
     use crate::layout::WindowId;
     use crate::model::HandleFingerprint;
@@ -1778,14 +1819,26 @@ mod win_worker {
                         dark_rows,
                     )
             );
-            if matched_seam && verdict == FrameVerdict::Rejected(RejectReason::DarkBlankFill) {
-                verdict = FrameVerdict::SuspectFlat(RejectReason::DarkBlankFill);
-            }
             let opaque_browser = !target.cache_only
                 && exact_size
                 && !is_transparent
                 && !observed_transparent
                 && target.engine_hint == ClientEngineHint::ChromiumElectron;
+            let local_reshape = opaque_browser
+                && target.source_dpi == target.target_dpi
+                && matches!(
+                    target.category,
+                    TransitionCategory::LayoutReshape | TransitionCategory::RapidReversal
+                );
+            let painted_tall = local_reshape
+                && target.old_width > target.target_width
+                && target.old_height < target.target_height
+                && analysis.painted_tall_browser_preview();
+            if (matched_seam || painted_tall)
+                && verdict == FrameVerdict::Rejected(RejectReason::DarkBlankFill)
+            {
+                verdict = FrameVerdict::SuspectFlat(RejectReason::DarkBlankFill);
+            }
             let horizontal_transfer = opaque_browser
                 && matches!(target.pair, PairCapture::Transfer { .. })
                 && target.source_dpi == target.target_dpi
@@ -1872,24 +1925,32 @@ mod win_worker {
                         self.pending_quiescence.as_ref().map_or((None, false), |q| {
                             (q.painted_margin_since, q.emitted_preview)
                         });
-                    let painted_margin_since =
-                        (matches!(target.pair, PairCapture::Cold | PairCapture::Cached { .. })
-                            && reason == RejectReason::DarkBlankFill
+                    let paired_margin =
+                        matches!(target.pair, PairCapture::Cold | PairCapture::Cached { .. })
                             && exact_size
                             && !observed_transparent
                             && !is_transparent
-                            && (analysis.painted_margin_preview() || matched_seam))
-                            .then_some(previous.unwrap_or(inflight.frame_qpc));
-                    let wide_preview = reason == RejectReason::DarkBlankFill
-                        && ((horizontal_transfer && analysis.painted_horizontal_preview())
-                            || (opaque_browser && analysis.painted_wide_browser_preview()));
+                            && (analysis.painted_margin_preview() || matched_seam);
+                    let painted_wide = opaque_browser && analysis.painted_wide_browser_preview();
+                    let reshape_margin = painted_tall
+                        || (local_reshape
+                            && painted_wide
+                            && target.old_width < target.target_width
+                            && target.old_height > target.target_height);
+                    let painted_margin_since = (reason == RejectReason::DarkBlankFill
+                        && (paired_margin || reshape_margin))
+                        .then_some(previous.unwrap_or(inflight.frame_qpc));
+                    let browser_preview = reason == RejectReason::DarkBlankFill
+                        && (painted_tall
+                            || painted_wide
+                            || (horizontal_transfer && analysis.painted_horizontal_preview()));
                     let emitted_preview =
-                        prev_emitted && (painted_margin_since.is_some() || wide_preview);
+                        prev_emitted && (painted_margin_since.is_some() || browser_preview);
                     let needs_preview = super::cold_pair_needs_preview(
                         target.pair,
                         emitted_preview,
                         painted_margin_since,
-                    ) || (wide_preview && !emitted_preview);
+                    ) || (browser_preview && !emitted_preview);
                     let captured =
                         if exact_size && (target.pair == PairCapture::None || needs_preview) {
                             ctx.copy_validated_snapshot(
@@ -2164,28 +2225,14 @@ mod win_worker {
                                 };
                             }
                         } else {
-                            // First valid frame entering confirmation: optionally surface a
-                            // provisional GPU texture right away for crisp Layer 4 display while
-                            // holding native handoff until reversal/stability confirmation completes.
+                            // The snapshot is immutable. Each event gets its own token and
+                            // COM reference without a second full-window GPU allocation and copy.
                             let provisional_copy = if !cached_preview
                                 && !self.emitted_provisional_for_valid
-                                && exact_size
+                                && captured.is_some()
                             {
                                 self.emitted_provisional_for_valid = true;
-                                ctx.copy_validated_snapshot(
-                                    target.generation,
-                                    target.window,
-                                    target.monitor_id,
-                                    inflight.frame_seq,
-                                    &inflight.texture,
-                                    inflight.valid_w,
-                                    inflight.valid_h,
-                                    inflight.frame_qpc,
-                                    analysis.dominant_interior_bgra,
-                                    analysis.interior_edge_density,
-                                    (analysis.dark_cols, analysis.dark_rows),
-                                    analysis.content_hash,
-                                )
+                                captured.clone()
                             } else {
                                 None
                             };
@@ -2766,6 +2813,25 @@ mod win_worker {
                         if Instant::now() >= until {
                             let expired = active.swap_remove(i);
                             if let Tracker::Wgc(mut s) = expired.tracker {
+                                // A static page may send no new frame after pool
+                                // recreation. Open a fresh idle capture for the
+                                // requested layout and validate it independently.
+                                if refresh_cache_on_valid
+                                    && let Some(target) =
+                                        expired.target.resting_after_reshape(now_ns)
+                                    && let Some(ctx) = capture_ctx.as_mut()
+                                    && let Some(session) =
+                                        WgcSession::open(ctx, &target, None, &shared)
+                                {
+                                    s.release_in_flight(&mut ctx.validator);
+                                    active.push(ActiveEntry {
+                                        target,
+                                        started_at: Instant::now(),
+                                        phase: EntryPhase::Validating,
+                                        tracker: Tracker::Wgc(Box::new(session)),
+                                    });
+                                    continue;
+                                }
                                 // If the window stayed completely clean through the entire
                                 // post-handoff watch without emitting a new static frame, promote
                                 // its already-validated pre-timeout snapshot into the cache.
@@ -2815,6 +2881,10 @@ mod win_worker {
                                     capture_ctx.as_mut().map(|c| &mut c.validator),
                                 );
                             }
+                            continue;
+                        }
+                        if now_ns < active[i].target.not_before_ns {
+                            i += 1;
                             continue;
                         }
                     }
@@ -3064,16 +3134,31 @@ mod win_worker {
                             }
                             i += 1;
                         }
-                        EntryPhase::PostHandoffWatch { .. } => {
-                            // Late incomplete frame observed shortly AFTER native handoff:
-                            // record into AppRepaintProfiler silently (NEVER re-flash overlay!)
-                            // and park the warm session immediately.
+                        EntryPhase::PostHandoffWatch {
+                            until,
+                            refresh_cache_on_valid,
+                            ..
+                        } => {
+                            // A late rejection must never re-flash the overlay.
                             if target.pid != 0 {
                                 shared
                                     .profiler
                                     .lock()
                                     .unwrap_or_else(|p| p.into_inner())
                                     .record_post_handoff_failure(target.pid, target.category);
+                            }
+                            if refresh_cache_on_valid
+                                && target.resting_after_reshape(now_ns).is_some()
+                            {
+                                // An idle request may have joined this watch. Discard
+                                // the bad image, then revalidate from scratch once
+                                // the original watch expires. Never reuse the rejection.
+                                active[i].target.not_before_ns = now_ns.saturating_add(
+                                    until.saturating_duration_since(Instant::now()).as_nanos()
+                                        as u64,
+                                );
+                                i += 1;
+                                continue;
                             }
                             let done = active.swap_remove(i);
                             if let Tracker::Wgc(s) = done.tracker {
@@ -3589,6 +3674,46 @@ mod tests {
         ));
         target.pair = PairCapture::None;
         assert_eq!(target.validation_span(), (1200, 1000));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resting_reshape_recaptures_only_the_final_size_in_the_same_content_epoch() {
+        let mut target = CaptureTarget {
+            generation: 1,
+            content_epoch: 7,
+            window: WindowId(1),
+            hwnd: 1,
+            pid: 20,
+            old_width: 1354,
+            old_height: 1736,
+            target_width: 2729,
+            target_height: 858,
+            not_before_ns: 0,
+            is_reversed_growth: false,
+            previous_content_hash: None,
+            deadline_ns: 590_000_000,
+            monitor_deadline_ns: 0,
+            adaptive_protection: true,
+            was_uncloaked_resize: false,
+            source_dpi: 168,
+            target_dpi: 168,
+            monitor_id: 0,
+            cache_only: false,
+            pair: PairCapture::Cold,
+            category: TransitionCategory::LayoutReshape,
+            engine_hint: ClientEngineHint::ChromiumElectron,
+        };
+        let now = 700_000_000;
+        assert!(target.resting_after_reshape(now).is_none());
+        target.pair = PairCapture::None;
+        let idle = target.resting_after_reshape(now).unwrap();
+        assert_eq!(idle.validation_span(), (2729, 858));
+        assert_eq!(idle.content_epoch, 7);
+        assert!(idle.cache_only && idle.generation == 0 && idle.deadline_ns > now);
+        assert!(idle.resting_after_reshape(now).is_none());
+        target.source_dpi = 120;
+        assert!(target.resting_after_reshape(now).is_none());
     }
 
     #[cfg(windows)]

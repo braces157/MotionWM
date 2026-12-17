@@ -36,6 +36,15 @@ fn dual_specs() -> Vec<MonitorSpec> {
     ]
 }
 
+fn bar_request(url: &str, token: &str) -> tungstenite::handshake::client::Request {
+    use tungstenite::client::IntoClientRequest;
+    let mut request = url.into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("Authorization", format!("Bearer {token}").parse().unwrap());
+    request
+}
+
 fn ws_roundtrip(
     ws: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
     cmd: &str,
@@ -45,6 +54,32 @@ fn ws_roundtrip(
     let msg = ws.read().expect("read ws response");
     let text = msg.into_text().expect("text frame");
     serde_json::from_str(&text).expect("valid json response")
+}
+
+#[cfg(windows)]
+#[test]
+fn a_bar_without_header_support_needs_an_exact_executable_grant() {
+    let model = WorkspaceModel::new(dual_specs(), 1).unwrap();
+    let snap = || BarStateSnapshot::from_model(&model, false, &|_| None);
+    let exe = std::env::current_exe().unwrap();
+    let start = |grant| {
+        CompatWsServer::start_with_wake("127.0.0.1:0", snap(), None, &[grant], || {}).unwrap()
+    };
+    let wrong = start(exe.with_file_name("different.exe"));
+    assert!(connect(format!("ws://{}", wrong.local_addr())).is_err());
+    let granted = start(exe);
+    let (mut client, _) = connect(format!("ws://{}", granted.local_addr())).unwrap();
+    assert_eq!(
+        ws_roundtrip(&mut client, "query workspaces")["success"],
+        true
+    );
+    assert!(CompatWsServer::start("0.0.0.0:0", snap(), None).is_err());
+    assert!(
+        motionwm::config::MotionConfig::from_toml_str(
+            "[bar_compat]\ntrusted_clients = ['bar.exe']"
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -80,7 +115,15 @@ fn websocket_server_serves_yasb_caelestia_queries_events_and_commands() {
         CompatWsServer::start("127.0.0.1:0", snap, Some(cmd_tx)).expect("start compat ws server");
     let url = format!("ws://{}", server.local_addr());
 
-    let (mut client, _) = connect(&url).expect("connect bar websocket client");
+    let (mut client, _) =
+        connect(bar_request(&url, server.session_token())).expect("connect bar websocket client");
+
+    for rejected in [connect(&url), connect(bar_request(&url, "wrong"))] {
+        assert!(
+            matches!(rejected,Err(tungstenite::Error::Http(response)) if response.status() == 401)
+        );
+    }
+    assert!(cmd_rx.try_recv().is_err());
 
     // 1. Subscribe like YASB / Observer.cs.
     let sub_resp = ws_roundtrip(
@@ -286,7 +329,8 @@ fn websocket_server_delivers_live_window_title_updates_to_bar_clients() {
     )
     .expect("start compat ws server");
     let url = format!("ws://{}", server.local_addr());
-    let (mut client, _) = connect(&url).expect("connect bar client");
+    let (mut client, _) =
+        connect(bar_request(&url, server.session_token())).expect("connect bar client");
 
     let sub_resp = ws_roundtrip(&mut client, "sub -e focus_changed workspace_updated");
     assert_eq!(sub_resp["success"], true);

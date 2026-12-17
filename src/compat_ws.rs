@@ -7,7 +7,12 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tungstenite::{Message, accept};
+use tungstenite::handshake::server::{Request, Response};
+use tungstenite::http::{StatusCode, header::AUTHORIZATION};
+use tungstenite::{Message, accept_hdr};
+
+#[cfg(windows)]
+mod peer;
 
 use crate::layout::{Direction, MAX_LOCAL_WORKSPACES, Rect, ResizeAxis, SplitAxis, WindowId};
 use crate::model::{LayoutMode, WindowMode, WorkspaceModel};
@@ -15,6 +20,10 @@ use crate::model::{LayoutMode, WindowMode, WorkspaceModel};
 /// Commands sent from external bars (YASB, Caelestia, Zebar, custom bars) over WebSocket.
 #[derive(Clone, Eq, PartialEq, Debug)]
 pub enum CompatCommand {
+    Direct(crate::commands::ManagerCommand),
+    SendToWorkspace {
+        name: String,
+    },
     FocusWorkspace {
         name: String,
     },
@@ -57,6 +66,9 @@ pub struct BarWindow {
     pub handle: isize,
     pub rect: Rect,
     pub has_focus: bool,
+    pub stack: Vec<String>,
+    pub stack_bar_height: i32,
+    pub is_visible: bool,
     pub state_type: &'static str,
     pub process_name: String,
     pub class_name: String,
@@ -94,6 +106,7 @@ pub struct BarMonitor {
 #[derive(Clone, Default, Debug)]
 pub struct BarStateSnapshot {
     pub paused: bool,
+    pub custom_mode: Option<String>,
     pub in_resize_mode: bool,
     pub monitors: Vec<BarMonitor>,
 }
@@ -131,9 +144,10 @@ impl BarStateSnapshot {
                     if managed.monitor != m_idx || managed.workspace != ws_num {
                         continue;
                     }
+                    let stack = model.stack_members(managed.id).unwrap_or_default();
                     let rect = visible
                         .iter()
-                        .find(|p| p.window == managed.id)
+                        .find(|p| p.window == stack.first().copied().unwrap_or(managed.id))
                         .map_or(usable, |p| p.rect);
                     let state_type = match managed.mode {
                         WindowMode::Tiling => "tiling",
@@ -150,6 +164,9 @@ impl BarStateSnapshot {
                         handle: managed.handle.map_or(0, |h| h.hwnd),
                         rect,
                         has_focus: focused_win == Some(managed.id) && ws_has_focus,
+                        stack_bar_height: model.stack_bar_height(managed.id),
+                        is_visible: visible.iter().any(|p| p.window == managed.id),
+                        stack: stack.iter().map(|id| format!("win-{}", id.0)).collect(),
                         state_type,
                         process_name: meta
                             .as_ref()
@@ -168,7 +185,9 @@ impl BarStateSnapshot {
                 workspaces.push(BarWorkspace {
                     id: format!("ws-{m_idx}-{ws_num}"),
                     name: global_num.to_string(),
-                    display_name: ws_num.to_string(),
+                    display_name: model
+                        .workspace_name(m_idx, ws_num)
+                        .map_or_else(|| ws_num.to_string(), str::to_owned),
                     monitor_index: m_idx,
                     local_index: ws_num,
                     rect: usable,
@@ -196,6 +215,7 @@ impl BarStateSnapshot {
         }
 
         Self {
+            custom_mode: None,
             paused: model.is_paused(),
             in_resize_mode,
             monitors,
@@ -250,6 +270,8 @@ impl BarStateSnapshot {
                 "name": "resize",
                 "displayName": "Resize"
             })]
+        } else if let Some(name) = &self.custom_mode {
+            vec![json!({"name":name,"displayName":name})]
         } else {
             Vec::new()
         };
@@ -309,6 +331,8 @@ fn window_to_json(w: &BarWindow) -> Value {
         "hasFocus": w.has_focus,
         "activeDrag": Value::Null,
         "state": { "type": w.state_type },
+        "stack": w.stack, "isVisible":w.is_visible,"stackBarHeight":w.stack_bar_height,
+        "isStackActive": w.stack.first().is_none_or(|id| id==&w.id),
         "processName": w.process_name,
         "className": w.class_name,
         "title": w.title,
@@ -364,6 +388,10 @@ struct Subscriber {
 }
 
 struct SharedHub {
+    bearer: String,
+    #[cfg(windows)]
+    trusted_clients: Vec<std::path::PathBuf>,
+    appearance: RwLock<Value>,
     snapshot: RwLock<BarStateSnapshot>,
     subscribers: Mutex<Vec<Subscriber>>,
     cmd_tx: Option<Sender<CompatCommand>>,
@@ -386,15 +414,29 @@ impl CompatWsServer {
         initial_state: BarStateSnapshot,
         cmd_tx: Option<Sender<CompatCommand>>,
     ) -> Result<Self, String> {
-        Self::start_with_wake(bind_addr, initial_state, cmd_tx, || {})
+        Self::start_with_wake(bind_addr, initial_state, cmd_tx, &[], || {})
     }
 
     pub fn start_with_wake(
         bind_addr: &str,
         initial_state: BarStateSnapshot,
         cmd_tx: Option<Sender<CompatCommand>>,
+        trusted_clients: &[std::path::PathBuf],
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, String> {
+        let bind_addr: SocketAddr = bind_addr
+            .parse()
+            .map_err(|_| "expected a loopback address")?;
+        if !bind_addr.ip().is_loopback() {
+            return Err("bar server requires a loopback address".into());
+        }
+        let mut key = [0u8; 32];
+        getrandom::fill(&mut key).map_err(|e| format!("bar session key: {e}"))?;
+        let bearer = crate::hex_bytes(&key);
+        #[cfg(not(windows))]
+        if !trusted_clients.is_empty() {
+            return Err("executable path grants require Windows".into());
+        }
         let listener =
             TcpListener::bind(bind_addr).map_err(|e| format!("WebSocket bind {bind_addr}: {e}"))?;
         let local_addr = listener
@@ -405,6 +447,10 @@ impl CompatWsServer {
             .map_err(|e| format!("set_nonblocking: {e}"))?;
 
         let hub = Arc::new(SharedHub {
+            bearer,
+            #[cfg(windows)]
+            trusted_clients: trusted_clients.to_vec(),
+            appearance: RwLock::new(Value::Null),
             snapshot: RwLock::new(initial_state),
             subscribers: Mutex::new(Vec::new()),
             cmd_tx,
@@ -441,10 +487,20 @@ impl CompatWsServer {
         })
     }
 
+    /// Share only with the child bar process, never via the URL or command line.
+    pub fn session_token(&self) -> &str {
+        &self.hub.bearer
+    }
+
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
     }
 
+    pub fn set_appearance(&self, a: &crate::config::AppearanceSection) {
+        if let Ok(mut value) = self.hub.appearance.write() {
+            *value = json!({"stackTabs":a.stack_tabs,"borderWidth":a.border_width,"focusedBorder":a.focused_border_hex,"unfocusedBorder":a.unfocused_border_hex});
+        }
+    }
     pub fn update_snapshot(&self, snapshot: BarStateSnapshot) {
         if let Ok(mut guard) = self.hub.snapshot.write() {
             *guard = snapshot;
@@ -494,11 +550,35 @@ impl Drop for CompatWsServer {
 
 fn handle_client(stream: TcpStream, hub: Arc<SharedHub>) {
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
-    let Ok(mut ws) = accept(stream) else {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    #[cfg(windows)]
+    let trusted_peer =
+        !hub.trusted_clients.is_empty() && peer::trusted(&stream, &hub.trusted_clients);
+    #[cfg(not(windows))]
+    let trusted_peer = false;
+    let authorize = |request: &Request, response: Response| {
+        let authorized = request
+            .headers()
+            .get(AUTHORIZATION)
+            .and_then(|header| header.to_str().ok())
+            .and_then(|header| header.strip_prefix("Bearer "))
+            .is_some_and(|token| token == hub.bearer);
+        if authorized || trusted_peer {
+            Ok(response)
+        } else {
+            Err(tungstenite::http::Response::builder()
+                .status(StatusCode::UNAUTHORIZED)
+                .body(None)
+                .expect("valid unauthorized response"))
+        }
+    };
+    let Ok(mut ws) = accept_hdr(stream, authorize) else {
         return;
     };
 
+    let _ = ws
+        .get_mut()
+        .set_read_timeout(Some(Duration::from_millis(50)));
     let (tx, rx) = mpsc::channel::<String>();
     let mut owned_sub_ids: Vec<String> = Vec::new();
 
@@ -600,6 +680,9 @@ fn process_client_message(
             if let Some(pos) = tokens.iter().position(|&t| t == "--id")
                 && let Some(&id) = tokens.get(pos + 1)
             {
+                if !owned_sub_ids.iter().any(|s| s == id) {
+                    return client_error(raw, "unknown subscription");
+                }
                 if let Ok(mut subs) = hub.subscribers.lock() {
                     subs.retain(|s| s.subscription_id != id);
                 }
@@ -618,6 +701,7 @@ fn process_client_message(
                 .expect("bar snapshot lock poisoned")
                 .clone();
             match what {
+                "appearance" => client_ok(raw, hub.appearance.read().unwrap().clone()),
                 "monitors" => client_ok(raw, snap.monitors_json()),
                 "workspaces" => client_ok(raw, snap.workspaces_json()),
                 "windows" => client_ok(raw, snap.windows_json()),
@@ -646,7 +730,65 @@ fn process_client_message(
 }
 
 pub fn parse_compat_command(args: &[&str]) -> Option<CompatCommand> {
+    use crate::commands::ManagerCommand as M;
+    use CompatCommand::Direct;
     match args {
+        ["move-workspace", "--monitor", n] => Some(Direct(M::MoveWorkspace {
+            monitor: n.parse().ok()?,
+        })),
+        ["save-layout"] => Some(Direct(M::SaveLayout)),
+        ["load-layout"] => Some(Direct(M::LoadLayout)),
+        [
+            verb @ ("send" | "move" | "focus"),
+            "--workspace",
+            n,
+            "--monitor",
+            m,
+        ]
+        | [
+            verb @ ("send" | "move" | "focus"),
+            "--monitor",
+            m,
+            "--workspace",
+            n,
+        ] => {
+            let monitor = Some(m.parse().ok()?);
+            let workspace = n
+                .parse::<u8>()
+                .ok()
+                .filter(|&n| (1..=MAX_LOCAL_WORKSPACES).contains(&usize::from(n)))?;
+            Some(Direct(match *verb {
+                "send" => M::SendToWorkspace { monitor, workspace },
+                "move" => M::MoveAndFollow {
+                    window: None,
+                    monitor,
+                    workspace,
+                },
+                _ => M::SwitchWorkspace { monitor, workspace },
+            }))
+        }
+        ["send", "--workspace", name] => Some(CompatCommand::SendToWorkspace {
+            name: (*name).to_owned(),
+        }),
+        ["focus", "--window", id] => Some(Direct(M::FocusWindow {
+            window: WindowId(id.strip_prefix("win-")?.parse().ok()?),
+        })),
+        ["focus", "--recent-workspace"] => Some(Direct(M::RecentWorkspace)),
+        ["layout", "auto"] => Some(Direct(M::Layout(None))),
+        ["stack", "--direction", dir] => {
+            Some(Direct(M::Stack(serde_json::from_value(json!(dir)).ok()?)))
+        }
+        ["swap", "--direction", dir] => Some(Direct(M::SwapDirection {
+            direction: serde_json::from_value(json!(dir)).ok()?,
+        })),
+        ["cycle-stack", "next" | "previous"] => Some(Direct(M::CycleStack {
+            reverse: args[1] == "previous",
+        })),
+        ["unstack"] => Some(Direct(M::Unstack)),
+        ["preselect", "cancel"] => Some(Direct(M::Preselect(None))),
+        ["preselect", dir] => Some(Direct(M::Preselect(Some(
+            serde_json::from_value(json!(dir)).ok()?,
+        )))),
         ["focus", "--workspace", name] => Some(CompatCommand::FocusWorkspace {
             name: (*name).to_owned(),
         }),

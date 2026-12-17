@@ -3,6 +3,8 @@
 /artifacts/
 /reference/
 /config.toml
+*.session.json
+*.session.json.tmp
 /.env
 /.env.*
 *.log

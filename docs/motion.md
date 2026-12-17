@@ -17,6 +17,7 @@ Edit the existing `[motion]` section in the [configuration](../config.example.to
 | `monitor_transfer_ms` | 240 | Moving an app to another display |
 | `open_ms` | 330 | Opening an app |
 | `small_adjustment_ms` | 105 | Keyboard resize and return after dragging a tiled app |
+| `swap_ms` | Inherits `reflow_or_swap_ms` | Same-size tile exchanges on one workspace. A one-pixel rounding difference is allowed. |
 | `reflow_or_swap_ms` | 310 | Rearranging tiles, changing profiles, and expanding the remaining tiles after a close |
 
 Durations accept whole milliseconds from 0 through 2000. Set an individual duration to `0` for instant placement, or use `enabled = false` (or `renderer = "native"`) to disable every preview.
@@ -46,9 +47,9 @@ On the supported Windows build, `compositor_slides` also schedules resizing on D
 
 When a tile grows or enters a display, MotionWM reveals the live app at its destination pixel size through a moving clip. With `"balanced"` easing, transfers and expanding layouts start gradually to give the app time to repaint. A slow app can still show an unpainted edge. If you reverse a transfer, MotionWM can reuse the original image at the destination size while the app redraws.
 
-A shrinking tile keeps its previous image until near the end. When one axis grows and the other shrinks, as when a column becomes a row, neither image fills the intermediate rectangle at native size. MotionWM briefly scales and crops the images, switches to the live image within 92 ms and returns it to normal size as the tile settles.
+A shrinking tile keeps its previous image until near the end. When you switch between rows and columns on one display, all four edges follow the same progress curve. An edge shared by the old and new bounds stays fixed. With a source image and sampled background colors, the hybrid renderer moves immediately and swaps in repainted content independently. While waiting, it fills any uncovered area with a soft background sampled from the app. Text stays at native size. Without a usable preview the renderer can wait for capture before starting.
 
-When two apps swap, they move directly between their positions. The focused app passes in front. You can see the desktop behind the windows as they cross. Equal-size swaps run on the compositor clock and can reverse mid-move. During a monitor transfer, each display draws the moving window at its own size. The standard thumbnail fallback keeps the top left corner fixed and scales the preview if the source has too few pixels.
+When two apps swap, they move directly between their positions. The focused app passes in front. You can see the desktop behind the windows as they cross. A fresh equal-size swap starts its clock once the overlay is ready. You can reverse it mid-move. During a monitor transfer, each display draws the moving window at its own size. The standard thumbnail fallback keeps the top left corner fixed and scales the preview if the source has too few pixels.
 
 To resize the focused pane in a stack or a row, press **Alt + Shift + E**. Press **Up** to increase its height or **Down** to decrease it. Press **Escape** to exit resize mode. **Win + Up** and **Win + Down** [move tiles](tiling-profiles.md#move-a-tile-with-the-keyboard).
 

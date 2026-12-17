@@ -2,11 +2,11 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 
-use crate::input::{HotkeyRouter, InputAction, KeyEvent, StartMask, vk};
+use crate::input::{HotkeyRouter, InputAction, KeyEvent, KeyboardInput, StartMask, vk};
 
 struct HookState {
     router: HotkeyRouter,
-    tx: Sender<InputAction>,
+    tx: Sender<KeyboardInput>,
 }
 
 static KEYBOARD_STATE: Mutex<Option<HookState>> = Mutex::new(None);
@@ -95,17 +95,14 @@ fn route_key(ev: KeyEvent, injected: bool, tag: usize) -> bool {
     if ev.is_key_down {
         state.router.sync_passed_keys(is_key_physically_down);
     }
-    let was_resizing = state.router.in_resize_mode();
-    let decision = state.router.route(ev);
+    let old_mode = state.router.custom_mode_id();
+    let (decision, input) = state.router.route_input(ev);
     if decision.action == InputAction::PassThrough {
         PASSED_APP_KEY_SEQ.fetch_add(1, Ordering::Relaxed);
     }
-    let mut wake = was_resizing != state.router.in_resize_mode();
-    if !matches!(
-        decision.action,
-        InputAction::PassThrough | InputAction::Consume
-    ) {
-        let _ = state.tx.send(decision.action);
+    let mut wake = old_mode != state.router.custom_mode_id();
+    if let Some(input) = input {
+        let _ = state.tx.send(input);
         wake = true;
     }
     // SendInput can reenter this callback to acknowledge the tagged mask.
@@ -126,7 +123,7 @@ pub struct KeyboardHookGuard {
 
 #[cfg(windows)]
 impl KeyboardHookGuard {
-    pub fn install(resize_step_percent: i32, tx: Sender<InputAction>) -> Result<Self, String> {
+    pub fn install(resize_step_percent: i32, tx: Sender<KeyboardInput>) -> Result<Self, String> {
         use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
         use windows::Win32::UI::WindowsAndMessaging::{
             CallNextHookEx, KBDLLHOOKSTRUCT, LLKHF_INJECTED, SetWindowsHookExW, WH_KEYBOARD_LL,
@@ -169,20 +166,33 @@ impl KeyboardHookGuard {
         Ok(Self { hook })
     }
 
-    pub fn set_resize_step_percent(&self, step: i32) {
+    pub fn finish_mode(change: crate::input::ModeChange) {
         if let Ok(mut guard) = KEYBOARD_STATE.lock()
             && let Some(state) = guard.as_mut()
         {
-            state.router.set_resize_step_percent(step);
+            state.router.finish_mode(change);
         }
     }
 
-    pub fn in_resize_mode(&self) -> bool {
-        KEYBOARD_STATE
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|s| s.router.in_resize_mode()))
-            .unwrap_or(false)
+    pub fn mode_snapshot() -> ((bool, Option<usize>), Option<String>) {
+        let Ok(guard) = KEYBOARD_STATE.lock() else {
+            return Default::default();
+        };
+        let Some(state) = guard.as_ref() else {
+            return Default::default();
+        };
+        (
+            state.router.custom_mode_id(),
+            state.router.mode_name().map(str::to_owned),
+        )
+    }
+
+    pub fn configure(&self, cfg: &crate::config::MotionConfig) {
+        if let Ok(mut guard) = KEYBOARD_STATE.lock()
+            && let Some(state) = guard.as_mut()
+        {
+            state.router.configure(cfg).expect("validated bindings");
+        }
     }
 }
 

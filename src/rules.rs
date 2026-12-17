@@ -26,14 +26,78 @@ pub enum WindowRuleAction {
         topmost: bool,
     },
     Tile,
+    Route {
+        workspace: u8,
+        #[serde(default)]
+        monitor: Option<usize>,
+    },
 }
 
 const fn default_true() -> bool {
     true
 }
 
+// Compile once, when the file is read. Title-change callbacks only match.
+#[derive(Clone, Debug)]
+pub struct Pattern(regex::Regex);
+impl PartialEq for Pattern {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.as_str() == other.0.as_str()
+    }
+}
+impl Eq for Pattern {}
+impl Serialize for Pattern {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.0.as_str())
+    }
+}
+impl<'de> Deserialize<'de> for Pattern {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(d)?;
+        if text.trim().is_empty() {
+            return Err(serde::de::Error::custom("empty rule regex"));
+        }
+        regex::RegexBuilder::new(&text)
+            .case_insensitive(true)
+            .size_limit(2 * 1024 * 1024)
+            .build()
+            .map(Self)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Clone, Default, Eq, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Patterns {
+    pub process_regex: Option<Pattern>,
+    pub class_regex: Option<Pattern>,
+    pub title_regex: Option<Pattern>,
+    pub exclude_process_regex: Option<Pattern>,
+    pub exclude_class_regex: Option<Pattern>,
+    pub exclude_title_regex: Option<Pattern>,
+}
+impl Patterns {
+    fn matches(&self, id: &WindowIdentity) -> bool {
+        [
+            (
+                &self.process_regex,
+                &self.exclude_process_regex,
+                &id.process_name,
+            ),
+            (&self.class_regex, &self.exclude_class_regex, &id.class_name),
+            (&self.title_regex, &self.exclude_title_regex, &id.title),
+        ]
+        .iter()
+        .all(|(include, exclude, value)| {
+            include.as_ref().is_none_or(|p| p.0.is_match(value))
+                && exclude.as_ref().is_none_or(|p| !p.0.is_match(value))
+        })
+    }
+}
+
 #[derive(Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
 pub struct WindowRule {
+    #[serde(flatten)]
+    pub patterns: Patterns,
     pub name: String,
     #[serde(default)]
     pub process_equals: Option<String>,
@@ -96,6 +160,7 @@ impl WindowRule {
             class_prefix: None,
             title_equals: None,
             title_contains: None,
+            patterns: Patterns::default(),
             action: WindowRuleAction::Ignore,
         }
     }
@@ -110,6 +175,7 @@ impl WindowRule {
             class_prefix: None,
             title_equals: None,
             title_contains: None,
+            patterns: Patterns::default(),
             action: WindowRuleAction::Ignore,
         }
     }
@@ -127,7 +193,11 @@ impl WindowRule {
             self.title_equals.as_deref(),
             self.title_contains.as_deref(),
         ];
-        if matchers.iter().all(Option::is_none) {
+        if matchers.iter().all(Option::is_none)
+            && self.patterns.process_regex.is_none()
+            && self.patterns.class_regex.is_none()
+            && self.patterns.title_regex.is_none()
+        {
             return Err(RuleError::NoMatchers(self.name.clone()));
         }
         if matchers.iter().flatten().any(|v| v.trim().is_empty()) {
@@ -195,7 +265,7 @@ impl WindowRule {
         {
             return false;
         }
-        true
+        self.patterns.matches(id)
     }
 }
 
@@ -219,9 +289,15 @@ impl RuleEngine {
         let mut rules = vec![
             // Always exclude MotionWM's own disposable visual lab surfaces.
             WindowRule::ignore_class("builtin-motionwm-lab", LAB_WINDOW_CLASS),
+            WindowRule::ignore_process("builtin-motionwm-settings", "MotionWMSettings"),
             // Keep Caelestia shell, Wincast launcher, and core Windows shell surfaces outside tiling.
             WindowRule::ignore_process("builtin-caelestia-shell", "caelestia-shell"),
             WindowRule::ignore_process("builtin-wincast", "Wincast"),
+            WindowRule::ignore_process("builtin-reticle", "Reticle"),
+            WindowRule::ignore_process("builtin-start-menu", "StartMenuExperienceHost"),
+            WindowRule::ignore_process("builtin-search", "SearchHost"),
+            WindowRule::ignore_process("builtin-shell", "ShellExperienceHost"),
+            WindowRule::ignore_process("builtin-shell-host", "ShellHost"),
             WindowRule::ignore_process("builtin-yasb", "yasb"),
             WindowRule::ignore_process("builtin-zebar", "zebar"),
             WindowRule::ignore_class("builtin-shell-tray", "Shell_TrayWnd"),
@@ -244,31 +320,54 @@ impl RuleEngine {
     }
 
     pub fn evaluate(&self, id: &WindowIdentity) -> WindowRuleAction {
+        self.explain(id).0
+    }
+
+    pub fn explain(&self, id: &WindowIdentity) -> (WindowRuleAction, &str) {
+        use WindowRuleAction::*;
         if id.process_name.eq_ignore_ascii_case("SnippingTool")
             || id.class_name.eq_ignore_ascii_case("tooltips_class32")
         {
-            return WindowRuleAction::Ignore;
+            return (Ignore, "system overlay");
         }
         for rule in &self.rules {
             if rule.matches(id) {
-                return rule.action;
+                if matches!(rule.action, Route { .. })
+                    && (!id.is_resizable || id.is_tool_window || id.process_inaccessible)
+                {
+                    break;
+                }
+                return (rule.action, &rule.name);
             }
         }
-        // Elevated or anti-cheat processes that reject OpenProcess cannot be
-        // repositioned via SetWindowPos; leave them unmanaged instead of trapping them.
         if id.process_inaccessible {
-            return WindowRuleAction::Ignore;
+            return (Ignore, "inaccessible process");
         }
-        // Non-resizable transient popups & tool windows stay outside the tiling tree.
         if id.is_tool_window {
-            return WindowRuleAction::Ignore;
+            return (Ignore, "tool or non-activating window");
         }
-        if id.is_popup && !id.is_resizable {
-            return WindowRuleAction::Float {
-                centered: true,
-                topmost: true,
-            };
+        if !id.is_resizable {
+            return (
+                Float {
+                    centered: true,
+                    topmost: true,
+                },
+                "fixed size",
+            );
         }
-        WindowRuleAction::Tile
+        (Tile, "default")
+    }
+}
+
+impl WindowRuleAction {
+    pub fn destination(self, source: usize, monitor_count: usize) -> Option<(usize, u8)> {
+        if let Self::Route { monitor, workspace } = self {
+            Some((
+                monitor.filter(|&n| n < monitor_count).unwrap_or(source),
+                workspace,
+            ))
+        } else {
+            None
+        }
     }
 }

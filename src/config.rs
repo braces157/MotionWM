@@ -48,8 +48,21 @@ pub struct AppearanceSection {
     pub rounded_corners: bool,
     #[serde(default = "default_true")]
     pub hover_highlight: bool,
+    #[serde(default = "default_true")]
+    pub stack_tabs: bool,
+    #[serde(default)]
+    pub border_width: u8,
+    #[serde(default = "opaque")]
+    pub focused_opacity: u8,
+    #[serde(default = "opaque")]
+    pub unfocused_opacity: u8,
+    #[serde(default)]
+    pub hide_title_bars: bool,
 }
 
+const fn opaque() -> u8 {
+    100
+}
 fn default_focused_border() -> String {
     "#ceb8f8".to_owned()
 }
@@ -69,6 +82,11 @@ impl Default for AppearanceSection {
             unfocused_border_hex: default_unfocused_border(),
             rounded_corners: true,
             hover_highlight: true,
+            stack_tabs: true,
+            border_width: 0,
+            focused_opacity: 100,
+            unfocused_opacity: 100,
+            hide_title_bars: false,
         }
     }
 }
@@ -123,6 +141,8 @@ pub struct MotionSection {
     pub open_ms: u64,
     pub small_adjustment_ms: u64,
     pub reflow_or_swap_ms: u64,
+    /// Same-size swaps only. Omit to inherit reflow_or_swap_ms.
+    pub swap_ms: Option<u64>,
 }
 
 impl MotionSection {
@@ -145,6 +165,7 @@ impl MotionSection {
         open_ms: 330,
         small_adjustment_ms: 105,
         reflow_or_swap_ms: 310,
+        swap_ms: None,
     };
 
     /// Resolves the active renderer preserving backward compatibility for
@@ -226,6 +247,29 @@ pub struct LayoutSection {
     pub persistent_empty_workspaces: bool,
     #[serde(default)]
     pub focus_follows_cursor: bool,
+    #[serde(default)]
+    pub mouse_follows_focus: bool,
+    #[serde(default)]
+    pub smart_gaps: bool,
+    #[serde(default = "default_columns")]
+    pub scrolling_columns: usize,
+}
+
+const fn default_columns() -> usize {
+    2
+}
+
+#[derive(Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceProfile {
+    pub name: String,
+    pub monitor: Option<usize>,
+    pub workspace: u8,
+    pub mode: Option<LayoutMode>,
+    pub smart_gaps: Option<bool>,
+    pub scrolling_columns: Option<usize>,
+    pub inner_logical_px: Option<u32>,
+    pub outer_logical_px: Option<u32>,
 }
 
 const fn default_workspaces() -> usize {
@@ -261,6 +305,9 @@ impl Default for LayoutSection {
             max_workspaces_per_monitor: MAX_LOCAL_WORKSPACES,
             persistent_empty_workspaces: true,
             focus_follows_cursor: false,
+            mouse_follows_focus: false,
+            smart_gaps: false,
+            scrolling_columns: default_columns(),
         }
     }
 }
@@ -273,6 +320,9 @@ pub struct BarCompatSection {
     pub enabled: bool,
     #[serde(default = "default_bar_compat_bind")]
     pub bind_addr: String,
+    /// Exact executable paths for local bars without bearer header support.
+    #[serde(default)]
+    pub trusted_clients: Vec<std::path::PathBuf>,
 }
 
 fn default_bar_compat_bind() -> String {
@@ -284,6 +334,7 @@ impl Default for BarCompatSection {
         Self {
             enabled: true,
             bind_addr: default_bar_compat_bind(),
+            trusted_clients: Vec::new(),
         }
     }
 }
@@ -292,6 +343,12 @@ impl Default for BarCompatSection {
 #[derive(Clone, Eq, PartialEq, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MotionConfig {
+    #[serde(default)]
+    pub workspaces: Vec<WorkspaceProfile>,
+    #[serde(default)]
+    pub bindings: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub modes: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
     #[serde(default)]
     pub layout: LayoutSection,
     #[serde(default)]
@@ -306,6 +363,8 @@ pub struct MotionConfig {
     pub bar_compat: BarCompatSection,
     #[serde(default)]
     pub rules: Vec<WindowRule>,
+    #[serde(default)]
+    pub auto_layouts: Vec<crate::model::AutoLayout>,
 }
 
 #[derive(Clone, Eq, PartialEq, Debug)]
@@ -349,6 +408,27 @@ impl MotionConfig {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.bar_compat.enabled
+            && !self
+                .bar_compat
+                .bind_addr
+                .parse::<std::net::SocketAddr>()
+                .is_ok_and(|addr| addr.ip().is_loopback())
+        {
+            return Err(ConfigError::Validation(
+                "bar_compat.bind_addr must be a loopback IP and port".into(),
+            ));
+        }
+        if self
+            .bar_compat
+            .trusted_clients
+            .iter()
+            .any(|path| !path.is_absolute())
+        {
+            return Err(ConfigError::Validation(
+                "bar_compat.trusted_clients requires absolute executable paths".into(),
+            ));
+        }
         if !(1..=MAX_LOCAL_WORKSPACES).contains(&self.layout.local_workspaces_per_monitor) {
             return Err(ConfigError::Validation(format!(
                 "local_workspaces_per_monitor must be in 1..={MAX_LOCAL_WORKSPACES} (got {})",
@@ -373,6 +453,54 @@ impl MotionConfig {
                 self.layout.max_workspaces_per_monitor,
                 modes.len()
             )));
+        }
+        if self.appearance.border_width > 12
+            || [
+                self.appearance.focused_opacity,
+                self.appearance.unfocused_opacity,
+            ]
+            .iter()
+            .any(|n| !(10..=100).contains(n))
+        {
+            return Err(ConfigError::Validation(
+                "border width must be 0..12 and opacity 10..100".into(),
+            ));
+        }
+        if !(1..=8).contains(&self.layout.scrolling_columns) {
+            return Err(ConfigError::Validation(
+                "scrolling_columns must be 1..8".into(),
+            ));
+        }
+        let mut names = std::collections::HashSet::new();
+        let mut locations = std::collections::HashSet::new();
+        for p in &self.workspaces {
+            if p.name.is_empty()
+                || p.name.contains(char::is_whitespace)
+                || p.name.parse::<usize>().is_ok()
+                || !names.insert(p.name.as_str())
+                || !locations.insert((p.monitor, p.workspace))
+                || !(1..=self.layout.max_workspaces_per_monitor).contains(&usize::from(p.workspace))
+                || p.scrolling_columns.is_some_and(|n| !(1..=8).contains(&n))
+                || p.inner_logical_px.unwrap_or(0) > 128
+                || p.outer_logical_px.unwrap_or(0) > 128
+            {
+                return Err(ConfigError::Validation(format!(
+                    "invalid or duplicate workspace {}",
+                    p.name
+                )));
+            }
+        }
+        crate::input::Bindings::compile(self).map_err(ConfigError::Validation)?;
+        let mut seen = std::collections::HashSet::new();
+        for r in &self.auto_layouts {
+            if !(1..=self.layout.max_workspaces_per_monitor).contains(&usize::from(r.workspace))
+                || r.min_tiles == 0
+                || !seen.insert((r.monitor, r.workspace, r.min_tiles))
+            {
+                return Err(ConfigError::Validation(format!(
+                    "invalid or duplicate auto_layouts entry {r:?}"
+                )));
+            }
         }
         if self.gaps.inner_logical_px > 128 || self.gaps.outer_logical_px > 128 {
             return Err(ConfigError::Validation(
@@ -433,10 +561,21 @@ impl MotionConfig {
             ("open_ms", self.motion.open_ms),
             ("small_adjustment_ms", self.motion.small_adjustment_ms),
             ("reflow_or_swap_ms", self.motion.reflow_or_swap_ms),
+            ("swap_ms", self.motion.swap_ms.unwrap_or_default()),
         ] {
             if ms > 2_000 {
                 return Err(ConfigError::Validation(format!(
                     "motion.{name} must be <= 2000 ms (got {ms})"
+                )));
+            }
+        }
+        for rule in &self.rules {
+            if let crate::rules::WindowRuleAction::Route { workspace, .. } = rule.action
+                && !(1..=self.layout.max_workspaces_per_monitor).contains(&usize::from(workspace))
+            {
+                return Err(ConfigError::Validation(format!(
+                    "invalid route workspace in {}",
+                    rule.name
                 )));
             }
         }

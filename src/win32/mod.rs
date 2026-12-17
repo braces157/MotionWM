@@ -1,3 +1,5 @@
+#[cfg(windows)]
+mod compatibility;
 pub mod events;
 pub mod hooks;
 #[cfg(windows)]
@@ -110,6 +112,19 @@ pub trait PlatformBackend {
         fp: HandleFingerprint,
         target_extended: Rect,
     ) -> Result<(), PlatformError>;
+    fn fixed_size(&self, _hwnd: isize) -> bool {
+        false
+    }
+    fn minimum_size(&self, _fp: HandleFingerprint) -> Option<(i32, i32)> {
+        None
+    }
+    fn set_float_bounds(
+        &mut self,
+        fp: HandleFingerprint,
+        target: Rect,
+    ) -> Result<(), PlatformError> {
+        self.set_bounds(fp, target)
+    }
     fn set_cloaked(&mut self, fp: HandleFingerprint, cloaked: bool) -> Result<(), PlatformError>;
     fn focus_window(&mut self, fp: HandleFingerprint) -> Result<(), PlatformError>;
     fn foreground_hwnd(&self) -> Option<isize>;
@@ -139,10 +154,63 @@ pub trait PlatformBackend {
 pub struct Win32Backend {
     shell: Option<shell::Shell>,
     preserve_cloak_marker: bool,
+    styled: std::collections::HashSet<HandleFingerprint>,
 }
 
 #[cfg(windows)]
 impl Win32Backend {
+    fn place_bounds(
+        &mut self,
+        fp: HandleFingerprint,
+        target_extended: Rect,
+        floating: bool,
+    ) -> Result<(), PlatformError> {
+        use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, HWND};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER,
+            SetWindowPos,
+        };
+
+        if !self.is_window_valid(fp) {
+            return Err(PlatformError::HandleInvalidOrReused(fp));
+        }
+
+        // Compensate for invisible DWM drop-shadow borders so visible extended frame lands on target.
+        let adjusted = self.frame_insets(fp.hwnd).outer_rect(target_extended);
+
+        let mut flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSENDCHANGING | SWP_ASYNCWINDOWPOS;
+        // A fixed-size window owns its DPI conversion. Forcing its old physical
+        // dimensions on every crossing can compound Windows' size adjustments.
+        if floating && self.fixed_size(fp.hwnd) {
+            flags |= SWP_NOSIZE;
+        }
+        unsafe {
+            SetWindowPos(
+                HWND(fp.hwnd as *mut _),
+                None,
+                adjusted.x,
+                adjusted.y,
+                adjusted.width,
+                adjusted.height,
+                // Apply the tile directly (Windows Terminal otherwise expands narrow columns)
+                // and asynchronously so a hung/slow app thread cannot stall UI animation commits;
+                // settle_queue verifies final bounds asynchronously.
+                flags,
+            )
+        }
+        .map_err(|e| {
+            let code = e.code().0;
+            if code == ERROR_ACCESS_DENIED.to_hresult().0 {
+                PlatformError::AccessDenied(fp.hwnd)
+            } else {
+                PlatformError::ApiFailed {
+                    api: "SetWindowPos",
+                    code,
+                }
+            }
+        })
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -150,8 +218,9 @@ impl Win32Backend {
     /// A watchdog reveal may overlap an unfinished hide on the UI thread.
     pub(crate) fn for_watchdog() -> Self {
         Self {
+            shell: None,
             preserve_cloak_marker: true,
-            ..Self::default()
+            styled: Default::default(),
         }
     }
 
@@ -188,6 +257,10 @@ impl Win32Backend {
         let mut r = RECT::default();
         unsafe { GetWindowRect(HWND(hwnd as *mut _), &mut r) }.ok()?;
         Some(Rect::from_ltrb(r.left, r.top, r.right, r.bottom))
+    }
+
+    pub fn caption_hidden_by_manager(hwnd: isize) -> bool {
+        compatibility::caption_hidden(windows::Win32::Foundation::HWND(hwnd as *mut _))
     }
 
     pub fn window_has_caption(hwnd: isize) -> bool {
@@ -268,6 +341,7 @@ impl Win32Backend {
             DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT, DwmSetWindowAttribute,
         };
 
+        self.restore_style(fp);
         if !self.is_window_valid(fp) {
             return Err(PlatformError::HandleInvalidOrReused(fp));
         }
@@ -338,6 +412,9 @@ impl Win32Backend {
         let class_name = String::from_utf16_lossy(&class_buf[..class_len]);
 
         let title = Self::window_title(hwnd).unwrap_or_default();
+        if compatibility::transient_popup(style, ex_style, &class_name, &title) {
+            return None;
+        }
 
         let (process_name, process_inaccessible) = unsafe {
             match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
@@ -624,66 +701,27 @@ impl PlatformBackend for Win32Backend {
         Some(Rect::from_ltrb(r.left, r.top, r.right, r.bottom))
     }
 
-    fn set_bounds(
-        &mut self,
-        fp: HandleFingerprint,
-        target_extended: Rect,
-    ) -> Result<(), PlatformError> {
-        use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, HWND};
-        use windows::Win32::UI::WindowsAndMessaging::{
-            SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSENDCHANGING, SWP_NOZORDER, SetWindowPos,
-        };
-
-        if !self.is_window_valid(fp) {
-            return Err(PlatformError::HandleInvalidOrReused(fp));
-        }
-
-        // Compensate for invisible DWM drop-shadow borders so visible extended frame lands on target.
-        let adjusted = if let (Some(win_r), Some(ext_r)) = (
-            Self::raw_window_rect(fp.hwnd),
-            self.extended_frame_bounds(fp.hwnd),
-        ) {
-            let pad_l = ext_r.left() - win_r.left();
-            let pad_t = ext_r.top() - win_r.top();
-            let pad_r = win_r.right() - ext_r.right();
-            let pad_b = win_r.bottom() - ext_r.bottom();
-            Rect::from_ltrb(
-                target_extended.left() - pad_l,
-                target_extended.top() - pad_t,
-                target_extended.right() + pad_r,
-                target_extended.bottom() + pad_b,
-            )
-        } else {
-            target_extended
-        };
-
-        unsafe {
-            SetWindowPos(
-                HWND(fp.hwnd as *mut _),
-                None,
-                adjusted.x,
-                adjusted.y,
-                adjusted.width,
-                adjusted.height,
-                // Apply the tile directly (Windows Terminal otherwise expands narrow columns)
-                // and asynchronously so a hung/slow app thread cannot stall UI animation commits;
-                // settle_queue verifies final bounds asynchronously.
-                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSENDCHANGING | SWP_ASYNCWINDOWPOS,
-            )
-        }
-        .map_err(|e| {
-            let code = e.code().0;
-            if code == ERROR_ACCESS_DENIED.to_hresult().0 {
-                PlatformError::AccessDenied(fp.hwnd)
-            } else {
-                PlatformError::ApiFailed {
-                    api: "SetWindowPos",
-                    code,
-                }
-            }
-        })
+    fn set_bounds(&mut self, fp: HandleFingerprint, target: Rect) -> Result<(), PlatformError> {
+        self.place_bounds(fp, target, false)
     }
 
+    fn fixed_size(&self, hwnd: isize) -> bool {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongW, WS_THICKFRAME};
+        (unsafe { GetWindowLongW(HWND(hwnd as *mut _), GWL_STYLE) } as u32 & WS_THICKFRAME.0) == 0
+    }
+
+    fn minimum_size(&self, fp: HandleFingerprint) -> Option<(i32, i32)> {
+        Win32Backend::minimum_size(self, fp)
+    }
+
+    fn set_float_bounds(
+        &mut self,
+        fp: HandleFingerprint,
+        target: Rect,
+    ) -> Result<(), PlatformError> {
+        self.place_bounds(fp, target, true)
+    }
     fn set_cloaked(&mut self, fp: HandleFingerprint, cloaked: bool) -> Result<(), PlatformError> {
         use windows::Win32::Foundation::HWND;
         use windows::Win32::Graphics::Dwm::{
@@ -720,6 +758,23 @@ impl PlatformBackend for Win32Backend {
             if !self.preserve_cloak_marker {
                 shell::clear_marker(hwnd);
             }
+            return Ok(());
+        } else if visible
+            && state == DWM_CLOAKED_SHELL
+            && Self::process_name_from_toolhelp(fp.pid).is_some_and(|name| {
+                [
+                    "SearchHost",
+                    "ShellExperienceHost",
+                    "ShellHost",
+                    "StartMenuExperienceHost",
+                ]
+                .iter()
+                .any(|n| name.eq_ignore_ascii_case(n))
+            })
+        {
+            // Earlier versions could journal an open Search or Start surface.
+            // Windows owns this cloak and the HWND has no MotionWM marker.
+            // Retire the obsolete record without showing a shell flyout.
             return Ok(());
         } else if state != 0 && !(local && state == DWM_CLOAKED_APP) {
             // For example, the user moved the app to a different virtual desktop.

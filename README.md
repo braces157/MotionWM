@@ -63,6 +63,12 @@ Copy-Item .\config.example.toml .\config.toml
 
 Leave the terminal open. To stop from a second PowerShell window in the project directory, run `.\target\release\motionwm.exe stop`. Starting a session leaves your Windows startup settings unchanged.
 
+When shortcuts must work while an elevated app such as Task Manager has focus, install the tray and keyboard hook with an elevated logon task. This requires one UAC prompt and keeps the task limited to the current user session.
+
+```powershell
+.\desktop\install.ps1 -StartWithWindows -RunAsAdmin
+```
+
 ## Everyday shortcuts
 
 Use the **left** Windows key for MotionWM. Right Win keeps its Windows behavior.

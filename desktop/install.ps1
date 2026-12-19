@@ -1,9 +1,22 @@
 param(
     [Parameter(ParameterSetName='Full')][switch]$StartWithWindows,
+    [Parameter(ParameterSetName='Full')][switch]$RunAsAdmin,
     [Parameter(Mandatory,ParameterSetName='Engine')][switch]$EngineOnly
 )
 
 $ErrorActionPreference = 'Stop'
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$principal = [Security.Principal.WindowsPrincipal]$identity
+
+# A highest-privilege logon task must be registered from an elevated process.
+# Re-enter this installer once through UAC when the caller requested it.
+if ($RunAsAdmin -and -not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"", '-RunAsAdmin')
+    if ($StartWithWindows) { $arguments += '-StartWithWindows' }
+    $child = Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList $arguments -Wait -PassThru
+    exit $child.ExitCode
+}
+
 $root = Split-Path -Parent $PSScriptRoot
 $engine = Join-Path $root 'target\release\motionwm.exe'
 $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
@@ -75,7 +88,19 @@ $shortcut.IconLocation = "$tray,0"
 $shortcut.Save()
 
 if ($StartWithWindows) {
-    $startupLink = Join-Path ([Environment]::GetFolderPath('Startup', 'Create')) 'MotionWM.lnk'
-    Copy-Item -LiteralPath $startMenuLink -Destination $startupLink -Force
+    if ($RunAsAdmin) {
+        $taskName = "MotionWM - $($identity.User.Value)"
+        $taskAction = New-ScheduledTaskAction -Execute $tray -WorkingDirectory $installDir
+        $taskTrigger = New-ScheduledTaskTrigger -AtLogOn -User $identity.Name
+        $taskPrincipal = New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType Interactive -RunLevel Highest
+        $taskSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
+        Register-ScheduledTask -TaskName $taskName -TaskPath '\' -Action $taskAction -Trigger $taskTrigger -Principal $taskPrincipal -Settings $taskSettings -Description 'Start MotionWM elevated when this user signs in.' -Force | Out-Null
+        $startupLink = Join-Path ([Environment]::GetFolderPath('Startup', 'Create')) 'MotionWM.lnk'
+        if (Test-Path -LiteralPath $startupLink) { Remove-Item -LiteralPath $startupLink -Force }
+        Write-Host "MotionWM will start elevated at sign-in through scheduled task '$taskName'."
+    } else {
+        $startupLink = Join-Path ([Environment]::GetFolderPath('Startup', 'Create')) 'MotionWM.lnk'
+        Copy-Item -LiteralPath $startMenuLink -Destination $startupLink -Force
+    }
 }
 Write-Host "Installed MotionWM at $installDir. Launch MotionWM from the Start menu."

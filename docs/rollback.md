@@ -8,7 +8,16 @@ Use the same Windows account that started the session. The commands below assume
 
 ## Disable automatic startup
 
-Right-click the MotionWM tray icon and clear **Start with Windows**. If the app won't open, press **Win + R**, enter `shell:startup`, and remove the **MotionWM** shortcut. This leaves the installed app and your configuration in place.
+Right-click the MotionWM tray icon and clear **Start with Windows**. If the app won't open, press **Win + R**, enter `shell:startup`, and remove the **MotionWM** shortcut if present. If you installed with `-RunAsAdmin`, also disable or remove the per-user scheduled task from an elevated PowerShell window:
+
+```powershell
+$taskName = "MotionWM - $([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)"
+Disable-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue
+# Or remove it entirely:
+# Unregister-ScheduledTask -TaskName $taskName -TaskPath '\' -Confirm:$false
+```
+
+This leaves the installed app and your configuration in place.
 
 ## Stop a running session
 

@@ -2,12 +2,21 @@ using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 
 sealed class MotionWMTray : ApplicationContext
 {
+    const int ErrFileNotFound = unchecked((int)0x80070002);
+    const int ErrPathNotFound = unchecked((int)0x80070003);
+    const int ErrAccessDenied = unchecked((int)0x80070005);
+
+    enum StartupTaskState { Missing, Disabled, Enabled }
+
     static readonly string Config = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "MotionWM", "config.toml");
     static readonly string StartMenuLink = Path.Combine(
@@ -15,6 +24,7 @@ sealed class MotionWMTray : ApplicationContext
     static readonly string StartupLink = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.Startup,
             Environment.SpecialFolderOption.DoNotVerify), "MotionWM.lnk");
+    static readonly string StartupTask = StartupTaskName();
 
     readonly NotifyIcon tray = new NotifyIcon();
     readonly ContextMenu menu = new ContextMenu();
@@ -59,7 +69,7 @@ sealed class MotionWMTray : ApplicationContext
         menu.MenuItems.Add("Edit config", EditConfig);
         menu.MenuItems.Add("-");
         var startup = menu.MenuItems.Add("Start with Windows", ToggleStartup);
-        menu.Popup += delegate { startup.Checked = File.Exists(StartupLink); };
+        menu.Popup += delegate { startup.Checked = File.Exists(StartupLink) || IsStartupTaskEnabled(); };
         menu.MenuItems.Add("Exit", delegate { StopSession(true); });
 
         tray.Text = "MotionWM";
@@ -211,12 +221,143 @@ sealed class MotionWMTray : ApplicationContext
         catch (Exception ex) { tray.ShowBalloonTip(5000, "MotionWM", ex.Message, ToolTipIcon.Error); }
     }
 
+    static string StartupTaskName()
+    {
+        using (var identity = WindowsIdentity.GetCurrent())
+            return "MotionWM - " + identity.User.Value;
+    }
+
+    static bool HasHResult(Exception ex, int hresult)
+    {
+        while (ex != null)
+        {
+            if (hresult == ErrFileNotFound && ex is FileNotFoundException) return true;
+            if (hresult == ErrPathNotFound && ex is DirectoryNotFoundException) return true;
+            if (hresult == ErrAccessDenied && ex is UnauthorizedAccessException) return true;
+            if (Marshal.GetHRForException(ex) == hresult) return true;
+            var com = ex as COMException;
+            if (com != null && com.ErrorCode == hresult) return true;
+            ex = ex.InnerException;
+        }
+        return false;
+    }
+
+    static string UnwrapMessage(Exception ex)
+    {
+        while (ex is TargetInvocationException && ex.InnerException != null)
+            ex = ex.InnerException;
+        return ex.Message;
+    }
+
+    static void ReleaseComObject(object obj)
+    {
+        if (obj != null && Marshal.IsComObject(obj))
+            Marshal.FinalReleaseComObject(obj);
+    }
+
+    static StartupTaskState QueryStartupTaskState()
+    {
+        object service = null, folder = null, task = null;
+        try
+        {
+            var type = Type.GetTypeFromProgID("Schedule.Service");
+            if (type == null) return StartupTaskState.Missing;
+            service = Activator.CreateInstance(type);
+            type.InvokeMember("Connect", BindingFlags.InvokeMethod, null, service, null);
+            folder = type.InvokeMember("GetFolder", BindingFlags.InvokeMethod, null, service, new object[] { "\\" });
+            task = folder.GetType().InvokeMember("GetTask", BindingFlags.InvokeMethod, null, folder, new object[] { StartupTask });
+            var enabled = task.GetType().InvokeMember("Enabled", BindingFlags.GetProperty, null, task, null);
+            return Convert.ToBoolean(enabled) ? StartupTaskState.Enabled : StartupTaskState.Disabled;
+        }
+        catch (Exception ex)
+        {
+            if (HasHResult(ex, ErrFileNotFound) || HasHResult(ex, ErrPathNotFound))
+                return StartupTaskState.Missing;
+            throw new InvalidOperationException("Could not inspect startup task: " + UnwrapMessage(ex), ex);
+        }
+        finally
+        {
+            ReleaseComObject(task);
+            ReleaseComObject(folder);
+            ReleaseComObject(service);
+        }
+    }
+
+    static bool IsStartupTaskEnabled()
+    {
+        try { return QueryStartupTaskState() == StartupTaskState.Enabled; }
+        catch { return false; }
+    }
+
+    static void SetStartupTaskEnabled(bool enabled)
+    {
+        object service = null, folder = null, task = null;
+        try
+        {
+            var type = Type.GetTypeFromProgID("Schedule.Service");
+            if (type == null)
+                throw new InvalidOperationException("Task Scheduler is unavailable.");
+            service = Activator.CreateInstance(type);
+            type.InvokeMember("Connect", BindingFlags.InvokeMethod, null, service, null);
+            folder = type.InvokeMember("GetFolder", BindingFlags.InvokeMethod, null, service, new object[] { "\\" });
+            task = folder.GetType().InvokeMember("GetTask", BindingFlags.InvokeMethod, null, folder, new object[] { StartupTask });
+            task.GetType().InvokeMember("Enabled", BindingFlags.SetProperty, null, task, new object[] { enabled });
+        }
+        catch (Exception ex)
+        {
+            if (HasHResult(ex, ErrAccessDenied))
+            {
+                RunElevatedSchtasksChange(enabled);
+                return;
+            }
+            throw new InvalidOperationException("Could not update startup task: " + UnwrapMessage(ex), ex);
+        }
+        finally
+        {
+            ReleaseComObject(task);
+            ReleaseComObject(folder);
+            ReleaseComObject(service);
+        }
+    }
+
+    static void RunElevatedSchtasksChange(bool enabled)
+    {
+        var mode = enabled ? "/ENABLE" : "/DISABLE";
+        var info = new ProcessStartInfo(
+            Path.Combine(Environment.SystemDirectory, "schtasks.exe"),
+            "/Change /TN \"\\" + StartupTask + "\" " + mode)
+        {
+            UseShellExecute = true,
+            Verb = "runas",
+            WindowStyle = ProcessWindowStyle.Hidden
+        };
+        using (var process = Process.Start(info))
+        {
+            if (process == null)
+                throw new InvalidOperationException("Could not start elevated schtasks.exe.");
+            process.WaitForExit();
+            if (process.ExitCode != 0)
+                throw new InvalidOperationException("schtasks.exe exited with code " + process.ExitCode);
+        }
+    }
+
     void ToggleStartup(object sender, EventArgs args)
     {
         try
         {
-            if (File.Exists(StartupLink))
-                File.Delete(StartupLink);
+            bool linkExists = File.Exists(StartupLink);
+            StartupTaskState taskState = QueryStartupTaskState();
+            if (linkExists || taskState == StartupTaskState.Enabled)
+            {
+                if (taskState == StartupTaskState.Enabled)
+                    SetStartupTaskEnabled(false);
+                if (linkExists)
+                    File.Delete(StartupLink);
+            }
+            else if (taskState == StartupTaskState.Disabled)
+            {
+                SetStartupTaskEnabled(true);
+            }
             else
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(StartupLink));

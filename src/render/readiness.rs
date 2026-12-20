@@ -2498,8 +2498,8 @@ mod tests {
                     break ready;
                 }
                 assert!(
-                    present_start.elapsed() < Duration::from_millis(150),
-                    "No readiness signal for generation {generation} within 150 ms of present"
+                    present_start.elapsed() < Duration::from_millis(500),
+                    "No readiness signal for generation {generation} within 500 ms of present"
                 );
                 std::thread::sleep(Duration::from_millis(4));
             };

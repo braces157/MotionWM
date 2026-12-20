@@ -55,8 +55,8 @@ mod win_scene {
         HandoffReason, NodeAction, NodeEvent, RecoveryReason, WindowCompositorState,
     };
     use crate::render::compositor::texture_pool::{
-        CacheMissReason, DESTINATION_CACHE_MAX_AGE, GpuTexturePool, TexturePoolConfig,
-        TexturePoolStats, WARM_CACHE_REFRESH_AGE,
+        CacheMissReason, DESTINATION_CACHE_MAX_AGE, GpuTexturePool, SnapshotScale,
+        TexturePoolConfig, TexturePoolStats, WARM_CACHE_REFRESH_AGE,
     };
     use crate::render::compositor::validation::{ClientEngineHint, TransitionCategory};
     use crate::render::compositor::window_node::{
@@ -550,14 +550,14 @@ mod win_scene {
     fn cached_shrink_surface(
         pool: &mut GpuTexturePool,
         node: &WindowNode,
-        dpi: u32,
+        scale: SnapshotScale,
     ) -> Option<Rc<IDCompositionSurface>> {
         let end = node.end_pose.rect;
         pool.lookup_detailed(
             node.window,
             end.width,
             end.height,
-            dpi,
+            scale,
             DESTINATION_CACHE_MAX_AGE,
             query_window_title_hash(node.hwnd),
         )
@@ -611,7 +611,7 @@ mod win_scene {
         gpu_surface_cache: bool,
         last_transition_kind: TransitionKind,
         stage_monitor_id: u32,
-        stage_dpi_x: u32,
+        scale: SnapshotScale,
         stage_generation: u64,
         node: &mut WindowNode,
         large_shrink: bool,
@@ -621,9 +621,9 @@ mod win_scene {
         if !large_shrink || duration_ns == 0 || !gpu_surface_cache || !node.has_source_backing() {
             return false;
         }
-        let surface = cached_shrink_surface(pool, node, stage_dpi_x);
+        let surface = cached_shrink_surface(pool, node, scale);
         let live_ok = last_transition_kind == TransitionKind::MoveAndFollow
-            && node.source_dpi == stage_dpi_x
+            && node.source_dpi == scale.dpi_x
             && node.live.is_some();
         let use_live = surface.is_none() && live_ok;
         if (surface.is_some() || use_live)
@@ -702,8 +702,9 @@ mod win_scene {
     /// Persistent DirectComposition visual stage owned for a single physical monitor.
     struct MonitorStage {
         monitor_id: u32,
+        device_name: String,
         area: Rect,
-        dpi_x: u32,
+        scale: SnapshotScale,
         refresh_hz: Option<u32>,
         surface: DisposableSurface,
         _target: IDCompositionTarget,
@@ -723,9 +724,25 @@ mod win_scene {
     }
 
     impl MonitorStage {
+        fn build_all(displays: &[DisplayInfo], dev: &SharedCompositorDevice) -> Result<Vec<Self>> {
+            let levels = crate::render::compositor::color::hdr_white_levels();
+            displays
+                .iter()
+                .enumerate()
+                .map(|(index, display)| {
+                    let scale = SnapshotScale {
+                        dpi_x: display.dpi_x,
+                        hdr_white_level: levels.get(&display.device_name).copied(),
+                    };
+                    Self::new(index as u32, display, scale, dev)
+                })
+                .collect()
+        }
+
         fn new(
             monitor_id: u32,
             display: &DisplayInfo,
+            scale: SnapshotScale,
             dev: &SharedCompositorDevice,
         ) -> Result<Self> {
             let area = display.work_rect;
@@ -746,8 +763,9 @@ mod win_scene {
 
             Ok(Self {
                 monitor_id,
+                device_name: display.device_name.clone(),
                 area,
-                dpi_x: display.dpi_x,
+                scale,
                 refresh_hz: display.refresh_hz,
                 surface,
                 _target: target,
@@ -883,9 +901,9 @@ mod win_scene {
         last_transition_was_divider: bool,
         last_transition_kind: TransitionKind,
         pending_launch: Option<PendingLaunch>,
-        /// Per-(window, width, height, dpi) warm-attempt throttle so moving a window to a
+        /// Per-(window, width, height, scale) warm-attempt throttle so moving a window to a
         /// brand-new dimension (e.g. split -> full) is never locked out by an earlier size!
-        last_warm_attempt: HashMap<(WindowId, i32, i32, u32), Instant>,
+        last_warm_attempt: HashMap<(WindowId, i32, i32, SnapshotScale), Instant>,
         warm_after_shrink_ns: Option<u64>,
         warm_after_content_change_ns: Option<u64>,
         retired_handoffs: Vec<(u64, WindowId, u32)>,
@@ -898,10 +916,7 @@ mod win_scene {
             config: HybridCompositorConfig,
         ) -> Result<Self> {
             let dev = SharedCompositorDevice::new()?;
-            let mut stages = Vec::with_capacity(displays.len());
-            for (idx, display) in displays.iter().enumerate() {
-                stages.push(MonitorStage::new(idx as u32, display, &dev)?);
-            }
+            let stages = MonitorStage::build_all(displays, &dev)?;
             let _ = unsafe { dev.dcomp.Commit() };
 
             Ok(Self {
@@ -952,7 +967,13 @@ mod win_scene {
         }
 
         pub fn reconfigure(&mut self, config: HybridCompositorConfig) {
+            let levels = crate::render::compositor::color::hdr_white_levels();
             for stage in &mut self.stages {
+                let next_hdr = levels.get(&stage.device_name).copied();
+                if stage.scale.hdr_white_level != next_hdr {
+                    stage.scale.hdr_white_level = next_hdr;
+                    self.last_warm_attempt.clear();
+                }
                 stage.departure = None;
             }
             let rounded_changed = self.config.rounded_corners != config.rounded_corners;
@@ -966,7 +987,7 @@ mod win_scene {
             self.config = config;
             if rounded_changed {
                 for stage in &mut self.stages {
-                    let r = window_corner_radius_px(stage.dpi_x, config.rounded_corners);
+                    let r = window_corner_radius_px(stage.scale.dpi_x, config.rounded_corners);
                     for node in stage.nodes.values() {
                         let _ = node.set_corner_radius(r);
                     }
@@ -1142,6 +1163,15 @@ mod win_scene {
 
             let mut any_prepared = false;
             let mut any_needs_snapshot_sync = false;
+            let levels = crate::render::compositor::color::hdr_white_levels();
+            for stage in &mut self.stages {
+                let next_hdr = levels.get(&stage.device_name).copied();
+                if stage.scale.hdr_white_level != next_hdr {
+                    stage.scale.hdr_white_level = next_hdr;
+                    stage.departure = None;
+                    self.last_warm_attempt.clear();
+                }
+            }
             for stage in &mut self.stages {
                 let affected = workspace_area.map_or_else(
                     || {
@@ -1178,7 +1208,7 @@ mod win_scene {
 
                 let dest_hwnd = HWND(stage.surface.raw_handle() as *mut _);
                 let corner_radius =
-                    window_corner_radius_px(stage.dpi_x, self.config.rounded_corners);
+                    window_corner_radius_px(stage.scale.dpi_x, self.config.rounded_corners);
                 let mut attached_count = 0usize;
 
                 for &target in targets {
@@ -1331,7 +1361,7 @@ mod win_scene {
                             target.window,
                             end_pose.rect.width,
                             end_pose.rect.height,
-                            stage.dpi_x,
+                            stage.scale,
                             DESTINATION_CACHE_MAX_AGE,
                             current_title_hash,
                         ) {
@@ -1356,7 +1386,7 @@ mod win_scene {
                         title: current_title_hash,
                         epoch: self.pool.content_epoch(target.window),
                         size: (end_pose.rect.width, end_pose.rect.height),
-                        dpi: stage.dpi_x,
+                        dpi: stage.scale.dpi_x,
                     };
                     let workspace_return = kind == TransitionKind::MoveAndFollow
                         && local_path.is_none()
@@ -1391,7 +1421,7 @@ mod win_scene {
                     };
                     let source_dpi = source_surface_dpi(
                         HWND(hwnd as *mut _),
-                        stage.dpi_x,
+                        stage.scale.dpi_x,
                         local_path.is_none()
                             && stage.area.overlaps(source_frame)
                             && stage.area.overlaps(end_pose.rect),
@@ -1403,7 +1433,7 @@ mod win_scene {
                     let cold_split = self.last_transition_kind == TransitionKind::MoveAndFollow
                         && shape == TileTransitionShape::Shrink
                         && cached_dest.is_none()
-                        && source_dpi == stage.dpi_x
+                        && source_dpi == stage.scale.dpi_x
                         && engine_hint == ClientEngineHint::ChromiumElectron
                         && (source_frame.width.saturating_sub(end_pose.rect.width) > 300
                             || source_frame.height.saturating_sub(end_pose.rect.height) > 300);
@@ -1412,7 +1442,7 @@ mod win_scene {
                         && restore_resizes_client(
                             source_frame,
                             end_pose.rect,
-                            local_path.is_none() && source_dpi == stage.dpi_x,
+                            local_path.is_none() && source_dpi == stage.scale.dpi_x,
                         )
                         && !cold_split
                     {
@@ -1539,7 +1569,7 @@ mod win_scene {
                     let mut source_backing_dpi = if source_dpi != 0 {
                         source_dpi
                     } else {
-                        stage.dpi_x
+                        stage.scale.dpi_x
                     };
                     let mut source_covers_end = false;
                     let mut authoritative_content = AuthoritativeContent::None;
@@ -1554,7 +1584,7 @@ mod win_scene {
                     let end_ar =
                         end_pose.rect.width.max(1) as f32 / end_pose.rect.height.max(1) as f32;
                     let extreme_aspect = (src_ar / end_ar).max(end_ar / src_ar) >= 2.2;
-                    let dpi_differs = source_dpi != 0 && source_dpi != stage.dpi_x;
+                    let dpi_differs = source_dpi != 0 && source_dpi != stage.scale.dpi_x;
 
                     let use_cached_dest_as_authoritative = cached_dest.is_some()
                         && (!was_uncloaked
@@ -1577,7 +1607,7 @@ mod win_scene {
                         };
                         source_backing = Some(dest);
                         source_content_size = (end_pose.rect.width, end_pose.rect.height);
-                        source_backing_dpi = stage.dpi_x;
+                        source_backing_dpi = stage.scale.dpi_x;
                         source_covers_end = true;
                         authoritative_content = AuthoritativeContent::CachedDestination;
                         if cached_dest_bg.is_some() {
@@ -1603,7 +1633,7 @@ mod win_scene {
                                 target.window,
                                 end_pose.rect.width,
                                 end_pose.rect.height,
-                                stage.dpi_x,
+                                stage.scale,
                                 DESTINATION_CACHE_MAX_AGE,
                             )
                         } else {
@@ -1617,9 +1647,9 @@ mod win_scene {
                             let title_ok = current_title_hash == 0
                                 || meta.title_hash == 0
                                 || meta.title_hash == current_title_hash;
-                            let same_target_dpi = meta.dpi_x == stage.dpi_x;
+                            let same_target_dpi = meta.scale.dpi_x == stage.scale.dpi_x;
                             let (src_sx, src_sy) =
-                                compute_source_content_scale(source_dpi, stage.dpi_x);
+                                compute_source_content_scale(source_dpi, stage.scale.dpi_x);
                             let src_eff_w = ((source_frame.width.max(1) as f32) * src_sx)
                                 .min(end_pose.rect.width.max(1) as f32);
                             let src_eff_h = ((source_frame.height.max(1) as f32) * src_sy)
@@ -1639,7 +1669,7 @@ mod win_scene {
                                 source_backing_kind = "AspectCache";
                                 source_content_size =
                                     (meta.content_width as i32, meta.content_height as i32);
-                                source_backing_dpi = meta.dpi_x;
+                                source_backing_dpi = meta.scale.dpi_x;
                                 authoritative_content = AuthoritativeContent::SourceSnapshot;
                                 cache_hit = true;
                                 cache_age_ms = Some(meta.captured_at.elapsed().as_millis() as u64);
@@ -1652,7 +1682,7 @@ mod win_scene {
                             let lookup_dpi = if source_dpi != 0 {
                                 source_dpi
                             } else {
-                                stage.dpi_x
+                                stage.scale.dpi_x
                             };
                             if self.config.gpu_surface_cache
                                 && !divider
@@ -1660,7 +1690,10 @@ mod win_scene {
                                     target.window,
                                     source_frame.width,
                                     source_frame.height,
-                                    lookup_dpi,
+                                    SnapshotScale {
+                                        dpi_x: lookup_dpi,
+                                        hdr_white_level: stage.scale.hdr_white_level,
+                                    },
                                     SOURCE_MAX_AGE,
                                     current_title_hash,
                                 )
@@ -1669,7 +1702,7 @@ mod win_scene {
                                 source_backing_kind = "GpuSource";
                                 source_content_size =
                                     (meta.content_width as i32, meta.content_height as i32);
-                                source_backing_dpi = meta.dpi_x;
+                                source_backing_dpi = meta.scale.dpi_x;
                                 authoritative_content = AuthoritativeContent::SourceSnapshot;
                                 cache_hit = true;
                                 cache_age_ms = Some(meta.captured_at.elapsed().as_millis() as u64);
@@ -1702,7 +1735,7 @@ mod win_scene {
                                         || (kind == TransitionKind::MoveAndFollow
                                             && shape == TileTransitionShape::Shrink))
                                     && !was_active
-                                    && source_dpi == stage.dpi_x
+                                    && source_dpi == stage.scale.dpi_x
                                     && current_title_hash != 0
                                     && engine_hint == ClientEngineHint::ChromiumElectron
                                 {
@@ -1720,7 +1753,7 @@ mod win_scene {
                                     target.window,
                                     end_pose.rect.width,
                                     end_pose.rect.height,
-                                    stage.dpi_x,
+                                    stage.scale,
                                     DESTINATION_CACHE_MAX_AGE,
                                 )
                                 && (current_title_hash == 0
@@ -1731,7 +1764,7 @@ mod win_scene {
                                 source_backing_kind = "AspectCache";
                                 source_content_size =
                                     (meta.content_width as i32, meta.content_height as i32);
-                                source_backing_dpi = meta.dpi_x;
+                                source_backing_dpi = meta.scale.dpi_x;
                                 authoritative_content = AuthoritativeContent::SourceSnapshot;
                                 cache_hit = true;
                                 cache_age_ms = Some(meta.captured_at.elapsed().as_millis() as u64);
@@ -1843,7 +1876,7 @@ mod win_scene {
                             source_backing,
                             source_content_size,
                             source_backing_dpi,
-                            stage.dpi_x,
+                            stage.scale.dpi_x,
                             source_covers_end,
                             live_visual,
                             bg_hint,
@@ -2133,7 +2166,7 @@ mod win_scene {
                                         node.window,
                                         end.width,
                                         end.height,
-                                        stage.dpi_x,
+                                        stage.scale,
                                         DESTINATION_CACHE_MAX_AGE,
                                         query_window_title_hash(node.hwnd),
                                     ) {
@@ -2196,7 +2229,8 @@ mod win_scene {
                             .unwrap_or(base_timing);
                         let is_reversed_growth =
                             should_guard_reversed_growth(recent_reversal, node.shape);
-                        let dpi_changed = node.source_dpi != 0 && node.source_dpi != stage.dpi_x;
+                        let dpi_changed =
+                            node.source_dpi != 0 && node.source_dpi != stage.scale.dpi_x;
                         let extreme_growth = node.end_pose.rect.width
                             > node.source_frame.width.saturating_mul(2)
                             || node.end_pose.rect.height
@@ -2205,7 +2239,7 @@ mod win_scene {
                             && restore_resizes_client(
                                 node.source_frame,
                                 node.end_pose.rect,
-                                node.local_path.is_none() && node.source_dpi == stage.dpi_x,
+                                node.local_path.is_none() && node.source_dpi == stage.scale.dpi_x,
                             );
                         let large_shrink = is_large_chromium_shrink(node);
                         let needs_reflow_guard = was_uncloaked_resize || large_shrink;
@@ -2243,7 +2277,7 @@ mod win_scene {
                             category,
                             node.engine_hint,
                             node.source_dpi,
-                            stage.dpi_x,
+                            stage.scale.dpi_x,
                             (node.source_frame.width, node.source_frame.height),
                             (node.end_pose.rect.width, node.end_pose.rect.height),
                         );
@@ -2310,8 +2344,9 @@ mod win_scene {
                                 adaptive_protection: self.config.adaptive_repaint_protection,
                                 was_uncloaked_resize,
                                 source_dpi: node.source_dpi,
-                                target_dpi: stage.dpi_x,
+                                target_dpi: stage.scale.dpi_x,
                                 monitor_id: stage.monitor_id,
+                                hdr_white_level: stage.scale.hdr_white_level,
                                 cache_only: false,
                                 pair: PairCapture::None,
                                 category,
@@ -2450,7 +2485,7 @@ mod win_scene {
                     let is_reversed_growth =
                         should_guard_reversed_growth(recent_reversal, node.shape);
 
-                    let dpi_changed = node.source_dpi != 0 && node.source_dpi != stage.dpi_x;
+                    let dpi_changed = node.source_dpi != 0 && node.source_dpi != stage.scale.dpi_x;
                     let extreme_growth = node.end_pose.rect.width
                         > node.source_frame.width.saturating_mul(2)
                         || node.end_pose.rect.height > node.source_frame.height.saturating_mul(2);
@@ -2459,7 +2494,7 @@ mod win_scene {
                         && restore_resizes_client(
                             node.source_frame,
                             node.end_pose.rect,
-                            node.local_path.is_none() && node.source_dpi == stage.dpi_x,
+                            node.local_path.is_none() && node.source_dpi == stage.scale.dpi_x,
                         );
                     let large_shrink = is_large_chromium_shrink(node);
                     let live_shrink = schedule_large_shrink_if_eligible(
@@ -2469,7 +2504,7 @@ mod win_scene {
                         self.config.gpu_surface_cache,
                         self.last_transition_kind,
                         stage.monitor_id,
-                        stage.dpi_x,
+                        stage.scale,
                         stage.active_generation,
                         node,
                         large_shrink,
@@ -2513,7 +2548,7 @@ mod win_scene {
                         category,
                         node.engine_hint,
                         node.source_dpi,
-                        stage.dpi_x,
+                        stage.scale.dpi_x,
                         (node.source_frame.width, node.source_frame.height),
                         (node.end_pose.rect.width, node.end_pose.rect.height),
                     );
@@ -2574,8 +2609,9 @@ mod win_scene {
                             adaptive_protection: self.config.adaptive_repaint_protection,
                             was_uncloaked_resize,
                             source_dpi: node.source_dpi,
-                            target_dpi: stage.dpi_x,
+                            target_dpi: stage.scale.dpi_x,
                             monitor_id: stage.monitor_id,
+                            hdr_white_level: stage.scale.hdr_white_level,
                             cache_only: false,
                             pair: PairCapture::None,
                             category,
@@ -2737,7 +2773,7 @@ mod win_scene {
                             self.config.gpu_surface_cache,
                             self.last_transition_kind,
                             stage.monitor_id,
-                            stage.dpi_x,
+                            stage.scale,
                             stage.active_generation,
                             node,
                             large_shrink,
@@ -2848,7 +2884,7 @@ mod win_scene {
                 else {
                     continue;
                 };
-                let warm_key = (window, ext.width, ext.height, stage.dpi_x);
+                let warm_key = (window, ext.width, ext.height, stage.scale);
                 if self
                     .last_warm_attempt
                     .get(&warm_key)
@@ -2860,7 +2896,7 @@ mod win_scene {
                     window,
                     ext.width,
                     ext.height,
-                    stage.dpi_x,
+                    stage.scale,
                     WARM_CACHE_REFRESH_AGE,
                 ) {
                     continue;
@@ -2886,9 +2922,10 @@ mod win_scene {
                     monitor_deadline_ns: 0,
                     adaptive_protection: false,
                     was_uncloaked_resize: false,
-                    source_dpi: stage.dpi_x,
-                    target_dpi: stage.dpi_x,
+                    source_dpi: stage.scale.dpi_x,
+                    target_dpi: stage.scale.dpi_x,
                     monitor_id: stage.monitor_id,
+                    hdr_white_level: stage.scale.hdr_white_level,
                     cache_only: true,
                     pair: PairCapture::None,
                     category: TransitionCategory::SmallAdjustment,
@@ -3235,12 +3272,19 @@ mod win_scene {
                     {
                         return;
                     }
+                    let Some(stage) = self.stages.get(monitor_id as usize) else {
+                        return;
+                    };
+                    if stage.scale.dpi_x != dpi_x || frame.monitor_id != monitor_id {
+                        return;
+                    }
+                    let scale = stage.scale;
                     let title_hash = query_window_title_hash(hwnd);
                     self.pool.check_content_drift_and_bump_epoch(
                         window,
                         frame.width,
                         frame.height,
-                        dpi_x,
+                        scale,
                         title_hash,
                         dominant_bg_bgra,
                         interior_edge_density,
@@ -3254,7 +3298,7 @@ mod win_scene {
                         hwnd,
                         pid,
                         monitor_id,
-                        dpi_x,
+                        scale,
                         raw_bounds,
                         ext,
                         &frame.texture,
@@ -3350,8 +3394,9 @@ mod win_scene {
                     {
                         let s = &self.stages[stage_idx];
                         if let Some(n) = s.nodes.get(&window) {
-                            let (mon_id, dpi_x, hwnd, pid, end_rect) =
-                                (s.monitor_id, s.dpi_x, n.hwnd, n.pid, n.end_pose.rect);
+                            let (mon_id, scale, hwnd, pid, end_rect) =
+                                (s.monitor_id, s.scale, n.hwnd, n.pid, n.end_pose.rect);
+                            let dpi_x = scale.dpi_x;
                             let raw_bounds =
                                 Win32Backend::raw_window_rect(hwnd).unwrap_or(end_rect);
                             let title_hash = query_window_title_hash(hwnd);
@@ -3362,7 +3407,7 @@ mod win_scene {
                                 hwnd,
                                 pid,
                                 mon_id,
-                                dpi_x,
+                                scale,
                                 raw_bounds,
                                 end_rect,
                                 &frame.texture,
@@ -3763,7 +3808,7 @@ mod win_scene {
                                                 node.window,
                                                 end.width,
                                                 end.height,
-                                                stage.dpi_x,
+                                                stage.scale,
                                                 DESTINATION_CACHE_MAX_AGE,
                                                 query_window_title_hash(node.hwnd),
                                             )
@@ -4088,10 +4133,7 @@ mod win_scene {
             self.cancel_and_hide();
             self.pool.clear();
             let dev = SharedCompositorDevice::new()?;
-            let mut stages = Vec::with_capacity(displays.len());
-            for (idx, d) in displays.iter().enumerate() {
-                stages.push(MonitorStage::new(idx as u32, d, &dev)?);
-            }
+            let stages = MonitorStage::build_all(displays, &dev)?;
             let _ = unsafe { dev.dcomp.Commit() };
             self.dev = dev;
             self.stages = stages;
@@ -4891,7 +4933,7 @@ mod win_scene {
             window,
             fresh.target_width,
             fresh.target_height,
-            fresh.target_dpi,
+            comp.stages[0].scale,
             WARM_CACHE_REFRESH_AGE
         ));
     }

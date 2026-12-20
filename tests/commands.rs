@@ -315,7 +315,7 @@ fn rules_float_fixed_size_apps_and_tile_resizable_popups() {
 }
 
 #[test]
-fn tile_rule_overrides_fixed_size_default_but_cannot_capture_reticle_or_start() {
+fn tile_rule_overrides_fixed_size_default_but_cannot_capture_excluded_processes() {
     let engine = RuleEngine::with_builtin_defaults(vec![WindowRule {
         name: "tile-by-class".into(),
         process_equals: None,
@@ -333,6 +333,7 @@ fn tile_rule_overrides_fixed_size_default_but_cannot_capture_reticle_or_start() 
     for (process, expected) in [
         ("FixedSizeApp", WindowRuleAction::Tile),
         ("reticle", WindowRuleAction::Ignore),
+        ("LockApp", WindowRuleAction::Ignore),
         ("StartMenuExperienceHost", WindowRuleAction::Ignore),
     ] {
         let window = WindowIdentity {

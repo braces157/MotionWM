@@ -6,6 +6,8 @@
 //! native handoff.
 
 pub mod capture;
+#[cfg(windows)]
+mod color;
 pub mod diagnostics;
 pub mod handoff;
 pub mod scene;

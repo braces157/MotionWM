@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 
 use crate::input::{HotkeyRouter, InputAction, KeyEvent, KeyboardInput, StartMask, vk};
+use crate::win32::events::{clear_raw_left_win_down, raw_left_win_down};
 
 struct HookState {
     router: HotkeyRouter,
@@ -92,8 +93,28 @@ fn route_key(ev: KeyEvent, injected: bool, tag: usize) -> bool {
             && !ev.is_key_down
             && state.router.win_down();
     }
+    if ev.vk == vk::LWIN && !ev.is_key_down {
+        // The raw-input release can be delayed behind the low-level hook.
+        // The hook release is authoritative for the current gesture and must
+        // invalidate the fallback before another ordinary key arrives.
+        clear_raw_left_win_down();
+    }
     if ev.is_key_down {
-        state.router.sync_passed_keys(is_key_physically_down);
+        state.router.sync_passed_keys(|key| {
+            is_key_physically_down(key) || (key == vk::LWIN && raw_left_win_down())
+        });
+        // Another global hook can swallow Left Win's key-down while allowing
+        // the chord key through. Reconstruct the modifier from the physical
+        // key state so Win+1, Win+H, and the other chords still route here.
+        if ev.vk != vk::LWIN
+            && !state.router.win_down()
+            && (is_key_physically_down(vk::LWIN) || raw_left_win_down())
+        {
+            let _ = state.router.route_input(KeyEvent {
+                vk: vk::LWIN,
+                is_key_down: true,
+            });
+        }
     }
     let old_mode = state.router.custom_mode_id();
     let (decision, input) = state.router.route_input(ev);

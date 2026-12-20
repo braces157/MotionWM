@@ -178,7 +178,9 @@ pub mod live {
     use crate::win32::{PlatformBackend, Win32Backend};
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::System::SystemInformation::GetTickCount64;
-    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::System::Threading::{
+        ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetCurrentThreadId, SetPriorityClass,
+    };
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
     use windows::Win32::UI::WindowsAndMessaging::{
         MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PostMessageW, PostThreadMessageW,
@@ -194,6 +196,17 @@ pub mod live {
             info.dwTime
         } else {
             0
+        }
+    }
+
+    /// Keep the engine at the same scheduling class as Wincast. The keyboard
+    /// hook callback is intentionally tiny, but the runtime still has to drain
+    /// its input queue promptly while the compositor is busy.
+    fn prefer_interactive_priority() {
+        if let Err(error) =
+            unsafe { SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) }
+        {
+            eprintln!("[input] could not set Above Normal process priority: {error}");
         }
     }
 
@@ -650,6 +663,8 @@ pub mod live {
     /// - GlazeWM v3 compatible WebSocket server for YASB, Caelestia, Zebar, and custom bars
     /// - Independent emergency-stop recovery thread & named-pipe IPC
     pub fn run_live_session(config_path: Option<PathBuf>) -> Result<(), String> {
+        prefer_interactive_priority();
+
         let _instance_guard = SingleInstanceGuard::acquire(DEFAULT_INSTANCE_MUTEX)
             .map_err(|e| format!("single-instance guard: {e}"))?;
 

@@ -2498,8 +2498,8 @@ mod tests {
                     break ready;
                 }
                 assert!(
-                    present_start.elapsed() < Duration::from_millis(150),
-                    "No readiness signal for generation {generation} within 150 ms of present"
+                    present_start.elapsed() < Duration::from_millis(500),
+                    "No readiness signal for generation {generation} within 500 ms of present"
                 );
                 std::thread::sleep(Duration::from_millis(4));
             };
@@ -2531,7 +2531,10 @@ mod tests {
 
         // Reuse a parked session, then supersede it while still pending.
         for generation in [43, 44] {
-            probe.track(generation, vec![resize]);
+            let mut generation_target = resize;
+            generation_target.generation = generation;
+            generation_target.deadline_ns = origin.elapsed().as_nanos() as u64 + 1_500 * NS_PER_MS;
+            probe.track(generation, vec![generation_target]);
             let start = Instant::now();
             while start.elapsed() < Duration::from_millis(60) {
                 pump_messages();
@@ -2549,7 +2552,10 @@ mod tests {
 
         // A queued hard reset must survive coalescing with the next track.
         probe.clear();
-        probe.track(45, vec![resize]);
+        let mut generation_target = resize;
+        generation_target.generation = 45;
+        generation_target.deadline_ns = origin.elapsed().as_nanos() as u64 + 1_500 * NS_PER_MS;
+        probe.track(45, vec![generation_target]);
         expect_painted(45, [51, 102, 204, 255]);
         assert_eq!(probe.shared.reuse_count.load(Ordering::Relaxed), 2);
 

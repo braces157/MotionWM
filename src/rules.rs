@@ -294,6 +294,7 @@ impl RuleEngine {
             WindowRule::ignore_process("builtin-caelestia-shell", "caelestia-shell"),
             WindowRule::ignore_process("builtin-wincast", "Wincast"),
             WindowRule::ignore_process("builtin-reticle", "Reticle"),
+            WindowRule::ignore_process("builtin-lock-screen", "LockApp"),
             WindowRule::ignore_process("builtin-start-menu", "StartMenuExperienceHost"),
             WindowRule::ignore_process("builtin-search", "SearchHost"),
             WindowRule::ignore_process("builtin-shell", "ShellExperienceHost"),

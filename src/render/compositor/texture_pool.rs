@@ -46,6 +46,7 @@ pub enum CacheMissReason {
     WindowNotCached,
     SizeMismatch,
     DpiMismatch,
+    ColorMismatch,
     ExpiredAge,
     StaleUserContent,
 }
@@ -57,6 +58,7 @@ impl CacheMissReason {
             Self::WindowNotCached => "WindowNotCached",
             Self::SizeMismatch => "SizeMismatch",
             Self::DpiMismatch => "DpiMismatch",
+            Self::ColorMismatch => "ColorMismatch",
             Self::ExpiredAge => "ExpiredAge",
             Self::StaleUserContent => "StaleUserContent",
         }
@@ -85,6 +87,13 @@ impl CacheEvictReason {
     }
 }
 
+/// DPI and HDR white-level identity for a cached snapshot surface.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct SnapshotScale {
+    pub dpi_x: u32,
+    pub hdr_white_level: Option<std::num::NonZeroU32>,
+}
+
 /// Complete metadata tracked for every GPU snapshot in the pool.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GpuTextureMeta {
@@ -92,7 +101,7 @@ pub struct GpuTextureMeta {
     pub hwnd: isize,
     pub pid: u32,
     pub monitor_id: u32,
-    pub dpi_x: u32,
+    pub scale: SnapshotScale,
     pub native_bounds: Rect,
     pub extended_frame_bounds: Rect,
     pub content_width: u32,
@@ -113,16 +122,16 @@ pub struct GpuTextureMeta {
 }
 
 impl GpuTextureMeta {
-    pub fn matches_size_and_dpi(&self, width: i32, height: i32, dpi_x: u32) -> bool {
-        if width <= 0 || height <= 0 || self.dpi_x != dpi_x {
+    pub fn matches_size_and_scale(&self, width: i32, height: i32, scale: SnapshotScale) -> bool {
+        if width <= 0 || height <= 0 || self.scale != scale {
             return false;
         }
         (self.content_width as i32).abs_diff(width) <= POOL_SIZE_TOLERANCE_PX as u32
             && (self.content_height as i32).abs_diff(height) <= POOL_SIZE_TOLERANCE_PX as u32
     }
 
-    pub fn matches_exact_surface(&self, width: u32, height: u32, dpi_x: u32) -> bool {
-        self.content_width == width && self.content_height == height && self.dpi_x == dpi_x
+    pub fn matches_exact_surface(&self, width: u32, height: u32, scale: SnapshotScale) -> bool {
+        self.content_width == width && self.content_height == height && self.scale == scale
     }
 }
 
@@ -321,7 +330,7 @@ impl<T> TexturePoolCore<T> {
         window: WindowId,
         width: u32,
         height: u32,
-        dpi_x: u32,
+        scale: SnapshotScale,
         new_title_hash: u64,
         new_bg_bgra: Option<[u8; 4]>,
         new_edge_density: f32,
@@ -345,7 +354,7 @@ impl<T> TexturePoolCore<T> {
             slot.meta.validity == TextureValidity::Valid
                 && slot
                     .meta
-                    .matches_size_and_dpi(width as i32, height as i32, dpi_x)
+                    .matches_size_and_scale(width as i32, height as i32, scale)
                 && new_title_hash != 0
                 && slot.meta.title_hash != 0
                 && slot.meta.title_hash != new_title_hash
@@ -419,21 +428,21 @@ impl<T> TexturePoolCore<T> {
         removed_total
     }
 
-    /// Looks up the freshest validated texture matching `(window, width, height, dpi_x)`.
+    /// Looks up the freshest validated texture matching `(window, width, height, scale)`.
     pub fn lookup(
         &mut self,
         window: WindowId,
         width: i32,
         height: i32,
-        dpi_x: u32,
+        scale: SnapshotScale,
         max_age: Duration,
         now: Instant,
     ) -> Option<(&GpuTextureMeta, &T)> {
-        self.lookup_detailed(window, width, height, dpi_x, max_age, 0, now)
+        self.lookup_detailed(window, width, height, scale, max_age, 0, now)
             .ok()
     }
 
-    /// Looks up the freshest validated, non-stale texture matching `(window, width, height, dpi_x)`,
+    /// Looks up the freshest validated, non-stale texture matching `(window, width, height, scale)`,
     /// returning the exact [`CacheMissReason`] on miss for diagnostics.
     #[allow(clippy::too_many_arguments)]
     pub fn lookup_detailed(
@@ -441,7 +450,7 @@ impl<T> TexturePoolCore<T> {
         window: WindowId,
         width: i32,
         height: i32,
-        dpi_x: u32,
+        scale: SnapshotScale,
         max_age: Duration,
         current_title_hash: u64,
         now: Instant,
@@ -458,6 +467,7 @@ impl<T> TexturePoolCore<T> {
         let current_epoch = st.content_epoch;
         let mut saw_size_match = false;
         let mut saw_size_and_dpi = false;
+        let mut saw_scale = false;
         let mut saw_fresh = false;
         let mut best_idx: Option<usize> = None;
         let mut best_key: (i64, Instant) = (i64::MIN, now);
@@ -476,10 +486,14 @@ impl<T> TexturePoolCore<T> {
                 continue;
             }
             saw_size_match = true;
-            if slot.meta.dpi_x != dpi_x {
+            if slot.meta.scale.dpi_x != scale.dpi_x {
                 continue;
             }
             saw_size_and_dpi = true;
+            if slot.meta.scale.hdr_white_level != scale.hdr_white_level {
+                continue;
+            }
+            saw_scale = true;
             if now.saturating_duration_since(slot.meta.captured_at) > max_age {
                 continue;
             }
@@ -502,8 +516,10 @@ impl<T> TexturePoolCore<T> {
             self.stats.misses = self.stats.misses.saturating_add(1);
             let reason = if saw_fresh {
                 CacheMissReason::StaleUserContent
-            } else if saw_size_and_dpi {
+            } else if saw_scale {
                 CacheMissReason::ExpiredAge
+            } else if saw_size_and_dpi {
+                CacheMissReason::ColorMismatch
             } else if saw_size_match {
                 CacheMissReason::DpiMismatch
             } else {
@@ -520,14 +536,14 @@ impl<T> TexturePoolCore<T> {
         Ok((&slot.meta, &slot.payload))
     }
 
-    /// Returns `true` if a valid snapshot matching `(window, width, height, dpi_x)` is
+    /// Returns `true` if a valid snapshot matching `(window, width, height, scale)` is
     /// already cached and fresher than `max_age` without mutating hit/miss telemetry.
     pub fn has_fresh_snapshot(
         &self,
         window: WindowId,
         width: i32,
         height: i32,
-        dpi_x: u32,
+        scale: SnapshotScale,
         max_age: Duration,
         now: Instant,
     ) -> bool {
@@ -537,19 +553,19 @@ impl<T> TexturePoolCore<T> {
         st.variants.iter().any(|slot| {
             slot.meta.validity == TextureValidity::Valid
                 && slot.meta.content_epoch >= st.content_epoch
-                && slot.meta.matches_size_and_dpi(width, height, dpi_x)
+                && slot.meta.matches_size_and_scale(width, height, scale)
                 && now.saturating_duration_since(slot.meta.captured_at) <= max_age
         })
     }
 
     /// Returns the valid cached variant whose aspect ratio best matches `(target_w, target_h)`,
-    /// preferring `preferred_dpi` when available and falling back to any DPI on cold transfers.
+    /// preferring `preferred_scale` when available and falling back to any DPI within the same color mode.
     pub fn best_aspect_match(
         &self,
         window: WindowId,
         target_w: i32,
         target_h: i32,
-        preferred_dpi: u32,
+        preferred_scale: SnapshotScale,
         max_age: Duration,
         now: Instant,
     ) -> Option<(&GpuTextureMeta, &T)> {
@@ -561,7 +577,7 @@ impl<T> TexturePoolCore<T> {
         let score = |meta: &GpuTextureMeta| -> (u8, i32, u64) {
             let ar = meta.content_width.max(1) as f32 / meta.content_height.max(1) as f32;
             let ar_ratio = (ar / target_ar).max(target_ar / ar);
-            let dpi_rank = u8::from(meta.dpi_x == preferred_dpi);
+            let dpi_rank = u8::from(meta.scale.dpi_x == preferred_scale.dpi_x);
             // Lower ar_ratio is better -> invert to descending i32 score (millis precision).
             let ar_score = -((ar_ratio * 1000.0) as i32);
             let area = u64::from(meta.content_width) * u64::from(meta.content_height);
@@ -572,6 +588,7 @@ impl<T> TexturePoolCore<T> {
             .filter(|slot| {
                 slot.meta.validity == TextureValidity::Valid
                     && slot.meta.content_epoch >= st.content_epoch
+                    && slot.meta.scale.hdr_white_level == preferred_scale.hdr_white_level
                     && now.saturating_duration_since(slot.meta.captured_at) <= max_age
             })
             .max_by_key(|slot| score(&slot.meta))
@@ -580,25 +597,29 @@ impl<T> TexturePoolCore<T> {
 
     /// Returns the window's last-known-good validated texture regardless of size
     /// (useful as a fallback source when a window's exact size hasn't been captured).
-    pub fn last_known_good(&self, window: WindowId, dpi_x: u32) -> Option<(&GpuTextureMeta, &T)> {
+    pub fn last_known_good(
+        &self,
+        window: WindowId,
+        scale: SnapshotScale,
+    ) -> Option<(&GpuTextureMeta, &T)> {
         let st = self.windows.get(&window)?;
         let idx = st.last_known_good_idx?;
         let slot = st.variants.get(idx)?;
-        if slot.meta.validity == TextureValidity::Valid && slot.meta.dpi_x == dpi_x {
+        if slot.meta.validity == TextureValidity::Valid && slot.meta.scale == scale {
             Some((&slot.meta, &slot.payload))
         } else {
             None
         }
     }
 
-    /// Finds an exact-size existing buffer for `(window, width, height, dpi_x)` that is NOT
+    /// Finds an exact-size existing buffer for `(window, width, height, scale)` that is NOT
     /// actively referenced (`can_overwrite == true`), allowing zero-allocation GPU reuse.
     pub fn find_reusable_mut(
         &mut self,
         window: WindowId,
         width: u32,
         height: u32,
-        dpi_x: u32,
+        scale: SnapshotScale,
         generation: u64,
         can_overwrite: impl Fn(&T) -> bool,
     ) -> Option<(&mut GpuTextureMeta, &mut T)> {
@@ -608,7 +629,7 @@ impl<T> TexturePoolCore<T> {
             return None;
         }
         let idx = st.variants.iter().position(|slot| {
-            slot.meta.matches_exact_surface(width, height, dpi_x) && can_overwrite(&slot.payload)
+            slot.meta.matches_exact_surface(width, height, scale) && can_overwrite(&slot.payload)
         })?;
         self.stats.surface_reuses = self.stats.surface_reuses.saturating_add(1);
         self.stats.uploads = self.stats.uploads.saturating_add(1);
@@ -675,10 +696,10 @@ impl<T> TexturePoolCore<T> {
         // First drop any evictable duplicate bucket for the same window/size/DPI.
         if let Some(st) = self.windows.get_mut(&meta.window)
             && let Some(idx) = st.variants.iter().position(|slot| {
-                slot.meta.matches_size_and_dpi(
+                slot.meta.matches_size_and_scale(
                     meta.content_width as i32,
                     meta.content_height as i32,
-                    meta.dpi_x,
+                    meta.scale,
                 ) && can_evict(&slot.payload)
             })
         {
@@ -821,12 +842,13 @@ mod win {
         IDCompositionDesktopDevice, IDCompositionSurface,
     };
     use windows::Win32::Graphics::Dxgi::Common::{
-        DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
+        DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
+        DXGI_FORMAT_R16G16B16A16_FLOAT,
     };
     use windows::core::Result;
 
     use super::{
-        CacheEvictReason, CacheMissReason, GpuTextureMeta, POOL_SIZE_TOLERANCE_PX,
+        CacheEvictReason, CacheMissReason, GpuTextureMeta, POOL_SIZE_TOLERANCE_PX, SnapshotScale,
         TexturePoolConfig, TexturePoolCore, TexturePoolStats, TextureValidity,
     };
     use crate::layout::{Rect, WindowId};
@@ -852,8 +874,7 @@ mod win {
     /// Windows D3D11 + DirectComposition GPU texture manager.
     pub struct GpuTexturePool {
         core: TexturePoolCore<GpuSnapshotHandle>,
-        /// Free surface recycling pool keyed by `(width, height)` to cut COM/VRAM churn.
-        free_surfaces: Vec<(u32, u32, Rc<IDCompositionSurface>)>,
+        free_surfaces: Vec<((u32, u32, DXGI_FORMAT), Rc<IDCompositionSurface>)>,
     }
 
     impl Default for GpuTexturePool {
@@ -909,7 +930,7 @@ mod win {
             window: WindowId,
             width: u32,
             height: u32,
-            dpi_x: u32,
+            scale: SnapshotScale,
             new_title_hash: u64,
             new_bg_bgra: Option<[u8; 4]>,
             new_edge_density: f32,
@@ -918,7 +939,7 @@ mod win {
                 window,
                 width,
                 height,
-                dpi_x,
+                scale,
                 new_title_hash,
                 new_bg_bgra,
                 new_edge_density,
@@ -962,10 +983,10 @@ mod win {
             window: WindowId,
             width: i32,
             height: i32,
-            dpi_x: u32,
+            scale: SnapshotScale,
             max_age: Duration,
         ) -> Option<(GpuTextureMeta, Rc<IDCompositionSurface>)> {
-            self.lookup_detailed(window, width, height, dpi_x, max_age, 0)
+            self.lookup_detailed(window, width, height, scale, max_age, 0)
                 .ok()
         }
 
@@ -974,7 +995,7 @@ mod win {
             window: WindowId,
             width: i32,
             height: i32,
-            dpi_x: u32,
+            scale: SnapshotScale,
             max_age: Duration,
             current_title_hash: u64,
         ) -> std::result::Result<(GpuTextureMeta, Rc<IDCompositionSurface>), CacheMissReason>
@@ -983,7 +1004,7 @@ mod win {
                 window,
                 width,
                 height,
-                dpi_x,
+                scale,
                 max_age,
                 current_title_hash,
                 Instant::now(),
@@ -996,11 +1017,11 @@ mod win {
             window: WindowId,
             width: i32,
             height: i32,
-            dpi_x: u32,
+            scale: SnapshotScale,
             max_age: Duration,
         ) -> bool {
             self.core
-                .has_fresh_snapshot(window, width, height, dpi_x, max_age, Instant::now())
+                .has_fresh_snapshot(window, width, height, scale, max_age, Instant::now())
         }
 
         pub fn best_aspect_match(
@@ -1008,14 +1029,14 @@ mod win {
             window: WindowId,
             target_w: i32,
             target_h: i32,
-            preferred_dpi: u32,
+            preferred_scale: SnapshotScale,
             max_age: Duration,
         ) -> Option<(GpuTextureMeta, Rc<IDCompositionSurface>)> {
             let (meta, handle) = self.core.best_aspect_match(
                 window,
                 target_w,
                 target_h,
-                preferred_dpi,
+                preferred_scale,
                 max_age,
                 Instant::now(),
             )?;
@@ -1025,9 +1046,9 @@ mod win {
         pub fn last_known_good(
             &self,
             window: WindowId,
-            dpi_x: u32,
+            scale: SnapshotScale,
         ) -> Option<(GpuTextureMeta, Rc<IDCompositionSurface>)> {
-            let (meta, handle) = self.core.last_known_good(window, dpi_x)?;
+            let (meta, handle) = self.core.last_known_good(window, scale)?;
             Some((*meta, Rc::clone(&handle.surface)))
         }
 
@@ -1047,7 +1068,10 @@ mod win {
             unsafe { src_texture.GetDesc(&mut desc) };
             let copy_w = valid_w.min(desc.Width);
             let copy_h = valid_h.min(desc.Height);
-            if copy_w == 0
+            if !matches!(
+                desc.Format,
+                DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R16G16B16A16_FLOAT
+            ) || copy_w == 0
                 || copy_h == 0
                 || (copy_w as i32).abs_diff(extended_frame_bounds.width)
                     > POOL_SIZE_TOLERANCE_PX as u32
@@ -1056,18 +1080,16 @@ mod win {
             {
                 return Err(E_FAIL.into());
             }
-            let surface = if let Some(idx) = self
-                .free_surfaces
-                .iter()
-                .position(|(w, h, s)| *w == copy_w && *h == copy_h && Rc::strong_count(s) == 1)
-            {
-                self.free_surfaces.swap_remove(idx).2
+            let surface = if let Some(idx) = self.free_surfaces.iter().position(|(key, s)| {
+                *key == (copy_w, copy_h, desc.Format) && Rc::strong_count(s) == 1
+            }) {
+                self.free_surfaces.swap_remove(idx).1
             } else {
                 Rc::new(unsafe {
                     dcomp.CreateSurface(
                         copy_w,
                         copy_h,
-                        DXGI_FORMAT_B8G8R8A8_UNORM,
+                        desc.Format,
                         DXGI_ALPHA_MODE_PREMULTIPLIED,
                     )?
                 })
@@ -1087,7 +1109,7 @@ mod win {
             hwnd: isize,
             pid: u32,
             monitor_id: u32,
-            dpi_x: u32,
+            scale: SnapshotScale,
             native_bounds: Rect,
             extended_frame_bounds: Rect,
             src_texture: &ID3D11Texture2D,
@@ -1108,7 +1130,7 @@ mod win {
             let copy_h = valid_h.min(desc.Height);
             if copy_w == 0
                 || copy_h == 0
-                || dpi_x == 0
+                || scale.dpi_x == 0
                 || (copy_w as i32).abs_diff(extended_frame_bounds.width)
                     > POOL_SIZE_TOLERANCE_PX as u32
                 || (copy_h as i32).abs_diff(extended_frame_bounds.height)
@@ -1116,6 +1138,11 @@ mod win {
             {
                 return Err(E_FAIL.into());
             }
+            let bytes_per_pixel = match (desc.Format, scale.hdr_white_level) {
+                (DXGI_FORMAT_B8G8R8A8_UNORM, None) => 4,
+                (DXGI_FORMAT_R16G16B16A16_FLOAT, Some(_)) => 8,
+                _ => return Err(E_FAIL.into()),
+            };
 
             let now = Instant::now();
             let current_epoch = self.core.content_epoch(window);
@@ -1123,7 +1150,7 @@ mod win {
                 window,
                 copy_w,
                 copy_h,
-                dpi_x,
+                scale,
                 generation,
                 GpuSnapshotHandle::is_exclusively_owned,
             ) {
@@ -1167,19 +1194,17 @@ mod win {
                 return Ok(surface);
             }
 
-            // Try to recycle an unused surface of identical dimensions before calling CreateSurface.
-            let surface = if let Some(idx) = self
-                .free_surfaces
-                .iter()
-                .position(|(w, h, s)| *w == copy_w && *h == copy_h && Rc::strong_count(s) == 1)
-            {
-                self.free_surfaces.swap_remove(idx).2
+            // Try to recycle an unused surface of identical dimensions and format before calling CreateSurface.
+            let surface = if let Some(idx) = self.free_surfaces.iter().position(|(key, s)| {
+                *key == (copy_w, copy_h, desc.Format) && Rc::strong_count(s) == 1
+            }) {
+                self.free_surfaces.swap_remove(idx).1
             } else {
                 Rc::new(unsafe {
                     dcomp.CreateSurface(
                         copy_w,
                         copy_h,
-                        DXGI_FORMAT_B8G8R8A8_UNORM,
+                        desc.Format,
                         DXGI_ALPHA_MODE_PREMULTIPLIED,
                     )?
                 })
@@ -1192,14 +1217,14 @@ mod win {
                 hwnd,
                 pid,
                 monitor_id,
-                dpi_x,
+                scale,
                 native_bounds,
                 extended_frame_bounds,
                 content_width: copy_w,
                 content_height: copy_h,
                 byte_size: (copy_w as usize)
                     .saturating_mul(copy_h as usize)
-                    .saturating_mul(4),
+                    .saturating_mul(bytes_per_pixel),
                 captured_at: now,
                 captured_qpc_100ns,
                 generation,
@@ -1223,7 +1248,8 @@ mod win {
             if !inserted {
                 if generation < min_gen {
                     if self.free_surfaces.len() < 8 {
-                        self.free_surfaces.push((copy_w, copy_h, result));
+                        self.free_surfaces
+                            .push(((copy_w, copy_h, desc.Format), result));
                     }
                     return Err(E_FAIL.into());
                 }
@@ -1284,6 +1310,13 @@ mod tests {
 
     use super::*;
 
+    fn sdr(dpi_x: u32) -> SnapshotScale {
+        SnapshotScale {
+            dpi_x,
+            hdr_white_level: None,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn mk_meta(
         window: u32,
@@ -1300,7 +1333,7 @@ mod tests {
             hwnd: window as isize,
             pid: 1000 + window,
             monitor_id: 1,
-            dpi_x: dpi,
+            scale: sdr(dpi),
             native_bounds: Rect::new(0, 0, w as i32, h as i32),
             extended_frame_bounds: Rect::new(0, 0, w as i32, h as i32),
             content_width: w,
@@ -1361,18 +1394,31 @@ mod tests {
             |p| Rc::strong_count(p) == 1,
         ));
         assert_eq!(
-            pool.last_known_good(WindowId(1), 168).map(|(_, p)| **p),
+            pool.last_known_good(WindowId(1), sdr(168))
+                .map(|(_, p)| **p),
             Some("good")
         );
-        assert!(
-            pool.has_fresh_snapshot(WindowId(1), 1354, 1736, 168, Duration::from_secs(30), t0,)
-        );
+        assert!(pool.has_fresh_snapshot(
+            WindowId(1),
+            1354,
+            1736,
+            sdr(168),
+            Duration::from_secs(30),
+            t0,
+        ));
         // Add a narrow portrait variant at 120 DPI and verify best_aspect_match prefers the
         // landscape/primary-DPI variant when entering a wide 2729x1736 landscape display.
         let portrait = mk_meta(1, 320, 1880, 120, 5, TextureValidity::Valid, t0, 120);
         assert!(pool.insert_validated(portrait, Rc::new("portrait"), |p| Rc::strong_count(p) == 1));
         let best = pool
-            .best_aspect_match(WindowId(1), 2729, 1736, 168, Duration::from_secs(60), t0)
+            .best_aspect_match(
+                WindowId(1),
+                2729,
+                1736,
+                sdr(168),
+                Duration::from_secs(60),
+                t0,
+            )
             .map(|(_, p)| **p);
         assert_eq!(best, Some("good"));
     }
@@ -1406,23 +1452,37 @@ mod tests {
             |p| Rc::strong_count(p) == 1,
         ));
         assert!(
-            pool.lookup(WindowId(1), 1000, 1000, 168, Duration::from_secs(60), t0)
-                .is_some()
+            pool.lookup(
+                WindowId(1),
+                1000,
+                1000,
+                sdr(168),
+                Duration::from_secs(60),
+                t0
+            )
+            .is_some()
         );
         assert!(
-            pool.lookup(WindowId(2), 1000, 1000, 168, Duration::from_secs(60), t0)
-                .is_none()
+            pool.lookup(
+                WindowId(2),
+                1000,
+                1000,
+                sdr(168),
+                Duration::from_secs(60),
+                t0
+            )
+            .is_none()
         );
         // Active displayed ref prevents in-place overwrite
         assert!(
-            pool.find_reusable_mut(WindowId(1), 1000, 1000, 168, 1, |p| {
+            pool.find_reusable_mut(WindowId(1), 1000, 1000, sdr(168), 1, |p| {
                 Rc::strong_count(p) == 1
             })
             .is_none()
         );
         drop(displayed);
         assert!(
-            pool.find_reusable_mut(WindowId(1), 1000, 1000, 168, 1, |p| {
+            pool.find_reusable_mut(WindowId(1), 1000, 1000, sdr(168), 1, |p| {
                 Rc::strong_count(p) == 1
             })
             .is_some()
@@ -1434,8 +1494,16 @@ mod tests {
         let mut pool: TexturePoolCore<Rc<&'static str>> = TexturePoolCore::default();
         let t0 = Instant::now();
         assert_eq!(
-            pool.lookup_detailed(WindowId(1), 2729, 858, 168, Duration::from_secs(60), 0, t0)
-                .err(),
+            pool.lookup_detailed(
+                WindowId(1),
+                2729,
+                858,
+                sdr(168),
+                Duration::from_secs(60),
+                0,
+                t0
+            )
+            .err(),
             Some(CacheMissReason::WindowNotCached)
         );
 
@@ -1450,7 +1518,7 @@ mod tests {
                 WindowId(1),
                 2729,
                 1736,
-                168,
+                sdr(168),
                 Duration::from_secs(60),
                 0xAAA1,
                 t0
@@ -1464,7 +1532,7 @@ mod tests {
                 WindowId(1),
                 2729,
                 858,
-                120,
+                sdr(120),
                 Duration::from_secs(60),
                 0xAAA1,
                 t0
@@ -1472,13 +1540,30 @@ mod tests {
             .err(),
             Some(CacheMissReason::DpiMismatch)
         );
+        // Different HDR color mode / white level -> ColorMismatch
+        assert_eq!(
+            pool.lookup_detailed(
+                WindowId(1),
+                2729,
+                858,
+                SnapshotScale {
+                    dpi_x: 168,
+                    hdr_white_level: std::num::NonZeroU32::new(2500),
+                },
+                Duration::from_secs(60),
+                0xAAA1,
+                t0
+            )
+            .err(),
+            Some(CacheMissReason::ColorMismatch)
+        );
         // Expired age -> ExpiredAge
         assert_eq!(
             pool.lookup_detailed(
                 WindowId(1),
                 2729,
                 858,
-                168,
+                sdr(168),
                 Duration::from_secs(10),
                 0xAAA1,
                 t0 + Duration::from_secs(20)
@@ -1492,7 +1577,7 @@ mod tests {
                 WindowId(1),
                 2729,
                 858,
-                168,
+                sdr(168),
                 Duration::from_secs(60),
                 0xAAA1,
                 t0
@@ -1507,7 +1592,7 @@ mod tests {
                 WindowId(1),
                 2729,
                 858,
-                168,
+                sdr(168),
                 Duration::from_secs(60),
                 0xBBB2,
                 t0
@@ -1522,7 +1607,7 @@ mod tests {
                 WindowId(1),
                 2729,
                 858,
-                168,
+                sdr(168),
                 Duration::from_secs(60),
                 0xAAA1,
                 t0
@@ -1579,7 +1664,7 @@ mod tests {
             WindowId(7),
             1354,
             1736,
-            168,
+            sdr(168),
             0xCAFE,
             Some([17, 13, 19, 255]),
             3.6,
@@ -1593,7 +1678,7 @@ mod tests {
                 WindowId(7),
                 2729,
                 1736,
-                168,
+                sdr(168),
                 Duration::from_secs(60),
                 0xCAFE,
                 t0
@@ -1606,7 +1691,7 @@ mod tests {
             WindowId(7),
             1354,
             1736,
-            168,
+            sdr(168),
             0xCAFE,
             Some([245, 245, 248, 255]),
             3.2,
@@ -1617,10 +1702,53 @@ mod tests {
                 WindowId(7),
                 2729,
                 1736,
-                168,
+                sdr(168),
                 Duration::from_secs(60),
                 0xCAFE,
                 t0
+            )
+            .err(),
+            Some(CacheMissReason::StaleUserContent)
+        );
+    }
+
+    #[test]
+    fn cross_size_density_shift_invalidates_other_variants() {
+        let t0 = Instant::now();
+        let mut pool = TexturePoolCore::new(TexturePoolConfig {
+            max_surfaces: 4,
+            max_bytes: 64 * 1024 * 1024,
+            max_variants_per_window: 4,
+            ttl: Duration::from_secs(60),
+        });
+        let dark_bg = [18, 14, 20, 255];
+
+        let mut full = mk_meta(9, 2729, 1736, 168, 1, TextureValidity::Valid, t0, 100);
+        full.title_hash = 0xBEEF;
+        full.dominant_bg_bgra = Some(dark_bg);
+        full.baseline_edge_density = 1.4;
+        assert!(pool.insert_validated(full, Rc::new("full"), |p| Rc::strong_count(p) == 1));
+
+        // A large structural change at a new size is still evidence that the window content
+        // changed, so older size variants must be marked stale before the new capture is cached.
+        assert!(pool.check_content_drift_and_bump_epoch(
+            WindowId(9),
+            1354,
+            1736,
+            sdr(168),
+            0xBEEF,
+            Some(dark_bg),
+            4.8,
+        ));
+        assert_eq!(
+            pool.lookup_detailed(
+                WindowId(9),
+                2729,
+                1736,
+                sdr(168),
+                Duration::from_secs(60),
+                0xBEEF,
+                t0,
             )
             .err(),
             Some(CacheMissReason::StaleUserContent)
@@ -1647,8 +1775,15 @@ mod tests {
         assert_eq!(pool.stats().active_entries, 1);
         assert_eq!(pool.stats().evictions, 0);
         assert!(
-            pool.lookup(WindowId(1), 1024, 1024, 96, Duration::from_secs(60), t0)
-                .is_some()
+            pool.lookup(
+                WindowId(1),
+                1024,
+                1024,
+                sdr(96),
+                Duration::from_secs(60),
+                t0
+            )
+            .is_some()
         );
 
         // When all existing slots for a window are actively displayed (`can_evict = false`),
@@ -1693,7 +1828,7 @@ mod tests {
         assert_eq!(pool2.stats().active_entries, 1);
         assert!(
             pool2
-                .lookup(WindowId(9), 900, 600, 96, Duration::from_secs(60), t0)
+                .lookup(WindowId(9), 900, 600, sdr(96), Duration::from_secs(60), t0)
                 .is_some()
         );
     }
@@ -1744,7 +1879,7 @@ mod tests {
                 1,
                 100,
                 0,
-                96,
+                sdr(96),
                 rect,
                 rect,
                 &tex,
@@ -1771,7 +1906,7 @@ mod tests {
                 1,
                 100,
                 0,
-                96,
+                sdr(96),
                 rect,
                 rect,
                 &tex,
@@ -1789,7 +1924,7 @@ mod tests {
             .expect("unmeasured overwrite");
         drop(keep);
         let (meta_keep, surf_keep) = pool
-            .lookup_detailed(WindowId(1), 64, 64, 96, Duration::from_secs(60), 22)
+            .lookup_detailed(WindowId(1), 64, 64, sdr(96), Duration::from_secs(60), 22)
             .expect("lookup after None");
         assert_eq!(meta_keep.baseline_edge_density, 3.5);
         assert_eq!(meta_keep.dark_band_mask, (1 << 8, 0));
@@ -1804,7 +1939,7 @@ mod tests {
                 1,
                 100,
                 0,
-                96,
+                sdr(96),
                 rect,
                 rect,
                 &tex,
@@ -1822,7 +1957,7 @@ mod tests {
             .expect("measured zero overwrite");
         drop(zeroed);
         let (meta_zero, _) = pool
-            .lookup_detailed(WindowId(1), 64, 64, 96, Duration::from_secs(60), 22)
+            .lookup_detailed(WindowId(1), 64, 64, sdr(96), Duration::from_secs(60), 22)
             .expect("lookup after Some(0.0)");
         assert_eq!(meta_zero.baseline_edge_density, 0.0);
         assert_eq!(meta_zero.dark_band_mask, (0, 0));

@@ -2029,7 +2029,8 @@ mod gpu_compute {
         ID3D11Texture2D, ID3D11UnorderedAccessView,
     };
     use windows::Win32::Graphics::Dxgi::Common::{
-        DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+        DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+        DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
     };
     use windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING;
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -2066,7 +2067,7 @@ cbuffer Params : register(b0) {
     uint OldH;
     uint MarginPx;
     uint Flags;
-    uint Pad0;
+    float ScRgbScale;
     uint Pad1;
 };
 
@@ -2092,7 +2093,7 @@ TileCell SampleRect(
     uint prevRowG[6];
     uint prevRowB[6];
 
-    [unroll]
+    [loop]
     for (uint sy = 0; sy < 6; ++sy) {
         uint py = y0 + ((y1 > y0) ? ((sy * 2 + 1) * (y1 - y0)) / 12 : 0);
         py = clamp(py, clampMinY, clampMaxY);
@@ -2103,6 +2104,11 @@ TileCell SampleRect(
             px = clamp(px, clampMinX, clampMaxX);
 
             float4 c = SrcTex.Load(int3(px, py, 0));
+            if (ScRgbScale > 0.0) {
+                float3 linearRgb = saturate(c.rgb * ScRgbScale);
+                c.rgb = linearRgb <= 0.0031308 ? 12.92 * linearRgb
+                    : 1.055 * pow(linearRgb, 1.0 / 2.4) - 0.055;
+            }
             uint r = (uint)round(saturate(c.r) * 255.0);
             uint g = (uint)round(saturate(c.g) * 255.0);
             uint b = (uint)round(saturate(c.b) * 255.0);
@@ -2302,7 +2308,7 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
         old_h: u32,
         margin_px: u32,
         flags: u32,
-        pad0: u32,
+        scrgb_scale: f32,
         pad1: u32,
     }
 
@@ -2379,6 +2385,8 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
 
     struct FallbackReadbackSlot {
         texture: ID3D11Texture2D,
+        format: DXGI_FORMAT,
+        scrgb_scale: f32,
         in_use: bool,
         version: u64,
         has_right_strip: bool,
@@ -2472,14 +2480,14 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
             buf
         }
 
-        fn create_fallback_staging_texture(&self) -> Option<ID3D11Texture2D> {
+        fn create_fallback_staging_texture(&self, format: DXGI_FORMAT) -> Option<ID3D11Texture2D> {
             // 32x32 full grid + 4 x (32x2) strip bands (right, bottom, right seam, bottom seam).
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: (GRID_DIM * 2) as u32,
                 Height: (GRID_DIM * 2 + 8) as u32,
                 MipLevels: 1,
                 ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                Format: format,
                 SampleDesc: DXGI_SAMPLE_DESC {
                     Count: 1,
                     Quality: 0,
@@ -2585,10 +2593,13 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
         }
 
         fn init_fallback_staging(&mut self) {
+            let format = DXGI_FORMAT_B8G8R8A8_UNORM;
             for _ in 0..INITIAL_FALLBACK_SLOTS {
-                if let Some(texture) = self.create_fallback_staging_texture() {
+                if let Some(texture) = self.create_fallback_staging_texture(format) {
                     self.fallback_slots.push(FallbackReadbackSlot {
                         texture,
+                        format,
+                        scrgb_scale: 0.0,
                         in_use: false,
                         version: 0,
                         has_right_strip: false,
@@ -2638,18 +2649,26 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
 
         fn acquire_fallback_slot(
             &mut self,
+            format: DXGI_FORMAT,
+            scrgb_scale: f32,
             has_right_strip: bool,
             has_bottom_strip: bool,
             has_right_seam: bool,
             has_bottom_seam: bool,
         ) -> Option<(usize, u64)> {
-            let idx = if let Some(free) = self.fallback_slots.iter().position(|s| !s.in_use) {
+            let idx = if let Some(free) = self
+                .fallback_slots
+                .iter()
+                .position(|slot| !slot.in_use && slot.format == format)
+            {
                 free
             } else if self.fallback_slots.len() < MAX_READBACK_SLOTS {
-                let texture = self.create_fallback_staging_texture()?;
+                let texture = self.create_fallback_staging_texture(format)?;
                 let idx = self.fallback_slots.len();
                 self.fallback_slots.push(FallbackReadbackSlot {
                     texture,
+                    format,
+                    scrgb_scale,
                     in_use: false,
                     version: 0,
                     has_right_strip: false,
@@ -2659,12 +2678,16 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
                 });
                 idx
             } else {
-                return None;
+                let free = self.fallback_slots.iter().position(|slot| !slot.in_use)?;
+                self.fallback_slots[free].texture = self.create_fallback_staging_texture(format)?;
+                self.fallback_slots[free].format = format;
+                free
             };
             let version = self.next_ticket_version();
             let slot = &mut self.fallback_slots[idx];
             slot.in_use = true;
             slot.version = version;
+            slot.scrgb_scale = scrgb_scale;
             slot.has_right_strip = has_right_strip;
             slot.has_bottom_strip = has_bottom_strip;
             slot.has_right_seam = has_right_seam;
@@ -2712,11 +2735,28 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
             valid_w: u32,
             valid_h: u32,
         ) -> Option<PendingGridTicket> {
+            self.dispatch_for_resize_with_white_level(texture, old_w, old_h, valid_w, valid_h, 1000)
+        }
+
+        pub(crate) fn dispatch_for_resize_with_white_level(
+            &mut self,
+            texture: &ID3D11Texture2D,
+            old_w: u32,
+            old_h: u32,
+            valid_w: u32,
+            valid_h: u32,
+            sdr_white_level: u32,
+        ) -> Option<PendingGridTicket> {
             if valid_w == 0 || valid_h == 0 {
                 return None;
             }
             let mut tex_desc = D3D11_TEXTURE2D_DESC::default();
             unsafe { texture.GetDesc(&mut tex_desc) };
+            let scrgb_scale = match tex_desc.Format {
+                DXGI_FORMAT_B8G8R8A8_UNORM => 0.0,
+                DXGI_FORMAT_R16G16B16A16_FLOAT => 1000.0 / sdr_white_level.max(1000) as f32,
+                _ => return None,
+            };
             let vw = valid_w.min(tex_desc.Width);
             let vh = valid_h.min(tex_desc.Height);
             if vw == 0 || vh == 0 {
@@ -2743,7 +2783,7 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
                 && self.uav.is_some()
             {
                 let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
-                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    Format: tex_desc.Format,
                     ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
                     Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
                         Texture2D: D3D11_TEX2D_SRV {
@@ -2776,7 +2816,7 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
                         old_h: oh,
                         margin_px: DEFAULT_MARGIN_PX,
                         flags,
-                        pad0: 0,
+                        scrgb_scale,
                         pad1: 0,
                     };
                     let cs = self.shader.as_ref().unwrap();
@@ -2829,6 +2869,8 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
             // Fallback: copy 32x32 subsampled full grid + optional 32x2 outer-edge and seam strips
             // into an exclusively reserved staging texture.
             let (slot_idx, version) = self.acquire_fallback_slot(
+                tex_desc.Format,
+                scrgb_scale,
                 has_right_strip,
                 has_bottom_strip,
                 has_right_seam,
@@ -3087,9 +3129,16 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
                             for dy in 0..2 {
                                 let row = unsafe { base.add((row_start + dy) * pitch) };
                                 for dx in 0..2 {
-                                    let ptr = unsafe { row.add((cell_x * 2 + dx) * 4) };
+                                    let column = cell_x * 2 + dx;
                                     px[dy * 2 + dx] =
-                                        unsafe { [*ptr, *ptr.add(1), *ptr.add(2), *ptr.add(3)] };
+                                        if slot.format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+                                            let rgba = unsafe {
+                                                row.cast::<[u16; 4]>().add(column).read_unaligned()
+                                            };
+                                            scrgb_to_bgra(rgba, slot.scrgb_scale)
+                                        } else {
+                                            unsafe { *row.cast::<[u8; 4]>().add(column) }
+                                        };
                                 }
                             }
                             summarize_2x2_to_cell(px)
@@ -3143,6 +3192,34 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
                 }
             }
         }
+    }
+
+    fn scrgb_to_bgra(rgba: [u16; 4], scale: f32) -> [u8; 4] {
+        fn positive_half(bits: u16) -> f32 {
+            match bits >> 10 {
+                0 => f32::from(bits) * 2.0_f32.powi(-24),
+                1..=30 => f32::from_bits((u32::from(bits) << 13) + ((127 - 15) << 23)),
+                31 if bits == 0x7c00 => f32::INFINITY,
+                _ => 0.0,
+            }
+        }
+
+        let srgb = |channel| {
+            let linear = (positive_half(channel) * scale).min(1.0);
+            let encoded = if linear <= 0.0031308 {
+                12.92 * linear
+            } else {
+                1.055 * linear.powf(1.0 / 2.4) - 0.055
+            };
+            (encoded * 255.0).round_ties_even() as u8
+        };
+        let [red, green, blue, alpha] = rgba;
+        [
+            srgb(blue),
+            srgb(green),
+            srgb(red),
+            (positive_half(alpha) * 255.0).round_ties_even() as u8,
+        ]
     }
 
     fn summarize_2x2_to_cell(px: [[u8; 4]; 4]) -> TileCell {
@@ -3755,6 +3832,83 @@ mod tests {
                 .expect("create test texture");
         }
         tex.unwrap()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mixed_hdr_and_sdr_readbacks_preserve_srgb_colors_and_alpha() {
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_BIND_SHADER_RESOURCE, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
+        };
+
+        let device = crate::render::d3d11::D3d11Context::new().unwrap();
+        let mut validator = GpuGridValidator::new(device.clone());
+        let pixels = vec![[0x3851u16, 0x3d00, 0x1d00, 0x3800]; 384 * 384];
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: 384,
+            Height: 384,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            ..Default::default()
+        };
+        let init = D3D11_SUBRESOURCE_DATA {
+            pSysMem: pixels.as_ptr().cast(),
+            SysMemPitch: desc.Width * 8,
+            SysMemSlicePitch: 0,
+        };
+        let mut hdr = None;
+        unsafe {
+            device
+                .device()
+                .CreateTexture2D(&desc, Some(&init), Some(&mut hdr))
+                .unwrap();
+        }
+        let hdr = hdr.unwrap();
+        let sdr = create_test_bgra_texture(&device, 384, 384, true, |_, _| [33, 29, 25, 255]);
+        for compute in [true, false] {
+            if !compute {
+                validator.disable_compute_for_test();
+            }
+            let requests = [
+                (&hdr, 2500, [6, 188, 128, 128]),
+                (&sdr, 2500, [33, 29, 25, 255]),
+                (&hdr, 1000, [15, 255, 194, 128]),
+            ];
+            let pending = requests.map(|(texture, white, expected)| {
+                let ticket = validator
+                    .dispatch_for_resize_with_white_level(texture, 64, 64, 384, 384, white)
+                    .unwrap();
+                assert_eq!(ticket.is_compute, compute);
+                (ticket, expected)
+            });
+            for (ticket, expected) in pending.into_iter().rev() {
+                let mut grid = ResizeGridResult::default();
+                assert!(
+                    validator
+                        .try_read_resize_grid(ticket, false, &mut grid)
+                        .unwrap()
+                );
+                for cell in grid
+                    .full
+                    .iter()
+                    .chain(&grid.right_strip)
+                    .chain(&grid.bottom_strip)
+                    .chain(&grid.right_seam_strip)
+                    .chain(&grid.bottom_seam_strip)
+                {
+                    assert_eq!(cell.avg_bgra(), expected, "compute={compute}");
+                }
+            }
+        }
     }
 
     #[cfg(windows)]

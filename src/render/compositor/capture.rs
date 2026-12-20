@@ -6,14 +6,19 @@
 //! pools reusable `ID3D11Texture2D` snapshot buffers, and adapts reversal/flat-pane
 //! confirmation windows per process via [`AppRepaintProfiler`].
 
+use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
+#[cfg(windows)]
+use windows::Graphics::DirectX::DirectXPixelFormat;
+
 use crate::layout::WindowId;
 use crate::render::compositor::diagnostics::RejectReason;
 use crate::render::compositor::state::HandoffReason;
+use crate::render::compositor::texture_pool::SnapshotScale;
 use crate::render::compositor::validation::{
     AppRepaintProfiler, ClientEngineHint, SafeEdgeBands, TransitionCategory,
 };
@@ -59,6 +64,7 @@ pub struct CaptureTarget {
     pub source_dpi: u32,
     pub target_dpi: u32,
     pub monitor_id: u32,
+    pub hdr_white_level: Option<NonZeroU32>,
     pub cache_only: bool,
     pub pair: PairCapture,
     pub category: TransitionCategory,
@@ -67,6 +73,14 @@ pub struct CaptureTarget {
 
 #[cfg(windows)]
 impl CaptureTarget {
+    fn pixel_format(&self) -> DirectXPixelFormat {
+        if self.hdr_white_level.is_some() {
+            DirectXPixelFormat::R16G16B16A16Float
+        } else {
+            DirectXPixelFormat::B8G8R8A8UIntNormalized
+        }
+    }
+
     fn validation_span(&self) -> (i32, i32) {
         match self.pair {
             PairCapture::Transfer { source_span } => source_span,
@@ -129,6 +143,7 @@ pub struct ValidatedGpuFrame {
     pub width: u32,
     pub height: u32,
     pub frame_qpc_100ns: i64,
+    pub capture_scale: SnapshotScale,
     pub dominant_bg_bgra: Option<[u8; 4]>,
     pub interior_edge_density: f32,
     pub dark_band_mask: (u16, u16),
@@ -783,6 +798,7 @@ impl Drop for HybridCaptureManager {
 #[cfg(windows)]
 mod win_worker {
     use std::collections::VecDeque;
+    use std::num::NonZeroU32;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
@@ -799,7 +815,7 @@ mod win_worker {
     use windows::Win32::Graphics::Direct3D11::{
         D3D11_BOX, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Texture2D,
     };
-    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
     use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
     use windows::Win32::System::WinRT::Direct3D11::{
         CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
@@ -823,6 +839,7 @@ mod win_worker {
     use crate::model::HandleFingerprint;
     use crate::render::compositor::diagnostics::RejectReason;
     use crate::render::compositor::state::HandoffReason;
+    use crate::render::compositor::texture_pool::SnapshotScale;
     use crate::render::compositor::validation::{
         ClientEngineHint, FrameAnalysis, FrameVerdict, GpuGridValidator, PendingGridTicket,
         ResizeGridResult, SafeEdgeBands, StructuralPeak, analyze_resize_grid,
@@ -927,6 +944,7 @@ mod win_worker {
             width: u32,
             height: u32,
             frame_qpc_100ns: i64,
+            capture_scale: SnapshotScale,
             dominant_bg_bgra: Option<[u8; 4]>,
             interior_edge_density: f32,
             dark_band_mask: (u16, u16),
@@ -935,6 +953,8 @@ mod win_worker {
             if !self.shared_with_compositor || width == 0 || height == 0 {
                 return None;
             }
+            let mut source_desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { src_texture.GetDesc(&mut source_desc) };
             let dst = if let Some(idx) = self
                 .tex_pool
                 .iter()
@@ -947,7 +967,7 @@ mod win_worker {
                     Height: height,
                     MipLevels: 1,
                     ArraySize: 1,
-                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    Format: source_desc.Format,
                     SampleDesc: DXGI_SAMPLE_DESC {
                         Count: 1,
                         Quality: 0,
@@ -1000,6 +1020,7 @@ mod win_worker {
                 width,
                 height,
                 frame_qpc_100ns,
+                capture_scale,
                 dominant_bg_bgra,
                 interior_edge_density,
                 dark_band_mask,
@@ -1127,6 +1148,7 @@ mod win_worker {
         session: GraphicsCaptureSession,
         frame_arrived_token: Option<i64>,
         pool_size: SizeInt32,
+        pool_format: DirectXPixelFormat,
     }
 
     impl WgcSession {
@@ -1155,9 +1177,10 @@ mod win_worker {
                 Width: item_size.Width.max(target.target_width),
                 Height: item_size.Height.max(target.target_height),
             };
+            let pool_format = target.pixel_format();
             let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
                 &ctx.winrt_device,
-                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                pool_format,
                 2,
                 pool_size,
             )
@@ -1232,6 +1255,7 @@ mod win_worker {
                 session,
                 frame_arrived_token,
                 pool_size,
+                pool_format,
             })
         }
 
@@ -1288,18 +1312,21 @@ mod win_worker {
                 .target_height
                 .max(size.Height)
                 .max(self.pool_size.Height);
-            self.pool_size = SizeInt32 {
-                Width: w,
-                Height: h,
-            };
-            self.pool
-                .Recreate(
-                    &ctx.winrt_device,
-                    DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                    2,
-                    self.pool_size,
-                )
-                .ok()?;
+            let next_format = target.pixel_format();
+            if w != self.pool_size.Width
+                || h != self.pool_size.Height
+                || next_format != self.pool_format
+            {
+                let next_size = SizeInt32 {
+                    Width: w,
+                    Height: h,
+                };
+                self.pool
+                    .Recreate(&ctx.winrt_device, next_format, 2, next_size)
+                    .ok()?;
+                self.pool_size = next_size;
+                self.pool_format = next_format;
+            }
             self.submitted_100ns = if target.cache_only { None } else { submitted };
             self.opened_qpc_100ns = submitted.or_else(qpc_100ns);
             self.first_valid_qpc_100ns = None;
@@ -1381,10 +1408,14 @@ mod win_worker {
             let (width, height) = target.validation_span();
             let old_w = width.max(0) as u32;
             let old_h = height.max(0) as u32;
-            if let Some(ticket) = ctx
-                .validator
-                .dispatch_for_resize(&texture, old_w, old_h, valid_w, valid_h)
-            {
+            if let Some(ticket) = ctx.validator.dispatch_for_resize_with_white_level(
+                &texture,
+                old_w,
+                old_h,
+                valid_w,
+                valid_h,
+                target.hdr_white_level.map_or(1000, NonZeroU32::get),
+            ) {
                 self.sequencer.mark_submitted(seq);
                 let qpc = frame_qpc.or_else(qpc_100ns).unwrap_or(0);
                 let frame_ns = frame_qpc.and_then(|t| frame_qpc_to_origin_ns(origin, t));
@@ -1466,12 +1497,7 @@ mod win_worker {
                             };
                             if self
                                 .pool
-                                .Recreate(
-                                    &ctx.winrt_device,
-                                    DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                                    2,
-                                    next,
-                                )
+                                .Recreate(&ctx.winrt_device, self.pool_format, 2, next)
                                 .is_ok()
                             {
                                 self.pool_size = next;
@@ -1864,6 +1890,10 @@ mod win_worker {
                             inflight.valid_w,
                             inflight.valid_h,
                             inflight.frame_qpc,
+                            SnapshotScale {
+                                dpi_x: target.target_dpi,
+                                hdr_white_level: target.hdr_white_level,
+                            },
                             analysis.dominant_interior_bgra,
                             analysis.interior_edge_density,
                             (analysis.dark_cols, analysis.dark_rows),
@@ -1962,6 +1992,10 @@ mod win_worker {
                                 inflight.valid_w,
                                 inflight.valid_h,
                                 inflight.frame_qpc,
+                                SnapshotScale {
+                                    dpi_x: target.target_dpi,
+                                    hdr_white_level: target.hdr_white_level,
+                                },
                                 analysis.dominant_interior_bgra,
                                 analysis.interior_edge_density,
                                 (analysis.dark_cols, analysis.dark_rows),
@@ -2038,6 +2072,10 @@ mod win_worker {
                                 inflight.valid_w,
                                 inflight.valid_h,
                                 inflight.frame_qpc,
+                                SnapshotScale {
+                                    dpi_x: target.target_dpi,
+                                    hdr_white_level: target.hdr_white_level,
+                                },
                                 analysis.dominant_interior_bgra,
                                 analysis.interior_edge_density,
                                 (analysis.dark_cols, analysis.dark_rows),
@@ -3580,6 +3618,7 @@ mod tests {
             source_dpi: 168,
             target_dpi: 168,
             monitor_id: 0,
+            hdr_white_level: None,
             cache_only: false,
             pair: PairCapture::None,
             category: TransitionCategory::SmallAdjustment,
@@ -3648,6 +3687,7 @@ mod tests {
             source_dpi: 192,
             target_dpi: 96,
             monitor_id: 0,
+            hdr_white_level: None,
             cache_only: false,
             pair: PairCapture::Transfer {
                 source_span: (600, 500),
@@ -3699,6 +3739,7 @@ mod tests {
             source_dpi: 168,
             target_dpi: 168,
             monitor_id: 0,
+            hdr_white_level: None,
             cache_only: false,
             pair: PairCapture::Cold,
             category: TransitionCategory::LayoutReshape,
@@ -3739,6 +3780,7 @@ mod tests {
             source_dpi: 168,
             target_dpi: 168,
             monitor_id: 0,
+            hdr_white_level: None,
             cache_only: false,
             pair: PairCapture::Cold,
             category: TransitionCategory::LayoutReshape,
@@ -3799,6 +3841,10 @@ mod tests {
                 width: 100,
                 height: 64,
                 frame_qpc_100ns: 1000,
+                capture_scale: SnapshotScale {
+                    dpi_x: 96,
+                    hdr_white_level: None,
+                },
                 dominant_bg_bgra: None,
                 interior_edge_density: 1.0,
                 dark_band_mask: (0, 0),
@@ -3814,6 +3860,10 @@ mod tests {
                 width: 200,
                 height: 64,
                 frame_qpc_100ns: 2000,
+                capture_scale: SnapshotScale {
+                    dpi_x: 96,
+                    hdr_white_level: None,
+                },
                 dominant_bg_bgra: None,
                 interior_edge_density: 1.5,
                 dark_band_mask: (0, 0),

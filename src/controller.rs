@@ -843,6 +843,7 @@ impl<B: PlatformBackend> Controller<B> {
         // while still cloaked to avoid painting the previous full layout first.
         let place_before_reveal = (kind == TransitionKind::MoveAndFollow
             && self.timeline().is_active())
+            || (kind == TransitionKind::ReflowOrSwap && !outgoing.is_empty())
             || ((kind == TransitionKind::ReflowOrSwap
                 || (kind == TransitionKind::WorkspaceSwitch
                     && transition

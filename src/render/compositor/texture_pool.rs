@@ -347,15 +347,9 @@ impl<T> TexturePoolCore<T> {
             }
             _ => false,
         };
-        let density_drifted = st.variants.iter().any(|slot| {
-            slot.meta.validity == TextureValidity::Valid
-                && slot
-                    .meta
-                    .matches_size_and_scale(width as i32, height as i32, scale)
-                && slot.meta.baseline_edge_density > 0.1
-                && new_edge_density > 0.1
-                && (slot.meta.baseline_edge_density - new_edge_density).abs() >= 2.5
-        });
+        let density_drifted = st.baseline_edge_density > 0.1
+            && new_edge_density > 0.1
+            && (st.baseline_edge_density - new_edge_density).abs() >= 2.5;
         let title_drifted = st.variants.iter().any(|slot| {
             slot.meta.validity == TextureValidity::Valid
                 && slot
@@ -1719,7 +1713,7 @@ mod tests {
     }
 
     #[test]
-    fn cross_size_density_shift_preserves_other_variant_while_same_size_shift_invalidates() {
+    fn cross_size_density_shift_invalidates_other_variants() {
         let t0 = Instant::now();
         let mut pool = TexturePoolCore::new(TexturePoolConfig {
             max_surfaces: 4,
@@ -1735,60 +1729,8 @@ mod tests {
         full.baseline_edge_density = 1.4;
         assert!(pool.insert_validated(full, Rc::new("full"), |p| Rc::strong_count(p) == 1));
 
-        // Responsive layout at half width has much higher edge density (no wide canvas),
-        // and no half-width baseline exists yet — must NOT invalidate the full-width variant.
-        assert!(!pool.check_content_drift_and_bump_epoch(
-            WindowId(9),
-            1354,
-            1736,
-            sdr(168),
-            0xBEEF,
-            Some(dark_bg),
-            4.8,
-        ));
-        assert!(
-            pool.lookup_detailed(
-                WindowId(9),
-                2729,
-                1736,
-                sdr(168),
-                Duration::from_secs(60),
-                0xBEEF,
-                t0,
-            )
-            .is_ok()
-        );
-
-        // Once the half-width variant is cached with density 4.8, another half-width frame
-        // near 4.8 must still preserve the full-width variant.
-        let mut half = mk_meta(9, 1354, 1736, 168, 2, TextureValidity::Valid, t0, 200);
-        half.title_hash = 0xBEEF;
-        half.dominant_bg_bgra = Some(dark_bg);
-        half.baseline_edge_density = 4.8;
-        assert!(pool.insert_validated(half, Rc::new("half"), |p| Rc::strong_count(p) == 1));
-        assert!(!pool.check_content_drift_and_bump_epoch(
-            WindowId(9),
-            1354,
-            1736,
-            sdr(168),
-            0xBEEF,
-            Some(dark_bg),
-            4.5,
-        ));
-        assert!(
-            pool.lookup_detailed(
-                WindowId(9),
-                2729,
-                1736,
-                sdr(168),
-                Duration::from_secs(60),
-                0xBEEF,
-                t0,
-            )
-            .is_ok()
-        );
-
-        // A large density jump (>= 2.5) at the SAME size/DPI still bumps content_epoch.
+        // A large structural change at a new size is still evidence that the window content
+        // changed, so older size variants must be marked stale before the new capture is cached.
         assert!(pool.check_content_drift_and_bump_epoch(
             WindowId(9),
             1354,
@@ -1796,7 +1738,7 @@ mod tests {
             sdr(168),
             0xBEEF,
             Some(dark_bg),
-            1.2,
+            4.8,
         ));
         assert_eq!(
             pool.lookup_detailed(

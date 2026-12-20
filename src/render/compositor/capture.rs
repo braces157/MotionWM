@@ -18,6 +18,7 @@ use windows::Graphics::DirectX::DirectXPixelFormat;
 use crate::layout::WindowId;
 use crate::render::compositor::diagnostics::RejectReason;
 use crate::render::compositor::state::HandoffReason;
+use crate::render::compositor::texture_pool::SnapshotScale;
 use crate::render::compositor::validation::{
     AppRepaintProfiler, ClientEngineHint, SafeEdgeBands, TransitionCategory,
 };
@@ -142,6 +143,7 @@ pub struct ValidatedGpuFrame {
     pub width: u32,
     pub height: u32,
     pub frame_qpc_100ns: i64,
+    pub capture_scale: SnapshotScale,
     pub dominant_bg_bgra: Option<[u8; 4]>,
     pub interior_edge_density: f32,
     pub dark_band_mask: (u16, u16),
@@ -837,6 +839,7 @@ mod win_worker {
     use crate::model::HandleFingerprint;
     use crate::render::compositor::diagnostics::RejectReason;
     use crate::render::compositor::state::HandoffReason;
+    use crate::render::compositor::texture_pool::SnapshotScale;
     use crate::render::compositor::validation::{
         ClientEngineHint, FrameAnalysis, FrameVerdict, GpuGridValidator, PendingGridTicket,
         ResizeGridResult, SafeEdgeBands, StructuralPeak, analyze_resize_grid,
@@ -941,6 +944,7 @@ mod win_worker {
             width: u32,
             height: u32,
             frame_qpc_100ns: i64,
+            capture_scale: SnapshotScale,
             dominant_bg_bgra: Option<[u8; 4]>,
             interior_edge_density: f32,
             dark_band_mask: (u16, u16),
@@ -1016,6 +1020,7 @@ mod win_worker {
                 width,
                 height,
                 frame_qpc_100ns,
+                capture_scale,
                 dominant_bg_bgra,
                 interior_edge_density,
                 dark_band_mask,
@@ -1885,6 +1890,10 @@ mod win_worker {
                             inflight.valid_w,
                             inflight.valid_h,
                             inflight.frame_qpc,
+                            SnapshotScale {
+                                dpi_x: target.target_dpi,
+                                hdr_white_level: target.hdr_white_level,
+                            },
                             analysis.dominant_interior_bgra,
                             analysis.interior_edge_density,
                             (analysis.dark_cols, analysis.dark_rows),
@@ -1983,6 +1992,10 @@ mod win_worker {
                                 inflight.valid_w,
                                 inflight.valid_h,
                                 inflight.frame_qpc,
+                                SnapshotScale {
+                                    dpi_x: target.target_dpi,
+                                    hdr_white_level: target.hdr_white_level,
+                                },
                                 analysis.dominant_interior_bgra,
                                 analysis.interior_edge_density,
                                 (analysis.dark_cols, analysis.dark_rows),
@@ -2059,6 +2072,10 @@ mod win_worker {
                                 inflight.valid_w,
                                 inflight.valid_h,
                                 inflight.frame_qpc,
+                                SnapshotScale {
+                                    dpi_x: target.target_dpi,
+                                    hdr_white_level: target.hdr_white_level,
+                                },
                                 analysis.dominant_interior_bgra,
                                 analysis.interior_edge_density,
                                 (analysis.dark_cols, analysis.dark_rows),
@@ -3824,6 +3841,10 @@ mod tests {
                 width: 100,
                 height: 64,
                 frame_qpc_100ns: 1000,
+                capture_scale: SnapshotScale {
+                    dpi_x: 96,
+                    hdr_white_level: None,
+                },
                 dominant_bg_bgra: None,
                 interior_edge_density: 1.0,
                 dark_band_mask: (0, 0),
@@ -3839,6 +3860,10 @@ mod tests {
                 width: 200,
                 height: 64,
                 frame_qpc_100ns: 2000,
+                capture_scale: SnapshotScale {
+                    dpi_x: 96,
+                    hdr_white_level: None,
+                },
                 dominant_bg_bgra: None,
                 interior_edge_density: 1.5,
                 dark_band_mask: (0, 0),

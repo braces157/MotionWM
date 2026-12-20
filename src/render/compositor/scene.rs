@@ -2942,6 +2942,20 @@ mod win_scene {
             captured: Option<ValidatedGpuFrame>,
             now_ns: u64,
         ) {
+            let event_monitor_id = match event {
+                CaptureEvent::FrameRejected { monitor_id, .. }
+                | CaptureEvent::ProvisionalFrame { monitor_id, .. }
+                | CaptureEvent::ReadinessRevoked { monitor_id, .. }
+                | CaptureEvent::FrameReady { monitor_id, .. } => monitor_id,
+                CaptureEvent::CacheSnapshotReady { monitor_id, .. } => monitor_id,
+            };
+            let captured = captured.filter(|frame| {
+                frame.monitor_id == event_monitor_id
+                    && self
+                        .stages
+                        .get(event_monitor_id as usize)
+                        .is_some_and(|stage| frame.capture_scale == stage.scale)
+            });
             match event {
                 CaptureEvent::FrameRejected {
                     generation,
@@ -4489,6 +4503,10 @@ mod win_scene {
                 width: w,
                 height: h,
                 frame_qpc_100ns: 1,
+                capture_scale: SnapshotScale {
+                    dpi_x: 168,
+                    hdr_white_level: None,
+                },
                 dominant_bg_bgra: None,
                 interior_edge_density: 1.0,
                 dark_band_mask: (0, 0),
@@ -4880,6 +4898,10 @@ mod win_scene {
             width: w,
             height: h,
             frame_qpc_100ns: 1,
+            capture_scale: SnapshotScale {
+                dpi_x: 168,
+                hdr_white_level: None,
+            },
             dominant_bg_bgra: None,
             interior_edge_density: 1.0,
             dark_band_mask: (0, 0),
@@ -4899,7 +4921,8 @@ mod win_scene {
         let finish = |comp: &mut HybridCompositor, target: CaptureTarget| {
             let width = target.target_width as u32;
             let height = target.target_height as u32;
-            let frame = make_frame(&comp.dev.gpu, 0, window, width, height);
+            let mut frame = make_frame(&comp.dev.gpu, 0, window, width, height);
+            frame.capture_scale = comp.stages[0].scale;
             comp.on_capture_event(
                 CaptureEvent::CacheSnapshotReady {
                     window,
@@ -5409,6 +5432,10 @@ mod win_scene {
                 width,
                 height,
                 frame_qpc_100ns: 1000,
+                capture_scale: SnapshotScale {
+                    dpi_x: 168,
+                    hdr_white_level: None,
+                },
                 dominant_bg_bgra: None,
                 interior_edge_density: 1.0,
                 dark_band_mask: (0, 0),

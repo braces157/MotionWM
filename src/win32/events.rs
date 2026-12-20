@@ -23,9 +23,16 @@ pub enum SystemEvent {
 
 static EVENT_TX: Mutex<Option<Sender<SystemEvent>>> = Mutex::new(None);
 static MOUSE_MOVED: AtomicBool = AtomicBool::new(false);
+static RAW_LWIN_DOWN: AtomicBool = AtomicBool::new(false);
 
 pub fn take_mouse_moved() -> bool {
     MOUSE_MOVED.swap(false, Ordering::AcqRel)
+}
+
+/// Raw input preserves the physical Left Win state when another global hook
+/// swallows the legacy Win key message before our keyboard hook sees it.
+pub fn raw_left_win_down() -> bool {
+    RAW_LWIN_DOWN.load(Ordering::Acquire)
 }
 
 /// RAII guard for Win32 `SetWinEventHook` subscriptions (`WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS`).
@@ -136,7 +143,7 @@ impl SystemEventWindow {
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
         use windows::Win32::UI::Input::{
             GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
-            RIDEV_INPUTSINK, RIM_TYPEMOUSE, RegisterRawInputDevices,
+            RIDEV_INPUTSINK, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE, RegisterRawInputDevices,
         };
         use windows::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
@@ -170,14 +177,32 @@ impl SystemEventWindow {
                         std::mem::size_of::<RAWINPUTHEADER>() as u32,
                     )
                 };
-                if copied != u32::MAX && raw.header.dwType == RIM_TYPEMOUSE.0 {
-                    const RAW_MOUSE_MOVE_ABSOLUTE: u16 = 0x0001;
-                    let mouse = unsafe { raw.data.mouse };
-                    let moved = (mouse.usFlags.0 & RAW_MOUSE_MOVE_ABSOLUTE) != 0
-                        || mouse.lLastX != 0
-                        || mouse.lLastY != 0;
-                    if moved {
-                        MOUSE_MOVED.store(true, Ordering::Release);
+                if copied != u32::MAX {
+                    if raw.header.dwType == RIM_TYPEMOUSE.0 {
+                        const RAW_MOUSE_MOVE_ABSOLUTE: u16 = 0x0001;
+                        let mouse = unsafe { raw.data.mouse };
+                        let moved = (mouse.usFlags.0 & RAW_MOUSE_MOVE_ABSOLUTE) != 0
+                            || mouse.lLastX != 0
+                            || mouse.lLastY != 0;
+                        if moved {
+                            MOUSE_MOVED.store(true, Ordering::Release);
+                        }
+                    } else if raw.header.dwType == RIM_TYPEKEYBOARD.0 {
+                        use windows::Win32::UI::WindowsAndMessaging::{
+                            WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+                        };
+                        let keyboard = unsafe { raw.data.keyboard };
+                        if keyboard.VKey == 0x5B {
+                            match keyboard.Message {
+                                WM_KEYDOWN | WM_SYSKEYDOWN => {
+                                    RAW_LWIN_DOWN.store(true, Ordering::Release)
+                                }
+                                WM_KEYUP | WM_SYSKEYUP => {
+                                    RAW_LWIN_DOWN.store(false, Ordering::Release)
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                 }
                 return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
@@ -235,16 +260,24 @@ impl SystemEventWindow {
         }
         .map_err(|e| format!("SystemEventWindow CreateWindowExW failed: {e}"))?;
 
-        let rid = RAWINPUTDEVICE {
-            usUsagePage: 0x01,
-            usUsage: 0x02,
-            dwFlags: RIDEV_INPUTSINK,
-            hwndTarget: hwnd,
-        };
+        let rid = [
+            RAWINPUTDEVICE {
+                usUsagePage: 0x01,
+                usUsage: 0x02,
+                dwFlags: RIDEV_INPUTSINK,
+                hwndTarget: hwnd,
+            },
+            RAWINPUTDEVICE {
+                usUsagePage: 0x01,
+                usUsage: 0x06,
+                dwFlags: RIDEV_INPUTSINK,
+                hwndTarget: hwnd,
+            },
+        ];
         if let Err(err) =
-            unsafe { RegisterRawInputDevices(&[rid], std::mem::size_of::<RAWINPUTDEVICE>() as u32) }
+            unsafe { RegisterRawInputDevices(&rid, std::mem::size_of::<RAWINPUTDEVICE>() as u32) }
         {
-            eprintln!("warning: raw mouse input registration failed: {err}");
+            eprintln!("warning: raw mouse/keyboard input registration failed: {err}");
         }
 
         Ok(Self {

@@ -39,6 +39,7 @@ sealed class MotionWMTray : ApplicationContext
     [STAThread]
     static void Main()
     {
+        PreferInteractivePriority();
         bool first;
         using (var start = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\MotionWMTray.Start", out first))
         {
@@ -51,6 +52,15 @@ sealed class MotionWMTray : ApplicationContext
             using (var context = new MotionWMTray(start))
                 Application.Run(context);
         }
+    }
+
+    // Wincast uses Above Normal (priority class 6). Keep the tray hook and the
+    // engine it launches responsive under compositor load without requesting
+    // the starvation risk of High or Realtime priority.
+    static void PreferInteractivePriority()
+    {
+        try { Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.AboveNormal; }
+        catch (Exception) { /* Priority is a performance hint, never a startup failure. */ }
     }
 
     MotionWMTray(EventWaitHandle start)

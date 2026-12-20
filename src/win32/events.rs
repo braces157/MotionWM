@@ -35,6 +35,10 @@ pub fn raw_left_win_down() -> bool {
     RAW_LWIN_DOWN.load(Ordering::Acquire)
 }
 
+pub fn clear_raw_left_win_down() {
+    RAW_LWIN_DOWN.store(false, Ordering::Release);
+}
+
 /// RAII guard for Win32 `SetWinEventHook` subscriptions (`WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS`).
 #[cfg(windows)]
 pub struct WinEventWatcher {
@@ -260,24 +264,20 @@ impl SystemEventWindow {
         }
         .map_err(|e| format!("SystemEventWindow CreateWindowExW failed: {e}"))?;
 
-        let rid = [
-            RAWINPUTDEVICE {
+        let register = |usage| {
+            let rid = [RAWINPUTDEVICE {
                 usUsagePage: 0x01,
-                usUsage: 0x02,
+                usUsage: usage,
                 dwFlags: RIDEV_INPUTSINK,
                 hwndTarget: hwnd,
-            },
-            RAWINPUTDEVICE {
-                usUsagePage: 0x01,
-                usUsage: 0x06,
-                dwFlags: RIDEV_INPUTSINK,
-                hwndTarget: hwnd,
-            },
-        ];
-        if let Err(err) =
+            }];
             unsafe { RegisterRawInputDevices(&rid, std::mem::size_of::<RAWINPUTDEVICE>() as u32) }
-        {
-            eprintln!("warning: raw mouse/keyboard input registration failed: {err}");
+        };
+        if let Err(err) = register(0x02) {
+            eprintln!("warning: raw mouse input registration failed: {err}");
+        }
+        if let Err(err) = register(0x06) {
+            eprintln!("warning: raw keyboard input registration failed: {err}");
         }
 
         Ok(Self {

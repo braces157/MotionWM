@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 
 use crate::input::{HotkeyRouter, InputAction, KeyEvent, KeyboardInput, StartMask, vk};
-use crate::win32::events::raw_left_win_down;
+use crate::win32::events::{clear_raw_left_win_down, raw_left_win_down};
 
 struct HookState {
     router: HotkeyRouter,
@@ -92,6 +92,12 @@ fn route_key(ev: KeyEvent, injected: bool, tag: usize) -> bool {
             && ev.vk == vk::LWIN
             && !ev.is_key_down
             && state.router.win_down();
+    }
+    if ev.vk == vk::LWIN && !ev.is_key_down {
+        // The raw-input release can be delayed behind the low-level hook.
+        // The hook release is authoritative for the current gesture and must
+        // invalidate the fallback before another ordinary key arrives.
+        clear_raw_left_win_down();
     }
     if ev.is_key_down {
         state.router.sync_passed_keys(|key| {

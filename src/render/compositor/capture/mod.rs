@@ -13,7 +13,38 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 #[cfg(windows)]
-use windows::Graphics::DirectX::DirectXPixelFormat;
+use crate::{
+    model::HandleFingerprint,
+    render::{
+        compositor::validation::{FrameAnalysis, GpuGridValidator, PendingGridTicket},
+        d3d11::D3d11Context,
+        win_capture::{FrameGuard, frame_qpc_to_origin_ns, qpc_100ns},
+    },
+    win32::{PlatformBackend, Win32Backend},
+};
+#[cfg(windows)]
+use std::collections::VecDeque;
+#[cfg(windows)]
+use windows::{
+    Foundation::TypedEventHandler,
+    Graphics::{
+        Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession},
+        DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat},
+        SizeInt32,
+    },
+    Win32::{
+        Foundation::HWND,
+        Graphics::{
+            Direct3D11::{D3D11_BOX, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Texture2D},
+            Dxgi::Common::DXGI_SAMPLE_DESC,
+        },
+        System::WinRT::{
+            Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess},
+            Graphics::Capture::IGraphicsCaptureItemInterop,
+        },
+    },
+    core::Interface,
+};
 
 use crate::layout::WindowId;
 use crate::render::compositor::diagnostics::RejectReason;
@@ -361,7 +392,7 @@ struct CaptureShared {
     #[cfg(windows)]
     validated_frames: Mutex<Vec<ValidatedGpuFrame>>,
     #[cfg(windows)]
-    recycled_textures: Mutex<std::collections::VecDeque<worker::RecycledTexture>>,
+    recycled_textures: Mutex<std::collections::VecDeque<RecycledTexture>>,
 }
 
 /// Off-UI-thread adaptive WGC capture & GPU validation engine.
@@ -528,7 +559,7 @@ impl HybridCaptureManager {
         guard.batch_seq = guard.batch_seq.wrapping_add(1);
         #[cfg(windows)]
         {
-            guard.submitted_100ns = crate::render::win_capture::qpc_100ns();
+            guard.submitted_100ns = qpc_100ns();
         }
         guard.transition_active = true;
         guard.finish_active = false;
@@ -616,7 +647,7 @@ impl HybridCaptureManager {
             guard.submitted_100ns = if targets.is_empty() {
                 None
             } else {
-                crate::render::win_capture::qpc_100ns()
+                qpc_100ns()
             };
             guard.invalidate |= invalidate;
         }
@@ -654,6 +685,543 @@ pub(crate) use confirm::{
 };
 #[cfg(windows)]
 mod worker;
+
+#[cfg(windows)]
+const POOL_BYTE_LIMIT: u64 = 64 * 1024 * 1024;
+#[cfg(windows)]
+const POOL_COUNT_LIMIT: usize = 2;
+
+// Each queue has its own budget. Reject oversized entries before evicting useful ones.
+#[cfg(windows)]
+fn make_room<T>(
+    queue: &mut VecDeque<T>,
+    limit: usize,
+    bytes: u64,
+    size: impl Fn(&T) -> u64,
+) -> bool {
+    if limit == 0 || bytes > POOL_BYTE_LIMIT {
+        return false;
+    }
+    while queue.len() >= limit.min(POOL_COUNT_LIMIT)
+        || queue.iter().map(&size).sum::<u64>() > POOL_BYTE_LIMIT - bytes
+    {
+        queue.pop_front();
+    }
+    true
+}
+
+#[cfg(windows)]
+struct RecycledTexture {
+    texture: ID3D11Texture2D,
+    desc: D3D11_TEXTURE2D_DESC,
+    bytes: u64,
+}
+
+#[cfg(windows)]
+impl CaptureShared {
+    fn recycle_texture(&self, texture: ID3D11Texture2D) {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+        };
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { texture.GetDesc(&mut desc) };
+        let bpp = match desc.Format {
+            DXGI_FORMAT_B8G8R8A8_UNORM => 4,
+            DXGI_FORMAT_R16G16B16A16_FLOAT => 8,
+            _ => return,
+        };
+        if desc.MipLevels != 1
+            || desc.ArraySize != 1
+            || desc.SampleDesc.Count != 1
+            || desc.Usage != D3D11_USAGE_DEFAULT
+        {
+            return;
+        }
+        let bytes = u64::from(desc.Width) * u64::from(desc.Height) * bpp;
+        let mut queue = self
+            .recycled_textures
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        // Check under the same lock used to drain the queue on entry to idle.
+        if self.active_sessions.load(Ordering::Acquire) != 0
+            && make_room(&mut queue, POOL_COUNT_LIMIT, bytes, |item| item.bytes)
+        {
+            queue.push_back(RecycledTexture {
+                texture,
+                desc,
+                bytes,
+            });
+        }
+    }
+}
+
+#[cfg(windows)]
+struct CaptureContext {
+    d3d11: D3d11Context,
+    shared_with_compositor: bool,
+    winrt_device: IDirect3DDevice,
+    interop: IGraphicsCaptureItemInterop,
+    validator: GpuGridValidator,
+}
+
+#[cfg(windows)]
+impl CaptureContext {
+    fn new(shared_gpu: Option<D3d11Context>) -> Option<Self> {
+        let shared_with_compositor = shared_gpu.is_some();
+        let d3d11 = match shared_gpu {
+            Some(gpu) => gpu,
+            None => D3d11Context::new().ok()?,
+        };
+        let inspectable =
+            unsafe { CreateDirect3D11DeviceFromDXGIDevice(d3d11.dxgi_device()) }.ok()?;
+        let winrt_device: IDirect3DDevice = inspectable.cast().ok()?;
+        let interop: IGraphicsCaptureItemInterop =
+            windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().ok()?;
+        let validator = GpuGridValidator::new(d3d11.clone());
+        Some(Self {
+            d3d11,
+            shared_with_compositor,
+            winrt_device,
+            interop,
+            validator,
+        })
+    }
+
+    fn copy_validated_snapshot(
+        &mut self,
+        shared: &CaptureShared,
+        target: &CaptureTarget,
+        inflight: &InFlightReadback,
+        analysis: &FrameAnalysis,
+    ) -> Option<ValidatedGpuFrame> {
+        let (width, height) = (inflight.valid_w, inflight.valid_h);
+        let src_texture = &inflight.texture;
+        if !self.shared_with_compositor || width == 0 || height == 0 {
+            return None;
+        }
+        let mut source_desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { src_texture.GetDesc(&mut source_desc) };
+        let recycled = {
+            let mut queue = shared
+                .recycled_textures
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            queue
+                .iter()
+                .position(|item| {
+                    item.desc.Width == width
+                        && item.desc.Height == height
+                        && item.desc.Format == source_desc.Format
+                })
+                .and_then(|idx| queue.remove(idx))
+        };
+        let dst = if let Some(item) = recycled {
+            item.texture
+        } else {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: source_desc.Format,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: 0,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut created = None;
+            unsafe {
+                self.d3d11
+                    .device()
+                    .CreateTexture2D(&desc, None, Some(&mut created))
+                    .ok()?;
+            }
+            created?
+        };
+
+        let src_box = D3D11_BOX {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: width,
+            bottom: height,
+            back: 1,
+        };
+        {
+            let _guard = self.d3d11.lock_context();
+            unsafe {
+                self.d3d11.immediate_context().CopySubresourceRegion(
+                    &dst,
+                    0,
+                    0,
+                    0,
+                    0,
+                    src_texture,
+                    0,
+                    Some(&src_box),
+                );
+            }
+        }
+        Some(ValidatedGpuFrame {
+            generation: target.generation,
+            window: target.window,
+            monitor_id: target.monitor_id,
+            frame_seq: inflight.frame_seq,
+            frame_token: 0,
+            texture: dst,
+            owner: Arc::new(()),
+            width,
+            height,
+            frame_qpc_100ns: inflight.frame_qpc,
+            capture_scale: SnapshotScale {
+                dpi_x: target.target_dpi,
+                hdr_white_level: target.hdr_white_level,
+            },
+            dominant_bg_bgra: analysis.dominant_interior_bgra,
+            interior_edge_density: analysis.interior_edge_density,
+            dark_band_mask: (analysis.dark_cols, analysis.dark_rows),
+            content_hash: analysis.content_hash,
+        })
+    }
+}
+
+#[cfg(windows)]
+struct InFlightReadback {
+    ticket: PendingGridTicket,
+    _frame: FrameGuard,
+    texture: ID3D11Texture2D,
+    valid_w: u32,
+    valid_h: u32,
+    frame_seq: u64,
+    frame_qpc: i64,
+    frame_ns: Option<u64>,
+}
+
+#[cfg(windows)]
+struct WgcSession {
+    item: GraphicsCaptureItem,
+    source: HandleFingerprint,
+    listening: Arc<AtomicBool>,
+    submitted_100ns: Option<i64>,
+    opened_qpc_100ns: Option<i64>,
+    last_seen_frame_qpc_100ns: Option<i64>,
+    last_invalidation_qpc_100ns: Option<i64>,
+    startup_us: Option<u64>,
+    sequencer: FrameSequencer,
+    in_flight: Option<InFlightReadback>,
+    /// Bounded 1-slot coalesced newest valid-dimension WGC frame preserved across
+    /// asynchronous GPU readback completion so newer frames are never lost.
+    pending_frame: Option<(u64, FrameGuard)>,
+    paint: confirm::PaintState,
+    pool: Direct3D11CaptureFramePool,
+    session: GraphicsCaptureSession,
+    frame_arrived_token: Option<i64>,
+    pool_size: SizeInt32,
+    pool_format: DirectXPixelFormat,
+}
+
+#[cfg(windows)]
+impl WgcSession {
+    fn open(
+        ctx: &CaptureContext,
+        target: &CaptureTarget,
+        submitted: Option<i64>,
+        shared: &Arc<CaptureShared>,
+    ) -> Option<Self> {
+        if target.hwnd == 0 || target.target_width <= 0 || target.target_height <= 0 {
+            return None;
+        }
+        let open_t0 = Instant::now();
+        let pid = Win32Backend::current_pid(target.hwnd)?;
+        let source = HandleFingerprint {
+            hwnd: target.hwnd,
+            pid,
+        };
+        let item: GraphicsCaptureItem =
+            unsafe { ctx.interop.CreateForWindow(HWND(target.hwnd as *mut _)) }.ok()?;
+        let item_size = item.Size().ok()?;
+        if item_size.Width <= 0 || item_size.Height <= 0 {
+            return None;
+        }
+        let pool_size = SizeInt32 {
+            Width: item_size.Width.max(target.target_width),
+            Height: item_size.Height.max(target.target_height),
+        };
+        let pool_format = target.pixel_format();
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+            &ctx.winrt_device,
+            pool_format,
+            2,
+            pool_size,
+        )
+        .ok()?;
+
+        let wake_shared = Arc::clone(shared);
+        let listening = Arc::new(AtomicBool::new(true));
+        let enabled = Arc::clone(&listening);
+        let handler = TypedEventHandler::new(move |_sender, _args| {
+            if !enabled.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            let _guard = wake_shared.state.lock().unwrap_or_else(|p| p.into_inner());
+            wake_shared.frame_signal.store(true, Ordering::Release);
+            drop(_guard);
+            wake_shared.wake.notify_one();
+            Ok(())
+        });
+        let frame_arrived_token = pool.FrameArrived(&handler).ok();
+
+        let session = match pool.CreateCaptureSession(&item) {
+            Ok(s) => s,
+            Err(_) => {
+                if let Some(tok) = frame_arrived_token {
+                    let _ = pool.RemoveFrameArrived(tok);
+                }
+                let _ = pool.Close();
+                return None;
+            }
+        };
+        if session.SetIsBorderRequired(false).is_err() {
+            let _ = session.Close();
+            if let Some(tok) = frame_arrived_token {
+                let _ = pool.RemoveFrameArrived(tok);
+            }
+            let _ = pool.Close();
+            return None;
+        }
+        let _ = session.SetIsCursorCaptureEnabled(false);
+        if session.StartCapture().is_err() {
+            let _ = session.Close();
+            if let Some(tok) = frame_arrived_token {
+                let _ = pool.RemoveFrameArrived(tok);
+            }
+            let _ = pool.Close();
+            return None;
+        }
+        let startup_us = open_t0.elapsed().as_micros() as u64;
+        Some(Self {
+            item,
+            source,
+            listening,
+            submitted_100ns: if target.is_reversed_growth {
+                submitted
+            } else {
+                None
+            },
+            opened_qpc_100ns: submitted.or_else(qpc_100ns),
+            last_seen_frame_qpc_100ns: None,
+            last_invalidation_qpc_100ns: None,
+            startup_us: Some(startup_us),
+            sequencer: FrameSequencer::default(),
+            in_flight: None,
+            pending_frame: None,
+            paint: confirm::PaintState::default(),
+            pool,
+            session,
+            frame_arrived_token,
+            pool_size,
+            pool_format,
+        })
+    }
+
+    fn release_in_flight(&mut self, validator: &mut GpuGridValidator) {
+        if let Some(old) = self.in_flight.take() {
+            validator.discard_ticket(old.ticket);
+        }
+    }
+
+    fn record_invalidation(
+        &mut self,
+        validator: &mut GpuGridValidator,
+        invalidation_qpc_100ns: Option<i64>,
+        mark_transient: bool,
+    ) {
+        self.release_in_flight(validator);
+        self.pending_frame = None;
+        self.paint.invalidate(mark_transient);
+        if let Some(qpc) = invalidation_qpc_100ns {
+            self.last_invalidation_qpc_100ns = Some(
+                self.last_invalidation_qpc_100ns
+                    .map_or(qpc, |prev| prev.max(qpc)),
+            );
+        }
+    }
+
+    fn retarget(
+        mut self,
+        ctx: &mut CaptureContext,
+        target: &CaptureTarget,
+        submitted: Option<i64>,
+    ) -> Option<Self> {
+        self.release_in_flight(&mut ctx.validator);
+        self.pending_frame = None;
+        while self.pool.TryGetNextFrame().is_ok() {}
+        if !Win32Backend::new().is_window_valid(self.source) {
+            return None;
+        }
+        let size = self.item.Size().ok()?;
+        if size.Width <= 0 || size.Height <= 0 {
+            return None;
+        }
+        let needed_w = target.target_width.max(size.Width);
+        let needed_h = target.target_height.max(size.Height);
+        let next_format = target.pixel_format();
+        if needed_w > self.pool_size.Width
+            || needed_h > self.pool_size.Height
+            || next_format != self.pool_format
+            || i64::from(self.pool_size.Width) * i64::from(self.pool_size.Height)
+                > i64::from(needed_w) * i64::from(needed_h) * 2
+        {
+            let next_size = SizeInt32 {
+                Width: needed_w,
+                Height: needed_h,
+            };
+            self.pool
+                .Recreate(&ctx.winrt_device, next_format, 2, next_size)
+                .ok()?;
+            self.pool_size = next_size;
+            self.pool_format = next_format;
+        }
+        self.submitted_100ns = if target.cache_only { None } else { submitted };
+        self.opened_qpc_100ns = submitted.or_else(qpc_100ns);
+        self.paint = confirm::PaintState::default();
+        self.last_seen_frame_qpc_100ns = None;
+        self.last_invalidation_qpc_100ns = None;
+        self.startup_us = Some(0); // warm reuse!
+        self.sequencer.reset();
+        self.listening.store(true, Ordering::Release);
+        Some(self)
+    }
+
+    /// Submits `self.pending_frame` onto the GPU validator without blocking.
+    /// Keeps `self.pending_frame` intact if all 16 GPU readback slots are currently busy.
+    /// Returns `Some(InFlightReadback)` when dispatched cleanly.
+    fn dispatch_pending_frame(
+        &mut self,
+        ctx: &mut CaptureContext,
+        target: &CaptureTarget,
+        origin: Instant,
+    ) -> Result<Option<InFlightReadback>, (u64, RejectReason)> {
+        let Some((seq, frame)) = self.pending_frame.take() else {
+            return Ok(None);
+        };
+        if self.sequencer.is_obsolete(seq) {
+            return Ok(None);
+        }
+        let frame_qpc = frame.0.SystemRelativeTime().ok().map(|t| t.duration);
+        let Ok(sz) = frame.0.ContentSize() else {
+            self.sequencer.on_external_invalidation();
+            self.record_invalidation(&mut ctx.validator, frame_qpc.or_else(qpc_100ns), false);
+            return Err((seq, RejectReason::EmptyContentSize));
+        };
+        if sz.Width <= 0 || sz.Height <= 0 {
+            self.sequencer.on_external_invalidation();
+            self.record_invalidation(&mut ctx.validator, frame_qpc.or_else(qpc_100ns), false);
+            return Err((seq, RejectReason::EmptyContentSize));
+        }
+        if frame_is_invalidating_size(
+            sz.Width,
+            sz.Height,
+            target.old_width,
+            target.old_height,
+            target.target_width,
+            target.target_height,
+        ) {
+            self.sequencer.on_external_invalidation();
+            self.record_invalidation(&mut ctx.validator, frame_qpc.or_else(qpc_100ns), true);
+            return Err((seq, RejectReason::DimensionsUnsettled));
+        }
+
+        let Ok(surface) = frame.0.Surface() else {
+            return Ok(None);
+        };
+        let Ok(access) = surface.cast::<IDirect3DDxgiInterfaceAccess>() else {
+            return Ok(None);
+        };
+        let Ok(texture) = (unsafe { access.GetInterface::<ID3D11Texture2D>() }) else {
+            return Ok(None);
+        };
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { texture.GetDesc(&mut desc) };
+        let valid_w = desc.Width.min(sz.Width as u32);
+        let valid_h = desc.Height.min(sz.Height as u32);
+        if valid_w == 0
+            || valid_h == 0
+            || (valid_w as i32) < target.target_width - SETTLE_TOLERANCE_PX
+            || (valid_h as i32) < target.target_height - SETTLE_TOLERANCE_PX
+        {
+            self.sequencer.on_external_invalidation();
+            self.record_invalidation(&mut ctx.validator, frame_qpc.or_else(qpc_100ns), true);
+            return Err((seq, RejectReason::DimensionsUnsettled));
+        }
+
+        let (width, height) = target.validation_span();
+        let old_w = width.max(0) as u32;
+        let old_h = height.max(0) as u32;
+        if let Some(ticket) = ctx.validator.dispatch_for_resize_with_white_level(
+            &texture,
+            old_w,
+            old_h,
+            valid_w,
+            valid_h,
+            target.hdr_white_level.map_or(1000, NonZeroU32::get),
+        ) {
+            self.sequencer.mark_submitted(seq);
+            let qpc = frame_qpc.or_else(qpc_100ns).unwrap_or(0);
+            let frame_ns = frame_qpc.and_then(|t| frame_qpc_to_origin_ns(origin, t));
+            Ok(Some(InFlightReadback {
+                ticket,
+                _frame: frame,
+                texture,
+                valid_w,
+                valid_h,
+                frame_seq: seq,
+                frame_qpc: qpc,
+                frame_ns,
+            }))
+        } else {
+            // All 16 readback slots are busy with other concurrent windows; keep the
+            // frame safely in our 1-slot coalesced buffer for the next poll.
+            self.pending_frame = Some((seq, frame));
+            self.sequencer.restore_pending_after_slot_busy(seq);
+            Ok(None)
+        }
+    }
+
+    /// Starts GPU validation of `self.pending_frame` in the background (used right
+    /// before returning a provisional/rejected result from an earlier readback so a
+    /// newer same-size frame is never dropped and overlaps with UI processing).
+    fn kick_pending_async(
+        &mut self,
+        ctx: &mut CaptureContext,
+        target: &CaptureTarget,
+        origin: Instant,
+    ) {
+        if self.in_flight.is_none()
+            && self.pending_frame.is_some()
+            && let Ok(Some(inflight)) = self.dispatch_pending_frame(ctx, target, origin)
+        {
+            self.in_flight = Some(inflight);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WgcSession {
+    fn drop(&mut self) {
+        self.in_flight = None;
+        self.pending_frame = None;
+        let _ = self.session.Close();
+        if let Some(tok) = self.frame_arrived_token.take() {
+            let _ = self.pool.RemoveFrameArrived(tok);
+        }
+        let _ = self.pool.Close();
+    }
+}
 
 #[cfg(test)]
 mod tests;

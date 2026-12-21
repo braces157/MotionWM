@@ -525,7 +525,7 @@ fn monitor_scoped_submission_does_not_supersede_other_monitors_target_setup() {
 }
 
 #[cfg(windows)]
-pub(super) fn test_shared() -> Arc<CaptureShared> {
+fn test_shared() -> Arc<CaptureShared> {
     Arc::new(CaptureShared {
         state: Mutex::new(WorkerCommandState {
             batch_seq: 1,
@@ -542,7 +542,7 @@ pub(super) fn test_shared() -> Arc<CaptureShared> {
 }
 
 #[cfg(windows)]
-pub(super) fn mixed_dpi_target() -> CaptureTarget {
+fn mixed_dpi_target() -> CaptureTarget {
     let mut target = CaptureTarget {
         generation: 1,
         content_epoch: 0,
@@ -782,6 +782,116 @@ fn snapshot(gpu: &crate::render::d3d11::D3d11Context) -> ValidatedGpuFrame {
 }
 
 #[cfg(windows)]
-pub(super) fn test_snapshot() -> ValidatedGpuFrame {
+fn test_snapshot() -> ValidatedGpuFrame {
     snapshot(&crate::render::d3d11::D3d11Context::new().expect("D3D11 device"))
+}
+
+#[cfg(windows)]
+mod worker_tests {
+    use super::super::confirm::Frame;
+    use super::super::worker::{
+        ActiveEntry, EntryPhase, Tracker, WarmPool, Worker, frame_pool_bytes,
+    };
+    use super::*;
+    #[test]
+    fn batch_replaced_immediately_before_cache_publication_consumes_refresh_without_publishing() {
+        let shared = test_shared();
+        let mut events = Vec::new();
+        let mut sink = |e| events.push(e);
+        let mut worker = Worker::new(Arc::clone(&shared), Instant::now(), None, &mut sink);
+        worker.active_batch_seq = 1;
+        let target = mixed_dpi_target();
+        worker.active.push(ActiveEntry {
+            target,
+            started_at: Instant::now(),
+            phase: EntryPhase::Validating.after_handoff(Instant::now()),
+            tracker: Tracker::Fallback {
+                ticks_remaining: None,
+            },
+        });
+        let snapshot = test_snapshot();
+        let frame = || Frame {
+            captured: Some(snapshot.clone()),
+            content_hash: 123,
+            ..Default::default()
+        };
+        assert!(worker.active[0].phase.needs_snapshot_copy());
+        shared.state.lock().unwrap().batch_seq = 2;
+        worker.provisional(0, frame());
+        assert!(!worker.active[0].phase.needs_snapshot_copy());
+        assert_eq!(worker.next_cache_seq, 2);
+        assert!(shared.validated_frames.lock().unwrap().is_empty());
+        worker.active_batch_seq = 2;
+        worker.provisional(0, frame());
+        assert_eq!(worker.next_cache_seq, 2);
+        worker.active[0].phase = EntryPhase::Validating.after_handoff(Instant::now());
+        worker.provisional(0, frame());
+        worker.provisional(0, frame());
+        assert_eq!(worker.next_cache_seq, 3);
+        assert!(matches!(
+            events.as_slice(),
+            [CaptureEvent::CacheSnapshotReady {
+                frame_seq: 2,
+                frame_token: 1,
+                content_hash: 123,
+                ..
+            }]
+        ));
+        let frames = shared.validated_frames.lock().unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].generation, 0);
+        assert_eq!(frames[0].frame_seq, 2);
+    }
+
+    #[test]
+    fn warm_pool_limits_two_buffers_and_evicts_oldest_first() {
+        let size = SizeInt32 {
+            Width: 2048,
+            Height: 1024,
+        };
+        let sdr = frame_pool_bytes(size, DirectXPixelFormat::B8G8R8A8UIntNormalized);
+        let hdr = frame_pool_bytes(size, DirectXPixelFormat::R16G16B16A16Float);
+        assert_eq!(sdr, 16 * 1024 * 1024);
+        assert_eq!(hdr, 2 * sdr);
+        let mut queue = VecDeque::from([sdr, hdr]);
+        assert!(make_room(&mut queue, 8, hdr, |n| *n));
+        assert_eq!(queue, [hdr]);
+        assert!(make_room(&mut queue, 8, hdr + 1, |n| *n));
+        assert!(queue.is_empty());
+        queue.extend([sdr, sdr]);
+        assert!(!make_room(&mut queue, 8, POOL_BYTE_LIMIT + 1, |n| *n));
+        assert_eq!(queue.len(), 2);
+        assert!(make_room(&mut queue, 8, sdr, |n| *n));
+        assert_eq!(queue.len(), 1);
+    }
+
+    #[test]
+    fn zero_retention_preserves_post_handoff_watch_and_copy_policy() {
+        let warm = WarmPool::new(CapturePoolConfig {
+            warm_retention_ms: 0,
+            ..Default::default()
+        });
+        let now = Instant::now();
+        let watching = EntryPhase::MonitoringUntilHandoff {
+            last_content_hash: 1,
+            confirmed_via_quiescence: true,
+        };
+        assert!(watching.needs_snapshot_copy());
+        let passive = watching.after_handoff(now);
+        assert!(!passive.needs_snapshot_copy());
+        assert!(
+            matches!(passive.after_handoff(now + Duration::from_millis(25)),
+        EntryPhase::PostHandoffWatch { until, confirmed_via_quiescence: true, .. }
+        if until == now + Duration::from_millis(350))
+        );
+        let timeout = EntryPhase::Validating.after_handoff(now);
+        assert!(timeout.needs_snapshot_copy());
+        assert!(matches!(timeout, EntryPhase::PostHandoffWatch { until, .. }
+        if until == now + Duration::from_millis(350)));
+        assert!(warm.park_until(now + Duration::from_millis(350)).is_none());
+        assert_eq!(
+            WarmPool::new(CapturePoolConfig::default()).park_until(now),
+            Some(now + Duration::from_secs(3))
+        );
+    }
 }

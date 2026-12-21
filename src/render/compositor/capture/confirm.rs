@@ -228,6 +228,7 @@ pub(super) use state::*;
 
 #[cfg(windows)]
 mod state {
+    use super::super::worker::EntryPhase;
     use super::super::{
         CaptureShared, CaptureTarget, ClientEngineHint, ConfirmationRequirements, FrameSequencer,
         HandoffReason, PaintEvidence, PairCapture, RejectReason, ResizeFacts, SafeEdgeBands,
@@ -501,11 +502,12 @@ mod state {
             check: &Check<'_>,
             sample: Sample,
             provisional_only: bool,
-            monitoring: Option<bool>,
+            phase: EntryPhase,
             mut copy: impl FnMut() -> Option<ValidatedGpuFrame>,
         ) -> PollResult {
             let target = check.target;
             let shared = check.shared;
+            let monitoring = !matches!(phase, EntryPhase::Validating);
             let exact_size = sample.exact_size;
             let analysis = sample.analysis;
 
@@ -564,7 +566,7 @@ mod state {
                 FrameVerdict::Rejected(reason) => {
                     self.invalidate(true);
                     self.saw_blank_pane = true;
-                    if monitoring.is_none()
+                    if !monitoring
                         && horizontal_transfer
                         && reason == RejectReason::DarkBlankFill
                         && analysis.painted_oled_preview()
@@ -572,7 +574,7 @@ mod state {
                     {
                         return PollResult::Provisional(sample.frame(Some(frame)));
                     }
-                    if monitoring.is_some() {
+                    if monitoring {
                         PollResult::Revoked {
                             frame_seq: sample.frame_seq,
                             reason,
@@ -583,11 +585,11 @@ mod state {
                 }
                 FrameVerdict::SuspectFlat(reason) => {
                     // An already accepted flat margin is allowed to stay flat during monitoring.
-                    if monitoring == Some(true) {
+                    if phase.confirmed_via_quiescence() {
                         return PollResult::Pending;
                     }
                     self.saw_blank_pane = true;
-                    if monitoring.is_some() {
+                    if monitoring {
                         self.invalidate(false);
                         return PollResult::Revoked {
                             frame_seq: sample.frame_seq,
@@ -681,13 +683,12 @@ mod state {
                         self.candidate = Candidate::None;
                     }
                     let cached = matches!(target.pair, PairCapture::Cached { .. });
-                    let captured =
-                        if exact_size && !(cached && provisional_only && monitoring.is_none()) {
-                            copy()
-                        } else {
-                            None
-                        };
-                    if monitoring.is_some() {
+                    let captured = if exact_size && !(cached && provisional_only && !monitoring) {
+                        copy()
+                    } else {
+                        None
+                    };
+                    if monitoring {
                         return if captured.is_some() {
                             PollResult::Provisional(sample.frame(captured))
                         } else {
@@ -780,6 +781,314 @@ mod state {
             } else {
                 RejectReason::AwaitingStabilityDwell
             })
+        }
+    }
+}
+
+// Drain and validate WGC samples before consulting the static-window timer.
+#[cfg(windows)]
+use super::{
+    CaptureContext, CaptureShared, CaptureTarget, InFlightReadback, RejectReason, WgcSession,
+    frame_is_invalidating_size, is_inflight_stale_after_invalidation, worker::EntryPhase,
+};
+#[cfg(windows)]
+use crate::render::{
+    compositor::validation::{ResizeGridResult, analyze_resize_grid},
+    win_capture::{FrameGuard, bounds_settled, qpc_100ns},
+};
+#[cfg(windows)]
+use std::time::Instant;
+#[cfg(windows)]
+use windows::{
+    Graphics::SizeInt32,
+    Win32::{Foundation::HWND, UI::HiDpi::GetDpiForWindow},
+};
+
+#[cfg(windows)]
+impl WgcSession {
+    pub(super) fn poll(
+        &mut self,
+        ctx: &mut CaptureContext,
+        target: &CaptureTarget,
+        origin: Instant,
+        shared: &CaptureShared,
+        grid_buf: &mut ResizeGridResult,
+        phase: EntryPhase,
+    ) -> PollResult {
+        let monitoring = !matches!(phase, EntryPhase::Validating);
+        // 1. Drain newly arrived WGC frames into our bounded 1-slot coalesced buffer
+        //    (`self.pending_frame`) with monotonic sequence IDs. Invalidating frames
+        //    immediately invalidate stale in-flight readbacks; valid-size frames NEVER
+        //    cancel an active in-flight readback (preventing starvation at 120 Hz) and
+        //    are NEVER dropped when an older readback returns early!
+        let mut revoked_in_drain: Option<(u64, RejectReason)> = None;
+        let mut rejected_in_drain: Option<RejectReason> = None;
+        while let Ok(frame) = self.pool.TryGetNextFrame() {
+            let f_qpc = frame.SystemRelativeTime().ok().map(|t| t.duration);
+            let is_post_submit = target.cache_only
+                || self
+                    .submitted_100ns
+                    .is_none_or(|sub| f_qpc.is_some_and(|t| t > sub));
+            if !is_post_submit {
+                rejected_in_drain.get_or_insert(RejectReason::StaleTimestamp);
+                continue;
+            }
+            if f_qpc.is_some() && f_qpc == self.last_seen_frame_qpc_100ns {
+                continue;
+            }
+            self.last_seen_frame_qpc_100ns = f_qpc;
+
+            let (invalidating, reject_reason) = match frame.ContentSize() {
+                Ok(sz) => {
+                    if sz.Width > self.pool_size.Width || sz.Height > self.pool_size.Height {
+                        let next = SizeInt32 {
+                            Width: sz.Width.max(self.pool_size.Width),
+                            Height: sz.Height.max(self.pool_size.Height),
+                        };
+                        if self
+                            .pool
+                            .Recreate(&ctx.winrt_device, self.pool_format, 2, next)
+                            .is_ok()
+                        {
+                            self.pool_size = next;
+                        }
+                    }
+                    if sz.Width <= 0 || sz.Height <= 0 {
+                        (true, RejectReason::EmptyContentSize)
+                    } else if frame_is_invalidating_size(
+                        sz.Width,
+                        sz.Height,
+                        target.old_width,
+                        target.old_height,
+                        target.target_width,
+                        target.target_height,
+                    ) {
+                        (true, RejectReason::DimensionsUnsettled)
+                    } else {
+                        (false, RejectReason::DimensionsUnsettled)
+                    }
+                }
+                Err(_) => (true, RejectReason::EmptyContentSize),
+            };
+
+            let seq = self.sequencer.on_frame_received(invalidating);
+            if invalidating {
+                self.record_invalidation(
+                    &mut ctx.validator,
+                    f_qpc.or_else(qpc_100ns),
+                    reject_reason == RejectReason::DimensionsUnsettled,
+                );
+                if monitoring {
+                    revoked_in_drain = Some((seq, reject_reason));
+                } else {
+                    rejected_in_drain = Some(reject_reason);
+                }
+            } else {
+                // Valid-size frame coalesces cleanly into the 1-slot pending buffer.
+                self.pending_frame = Some((seq, FrameGuard(frame)));
+            }
+        }
+
+        let dpi_changed = !target.cache_only
+            && target.source_dpi != 0
+            && target.target_dpi != 0
+            && target.source_dpi != target.target_dpi;
+        if dpi_changed {
+            let cur_dpi = unsafe { GetDpiForWindow(HWND(target.hwnd as *mut _)) };
+            if cur_dpi != 0 && cur_dpi != target.target_dpi {
+                let seq = self.sequencer.on_external_invalidation();
+                self.record_invalidation(&mut ctx.validator, qpc_100ns(), true);
+                return if monitoring {
+                    PollResult::Revoked {
+                        frame_seq: seq,
+                        reason: RejectReason::DimensionsUnsettled,
+                    }
+                } else {
+                    PollResult::Rejected(RejectReason::DimensionsUnsettled)
+                };
+            }
+        }
+
+        if let Some((seq, reason)) = revoked_in_drain {
+            // If a valid-size newer frame also arrived after the invalidating frame in
+            // the same drain, kick off its validation immediately while revoking readiness!
+            self.kick_pending_async(ctx, target, origin);
+            return PollResult::Revoked {
+                frame_seq: seq,
+                reason,
+            };
+        }
+
+        // 2. Poll any still-valid in-flight GPU readback WITHOUT discarding `pending_frame`.
+        if let Some(inflight) = self.in_flight.take() {
+            if self.sequencer.is_obsolete(inflight.frame_seq)
+                || is_inflight_stale_after_invalidation(
+                    inflight.frame_qpc,
+                    self.last_invalidation_qpc_100ns,
+                )
+            {
+                ctx.validator.discard_ticket(inflight.ticket);
+            } else {
+                match ctx
+                    .validator
+                    .try_read_resize_grid(inflight.ticket, true, grid_buf)
+                {
+                    Ok(true) => {
+                        let disp = self.sequencer.on_validation_completed(inflight.frame_seq);
+
+                        if disp != super::CompletionDisposition::Obsolete {
+                            let provisional = disp == CompletionDisposition::ProvisionalOnly;
+                            let result = self.process_completed_grid(
+                                ctx,
+                                target,
+                                shared,
+                                grid_buf,
+                                &inflight,
+                                provisional,
+                                phase,
+                            );
+                            if provisional {
+                                // Submit the queued frame even when returning an event.
+                                self.kick_pending_async(ctx, target, origin);
+                            }
+                            if !matches!(result, PollResult::Pending) {
+                                return result;
+                            }
+                        }
+                    }
+                    Ok(false) => {
+                        // GPU still working — keep waiting without blocking and preserve
+                        // `self.pending_frame` so continuous 120 Hz frames never starve.
+                        self.in_flight = Some(inflight);
+                        return PollResult::Pending;
+                    }
+                    Err(()) => {}
+                }
+            }
+        }
+
+        // 3. Submit the newest pending WGC frame when no GPU readback is currently in flight.
+        if self.in_flight.is_none() && self.pending_frame.is_some() {
+            match self.dispatch_pending_frame(ctx, target, origin) {
+                Ok(Some(inflight)) => {
+                    match ctx
+                        .validator
+                        .try_read_resize_grid(inflight.ticket, true, grid_buf)
+                    {
+                        Ok(true) => {
+                            let disp = self.sequencer.on_validation_completed(inflight.frame_seq);
+                            if disp != super::CompletionDisposition::Obsolete {
+                                let provisional_only =
+                                    disp == CompletionDisposition::ProvisionalOnly;
+                                return self.process_completed_grid(
+                                    ctx,
+                                    target,
+                                    shared,
+                                    grid_buf,
+                                    &inflight,
+                                    provisional_only,
+                                    phase,
+                                );
+                            }
+                        }
+                        Ok(false) => {
+                            self.in_flight = Some(inflight);
+                            return PollResult::Pending;
+                        }
+                        Err(()) => return PollResult::Pending,
+                    }
+                }
+                Ok(None) => return PollResult::Pending,
+                Err((seq, reason)) => {
+                    return if monitoring {
+                        PollResult::Revoked {
+                            frame_seq: seq,
+                            reason,
+                        }
+                    } else {
+                        PollResult::Rejected(reason)
+                    };
+                }
+            }
+        }
+
+        if let Some(reason) = rejected_in_drain
+            && reason != RejectReason::StaleTimestamp
+        {
+            return PollResult::Rejected(reason);
+        }
+
+        // 4. Static-window timer checks: ONLY fire when NOT monitoring, NO GPU readback
+        //    is in flight, NO newer unvalidated frame is pending, and the pending candidate
+        //    still matches `newest_received_seq`!
+        if !monitoring
+            && self.in_flight.is_none()
+            && !self.sequencer.has_pending_frame()
+            && let Some(now_qpc) = qpc_100ns()
+        {
+            let check = self.check(target, shared);
+            if let Some(ready) = self.paint.on_timer(&check, &self.sequencer, now_qpc) {
+                return ready;
+            }
+        }
+
+        if let Some(reason) = rejected_in_drain {
+            return PollResult::Rejected(reason);
+        }
+
+        PollResult::Pending
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn process_completed_grid(
+        &mut self,
+        ctx: &mut CaptureContext,
+        target: &CaptureTarget,
+        shared: &CaptureShared,
+        grid_buf: &ResizeGridResult,
+        inflight: &InFlightReadback,
+        provisional_only: bool,
+        phase: EntryPhase,
+    ) -> PollResult {
+        let (width, height) = target.validation_span();
+        let analysis = analyze_resize_grid(
+            grid_buf,
+            width,
+            height,
+            target.target_width,
+            target.target_height,
+        );
+
+        let sample = Sample {
+            analysis,
+            frame_seq: inflight.frame_seq,
+            qpc: inflight.frame_qpc,
+            frame_ns: inflight.frame_ns,
+            slot: (inflight.ticket.slot, inflight.ticket.version),
+            exact_size: bounds_settled(
+                inflight.valid_w as i32,
+                inflight.valid_h as i32,
+                target.target_width,
+                target.target_height,
+            ),
+        };
+        let check = self.check(target, shared);
+        self.paint
+            .on_frame(&check, sample, provisional_only, phase, || {
+                if !phase.needs_snapshot_copy() {
+                    return None;
+                }
+                ctx.copy_validated_snapshot(shared, target, inflight, &analysis)
+            })
+    }
+
+    fn check<'a>(&self, target: &'a CaptureTarget, shared: &'a CaptureShared) -> Check<'a> {
+        Check {
+            target,
+            shared,
+            origin_qpc: self.submitted_100ns.or(self.opened_qpc_100ns),
+            startup_us: self.startup_us,
+            newest_received_seq: self.sequencer.newest_received_seq(),
         }
     }
 }

@@ -68,6 +68,7 @@ impl Easing {
             Easing::Smooth => 3.0 * (1.0 - t).powi(2),
             Easing::Linear => 1.0,
             Easing::Glide => glide_position_and_slope(t).1,
+            Easing::Hyprland => 4.0 * (1.0 - t).powi(3),
         }
     }
 
@@ -77,13 +78,14 @@ impl Easing {
             Self::EaseOut => ease_out_motion(t),
             Self::Balanced => ease_out_motion(t) - 1.75 * t * (1.0 - t).powi(6),
             Self::Smooth => {
-                // Cubic Bézier with control points (1/3, 1) and (2/3, 1).
+                // Cubic BÃ©zier with control points (1/3, 1) and (2/3, 1).
                 // X is linear in t, so the Y polynomial needs no root finding.
                 let inv = 1.0 - t;
                 1.0 - inv * inv * inv
             }
             Self::Linear => t,
             Self::Glide => glide_position_and_slope(t).0,
+            Self::Hyprland => 1.0 - (1.0 - t).powi(4),
         }
     }
 }
@@ -134,6 +136,30 @@ impl Pose {
             target.height.saturating_sub(dy.saturating_mul(2)).max(1),
         );
         Self { rect, alpha: 0 }
+    }
+
+    /// 90% closing pop-out pose with a small downward drift and zero opacity.
+    /// The compositor may skip this track when no validated cached surface exists.
+    #[inline]
+    pub fn exit_popout(source: Rect) -> Self {
+        let inset_x = ((source.width as f64) * 0.05).round() as i32;
+        let inset_y = ((source.height as f64) * 0.05).round() as i32;
+        let drift_y = (source.height / 10).clamp(24, 72);
+        Self {
+            rect: Rect::new(
+                source.x.saturating_add(inset_x),
+                source.y.saturating_add(inset_y).saturating_add(drift_y),
+                source
+                    .width
+                    .saturating_sub(inset_x.saturating_mul(2))
+                    .max(1),
+                source
+                    .height
+                    .saturating_sub(inset_y.saturating_mul(2))
+                    .max(1),
+            ),
+            alpha: 0,
+        }
     }
 
     #[inline]
@@ -412,7 +438,7 @@ impl SlideTiming {
 pub struct MotionTimeline {
     generation: u64,
     active: bool,
-    deferred_launch: bool,
+    deferred_end_ns: Option<u64>,
     redirected: bool,
     sliding: bool,
     slide_curve: SlideCurve,
@@ -425,12 +451,25 @@ pub struct MotionTimeline {
     tracks: Vec<MotionTrack>,
 }
 
+pub(crate) fn compressed_cold_close_duration_ns(configured_ns: u64, wait_ns: u64) -> u64 {
+    const START_NS: u64 = 120_000_000;
+    const SPAN_NS: u64 = 450_000_000 - START_NS;
+    if configured_ns == 0 || wait_ns <= START_NS {
+        return configured_ns;
+    }
+    let two_thirds = (u128::from(configured_ns) * 2 / 3) as u64;
+    let min_visible = two_thirds.max(150_000_000).min(configured_ns);
+    let elapsed = (wait_ns - START_NS).min(SPAN_NS);
+    let reduction = u128::from(configured_ns - min_visible) * u128::from(elapsed);
+    configured_ns - (reduction / u128::from(SPAN_NS)) as u64
+}
+
 impl MotionTimeline {
     pub fn with_capacity(max_tracks: usize) -> Self {
         Self {
             generation: 0,
             active: false,
-            deferred_launch: false,
+            deferred_end_ns: None,
             redirected: false,
             sliding: false,
             slide_curve: SlideCurve::Preset(Easing::default()),
@@ -470,9 +509,14 @@ impl MotionTimeline {
         self.active
     }
 
-    pub(crate) fn defer_launch(&mut self) {
+    pub(crate) fn defer_launch(&mut self, paint_deadline_ns: Option<u64>) {
         if self.active {
-            self.deferred_launch = true;
+            // Keep a fixed watchdog bound while paint is pending. Launch
+            // replaces it with the end of the actual animation.
+            self.deferred_end_ns = Some(
+                paint_deadline_ns
+                    .unwrap_or_else(|| self.started_ns.saturating_add(self.duration_ns)),
+            );
         }
     }
 
@@ -498,30 +542,41 @@ impl MotionTimeline {
 
     #[cfg(windows)]
     pub(crate) fn start_ready_swap(&mut self, now_ns: u64) {
-        if self.is_fresh_start() && !self.deferred_launch {
+        if self.is_fresh_start() && !self.is_deferred() {
             self.started_ns = self.started_ns.max(now_ns);
         }
     }
 
     pub(crate) fn launch_deferred(&mut self, launch_ns: u64) {
-        if self.active && self.deferred_launch {
-            self.deferred_launch = false;
-            self.sampled_t = 0.;
+        self.launch_deferred_with_duration(launch_ns, self.duration_ns);
+    }
+
+    pub(crate) fn launch_deferred_with_duration(&mut self, launch_ns: u64, duration_ns: u64) {
+        if self.is_deferred() {
+            if duration_ns > 0 {
+                self.duration_ns = duration_ns;
+            }
             self.started_ns = launch_ns;
+            self.sampled_t = 0.0;
             self.composed_ns = None;
+            self.deferred_end_ns = None;
         }
+    }
+
+    pub(crate) fn deferred_started_ns(&self) -> Option<u64> {
+        self.is_deferred().then_some(self.started_ns)
     }
 
     pub(crate) fn is_deferred(&self) -> bool {
-        self.active && self.deferred_launch
+        self.active && self.deferred_end_ns.is_some()
     }
 
     pub(crate) fn scheduled_end_ms(&self) -> Option<u64> {
-        if self.active && !self.deferred_launch {
-            Some(self.started_ns.saturating_add(self.duration_ns) / 1_000_000)
-        } else {
-            None
-        }
+        self.active.then(|| {
+            self.deferred_end_ns
+                .unwrap_or_else(|| self.started_ns.saturating_add(self.duration_ns))
+                / 1_000_000
+        })
     }
 
     #[cfg(windows)]
@@ -722,10 +777,10 @@ impl MotionTimeline {
         targets: &[TrackTarget],
         duration_ms: u64,
     ) {
-        let was_deferred = self.active && self.deferred_launch;
+        let was_deferred = self.is_deferred();
         let redirecting = !was_deferred && self.is_before_deadline(now_ns);
         let preserve_prev = redirecting || was_deferred;
-        self.deferred_launch = false;
+        self.deferred_end_ns = None;
         self.redirected = preserve_prev;
         let prev_sliding = self.sliding;
         let prev_duration_ns = self.duration_ns;
@@ -835,10 +890,7 @@ impl MotionTimeline {
     /// time is ahead of the command. Sampling must never retire the previous root.
     #[cfg(windows)]
     pub(crate) fn sync_composed_pose(&mut self, now_ns: u64, frame_ns: u64) {
-        if !self.active
-            || self.deferred_launch
-            || self.duration_ns == 0
-            || frame_ns < self.started_ns
+        if !self.active || self.is_deferred() || self.duration_ns == 0 || frame_ns < self.started_ns
         {
             return;
         }
@@ -882,7 +934,8 @@ impl MotionTimeline {
             curve,
             // A redirect can replace the preset with a continuation curve.
             // Keep the original axis policy through that replacement.
-            shared_axes: self.uses_glide() || self.motion.window_easing == Easing::Linear,
+            shared_axes: self.uses_glide()
+                || matches!(self.motion.window_easing, Easing::Hyprland | Easing::Linear),
         })
     }
 
@@ -1039,7 +1092,7 @@ impl MotionTimeline {
         self.tracks.retain(|t| t.window != window);
         if self.tracks.is_empty() {
             self.active = false;
-            self.deferred_launch = false;
+            self.deferred_end_ns = None;
             self.redirected = false;
         }
     }
@@ -1048,7 +1101,7 @@ impl MotionTimeline {
     pub fn cancel(&mut self) {
         self.tracks.clear();
         self.active = false;
-        self.deferred_launch = false;
+        self.deferred_end_ns = None;
         self.redirected = false;
     }
 
@@ -1060,8 +1113,8 @@ impl MotionTimeline {
             return FrameStatus::Idle;
         }
         let elapsed = now_ns.saturating_sub(self.started_ns);
-        let done = !self.deferred_launch && elapsed >= self.duration_ns;
-        let t = if self.deferred_launch {
+        let done = !self.is_deferred() && elapsed >= self.duration_ns;
+        let t = if self.is_deferred() {
             0.
         } else {
             // Prediction changes the pose only. The actual clock controls completion.
@@ -1204,6 +1257,77 @@ fn glide_tracks_the_reference_and_arrives_at_rest() {
         assert!((curve.derivative(t) - slope).abs() < 1e-7);
         last = value;
     }
+}
+
+#[test]
+fn hyprland_ease_out_quart_tracks_the_reference_and_derivative() {
+    let config = crate::config::MotionConfig::from_toml_str(
+        "[motion]\nwindow_easing = 'hyprland'\nworkspace_easing = 'hyprland'",
+    )
+    .unwrap();
+    let curve = config.motion.window_easing;
+    assert_eq!(curve, Easing::Hyprland);
+    assert_eq!(config.motion.workspace_easing, curve);
+    assert_eq!(curve.sample(-1.0), 0.0);
+    assert_eq!(curve.sample(0.0), 0.0);
+    assert_eq!(curve.sample(1.0), 1.0);
+    assert_eq!(curve.sample(2.0), 1.0);
+    for tick in 0..=1000 {
+        let t = f64::from(tick) / 1000.0;
+        let expected = 1.0 - (1.0 - t).powi(4);
+        assert!((curve.sample(t) - expected).abs() < 1e-12);
+        let derivative = 4.0 * (1.0 - t).powi(3);
+        assert!((curve.derivative(t) - derivative).abs() < 1e-12);
+    }
+    assert!((curve.sample(0.25) - 0.683_593_75).abs() < 1e-12);
+    assert!((curve.sample(0.5) - 0.9375).abs() < 1e-12);
+    assert!((curve.sample(0.75) - 0.996_093_75).abs() < 1e-12);
+}
+
+#[cfg(windows)]
+#[test]
+fn hyprland_reshapes_share_one_axis_curve_and_velocity() {
+    let mut timeline = MotionTimeline::with_capacity(1);
+    timeline.set_motion(MotionSection {
+        compositor_slides: true,
+        window_easing: Easing::Hyprland,
+        reflow_or_swap_ms: 260,
+        ..Default::default()
+    });
+    let track = TrackTarget {
+        window: WindowId(1),
+        start: Pose::opaque(Rect::new(0, 0, 1000, 1200)),
+        end: Pose::opaque(Rect::new(0, 0, 1400, 800)),
+        native_scale: true,
+    };
+    let kind = TransitionKind::ReflowOrSwap;
+    timeline.start_or_retarget(1, 0, kind, &[track]);
+    let first = timeline.resize_timing().unwrap();
+    for shrinking in [false, true] {
+        let axis = first.with_reshape_axis(shrinking);
+        for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            assert_eq!(axis.sample(t), first.sample(t));
+            assert_eq!(axis.derivative(t), first.derivative(t));
+        }
+    }
+    let mut frames = Vec::new();
+    timeline.evaluate_frame(65_000_000, &mut frames);
+    let visible = frames[0].pose;
+    assert_eq!(
+        visible,
+        Pose::interpolate(track.start, track.end, first.sample(0.25))
+    );
+    let next = TrackTarget {
+        start: track.end,
+        end: Pose::opaque(Rect::new(0, 0, 1800, 400)),
+        ..track
+    };
+    timeline.start_or_retarget(2, 65_000_000, kind, &[next]);
+    let second = timeline.resize_timing().unwrap();
+    let remaining = f64::from(next.end.rect.width - visible.rect.width);
+    let velocity = 400.0 * first.derivative(0.25);
+    assert!(velocity > 0.0);
+    assert!((remaining * second.derivative(0.0) - velocity).abs() < 1e-6);
 }
 
 #[cfg(windows)]
@@ -1365,9 +1489,10 @@ fn balanced_growth_reveals_pixels_gradually_without_delaying_equal_size_swaps() 
         end: grow.start.shifted(820, 0),
         ..grow
     };
-    assert_eq!(
-        SlideCurve::window(&motion, kind, &[swap]).sample(0.2),
-        Easing::Balanced.sample(0.2)
+    assert!(
+        (SlideCurve::window(&motion, kind, &[swap]).sample(0.2) - Easing::Balanced.sample(0.2))
+            .abs()
+            < 1e-12
     );
     let linear = MotionSection {
         window_easing: Easing::Linear,
@@ -1686,7 +1811,7 @@ fn deferred_launch_holds_at_start_until_launched_and_rebases_deadline() {
         }],
     );
     assert!(!timeline.is_deferred());
-    timeline.defer_launch();
+    timeline.defer_launch(None);
     assert!(timeline.is_deferred());
 
     let mut frame = Vec::with_capacity(2);
@@ -1722,6 +1847,97 @@ fn deferred_launch_holds_at_start_until_launched_and_rebases_deadline() {
 }
 
 #[test]
+fn cold_close_compression_is_linear_and_bounded() {
+    for (wait_ms, expected_ns) in [
+        (0, 260_000_000),
+        (100, 260_000_000),
+        (120, 260_000_000),
+        (285, 216_666_667),
+        (450, 173_333_333),
+        (700, 173_333_333),
+    ] {
+        let duration = |ns| compressed_cold_close_duration_ns(ns, wait_ms * 1_000_000);
+        assert_eq!(duration(260_000_000), expected_ns);
+        assert_eq!(duration(80_000_000), 80_000_000);
+        assert_eq!(duration(0), 0);
+    }
+    assert_eq!(
+        compressed_cold_close_duration_ns(200_000_000, u64::MAX),
+        150_000_000
+    );
+}
+
+#[test]
+fn deferred_launch_overrides_duration_only_once_and_preserves_zero_override() {
+    for (override_ns, visible_ns) in [(170_000_000, 170_000_000), (0, 260_000_000)] {
+        let mut timeline = MotionTimeline::with_capacity(1);
+        timeline.set_motion(MotionSection {
+            compositor_slides: true,
+            reflow_or_swap_ms: 260,
+            ..MotionSection::DEFAULT
+        });
+        let target = TrackTarget {
+            window: WindowId(1),
+            start: Pose::opaque(Rect::new(0, 0, 640, 720)),
+            end: Pose::opaque(Rect::new(0, 0, 1280, 720)),
+            native_scale: true,
+        };
+        timeline.start_or_retarget(1, 10_000_000, TransitionKind::ReflowOrSwap, &[target]);
+        timeline.defer_launch(None);
+        assert_eq!(timeline.deferred_started_ns(), Some(10_000_000));
+        let launch = 460_000_000;
+        timeline.launch_deferred_with_duration(launch, override_ns);
+        assert_eq!(timeline.deferred_started_ns(), None);
+        timeline.launch_deferred_with_duration(launch + 1, 1);
+        let mut frame = Vec::new();
+        timeline.evaluate_frame(launch, &mut frame);
+        assert_eq!(frame[0].pose, target.start);
+        assert!(matches!(
+            timeline.evaluate_frame(launch + visible_ns - 1, &mut frame),
+            FrameStatus::Active { .. }
+        ));
+        assert!(matches!(
+            timeline.evaluate_frame(launch + visible_ns, &mut frame),
+            FrameStatus::Completed { .. }
+        ));
+        assert_eq!(frame[0].pose, target.end);
+    }
+}
+
+#[test]
+#[cfg(windows)]
+fn deferred_reflow_preserves_the_full_visible_curve() {
+    for wait_ms in [0, 40, 130, 480, 720] {
+        let mut timeline = MotionTimeline::with_capacity(1);
+        timeline.set_motion(MotionSection {
+            compositor_slides: true,
+            reflow_or_swap_ms: 260,
+            ..MotionSection::DEFAULT
+        });
+        let target = TrackTarget {
+            window: WindowId(1),
+            start: Pose::opaque(Rect::new(0, 0, 640, 720)),
+            end: Pose::opaque(Rect::new(0, 0, 1280, 720)),
+            native_scale: true,
+        };
+        timeline.start_or_retarget(1, 0, TransitionKind::ReflowOrSwap, &[target]);
+        timeline.defer_launch(Some(720_000_000));
+        assert_eq!(timeline.scheduled_end_ms(), Some(720));
+        let launch = wait_ms * 1_000_000;
+        timeline.launch_deferred(launch);
+        assert_eq!(timeline.scheduled_end_ms(), Some(wait_ms + 260));
+        let timing = timeline.resize_timing().unwrap();
+        assert_eq!(timing.start_ns, launch);
+        assert_eq!(timing.duration_ns, 260_000_000);
+        let mut frames = Vec::new();
+        timeline.evaluate_frame(launch, &mut frames);
+        assert_eq!(frames[0].pose, target.start);
+        timeline.evaluate_frame(launch + timing.duration_ns, &mut frames);
+        assert_eq!(frames[0].pose, target.end);
+    }
+}
+
+#[test]
 #[cfg(windows)]
 fn native_reflow_keeps_the_outer_corner_fixed_through_reversal() {
     let tall = Pose::opaque(Rect::new(1494, 32, 1354, 1736));
@@ -1743,7 +1959,7 @@ fn native_reflow_keeps_the_outer_corner_fixed_through_reversal() {
                 native_scale: true,
             };
             timeline.start_or_retarget(1, 0, TransitionKind::ReflowOrSwap, &[target]);
-            timeline.defer_launch();
+            timeline.defer_launch(None);
             let mut frames = Vec::new();
             timeline.evaluate_frame(90_000_000, &mut frames);
             assert_eq!(frames[0].pose, start);

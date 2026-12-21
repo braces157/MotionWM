@@ -25,6 +25,8 @@ pub enum TileTransitionShape {
     ConstantSize,
     /// Opening pop-in scale/fade.
     PopIn,
+    /// Closing pop-out scale/fade using a retained validated still.
+    PopOut,
     /// Leaving a display during a cross-monitor transfer.
     MonitorLeave,
     /// Entering a display during a cross-monitor transfer.
@@ -38,15 +40,20 @@ pub enum TileTransitionShape {
 }
 
 impl TileTransitionShape {
+    #[allow(clippy::too_many_arguments)]
     pub fn classify(
         from: Rect,
         to: Rect,
         is_enter: bool,
         is_leave: bool,
         is_popin: bool,
+        is_popout: bool,
         is_divider: bool,
         cached_dest: bool,
     ) -> Self {
+        if is_popout {
+            return Self::PopOut;
+        }
         if is_popin {
             return Self::PopIn;
         }
@@ -173,6 +180,7 @@ impl HandoffPlan {
         match shape {
             TileTransitionShape::ConstantSize
             | TileTransitionShape::PopIn
+            | TileTransitionShape::PopOut
             | TileTransitionShape::MonitorLeave
             | TileTransitionShape::Shrink => Self {
                 probe_not_before_ns: 0,
@@ -338,24 +346,58 @@ mod tests {
         let row = Rect::new(119, 32, 2729, 858);
 
         assert_eq!(
-            TileTransitionShape::classify(col, full, false, false, false, false, false),
+            TileTransitionShape::classify(col, full, false, false, false, false, false, false),
             TileTransitionShape::Grow {
                 cached_dest: false,
                 is_divider: false,
             }
         );
         assert_eq!(
-            TileTransitionShape::classify(full, col, false, false, false, false, false),
+            TileTransitionShape::classify(full, col, false, false, false, false, false, false),
             TileTransitionShape::Shrink
         );
         assert_eq!(
-            TileTransitionShape::classify(col, row, false, false, false, false, true),
+            TileTransitionShape::classify(col, row, false, false, false, false, false, true),
             TileTransitionShape::Reshape { cached_dest: true }
         );
         assert_eq!(
-            TileTransitionShape::classify(col, col, false, false, false, false, false),
+            TileTransitionShape::classify(col, col, false, false, false, false, false, false),
             TileTransitionShape::ConstantSize
         );
+        assert_eq!(
+            TileTransitionShape::classify(col, row, false, false, true, true, false, true),
+            TileTransitionShape::PopOut
+        );
+        assert_eq!(
+            TileTransitionShape::classify(col, row, false, false, true, false, false, true),
+            TileTransitionShape::PopIn
+        );
+    }
+
+    #[test]
+    fn popout_plan_uses_the_slide_deadline_without_wait_or_fade() {
+        let from = Rect::new(119, 32, 1354, 1736);
+        let to = crate::timeline::Pose::exit_popout(from).rect;
+        let plan = HandoffPlan::build(
+            TileTransitionShape::PopOut,
+            0,
+            260 * NS_PER_MS,
+            8_333_333,
+            from,
+            to,
+            false,
+            false,
+            480 * NS_PER_MS,
+        );
+        assert_eq!(plan.probe_not_before_ns, 0);
+        assert_eq!(plan.slide_end_ns, 260 * NS_PER_MS);
+        assert_eq!(plan.hard_deadline_ns, plan.slide_end_ns);
+        assert_eq!(plan.present_grace_ns, 0);
+        assert_eq!(plan.handoff_fade_ns, 0);
+        assert_eq!(plan.wait_reason, None);
+        assert!(!plan.is_reversed_growth);
+        assert!(!TileTransitionShape::PopOut.exposes_new_pixels());
+        assert!(!TileTransitionShape::PopOut.allows_aligned_crossfade(false));
     }
 
     #[test]

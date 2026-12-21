@@ -3532,6 +3532,30 @@ mod tests {
     }
 
     #[test]
+    fn electron_close_rejects_the_unpainted_half_and_subsequent_surface_reset() {
+        // The HDR capture had a fully opaque #202020 right pane first.
+        // On a later frame even the old half lost its content.
+        let left = [13, 5, 4, 255];
+        let reset = [21, 8, 6, 255];
+        let gutter = make_grid(|x, _| {
+            if x < GRID_DIM / 2 {
+                rich_cell(left)
+            } else {
+                flat_cell([32, 32, 32, 255])
+            }
+        });
+        for grid in [gutter, make_grid(|_, _| flat_cell(reset))] {
+            let a = analyze_tile_grid(&grid, 1354, 1736, 2729, 1736);
+            assert_eq!(
+                evaluate_frame_analysis(&a, 4., false),
+                FrameVerdict::Rejected(RejectReason::DarkBlankFill)
+            );
+            assert!(!a.painted_horizontal_preview());
+            assert!(!a.painted_wide_browser_preview());
+        }
+    }
+
+    #[test]
     fn rejects_blank_right_half_failure_a_and_c_and_accepts_painted_ui() {
         // Left half rich UI, right half dark blank Electron gutter RGB(23, 24, 32)
         let dark_gutter = [32, 24, 23, 255];

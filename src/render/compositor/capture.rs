@@ -81,6 +81,19 @@ impl CaptureTarget {
         }
     }
 
+    // Scope the horizontal margin preview to a local split expanding
+    // across a row. Only the SuspectFlat path consults this predicate.
+    fn local_horizontal_growth(&self) -> bool {
+        self.pair == PairCapture::None
+            && self.category == TransitionCategory::SplitToFull
+            && !self.is_reversed_growth
+            && !self.was_uncloaked_resize
+            && self.source_dpi != 0
+            && self.source_dpi == self.target_dpi
+            && self.old_width < self.target_width
+            && self.old_height == self.target_height
+    }
+
     fn validation_span(&self) -> (i32, i32) {
         match self.pair {
             PairCapture::Transfer { source_span } => source_span,
@@ -513,6 +526,8 @@ struct WorkerCommandState {
     handoff_committed: Vec<(u64, WindowId, u32)>,
     transition_active: bool,
     finish_active: bool,
+    replace_monitors: Vec<u32>,
+    replace_all: bool,
     #[cfg(windows)]
     submitted_100ns: Option<i64>,
     #[cfg(windows)]
@@ -692,6 +707,34 @@ impl HybridCaptureManager {
         self.submit(targets, false);
     }
 
+    /// Submits workspace-slide validation targets for a single monitor without
+    /// cancelling active validations running concurrently on other monitors.
+    pub fn track_monitor(&self, generation: u64, monitor_id: u32, mut targets: Vec<CaptureTarget>) {
+        if targets.is_empty() {
+            return;
+        }
+        for target in &mut targets {
+            target.generation = generation;
+            target.cache_only = false;
+        }
+        let mut guard = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.batch_seq = guard.batch_seq.wrapping_add(1);
+        #[cfg(windows)]
+        {
+            guard.submitted_100ns = win_worker::qpc_100ns();
+        }
+        guard.transition_active = true;
+        guard.finish_active = false;
+        guard.warm_targets.clear();
+        guard.targets.retain(|t| t.monitor_id != monitor_id);
+        guard.targets.extend(targets);
+        if !guard.replace_all && !guard.replace_monitors.contains(&monitor_id) {
+            guard.replace_monitors.push(monitor_id);
+        }
+        drop(guard);
+        self.shared.wake.notify_one();
+    }
+
     /// Queues background snapshots when no transition targets are pending.
     /// The warm pool can retain their capture sessions for reuse.
     pub fn warm_cache(&self, targets: Vec<CaptureTarget>) {
@@ -773,6 +816,8 @@ impl HybridCaptureManager {
         #[cfg(not(windows))]
         let _ = invalidate;
         guard.transition_active = !targets.is_empty();
+        guard.replace_all = true;
+        guard.replace_monitors.clear();
         guard.targets = targets;
         guard.warm_targets.clear();
         guard.finish_active = false;
@@ -1587,7 +1632,7 @@ mod win_worker {
                             let disp = self.sequencer.on_validation_completed(inflight.frame_seq);
                             match disp {
                                 CompletionDisposition::Obsolete => {
-                                    // Superseded — fall through and submit `pending_frame`.
+                                    // Superseded â€” fall through and submit `pending_frame`.
                                 }
                                 CompletionDisposition::ProvisionalOnly => {
                                     let res = self.process_completed_grid(
@@ -1625,7 +1670,7 @@ mod win_worker {
                             }
                         }
                         Ok(false) => {
-                            // GPU still working — keep waiting without blocking and preserve
+                            // GPU still working â€” keep waiting without blocking and preserve
                             // `self.pending_frame` so continuous 120 Hz frames never starve.
                             self.in_flight = Some(inflight);
                             return PollResult::Pending;
@@ -1973,7 +2018,9 @@ mod win_worker {
                     let browser_preview = reason == RejectReason::DarkBlankFill
                         && (painted_tall
                             || painted_wide
-                            || (horizontal_transfer && analysis.painted_horizontal_preview()));
+                            || ((horizontal_transfer
+                                || (opaque_browser && target.local_horizontal_growth()))
+                                && analysis.painted_horizontal_preview()));
                     let emitted_preview =
                         prev_emitted && (painted_margin_since.is_some() || browser_preview);
                     let needs_preview = super::cold_pair_needs_preview(
@@ -2112,8 +2159,52 @@ mod win_worker {
                     let client_paint_ms = origin_qpc
                         .map(|sub| (first_valid_qpc.saturating_sub(sub).max(0) as f64) / 10_000.0);
 
+                    let dpi_changed = target.source_dpi != 0
+                        && target.target_dpi != 0
+                        && target.source_dpi != target.target_dpi;
+                    let large_change = (target.target_width - target.old_width).abs() > 300
+                        || (target.target_height - target.old_height).abs() > 300;
+                    let content_changed = target
+                        .previous_content_hash
+                        .is_some_and(|prev| prev != analysis.content_hash);
+
+                    // Unified confirmation gate (Issue B): rapid reversals NEVER bypass mixed-DPI
+                    // stability checks, and unstable multi-stage clients never drop to 32 ms.
+                    let requirements = || {
+                        let prof = shared.profiler.lock().unwrap_or_else(|p| p.into_inner());
+                        compute_confirmation_requirements(
+                            &prof,
+                            target.pid,
+                            target.adaptive_protection,
+                            target.is_reversed_growth,
+                            dpi_changed,
+                            large_change,
+                            large_change && target.is_shrink(),
+                            target.was_uncloaked_resize,
+                            self.saw_transient_resize,
+                            self.saw_blank_pane,
+                            content_changed,
+                            false,
+                        )
+                    };
+
+                    let new_confirmation = |captured| PendingConfirmation {
+                        started_qpc_100ns: inflight.frame_qpc,
+                        first_stable_qpc_100ns: inflight.frame_qpc,
+                        frame_seq: inflight.frame_seq,
+                        after_transient: self.saw_transient_resize,
+                        content_changed,
+                        peak: StructuralPeak::from_analysis(&analysis),
+                        last_analysis: analysis,
+                        saw_reflow_delta: false,
+                        frame_ns: inflight.frame_ns,
+                        client_paint_ms,
+                        readback_slot: slot_info,
+                        captured,
+                    };
+
                     // Issue C guard: a newer valid-size frame is ALREADY queued behind this one!
-                    // Advance any active `pending_confirmation` peak/timestamp so continuously
+                    // Start or advance confirmation dwell so continuously
                     // animating 60-120 Hz apps never starve confirmation dwell, and surface this
                     // frame ONLY as a provisional GPU texture (NEVER authorizing handoff yet!).
                     if provisional_only {
@@ -2127,6 +2218,13 @@ mod win_worker {
                             existing.last_analysis = analysis;
                             existing.frame_ns = inflight.frame_ns;
                             existing.readback_slot = slot_info;
+                        } else if !target.cache_only {
+                            let reqs = requirements();
+                            if reqs.needs_reversal_guard || reqs.needs_stability_peak {
+                                // Keep timing evidence only. The queued frame must validate
+                                // before the sequencer can authorize a handoff.
+                                self.pending_confirmation = Some(new_confirmation(None));
+                            }
                         }
                         return PollResult::Provisional {
                             dominant_bg_bgra: analysis.dominant_interior_bgra,
@@ -2162,35 +2260,7 @@ mod win_worker {
                         };
                     }
 
-                    let dpi_changed = target.source_dpi != 0
-                        && target.target_dpi != 0
-                        && target.source_dpi != target.target_dpi;
-                    let large_change = (target.target_width - target.old_width).abs() > 300
-                        || (target.target_height - target.old_height).abs() > 300;
-                    let content_changed = target
-                        .previous_content_hash
-                        .is_some_and(|prev| prev != analysis.content_hash);
-
-                    // Unified confirmation gate (Issue B): rapid reversals NEVER bypass mixed-DPI
-                    // stability checks, and unstable multi-stage clients never drop to 32 ms.
-                    let base_reqs = {
-                        let prof = shared.profiler.lock().unwrap_or_else(|p| p.into_inner());
-                        compute_confirmation_requirements(
-                            &prof,
-                            target.pid,
-                            target.adaptive_protection,
-                            target.is_reversed_growth,
-                            dpi_changed,
-                            large_change,
-                            large_change && target.is_shrink(),
-                            target.was_uncloaked_resize,
-                            self.saw_transient_resize,
-                            self.saw_blank_pane,
-                            content_changed,
-                            false,
-                        )
-                    };
-
+                    let base_reqs = requirements();
                     if base_reqs.needs_reversal_guard || base_reqs.needs_stability_peak {
                         let now_qpc = qpc_100ns().unwrap_or(inflight.frame_qpc);
                         if let Some(existing) = &mut self.pending_confirmation {
@@ -2274,20 +2344,7 @@ mod win_worker {
                             } else {
                                 None
                             };
-                            self.pending_confirmation = Some(PendingConfirmation {
-                                started_qpc_100ns: inflight.frame_qpc,
-                                first_stable_qpc_100ns: inflight.frame_qpc,
-                                frame_seq: inflight.frame_seq,
-                                after_transient: self.saw_transient_resize,
-                                content_changed,
-                                peak: StructuralPeak::from_analysis(&analysis),
-                                last_analysis: analysis,
-                                saw_reflow_delta: false,
-                                frame_ns: inflight.frame_ns,
-                                client_paint_ms,
-                                readback_slot: slot_info,
-                                captured,
-                            });
+                            self.pending_confirmation = Some(new_confirmation(captured));
                             if provisional_copy.is_some() {
                                 return PollResult::Provisional {
                                     dominant_bg_bgra: analysis.dominant_interior_bgra,
@@ -2348,6 +2405,12 @@ mod win_worker {
     enum Tracker {
         Wgc(Box<WgcSession>),
         Fallback { ticks_remaining: Option<u8> },
+    }
+
+    impl Tracker {
+        fn has_in_flight_readback(&self) -> bool {
+            matches!(self, Self::Wgc(session) if session.in_flight.is_some())
+        }
     }
 
     #[derive(Copy, Clone, Debug)]
@@ -2554,13 +2617,11 @@ mod win_worker {
                     && guard.handoff_committed.is_empty()
                     && !shared.shutdown.load(Ordering::Acquire)
                 {
-                    if let Some(exp) = warm.next_expiry() {
-                        let _ = shared
-                            .wake
-                            .wait_timeout(guard, exp.saturating_duration_since(Instant::now()));
-                    } else {
-                        drop(shared.wake.wait(guard));
-                    }
+                    let idle_wait = Duration::from_millis(100);
+                    let timeout = warm.next_expiry().map_or(idle_wait, |exp| {
+                        exp.saturating_duration_since(Instant::now()).min(idle_wait)
+                    });
+                    let _ = shared.wake.wait_timeout(guard, timeout);
                     continue;
                 }
                 if shared.shutdown.load(Ordering::Acquire) {
@@ -2573,6 +2634,8 @@ mod win_worker {
                         std::mem::take(&mut guard.targets),
                         std::mem::take(&mut guard.warm_targets),
                         std::mem::take(&mut guard.finish_active),
+                        std::mem::take(&mut guard.replace_all),
+                        std::mem::take(&mut guard.replace_monitors),
                         guard.submitted_100ns,
                         std::mem::take(&mut guard.invalidate),
                         std::mem::take(&mut guard.evict_windows),
@@ -2641,6 +2704,8 @@ mod win_worker {
                 new_targets,
                 warm_targets,
                 finish_active,
+                replace_all,
+                replace_monitors,
                 submitted,
                 invalidate,
                 evict_wins,
@@ -2720,7 +2785,22 @@ mod win_worker {
                         && !matches!(entry.phase, EntryPhase::PostHandoffWatch { .. })
                 });
                 if !new_targets.is_empty() || invalidate {
-                    let mut previous = std::mem::take(&mut active);
+                    let mut previous =
+                        if !invalidate && !replace_all && !replace_monitors.is_empty() {
+                            let mut kept = Vec::new();
+                            let mut replaced = Vec::new();
+                            for entry in std::mem::take(&mut active) {
+                                if replace_monitors.contains(&entry.target.monitor_id) {
+                                    replaced.push(entry);
+                                } else {
+                                    kept.push(entry);
+                                }
+                            }
+                            active = kept;
+                            replaced
+                        } else {
+                            std::mem::take(&mut active)
+                        };
                     for target in new_targets {
                         if shared.shutdown.load(Ordering::Acquire)
                             || !is_current_batch(&shared, active_batch_seq)
@@ -3230,7 +3310,7 @@ mod win_worker {
                         captured,
                     } => {
                         // Only feed genuine pixel-exposing or DPI-changing repaints into
-                        // AppRepaintProfiler — using measured client paint latency separate
+                        // AppRepaintProfiler â€” using measured client paint latency separate
                         // from policy dwell wait!
                         let measured_repaint = target.target_width > target.old_width
                             || target.target_height > target.old_height
@@ -3360,6 +3440,14 @@ mod win_worker {
                 continue;
             }
             if !active.is_empty() && !shared.shutdown.load(Ordering::Acquire) {
+                let wait_ms = if active
+                    .iter()
+                    .any(|entry| entry.tracker.has_in_flight_readback())
+                {
+                    1
+                } else {
+                    PROBE_ACTIVE_WAIT_MS
+                };
                 let guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
                 if guard.batch_seq == active_batch_seq
                     && guard.handoff_committed.is_empty()
@@ -3368,7 +3456,7 @@ mod win_worker {
                 {
                     let _ = shared
                         .wake
-                        .wait_timeout(guard, Duration::from_millis(PROBE_ACTIVE_WAIT_MS));
+                        .wait_timeout(guard, Duration::from_millis(wait_ms));
                 }
             }
         }

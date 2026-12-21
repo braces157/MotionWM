@@ -12,13 +12,13 @@ Edit the existing `[motion]` section in the [configuration](../config.example.to
 | `capture_retention_ms` | `45000` | How long to keep up to eight idle capture sessions for reuse after transitions or background snapshots. Set `0` to release them immediately (`0..=60000` ms). |
 | `adaptive_repaint_protection` | `true` | Enables per-process adaptive repaint profiling, reversal stale-frame guards, and multi-stage stability confirmation |
 | `diagnostics` | `false` | Optional transition telemetry ring buffer and stderr logging (also toggleable via `MOTIONWM_DIAGNOSTICS=1`) |
-| `workspace_switch_ms` | 500 | Workspace shortcuts, bar switches, and Alt + Tab to an app on another workspace |
-| `move_and_follow_ms` | 220 | Moving an app to another workspace on the same display |
-| `monitor_transfer_ms` | 240 | Moving an app to another display |
-| `open_ms` | 330 | Opening an app |
-| `small_adjustment_ms` | 105 | Keyboard resize and return after dragging a tiled app |
+| `workspace_switch_ms` | 240 | Workspace shortcuts, bar switches, and Alt + Tab to an app on another workspace |
+| `move_and_follow_ms` | 200 | Moving an app to another workspace on the same display |
+| `monitor_transfer_ms` | 300 | Moving an app to another display |
+| `open_ms` | 230 | Opening an app |
+| `small_adjustment_ms` | 95 | Keyboard resize and return after dragging a tiled app |
 | `swap_ms` | Inherits `reflow_or_swap_ms` | Same-size tile exchanges on one workspace. A one-pixel rounding difference is allowed. |
-| `reflow_or_swap_ms` | 310 | Rearranging tiles, changing profiles, and expanding the remaining tiles after a close |
+| `reflow_or_swap_ms` | 260 | Rearranging tiles, changing profiles, and expanding the remaining tiles after a close |
 
 Durations accept whole milliseconds from 0 through 2000. Set an individual duration to `0` for instant placement, or use `enabled = false` (or `renderer = "native"`) to disable every preview.
 
@@ -31,7 +31,7 @@ Durations accept whole milliseconds from 0 through 2000. Set an individual durat
 - **Synchronized multi-monitor handoff**: All monitor stages commit in a single `IDCompositionDevice::Commit()`. Completed tiles remain covered while siblings finish repainting so stationary stage backgrounds never flash between neighboring tiles.
 - **Hot reload and rollback**: Change `renderer` to `"legacy"` or `"native"` in your config and press **Alt + Shift + O** (or run `motionwm reload`) to switch renderers live without restarting. If Direct3D 11, DirectComposition, or shared thumbnails fail to initialize, MotionWM falls back automatically to `"legacy"`. Existing configuration files without `renderer` remain backward compatible.
 
-`workspace_easing` controls workspace slides. `window_easing` controls the other transitions. The example configuration uses `"balanced"` for both and sets monitor transfers to 520 ms to allow for a redraw at the new DPI. If omitted, the easing settings default to `"ease_out"` and transfers take 240 ms. You can also select `"smooth"` for a cubic curve or `"linear"` for constant speed.
+`workspace_easing` controls workspace slides. `window_easing` controls the other transitions. Both default to `"hyprland"`, matching the example configuration and the measured reference clip: easeOutQuart, `1 - (1 - t)^4`, for a fast start with a controlled settle. You can also select `"glide"` (which crosses tiles directly and fades workspaces in place), `"ease_out"`, `"balanced"`, `"smooth"` for a cubic curve, or `"linear"` for constant speed. Existing configurations that set an easing keep that curve.
 
 During a second switch, MotionWM starts at the last submitted position. It carries the previous speed into a continued slide and starts a reversal at low speed. The windows on that workspace use one curve to keep their spacing. Each display finishes its own workspace slide. A new tiling operation or monitor transfer can interrupt both.
 
@@ -47,7 +47,13 @@ On the supported Windows build, `compositor_slides` also schedules resizing on D
 
 When a tile grows or enters a display, MotionWM reveals the live app at its destination pixel size through a moving clip. With `"balanced"` easing, transfers and expanding layouts start gradually to give the app time to repaint. A slow app can still show an unpainted edge. If you reverse a transfer, MotionWM can reuse the original image at the destination size while the app redraws.
 
-A shrinking tile keeps its previous image until near the end. When you switch between rows and columns on one display, all four edges follow the same progress curve. An edge shared by the old and new bounds stays fixed. With a source image and sampled background colors, the hybrid renderer moves immediately and swaps in repainted content independently. While waiting, it fills any uncovered area with a soft background sampled from the app. Text stays at native size. Without a usable preview the renderer can wait for capture before starting.
+A shrinking tile keeps its previous image until near the end. When you switch between rows and columns on one display, all four edges follow the same progress curve. An edge shared by the old and new bounds stays fixed. The hybrid renderer can use sampled background colors during a reshape. Text stays at native size.
+
+When a tile closes, MotionWM keeps the other windows’ capture sessions available. If a fresh image of the closing tile exists, it can fade out while the surviving app repaints. On a cold expansion, MotionWM holds the old image at its original size until a painted frame covers the new bounds. A preview can start the animation, but native handoff still requires separate checks.
+
+After a close, the surviving tiles animate from the first usable frame—keeping the full configured reflow duration on fast/warm closes and compressing smoothly to a shorter visible sweep after long cold Chromium/Electron paint waits. A large, cold Chromium or Electron expansion with a source snapshot can wait up to 720 ms for pixels. The watchdog tracks that fixed cutoff until movement starts. Other ordinary local expansions retain the 220 ms limit. If the wait expires, the overlay retires and the app may snap to its final size.
+
+When moving a window off a workspace with multiple remaining tiles, hidden survivors keep their painted bounds while cloaked instead of resizing off-screen. On workspace return (including Alt + Tab), MotionWM latches the workspace overlay before resizing and uncloaking them, and validates resized tiles through WGC before retiring the stage.
 
 When two apps swap, they move directly between their positions. The focused app passes in front. You can see the desktop behind the windows as they cross. A fresh equal-size swap starts its clock once the overlay is ready. You can reverse it mid-move. During a monitor transfer, each display draws the moving window at its own size. The standard thumbnail fallback keeps the top left corner fixed and scales the preview if the source has too few pixels.
 

@@ -21,6 +21,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
+// Saturated channels keep the stripe markers identifiable when an HDR
+// desktop maps an SDR compositor surface to a brighter white level.
+const GREEN: u32 = 0x00ff00;
+const CYAN: u32 = 0xffff00;
+
 fn paint(hwnd: HWND, rect: Rect, painted_width: i32) {
     unsafe {
         let dc = GetDC(Some(hwnd));
@@ -29,9 +34,9 @@ fn paint(hwnd: HWND, rect: Rect, painted_width: i32) {
             let color = if left >= painted_width {
                 0
             } else if left % 24 == 0 {
-                0x70cc40
+                GREEN
             } else {
-                0x90ee60
+                CYAN
             };
             SetDCBrushColor(dc, COLORREF(color));
             let strip = RECT {
@@ -314,7 +319,7 @@ fn check_cold_resize(kind: TransitionKind, interrupt: bool) {
         "the growing clip exposed the default dark backdrop or unpainted black fill"
     );
     eprintln!("samples={} dark={dark}", samples.len());
-    let painted = |color| matches!(color, 0x70cc40 | 0x90ee60);
+    let painted = |color| matches!(color, GREEN | CYAN);
     assert!(samples.iter().any(|&(ms, edge, middle, right)| ms < 245
         && painted(edge)
         && !painted(middle)

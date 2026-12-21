@@ -60,21 +60,22 @@ gpu_surface_cache = true
 # capture_retention_ms = 45000
 # adaptive_repaint_protection = true
 # diagnostics = false
-# Choose "balanced" for a gentler start, "ease_out" for the original curve,
-# "smooth" for cubic Bézier easing, or "linear" for constant speed.
-# "glide" crosses tiles directly and fades workspaces in place.
+# Choose "hyprland" for the reference easeOutQuart curve, "balanced" for a
+# gentler start, "ease_out" for the original curve, "smooth" for cubic Bézier
+# easing, or "linear" for constant speed. "glide" crosses tiles directly and
+# fades workspaces in place.
 # Set each option independently to keep sliding workspaces or wrapping swaps.
-workspace_easing = "glide"
-window_easing = "glide"
-workspace_switch_ms = 220
-move_and_follow_ms = 180
+workspace_easing = "hyprland"
+window_easing = "hyprland"
+workspace_switch_ms = 240
+move_and_follow_ms = 200
 # Mixed-DPI windows can finish painting under a stationary preview.
-monitor_transfer_ms = 320
-open_ms = 280
+monitor_transfer_ms = 300
+open_ms = 230
 small_adjustment_ms = 95
 # Optional separate duration for same-size swaps. Other reflows keep the value below.
 # swap_ms = 110
-reflow_or_swap_ms = 330
+reflow_or_swap_ms = 260
 
 [input]
 # Bare Left Win tap sends this registered Windows message to toggle Wincast.

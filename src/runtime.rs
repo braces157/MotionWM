@@ -320,16 +320,19 @@ pub mod live {
                     ) || (a.width < b.width && a.height > b.height)
                         || (a.width > b.width && a.height < b.height))
             })
-            && targets.iter().all(|t| {
-                hwnd_by_win
-                    .get(&t.window)
-                    .and_then(|h| by_hwnd.get(h))
-                    .is_some_and(|m| {
-                        m.bar_meta
-                            .process_name
-                            .eq_ignore_ascii_case("WindowsTerminal")
-                    })
-            })
+            && targets
+                .iter()
+                .filter(|t| !(t.start.alpha > t.end.alpha && t.end.alpha == 0))
+                .all(|t| {
+                    hwnd_by_win
+                        .get(&t.window)
+                        .and_then(|h| by_hwnd.get(h))
+                        .is_some_and(|m| {
+                            m.bar_meta
+                                .process_name
+                                .eq_ignore_ascii_case("WindowsTerminal")
+                        })
+                })
     }
 
     // Consume only moves that are already queued. Never wait for a second
@@ -2101,7 +2104,7 @@ pub mod live {
                 && let Some(fp) = window.handle
                 && controller.backend().is_window_valid(fp)
             {
-                renderer.clear_capture();
+                renderer.evict_hidden_windows(&[id]);
                 let _ = unsafe { ShowWindowAsync(HWND(fp.hwnd as *mut _), SW_MINIMIZE) };
             }
             return true;
@@ -2200,34 +2203,33 @@ pub mod live {
         };
 
         sync_visible_windows(controller.model(), renderer);
+        let hidden_resized = controller.take_hidden_resized_windows();
+        if !hidden_resized.is_empty() {
+            renderer.mark_pending_hidden_paint(&hidden_resized);
+        }
         let hidden_windows: Vec<WindowId> = transition
             .visibility_changes
             .iter()
             .filter(|c| c.after == crate::layout::Visibility::Hidden)
             .map(|c| c.window)
             .collect();
-        if matches!(
-            command,
-            ManagerCommand::TogglePause
-                | ManagerCommand::CloseWindow { .. }
-                | ManagerCommand::MinimizeWindow { .. }
-        ) {
+        // remove_source already evicts closed/minimized windows. Keep the
+        // survivors' WGC sessions available for the resize immediately below.
+        if matches!(command, ManagerCommand::TogglePause) {
             renderer.clear_capture();
-        } else {
-            if !hidden_windows.is_empty() {
-                renderer.evict_hidden_windows(&hidden_windows);
-            }
-            if workspace_area.is_some() {
-                renderer.finish_capture();
-            }
+        } else if !hidden_windows.is_empty() {
+            renderer.evict_hidden_windows(&hidden_windows);
         }
-        if workspace_area.is_none() && controller.timeline().generation() == transition.generation {
+        if controller.timeline().generation() == transition.generation {
             renderer.after_placement(
                 transition.generation,
                 controller.timeline_mut(),
+                workspace_area,
                 hwnd_by_win,
                 &hidden_windows,
             );
+        } else if workspace_area.is_some() && !renderer.has_active_validation_plans() {
+            renderer.finish_capture();
         }
 
         // Shell-less windows use SWP_HIDEWINDOW. Their DWM sources can turn
@@ -2480,6 +2482,9 @@ pub mod live {
         let fp = meta.fingerprint;
         hwnd_by_win.remove(&id);
         pending_decorations.remove(id);
+        if !restore_decorations {
+            renderer.stage_exit_source(controller.model(), id, fp);
+        }
         renderer.remove_source(id, |area| controller.cancel_preview(Some(area)));
         controller.backend_mut().restore_style(fp);
         if restore_decorations && controller.backend().is_window_valid(fp) {

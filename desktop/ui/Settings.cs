@@ -22,7 +22,7 @@ namespace MotionWM.Desktop
         };
         static readonly string[] Layouts = { "equal_columns", "rows", "grid", "vertical_stack", "horizontal_stack",
             "right_main_vertical_stack", "bottom_main_horizontal_stack", "dwindle", "scrolling" };
-        static readonly string[] Curves = { "glide", "ease_out", "balanced", "smooth", "linear" };
+        static readonly string[] Curves = { "hyprland", "glide", "ease_out", "balanced", "smooth", "linear" };
 
         readonly string path;
         readonly Document document;
@@ -263,16 +263,16 @@ namespace MotionWM.Desktop
                     Toggle("motion", "enabled", "Animate windows", true);
                     Choice("motion", "renderer", "Renderer", new[] { "hybrid", "legacy", "native" },
                         document.Get("motion", "compositor_slides", "false") == "true" ? "hybrid" : "legacy");
-                    Choice("motion", "workspace_easing", "Workspace easing", Curves, "ease_out");
-                    Choice("motion", "window_easing", "Window easing", Curves, "ease_out");
-                    Number("motion", "workspace_switch_ms", "Switch workspace (ms)", 0, 2000, 500);
-                    Number("motion", "move_and_follow_ms", "Move and follow (ms)", 0, 2000, 220);
-                    Number("motion", "monitor_transfer_ms", "Move across displays (ms)", 0, 2000, 240);
-                    Number("motion", "open_ms", "Open a window (ms)", 0, 2000, 330);
-                    Number("motion", "small_adjustment_ms", "Resize (ms)", 0, 2000, 105);
-                    Number("motion", "reflow_or_swap_ms", "Reflow or swap (ms)", 0, 2000, 310);
+                    Choice("motion", "workspace_easing", "Workspace easing", Curves, "hyprland");
+                    Choice("motion", "window_easing", "Window easing", Curves, "hyprland");
+                    Number("motion", "workspace_switch_ms", "Switch workspace (ms)", 0, 2000, 240);
+                    Number("motion", "move_and_follow_ms", "Move and follow (ms)", 0, 2000, 200);
+                    Number("motion", "monitor_transfer_ms", "Move across displays (ms)", 0, 2000, 300);
+                    Number("motion", "open_ms", "Open a window (ms)", 0, 2000, 230);
+                    Number("motion", "small_adjustment_ms", "Resize (ms)", 0, 2000, 95);
+                    Number("motion", "reflow_or_swap_ms", "Reflow or swap (ms)", 0, 2000, 260);
                     int reflow;
-                    if (!Int32.TryParse(document.Get("motion", "reflow_or_swap_ms", "310"), out reflow)) reflow = 310;
+                    if (!Int32.TryParse(document.Get("motion", "reflow_or_swap_ms", "260"), out reflow)) reflow = 260;
                     Number("motion", "swap_ms", "Same-size swap (ms)", 0, 2000, reflow);
                     Toggle("motion", "gpu_surface_cache", "Cache GPU surfaces", true);
                     Toggle("motion", "adaptive_repaint_protection", "Adaptive repaint protection", true);

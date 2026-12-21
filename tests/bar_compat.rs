@@ -164,7 +164,7 @@ fn websocket_server_serves_yasb_caelestia_queries_events_and_commands() {
     );
     assert_eq!(
         ws_roundtrip(&mut client, "query app-metadata")["data"]["version"],
-        "motionwm-0.1.0"
+        concat!("motionwm-", env!("CARGO_PKG_VERSION"))
     );
 
     // 5. Bar click -> command focus --workspace 2 reaches runtime command channel.

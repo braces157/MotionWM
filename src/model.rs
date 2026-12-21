@@ -700,6 +700,14 @@ impl WorkspaceModel {
         }
     }
 
+    pub fn has_any_stack(&self) -> bool {
+        self.monitors.iter().any(|m| {
+            m.workspaces
+                .iter()
+                .any(|ws| ws.stacks.iter().any(|group| group.len() >= 2))
+        })
+    }
+
     pub fn monitor_count(&self) -> usize {
         self.monitors.len()
     }
@@ -1101,21 +1109,32 @@ impl WorkspaceModel {
     }
 
     pub fn focus_direction(&mut self, direction: Direction) -> Result<(), ModelError> {
+        self.focus_direction_from(direction, None)
+    }
+
+    pub(crate) fn focus_direction_from(
+        &mut self,
+        direction: Direction,
+        before: Option<&[TilePlacement]>,
+    ) -> Result<(), ModelError> {
         let monitor = self.focused_monitor;
         if let Some((_, _, id)) = self.scroll_neighbor(direction) {
             return self.focus_window(id);
         }
-        let mut placements = Vec::new();
-        self.collect_visible_placements(&mut placements);
+        let mut visible = Vec::new();
+        let placements = before.unwrap_or_else(|| {
+            self.collect_visible_placements(&mut visible);
+            &visible
+        });
         let current = self
             .focused_window()
             .and_then(|id| placements.iter().find(|p| p.window == id));
         let origin = current.map_or(self.monitors[monitor].usable_rect, |p| p.rect);
-        if let Some(next) = neighbor(&placements, monitor, origin, direction) {
+        if let Some(next) = neighbor(placements, monitor, origin, direction) {
             return self.focus_window(next);
         }
         if let Some(adj) = self.adjacent_monitor(monitor, direction) {
-            if let Some(next) = neighbor(&placements, adj, origin, direction) {
+            if let Some(next) = neighbor(placements, adj, origin, direction) {
                 return self.focus_window(next);
             }
             self.focused_monitor = adj;
@@ -1347,12 +1366,7 @@ impl WorkspaceModel {
             return Ok(());
         }
 
-        // Snapshot weights/dwindle before applying so minimum-size refusal can roll back cleanly.
-        let prev_ws = self.monitors[m_idx].workspaces[ws_idx].clone();
-        let mut previous = Vec::new();
-        self.monitors[m_idx].emit(m_idx, ws_idx, &mut previous);
-
-        let ws = &mut self.monitors[m_idx].workspaces[ws_idx];
+        let ws = &self.monitors[m_idx].workspaces[ws_idx];
         let Some(index) = ws.equal_tiles.iter().position(|t| t.id == focused) else {
             return Ok(());
         };
@@ -1363,33 +1377,55 @@ impl WorkspaceModel {
             ResizeAxis::Width => SplitAxis::Horizontal,
             ResizeAxis::Height => SplitAxis::Vertical,
         };
-        match ws.mode {
-            LayoutMode::Dwindle => {
+        // Determine the affected weights before paying for the rollback snapshot.
+        enum ResizeTarget {
+            Dwindle,
+            MainRatio,
+            Weights(std::ops::Range<usize>),
+        }
+        let count = ws.equal_tiles.len();
+        let target = match ws.mode {
+            LayoutMode::Dwindle => ResizeTarget::Dwindle,
+            LayoutMode::EqualColumns | LayoutMode::Rows if split == ws.mode.axis() => {
+                ResizeTarget::Weights(0..count)
+            }
+            LayoutMode::Scrolling if axis == ResizeAxis::Width => {
+                ResizeTarget::Weights(ws.viewport())
+            }
+            LayoutMode::Grid if axis == ResizeAxis::Width => {
+                let cols = grid_columns(count);
+                let start = index / cols * cols;
+                ResizeTarget::Weights(start..(start + cols).min(count))
+            }
+            LayoutMode::EqualColumns
+            | LayoutMode::Rows
+            | LayoutMode::Grid
+            | LayoutMode::Scrolling => return Ok(()),
+            _ if split == ws.mode.axis() => ResizeTarget::MainRatio,
+            _ => ResizeTarget::Weights(1..count),
+        };
+        if let ResizeTarget::Weights(range) = &target
+            && (range.len() < 2 || !range.contains(&index))
+        {
+            return Ok(());
+        }
+
+        // Snapshot weights/dwindle before applying so minimum-size refusal can roll back cleanly.
+        let prev_ws = self.monitors[m_idx].workspaces[ws_idx].clone();
+        let mut previous = Vec::new();
+        self.monitors[m_idx].emit(m_idx, ws_idx, &mut previous);
+
+        let ws = &mut self.monitors[m_idx].workspaces[ws_idx];
+        match target {
+            ResizeTarget::Dwindle => {
                 ws.dwindle.set_focus(focused)?;
                 ws.dwindle.resize(axis, delta_percent)?;
             }
-            LayoutMode::EqualColumns | LayoutMode::Rows if split == ws.mode.axis() => {
-                resize_weights(&mut ws.equal_tiles, index, delta_percent);
+            ResizeTarget::Weights(range) => {
+                let offset = index - range.start;
+                resize_weights(&mut ws.equal_tiles[range], offset, delta_percent);
             }
-            LayoutMode::Scrolling => {
-                let range = ws.viewport();
-                if axis == ResizeAxis::Width && range.len() > 1 {
-                    let offset = index - range.start;
-                    resize_weights(&mut ws.equal_tiles[range], offset, delta_percent);
-                }
-            }
-            LayoutMode::Grid if axis == ResizeAxis::Width => {
-                let cols = grid_columns(ws.equal_tiles.len());
-                let start = index / cols * cols;
-                let end = (start + cols).min(ws.equal_tiles.len());
-                resize_weights(
-                    &mut ws.equal_tiles[start..end],
-                    index - start,
-                    delta_percent,
-                );
-            }
-            LayoutMode::EqualColumns | LayoutMode::Rows | LayoutMode::Grid => return Ok(()),
-            _ if split == ws.mode.axis() => {
+            ResizeTarget::MainRatio => {
                 let sign = if index == 0 { 1 } else { -1 };
                 let delta = sign * i64::from(delta_percent) * 100;
                 ws.main_ratio_bps = (i64::from(ws.main_ratio_bps) + delta).clamp(
@@ -1397,8 +1433,6 @@ impl WorkspaceModel {
                     i64::from(MAX_SPLIT_RATIO_BPS),
                 ) as u16;
             }
-            _ if index > 0 => resize_weights(&mut ws.equal_tiles[1..], index - 1, delta_percent),
-            _ => return Ok(()),
         }
 
         // Enforce minimum-size constraints: roll back if any window falls below its min_size.

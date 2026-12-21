@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Sender, TryRecvError};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -381,10 +381,101 @@ fn monitor_to_json(m: &BarMonitor) -> Value {
     })
 }
 
+#[cfg(windows)]
+mod events {
+    use std::net::TcpStream;
+    use std::os::windows::io::{AsRawHandle, AsRawSocket, FromRawHandle, OwnedHandle};
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Networking::WinSock::{
+        FD_CLOSE, FD_READ, FD_WRITE, SOCKET, WSA_INFINITE, WSA_WAIT_FAILED, WSACloseEvent,
+        WSACreateEvent, WSAEVENT, WSAEnumNetworkEvents, WSAEventSelect, WSANETWORKEVENTS,
+        WSAWaitForMultipleEvents,
+    };
+    use windows::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent};
+
+    pub(super) struct WakeEvent(OwnedHandle);
+
+    impl WakeEvent {
+        pub(super) fn new() -> windows::core::Result<Self> {
+            // Transfer the newly created event to OwnedHandle for cross-thread use.
+            unsafe {
+                let handle = CreateEventW(None, true, false, None)?;
+                Ok(Self(OwnedHandle::from_raw_handle(handle.0)))
+            }
+        }
+
+        pub(super) fn signal(&self) {
+            let _ = unsafe { SetEvent(HANDLE(self.0.as_raw_handle())) };
+        }
+
+        pub(super) fn reset(&self) {
+            let _ = unsafe { ResetEvent(HANDLE(self.0.as_raw_handle())) };
+        }
+    }
+
+    pub(super) struct SocketEvent {
+        socket: SOCKET,
+        event: WSAEVENT,
+    }
+
+    impl SocketEvent {
+        // The guard must drop before the WebSocket that owns the socket.
+        pub(super) fn register(stream: &TcpStream) -> Option<Self> {
+            let guard = Self {
+                socket: SOCKET(stream.as_raw_socket() as usize),
+                event: unsafe { WSACreateEvent() }.ok()?,
+            };
+            // FD_WRITE resumes tungstenite's buffered writes after WouldBlock.
+            let mask = (FD_READ | FD_CLOSE | FD_WRITE) as i32;
+            (unsafe { WSAEventSelect(guard.socket, Some(guard.event), mask) } == 0).then_some(guard)
+        }
+
+        pub(super) fn wait(&self, wake: &WakeEvent, saw_close: &mut bool) -> bool {
+            let mut events = WSANETWORKEVENTS::default();
+            if unsafe { WSAEnumNetworkEvents(self.socket, self.event, &mut events) } != 0 {
+                return false;
+            }
+            if events.lNetworkEvents & FD_CLOSE as i32 != 0 {
+                *saw_close = true;
+            }
+            // Read again if data arrived between WouldBlock and clearing the event.
+            if events.lNetworkEvents & (FD_READ | FD_WRITE) as i32 != 0 {
+                return true;
+            }
+            if *saw_close {
+                return false;
+            }
+            let handles = [HANDLE(self.event.0 as _), HANDLE(wake.0.as_raw_handle())];
+            unsafe {
+                WSAWaitForMultipleEvents(&handles, false, WSA_INFINITE, false).0 != WSA_WAIT_FAILED
+            }
+        }
+    }
+
+    impl Drop for SocketEvent {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = WSAEventSelect(self.socket, None, 0);
+                let _ = WSACloseEvent(self.event);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+use events::{SocketEvent, WakeEvent};
+
+#[derive(Clone)]
+struct Client {
+    tx: Sender<String>,
+    #[cfg(windows)]
+    wake: Arc<WakeEvent>,
+}
+
 struct Subscriber {
     subscription_id: String,
     events: HashSet<String>,
-    tx: Sender<String>,
+    client: Client,
 }
 
 struct SharedHub {
@@ -392,7 +483,9 @@ struct SharedHub {
     #[cfg(windows)]
     trusted_clients: Vec<std::path::PathBuf>,
     appearance: RwLock<Value>,
-    snapshot: RwLock<BarStateSnapshot>,
+    snapshot: RwLock<Arc<BarStateSnapshot>>,
+    #[cfg(windows)]
+    clients: Mutex<Vec<Arc<WakeEvent>>>,
     subscribers: Mutex<Vec<Subscriber>>,
     cmd_tx: Option<Sender<CompatCommand>>,
     wake: Box<dyn Fn() + Send + Sync>,
@@ -442,16 +535,15 @@ impl CompatWsServer {
         let local_addr = listener
             .local_addr()
             .map_err(|e| format!("WebSocket local_addr: {e}"))?;
-        listener
-            .set_nonblocking(true)
-            .map_err(|e| format!("set_nonblocking: {e}"))?;
 
         let hub = Arc::new(SharedHub {
             bearer,
             #[cfg(windows)]
             trusted_clients: trusted_clients.to_vec(),
             appearance: RwLock::new(Value::Null),
-            snapshot: RwLock::new(initial_state),
+            snapshot: RwLock::new(Arc::new(initial_state)),
+            #[cfg(windows)]
+            clients: Mutex::new(Vec::new()),
             subscribers: Mutex::new(Vec::new()),
             cmd_tx,
             wake: Box::new(wake),
@@ -466,14 +558,15 @@ impl CompatWsServer {
                 while !accept_hub.shutdown.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((stream, _peer)) => {
+                            if accept_hub.shutdown.load(Ordering::Acquire) {
+                                break;
+                            }
                             let client_hub = Arc::clone(&accept_hub);
                             let _ = thread::Builder::new()
                                 .name("motionwm-bar-ws-client".to_owned())
                                 .spawn(move || handle_client(stream, client_hub));
                         }
-                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(20));
-                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(_) => break,
                     }
                 }
@@ -503,7 +596,7 @@ impl CompatWsServer {
     }
     pub fn update_snapshot(&self, snapshot: BarStateSnapshot) {
         if let Ok(mut guard) = self.hub.snapshot.write() {
-            *guard = snapshot;
+            *guard = Arc::new(snapshot);
         }
     }
 
@@ -515,22 +608,36 @@ impl CompatWsServer {
             data = json!({ "eventType": event_type });
         }
 
-        if let Ok(mut subs) = self.hub.subscribers.lock() {
-            subs.retain(|sub| {
-                let interested = sub.events.contains("all") || sub.events.contains(event_type);
-                if !interested {
-                    return true;
-                }
-                let frame = json!({
-                    "messageType": "event_subscription",
-                    "subscriptionId": sub.subscription_id,
-                    "data": data,
-                    "error": Value::Null,
-                    "success": true,
-                })
-                .to_string();
-                sub.tx.send(frame).is_ok()
-            });
+        let recipients: Vec<_> = {
+            let Ok(subs) = self.hub.subscribers.lock() else {
+                return;
+            };
+            subs.iter()
+                .filter(|sub| sub.events.contains("all") || sub.events.contains(event_type))
+                .map(|sub| (sub.client.clone(), sub.subscription_id.clone()))
+                .collect()
+        };
+        let mut dead_ids = Vec::new();
+        for (client, id) in recipients {
+            let frame = json!({
+                "messageType": "event_subscription",
+                "subscriptionId": id,
+                "data": data,
+                "error": Value::Null,
+                "success": true,
+            })
+            .to_string();
+            if client.tx.send(frame).is_ok() {
+                #[cfg(windows)]
+                client.wake.signal();
+            } else {
+                dead_ids.push(id);
+            }
+        }
+        if !dead_ids.is_empty()
+            && let Ok(mut subs) = self.hub.subscribers.lock()
+        {
+            subs.retain(|s| !dead_ids.contains(&s.subscription_id));
         }
     }
 }
@@ -539,6 +646,13 @@ impl Drop for CompatWsServer {
     fn drop(&mut self) {
         self.publish_event("application_exiting", json!({}));
         self.hub.shutdown.store(true, Ordering::Release);
+        #[cfg(windows)]
+        if let Ok(clients) = self.hub.clients.lock() {
+            for wake in clients.iter() {
+                wake.signal();
+            }
+        }
+        let _ = TcpStream::connect_timeout(&self.local_addr, Duration::from_millis(50));
         if let Ok(mut subs) = self.hub.subscribers.lock() {
             subs.clear();
         }
@@ -576,54 +690,103 @@ fn handle_client(stream: TcpStream, hub: Arc<SharedHub>) {
         return;
     };
 
+    let _ = ws.get_ref().set_nodelay(true);
+    #[cfg(windows)]
+    let Some(socket_event) = SocketEvent::register(ws.get_ref()) else {
+        return;
+    };
+    #[cfg(windows)]
+    let Ok(wake) = WakeEvent::new().map(Arc::new) else {
+        return;
+    };
+    #[cfg(windows)]
+    hub.clients
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push(Arc::clone(&wake));
+    #[cfg(not(windows))]
     let _ = ws
-        .get_mut()
+        .get_ref()
         .set_read_timeout(Some(Duration::from_millis(50)));
-    let (tx, rx) = mpsc::channel::<String>();
-    let mut owned_sub_ids: Vec<String> = Vec::new();
 
-    while !hub.shutdown.load(Ordering::Acquire) {
-        // Flush any queued subscription push events to this bar client.
-        loop {
-            match rx.try_recv() {
-                Ok(payload) => {
-                    if ws.send(Message::Text(payload.into())).is_err() {
-                        cleanup_client_subs(&hub, &owned_sub_ids);
-                        return;
-                    }
-                }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    cleanup_client_subs(&hub, &owned_sub_ids);
-                    return;
-                }
+    let (tx, rx) = mpsc::channel::<String>();
+    let client = Client {
+        tx,
+        #[cfg(windows)]
+        wake,
+    };
+    let mut owned_sub_ids = Vec::new();
+    #[cfg(windows)]
+    let mut saw_close = false;
+
+    'client: loop {
+        // Reset before draining. A concurrent send is either drained or leaves
+        // the manual-reset event signaled through the next wait.
+        #[cfg(windows)]
+        client.wake.reset();
+        for payload in rx.try_iter() {
+            if write_failed(ws.send(Message::Text(payload.into()))) {
+                break 'client;
             }
         }
+        if hub.shutdown.load(Ordering::Acquire) || write_failed(ws.flush()) {
+            break;
+        }
 
-        match ws.read() {
-            Ok(Message::Text(text)) => {
-                let response = process_client_message(text.trim(), &hub, &tx, &mut owned_sub_ids);
-                if ws.send(Message::Text(response.into())).is_err() {
+        loop {
+            let reply = match ws.read() {
+                Ok(Message::Text(text)) => {
+                    let response =
+                        process_client_message(text.trim(), &hub, &client, &mut owned_sub_ids);
+                    Some(Message::Text(response.into()))
+                }
+                Ok(Message::Ping(payload)) => Some(Message::Pong(payload)),
+                Ok(Message::Close(_)) => {
+                    let _ = ws.flush();
+                    break 'client;
+                }
+                Ok(_) => None,
+                Err(tungstenite::Error::Io(err))
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
                     break;
                 }
+                Err(_) => break 'client,
+            };
+            if let Some(message) = reply
+                && write_failed(ws.send(message))
+            {
+                break 'client;
             }
-            Ok(Message::Ping(payload)) => {
-                if ws.send(Message::Pong(payload)).is_err() {
-                    break;
-                }
+            if hub.shutdown.load(Ordering::Acquire) || cfg!(not(windows)) {
+                break;
             }
-            Ok(Message::Close(_)) => break,
-            Ok(_) => {}
-            Err(tungstenite::Error::Io(ref io_err))
-                if matches!(
-                    io_err.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) => {}
-            Err(_) => break,
+        }
+        #[cfg(windows)]
+        if !hub.shutdown.load(Ordering::Acquire) && !socket_event.wait(&client.wake, &mut saw_close)
+        {
+            break;
         }
     }
 
+    #[cfg(windows)]
+    hub.clients
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .retain(|wake| !Arc::ptr_eq(wake, &client.wake));
     cleanup_client_subs(&hub, &owned_sub_ids);
+}
+
+// Tungstenite retains partially written frames until the next flush.
+fn write_failed(result: tungstenite::Result<()>) -> bool {
+    match result {
+        Ok(()) => false,
+        Err(tungstenite::Error::Io(err)) => err.kind() != std::io::ErrorKind::WouldBlock,
+        Err(_) => true,
+    }
 }
 
 fn cleanup_client_subs(hub: &SharedHub, sub_ids: &[String]) {
@@ -638,7 +801,7 @@ fn cleanup_client_subs(hub: &SharedHub, sub_ids: &[String]) {
 fn process_client_message(
     raw: &str,
     hub: &SharedHub,
-    tx: &Sender<String>,
+    client: &Client,
     owned_sub_ids: &mut Vec<String>,
 ) -> String {
     let tokens: Vec<&str> = raw.split_whitespace().collect();
@@ -670,7 +833,7 @@ fn process_client_message(
                 subs.push(Subscriber {
                     subscription_id: sub_id.clone(),
                     events,
-                    tx: tx.clone(),
+                    client: client.clone(),
                 });
             }
             owned_sub_ids.push(sub_id.clone());
@@ -695,20 +858,19 @@ fn process_client_message(
             let Some(&what) = tokens.get(1) else {
                 return client_error(raw, "query requires target");
             };
-            let snap = hub
-                .snapshot
-                .read()
-                .expect("bar snapshot lock poisoned")
-                .clone();
+            let snapshot = || {
+                let guard = hub.snapshot.read().expect("bar snapshot lock poisoned");
+                Arc::clone(&guard)
+            };
             match what {
                 "appearance" => client_ok(raw, hub.appearance.read().unwrap().clone()),
-                "monitors" => client_ok(raw, snap.monitors_json()),
-                "workspaces" => client_ok(raw, snap.workspaces_json()),
-                "windows" => client_ok(raw, snap.windows_json()),
-                "focused" => client_ok(raw, snap.focused_json()),
-                "paused" => client_ok(raw, json!(snap.paused)),
-                "tiling-direction" => client_ok(raw, snap.tiling_direction_json()),
-                "binding-modes" => client_ok(raw, snap.binding_modes_json()),
+                "monitors" => client_ok(raw, snapshot().monitors_json()),
+                "workspaces" => client_ok(raw, snapshot().workspaces_json()),
+                "windows" => client_ok(raw, snapshot().windows_json()),
+                "focused" => client_ok(raw, snapshot().focused_json()),
+                "paused" => client_ok(raw, json!(hub.snapshot.read().unwrap().paused)),
+                "tiling-direction" => client_ok(raw, snapshot().tiling_direction_json()),
+                "binding-modes" => client_ok(raw, snapshot().binding_modes_json()),
                 "app-metadata" => client_ok(raw, json!({ "version": "motionwm-0.1.0" })),
                 other => client_error(raw, &format!("unsupported query '{other}'")),
             }
@@ -863,4 +1025,118 @@ fn client_error(client_message: &str, error: &str) -> String {
         "success": false,
     })
     .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::MonitorSpec;
+    use std::time::Instant;
+    use tungstenite::{WebSocket, client::IntoClientRequest};
+
+    fn server() -> CompatWsServer {
+        CompatWsServer::start("127.0.0.1:0", BarStateSnapshot::default(), None).unwrap()
+    }
+
+    fn connect(server: &CompatWsServer) -> WebSocket<TcpStream> {
+        let mut request = format!("ws://{}", server.local_addr())
+            .into_client_request()
+            .unwrap();
+        request.headers_mut().insert(
+            AUTHORIZATION,
+            format!("Bearer {}", server.session_token())
+                .parse()
+                .unwrap(),
+        );
+        let stream = TcpStream::connect(server.local_addr()).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        tungstenite::client(request, stream).unwrap().0
+    }
+
+    fn receive(ws: &mut WebSocket<TcpStream>) -> Value {
+        let frame = ws.read().unwrap();
+        let response: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        assert_eq!(response["success"], true);
+        response
+    }
+
+    fn request(ws: &mut WebSocket<TcpStream>, text: &'static str) -> Value {
+        ws.send(Message::Text(text.into())).unwrap();
+        receive(ws)["data"].take()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pushes_wake_idle_subscriber() {
+        let server = server();
+        let mut ws = connect(&server);
+        let sub = request(&mut ws, "sub -e workspace_updated");
+        let mut total = Duration::ZERO;
+        for seq in 0..4 {
+            thread::sleep(Duration::from_millis(5));
+            let start = Instant::now();
+            server.publish_event("workspace_updated", json!({"seq": seq}));
+            let event = receive(&mut ws);
+            let elapsed = start.elapsed();
+            total += elapsed;
+            assert_eq!(event["subscriptionId"], sub["subscriptionId"]);
+            assert_eq!(event["data"]["seq"], seq);
+        }
+        // A single push could happen to coincide with a polling deadline.
+        assert!(total < Duration::from_millis(50), "{total:?}");
+    }
+
+    #[test]
+    fn drop_wakes_listener_and_idle_clients() {
+        for active in [false, true] {
+            let server = server();
+            let mut client = active.then(|| connect(&server));
+            if let Some(ws) = &mut client {
+                assert_eq!(request(ws, "query paused"), false);
+            }
+            let (tx, rx) = mpsc::channel();
+            let start = Instant::now();
+            thread::spawn(move || {
+                drop(server);
+                let _ = tx.send(());
+            });
+            rx.recv_timeout(Duration::from_millis(250)).unwrap();
+            if let Some(ws) = &mut client {
+                assert!(ws.read().is_err());
+            }
+            assert!(start.elapsed() < Duration::from_millis(250));
+        }
+    }
+
+    #[test]
+    fn queries_see_replaced_snapshot() {
+        let server = server();
+        let mut ws = connect(&server);
+        assert_eq!(request(&mut ws, "query paused"), false);
+        let rect = Rect::new(0, 0, 1920, 1080);
+        let spec = MonitorSpec {
+            id: "primary".into(),
+            monitor_rect: rect,
+            work_rect: rect,
+            dpi: 96,
+            inner_gap_logical_px: 0,
+            outer_gap_logical_px: 0,
+            initial_workspace: 1,
+        };
+        let model = WorkspaceModel::new(vec![spec], 0).unwrap();
+        let mut snapshot = BarStateSnapshot::from_model(&model, false, &|_| None);
+        snapshot.paused = true;
+        server.update_snapshot(snapshot);
+        let monitors = request(&mut ws, "query monitors");
+        let workspaces = request(&mut ws, "query workspaces");
+        assert_eq!(monitors["monitors"][0]["deviceName"], "primary");
+        assert_eq!(workspaces["workspaces"][0]["name"], "1");
+        assert_eq!(
+            monitors["monitors"][0]["children"],
+            workspaces["workspaces"]
+        );
+        assert_eq!(request(&mut ws, "query paused"), true);
+    }
 }

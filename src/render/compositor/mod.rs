@@ -72,7 +72,7 @@ mod active {
 
     fn capture_pool_config(config: &MotionConfig) -> CapturePoolConfig {
         CapturePoolConfig {
-            max_warm_sessions: 8,
+            max_warm_sessions: 2,
             warm_retention_ms: config.motion.capture_retention_ms,
         }
     }
@@ -278,6 +278,10 @@ mod active {
                 Self::Legacy { overlays, .. } => overlays.is_visible(),
                 Self::Hybrid { compositor, .. } => compositor.is_visible(),
             }
+        }
+
+        pub fn can_warm_cache(&self) -> bool {
+            matches!(self, Self::Hybrid { compositor, .. } if compositor.can_warm_cache())
         }
 
         pub fn has_post_slide_hold(&self) -> bool {
@@ -488,11 +492,14 @@ mod active {
                             CaptureEvent::FrameRejected { .. }
                             | CaptureEvent::ReadinessRevoked { .. } => None,
                         };
-                        compositor.on_capture_event(
+                        let recycled = compositor.on_capture_event(
                             event,
                             captured,
                             origin.elapsed().as_nanos() as u64,
                         );
+                        if let Some(texture) = recycled {
+                            capture.recycle_texture(texture);
+                        }
                     }
                     for (gen_id, win, mon) in compositor.take_committed_handoffs() {
                         capture.notify_handoff_committed(gen_id, win, mon);

@@ -613,49 +613,10 @@ impl<B: PlatformBackend> Controller<B> {
             }
         }
 
-        // Native focus events, startup discovery and background reflows must not
-        // promote a window. Only explicit navigation or focus-changing commands request OS focus.
-        let moved_tile = matches!(command, ManagerCommand::DropTile { .. })
-            && kind != TransitionKind::SmallAdjustment;
-        let should_focus = moved_tile
-            || matches!(command, ManagerCommand::RouteWindow { handle, .. } if self.backend.foreground_hwnd() == Some(handle.hwnd))
-            || matches!(
-                command,
-                ManagerCommand::SwitchWorkspace { .. }
-                    | ManagerCommand::MoveWorkspace { .. }
-                    | ManagerCommand::RecentWorkspace
-                    | ManagerCommand::SendToWorkspace { .. }
-                    | ManagerCommand::CycleStack { .. }
-                    | ManagerCommand::Stack(_)
-                    | ManagerCommand::Unstack
-                    | ManagerCommand::MoveAndFollow { .. }
-                    | ManagerCommand::FocusDirection { .. }
-                    | ManagerCommand::MoveDirection { .. }
-                    | ManagerCommand::MoveToSlot { .. }
-                    | ManagerCommand::SwapDirection { .. }
-                    | ManagerCommand::ToggleFloating
-                    | ManagerCommand::ToggleFullscreen
-                    | ManagerCommand::ToggleMinimized
-                    | ManagerCommand::FocusWindow { .. }
-            )
-            || (matches!(
-                command,
-                ManagerCommand::CloseWindow { .. } | ManagerCommand::MinimizeWindow { .. }
-            ) && transition.focused_window_after != transition.focused_window_before);
-        let placement = self.apply_placement(
-            &transition,
-            kind,
-            now_ms,
-            should_focus,
-            matches!(
-                command,
-                ManagerCommand::SwitchWorkspace { .. }
-                    | ManagerCommand::MoveWorkspace { .. }
-                    | ManagerCommand::RecentWorkspace
-                    | ManagerCommand::SendToWorkspace { .. }
-                    | ManagerCommand::RouteWindow { .. }
-            ),
-        );
+        let (should_focus, desktop) = placement_focus(command, kind, &transition, || {
+            self.backend.foreground_hwnd()
+        });
+        let placement = self.apply_placement(&transition, kind, now_ms, should_focus, desktop);
         if let Err(ControllerError::Journal(err)) = placement {
             return Err(ControllerError::Journal(err));
         }
@@ -1572,4 +1533,52 @@ fn classify_transition(command: ManagerCommand, transition: &ModelTransition) ->
         }
         _ => TransitionKind::ReflowOrSwap,
     }
+}
+
+pub(crate) fn placement_focus(
+    command: ManagerCommand,
+    kind: TransitionKind,
+    transition: &ModelTransition,
+    foreground: impl FnOnce() -> Option<isize>,
+) -> (bool, bool) {
+    // Native focus events, startup discovery and background reflows must not
+    // promote a window. Only explicit navigation or focus-changing commands request OS focus.
+    let moved_tile = matches!(command, ManagerCommand::DropTile { .. })
+        && kind != TransitionKind::SmallAdjustment;
+    let should_focus = moved_tile
+        || matches!(command, ManagerCommand::RouteWindow { handle, .. } if foreground() == Some(handle.hwnd))
+        || matches!(
+            command,
+            ManagerCommand::SwitchWorkspace { .. }
+                | ManagerCommand::MoveWorkspace { .. }
+                | ManagerCommand::RecentWorkspace
+                | ManagerCommand::SendToWorkspace { .. }
+                | ManagerCommand::CycleStack { .. }
+                | ManagerCommand::Stack(_)
+                | ManagerCommand::Unstack
+                | ManagerCommand::MoveAndFollow { .. }
+                | ManagerCommand::FocusDirection { .. }
+                | ManagerCommand::MoveDirection { .. }
+                | ManagerCommand::MoveToSlot { .. }
+                | ManagerCommand::SwapDirection { .. }
+                | ManagerCommand::ToggleFloating
+                | ManagerCommand::ToggleFullscreen
+                | ManagerCommand::ToggleMinimized
+                | ManagerCommand::FocusWindow { .. }
+        )
+        || (matches!(
+            command,
+            ManagerCommand::CloseWindow { .. } | ManagerCommand::MinimizeWindow { .. }
+        ) && transition.focused_window_after != transition.focused_window_before);
+    (
+        should_focus,
+        matches!(
+            command,
+            ManagerCommand::SwitchWorkspace { .. }
+                | ManagerCommand::MoveWorkspace { .. }
+                | ManagerCommand::RecentWorkspace
+                | ManagerCommand::SendToWorkspace { .. }
+                | ManagerCommand::RouteWindow { .. }
+        ),
+    )
 }

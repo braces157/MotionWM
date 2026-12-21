@@ -1423,18 +1423,13 @@ pub mod live {
                 match inspect_displays(config.gap_config()) {
                     Ok(report) if report.displays == last_displays && !placement_pending => {}
                     Ok(report) if let Some(next) = desktop_model(&report.displays, &config) => {
-                        let reconciled = if report.displays == last_displays {
-                            // Installation committed the model before placement failed.
-                            // Keep intervening user changes and the reconnect cache.
-                            Some(controller.model().clone())
-                        } else {
-                            disconnected.reconcile(
-                                controller.model(),
-                                &display_keys(&last_displays),
-                                next,
-                                &display_keys(&report.displays),
-                            )
-                        };
+                        let reconciled = refreshed_model(
+                            controller.model(),
+                            &last_displays,
+                            next,
+                            &report.displays,
+                            &mut disconnected,
+                        );
                         if let Some(mut model) = reconciled {
                             model.configure_profiles(
                                 &config,
@@ -1504,11 +1499,7 @@ pub mod live {
             let reset_previews = ipc_outcome.reset_previews;
 
             if ipc_outcome.reloaded {
-                if let Some(previous) = pending_reload.take() {
-                    let _ = previous
-                        .reply
-                        .send(IpcResponse::err("Superseded by another reload."));
-                }
+                supersede_reload(&mut pending_reload);
                 if !config.appearance.hover_highlight {
                     hover.clear();
                     hover_dirty = false;
@@ -1769,18 +1760,13 @@ pub mod live {
             if last_settle_poll.elapsed() >= Duration::from_millis(settle_interval_ms) {
                 last_settle_poll = Instant::now();
                 let settled = controller.poll_settle_checks(now_ms);
-                if let Some(pending) = &pending_reload
-                    && let Some(result) = pending.result(now_ms, |fp| {
-                        let backend = controller.backend();
-                        if !backend.is_window_valid(fp) {
-                            return None;
-                        }
-                        backend.extended_frame_bounds(fp.hwnd)
-                    })
-                {
-                    let _ = pending.reply.send(result);
-                    pending_reload = None;
-                }
+                settle_reload(&mut pending_reload, now_ms, |fp| {
+                    let backend = controller.backend();
+                    if !backend.is_window_valid(fp) {
+                        return None;
+                    }
+                    backend.extended_frame_bounds(fp.hwnd)
+                });
                 for action in &settled {
                     if let crate::controller::SettleAction::RefusedSize { window, observed } =
                         *action
@@ -2396,38 +2382,6 @@ pub mod live {
         ensure_bars(bars_child, controller.model(), config, bar_ws);
         if let Some(ws) = bar_ws {
             let snap = build_bar_snapshot(controller.model(), by_hwnd, hwnd_by_win);
-            let event_name = match command {
-                ManagerCommand::DropTile { .. }
-                    if transition.before.iter().any(|p| {
-                        transition.after.iter().any(|q| {
-                            p.window == q.window
-                                && (p.monitor != q.monitor
-                                    || (Some(p.window) != dragged && p.rect != q.rect))
-                        })
-                    }) =>
-                {
-                    "focused_container_moved"
-                }
-                ManagerCommand::SwitchWorkspace { .. } | ManagerCommand::RecentWorkspace => {
-                    "workspace_activated"
-                }
-                ManagerCommand::MoveWorkspace { .. }
-                | ManagerCommand::SendToWorkspace { .. }
-                | ManagerCommand::MoveAndFollow { .. }
-                | ManagerCommand::MoveToSlot { .. }
-                | ManagerCommand::SwapDirection { .. }
-                | ManagerCommand::MoveDirection { .. } => "focused_container_moved",
-                ManagerCommand::TogglePause => "pause_changed",
-                ManagerCommand::ToggleSplitAxis
-                | ManagerCommand::Layout(_)
-                | ManagerCommand::Preselect(_)
-                | ManagerCommand::CycleLayout { .. }
-                | ManagerCommand::SetLayoutMode { .. } => "tiling_direction_changed",
-                ManagerCommand::FocusDirection { .. } | ManagerCommand::FocusWindow { .. } => {
-                    "focus_changed"
-                }
-                _ => "workspace_updated",
-            };
             let payload = match command {
                 ManagerCommand::TogglePause => {
                     json!({ "isPaused": controller.model().is_paused() })
@@ -2435,61 +2389,20 @@ pub mod live {
                 _ => json!({}),
             };
             ws.update_snapshot(snap);
-            if workspace_area.is_some() && matches!(command, ManagerCommand::FocusWindow { .. }) {
-                ws.publish_event("workspace_activated", json!({}));
-            }
-            if previous_layout != active_layout(controller.model())
-                && matches!(
-                    command,
-                    ManagerCommand::MoveDirection { .. } | ManagerCommand::DropTile { .. }
-                )
-            {
-                ws.publish_event("tiling_direction_changed", json!({}));
-            }
-            if (event_name == "focused_container_moved"
-                || matches!(command, ManagerCommand::CycleStack { .. }))
-                && (transition.focused_monitor_before != transition.focused_monitor_after
-                    || transition.focused_window_before != transition.focused_window_after)
-            {
-                ws.publish_event("focus_changed", json!({}));
+            let (extras, event_name) = bar_events(
+                command,
+                &transition,
+                dragged,
+                workspace_area.is_some(),
+                previous_layout != active_layout(controller.model()),
+            );
+            for event in extras.into_iter().flatten() {
+                ws.publish_event(event, json!({}));
             }
             ws.publish_event(event_name, payload);
         }
 
-        if !background_route
-            && matches!(
-                command,
-                ManagerCommand::SwitchWorkspace { .. }
-                    | ManagerCommand::MoveWorkspace { .. }
-                    | ManagerCommand::RecentWorkspace
-                    | ManagerCommand::SendToWorkspace { .. }
-                    | ManagerCommand::CycleStack { .. }
-                    | ManagerCommand::RouteWindow { .. }
-                    | ManagerCommand::MoveAndFollow { .. }
-                    | ManagerCommand::FocusDirection { .. }
-                    | ManagerCommand::MoveDirection { .. }
-                    | ManagerCommand::MoveToSlot { .. }
-                    | ManagerCommand::SwapDirection { .. }
-                    | ManagerCommand::DropTile { .. }
-                    | ManagerCommand::ToggleFloating
-                    | ManagerCommand::ToggleFullscreen
-                    | ManagerCommand::ToggleMinimized
-                    | ManagerCommand::CloseWindow { .. }
-                    | ManagerCommand::MinimizeWindow { .. }
-            )
-            && (transition.focused_window_after != transition.focused_window_before
-                || transition.focused_monitor_after != transition.focused_monitor_before
-                || matches!(
-                    command,
-                    ManagerCommand::SwitchWorkspace { .. }
-                        | ManagerCommand::MoveWorkspace { .. }
-                        | ManagerCommand::RecentWorkspace
-                        | ManagerCommand::SendToWorkspace { .. }
-                        | ManagerCommand::CycleStack { .. }
-                        | ManagerCommand::RouteWindow { .. }
-                        | ManagerCommand::MoveAndFollow { .. }
-                ))
-        {
+        if suppress_foreground(command, &transition, background_route) {
             let target_win = transition.focused_window_after;
             let target_hwnd = target_win.and_then(|id| hwnd_by_win.get(&id).copied());
             *pending_focus = Some(PendingFocus::new(
@@ -3023,6 +2936,104 @@ pub mod live {
         config_path: Option<&Path>,
         shutdown_flag: &Arc<AtomicBool>,
     ) -> IpcDrainOutcome {
+        drain_requests(ipc_rx, reload_requested, |req| match *req {
+            IpcRequest::Explain { hwnd } => {
+                let handle = hwnd.or_else(|| controller.backend().foreground_hwnd());
+                let meta = handle
+                    .and_then(|h| by_hwnd.get(&h))
+                    .filter(|m| controller.backend().is_window_valid(m.fingerprint));
+                let identity = meta.map(ManagedMeta::identity).or_else(|| {
+                    handle
+                        .and_then(|h| controller.backend().inspect_window(h))
+                        .map(|w| w.identity)
+                });
+                if let Some(id) = identity {
+                    let (action, reason) = rules.explain(&id);
+                    let placement = meta
+                        .and_then(|m| controller.model().window(m.window_id))
+                        .map_or_else(
+                            || "unmanaged".to_owned(),
+                            |w| {
+                                format!(
+                                    "monitor={} workspace={} mode={:?} stack={:?} minimum={:?}",
+                                    w.monitor,
+                                    w.workspace,
+                                    w.mode,
+                                    controller.model().stack_members(w.id),
+                                    w.min_size
+                                )
+                            },
+                        );
+                    IpcResponse::ok(format!(
+                        "hwnd={} process={} class={} resizable={} rule={reason:?} action={action:?} {placement}",
+                        handle.unwrap_or_default(),
+                        id.process_name,
+                        id.class_name,
+                        id.is_resizable
+                    ))
+                } else {
+                    IpcResponse::err(
+                        "window unavailable or excluded before matching (hidden, cloaked, owned or child)",
+                    )
+                }
+            }
+            IpcRequest::Status => IpcResponse {
+                ok: true,
+                message: format!(
+                    "running (paused={}, gen={}, displays={}, managed={}, hidden={}, layout={}, {})",
+                    controller.model().is_paused(),
+                    controller.model().generation(),
+                    controller.model().monitor_count(),
+                    by_hwnd.len(),
+                    controller.recovery().hidden_count(),
+                    active_layout(controller.model()).as_str(),
+                    renderer.status_detail()
+                ),
+                paused: Some(controller.model().is_paused()),
+                generation: Some(controller.model().generation()),
+                managed_windows: Some(by_hwnd.len()),
+                hidden_windows: Some(controller.recovery().hidden_count()),
+            },
+            IpcRequest::TogglePause => {
+                let next = !controller.model().is_paused();
+                controller.model_mut().set_paused(next);
+                IpcResponse::ok(format!("paused={next}"))
+            }
+            IpcRequest::Reload | IpcRequest::ReloadChecked { .. } => {
+                match reload_config(config_path, req) {
+                    Ok(new) if new.config.bar_compat != config.bar_compat => IpcResponse::err(
+                        "bar access or listener changed. Restart MotionWM to apply this file.",
+                    ),
+                    Ok(new) => {
+                        kb_hook.install_bindings(&new.config, new.bindings);
+                        controller.set_motion(new.config.motion);
+                        *config = new.config;
+                        *rules = new.rules;
+
+                        IpcResponse::ok("reloaded configuration")
+                    }
+                    Err(err) => IpcResponse::err(format!("reload rejected: {err}")),
+                }
+            }
+            IpcRequest::Recover => {
+                let rep = controller.recover_windows();
+                IpcResponse::ok(format!(
+                    "recovered: restored={}, skipped_stale={}, failed={}",
+                    rep.restored, rep.skipped_stale, rep.failed
+                ))
+            }
+            IpcRequest::Stop => {
+                shutdown_flag.store(true, Ordering::Release);
+                IpcResponse::ok("stopping live MotionWM session")
+            }
+        })
+    }
+
+    fn drain_requests(
+        ipc_rx: &Receiver<IpcCommand>,
+        reload_requested: bool,
+        mut handle: impl FnMut(&IpcRequest) -> IpcResponse,
+    ) -> IpcDrainOutcome {
         let mut reset_previews = false;
         let mut reloaded = false;
         let mut reload_reply = None;
@@ -3035,102 +3046,13 @@ pub mod live {
                     .map(|IpcCommand::Request { req, reply }| (req, Some(reply))),
             );
         for (req, reply) in requests {
-            let resp = match req {
-                IpcRequest::Explain { hwnd } => {
-                    let handle = hwnd.or_else(|| controller.backend().foreground_hwnd());
-                    let meta = handle
-                        .and_then(|h| by_hwnd.get(&h))
-                        .filter(|m| controller.backend().is_window_valid(m.fingerprint));
-                    let identity = meta.map(ManagedMeta::identity).or_else(|| {
-                        handle
-                            .and_then(|h| controller.backend().inspect_window(h))
-                            .map(|w| w.identity)
-                    });
-                    if let Some(id) = identity {
-                        let (action, reason) = rules.explain(&id);
-                        let placement = meta
-                            .and_then(|m| controller.model().window(m.window_id))
-                            .map_or_else(
-                                || "unmanaged".to_owned(),
-                                |w| {
-                                    format!(
-                                        "monitor={} workspace={} mode={:?} stack={:?} minimum={:?}",
-                                        w.monitor,
-                                        w.workspace,
-                                        w.mode,
-                                        controller.model().stack_members(w.id),
-                                        w.min_size
-                                    )
-                                },
-                            );
-                        IpcResponse::ok(format!(
-                            "hwnd={} process={} class={} resizable={} rule={reason:?} action={action:?} {placement}",
-                            handle.unwrap_or_default(),
-                            id.process_name,
-                            id.class_name,
-                            id.is_resizable
-                        ))
-                    } else {
-                        IpcResponse::err(
-                            "window unavailable or excluded before matching (hidden, cloaked, owned or child)",
-                        )
-                    }
-                }
-                IpcRequest::Status => IpcResponse {
-                    ok: true,
-                    message: format!(
-                        "running (paused={}, gen={}, displays={}, managed={}, hidden={}, layout={}, {})",
-                        controller.model().is_paused(),
-                        controller.model().generation(),
-                        controller.model().monitor_count(),
-                        by_hwnd.len(),
-                        controller.recovery().hidden_count(),
-                        active_layout(controller.model()).as_str(),
-                        renderer.status_detail()
-                    ),
-                    paused: Some(controller.model().is_paused()),
-                    generation: Some(controller.model().generation()),
-                    managed_windows: Some(by_hwnd.len()),
-                    hidden_windows: Some(controller.recovery().hidden_count()),
-                },
-                IpcRequest::TogglePause => {
-                    let next = !controller.model().is_paused();
-                    controller.model_mut().set_paused(next);
-                    IpcResponse::ok(format!("paused={next}"))
-                }
-                IpcRequest::Reload | IpcRequest::ReloadChecked { .. } => {
-                    match reload_config(config_path, &req) {
-                        Ok(new) if new.config.bar_compat != config.bar_compat => IpcResponse::err(
-                            "bar access or listener changed. Restart MotionWM to apply this file.",
-                        ),
-                        Ok(new) => {
-                            kb_hook.install_bindings(&new.config, new.bindings);
-                            controller.set_motion(new.config.motion);
-                            *config = new.config;
-                            *rules = new.rules;
-                            reloaded = true;
-                            IpcResponse::ok("reloaded configuration")
-                        }
-                        Err(err) => IpcResponse::err(format!("reload rejected: {err}")),
-                    }
-                }
-                IpcRequest::Recover => {
-                    let rep = controller.recover_windows();
-                    IpcResponse::ok(format!(
-                        "recovered: restored={}, skipped_stale={}, failed={}",
-                        rep.restored, rep.skipped_stale, rep.failed
-                    ))
-                }
-                IpcRequest::Stop => {
-                    shutdown_flag.store(true, Ordering::Release);
-                    IpcResponse::ok("stopping live MotionWM session")
-                }
-            };
+            let resp = handle(&req);
             reset_previews |=
                 resp.ok && !matches!(req, IpcRequest::Status | IpcRequest::Explain { .. });
             if resp.ok && matches!(req, IpcRequest::Reload | IpcRequest::ReloadChecked { .. }) {
                 // One accepted revision per placement pass. Leave subsequent requests
                 // queued so a later reload cannot acknowledge different bytes.
+                reloaded = true;
                 reload_reply = reply;
                 break;
             }
@@ -3522,9 +3444,553 @@ pub mod live {
         })
     }
 
+    fn suppress_foreground(
+        command: ManagerCommand,
+        transition: &crate::model::ModelTransition,
+        background_route: bool,
+    ) -> bool {
+        !background_route
+            && matches!(
+                command,
+                ManagerCommand::SwitchWorkspace { .. }
+                    | ManagerCommand::MoveWorkspace { .. }
+                    | ManagerCommand::RecentWorkspace
+                    | ManagerCommand::SendToWorkspace { .. }
+                    | ManagerCommand::CycleStack { .. }
+                    | ManagerCommand::RouteWindow { .. }
+                    | ManagerCommand::MoveAndFollow { .. }
+                    | ManagerCommand::FocusDirection { .. }
+                    | ManagerCommand::MoveDirection { .. }
+                    | ManagerCommand::MoveToSlot { .. }
+                    | ManagerCommand::SwapDirection { .. }
+                    | ManagerCommand::DropTile { .. }
+                    | ManagerCommand::ToggleFloating
+                    | ManagerCommand::ToggleFullscreen
+                    | ManagerCommand::ToggleMinimized
+                    | ManagerCommand::CloseWindow { .. }
+                    | ManagerCommand::MinimizeWindow { .. }
+            )
+            && (transition.focused_window_after != transition.focused_window_before
+                || transition.focused_monitor_after != transition.focused_monitor_before
+                || matches!(
+                    command,
+                    ManagerCommand::SwitchWorkspace { .. }
+                        | ManagerCommand::MoveWorkspace { .. }
+                        | ManagerCommand::RecentWorkspace
+                        | ManagerCommand::SendToWorkspace { .. }
+                        | ManagerCommand::CycleStack { .. }
+                        | ManagerCommand::RouteWindow { .. }
+                        | ManagerCommand::MoveAndFollow { .. }
+                ))
+    }
+    fn bar_events(
+        command: ManagerCommand,
+        transition: &crate::model::ModelTransition,
+        dragged: Option<WindowId>,
+        workspace_motion: bool,
+        layout_changed: bool,
+    ) -> ([Option<&'static str>; 3], &'static str) {
+        let event_name = match command {
+            ManagerCommand::DropTile { .. }
+                if transition.before.iter().any(|p| {
+                    transition.after.iter().any(|q| {
+                        p.window == q.window
+                            && (p.monitor != q.monitor
+                                || (Some(p.window) != dragged && p.rect != q.rect))
+                    })
+                }) =>
+            {
+                "focused_container_moved"
+            }
+            ManagerCommand::SwitchWorkspace { .. } | ManagerCommand::RecentWorkspace => {
+                "workspace_activated"
+            }
+            ManagerCommand::MoveWorkspace { .. }
+            | ManagerCommand::SendToWorkspace { .. }
+            | ManagerCommand::MoveAndFollow { .. }
+            | ManagerCommand::MoveToSlot { .. }
+            | ManagerCommand::SwapDirection { .. }
+            | ManagerCommand::MoveDirection { .. } => "focused_container_moved",
+            ManagerCommand::TogglePause => "pause_changed",
+            ManagerCommand::ToggleSplitAxis
+            | ManagerCommand::Layout(_)
+            | ManagerCommand::Preselect(_)
+            | ManagerCommand::CycleLayout { .. }
+            | ManagerCommand::SetLayoutMode { .. } => "tiling_direction_changed",
+            ManagerCommand::FocusDirection { .. } | ManagerCommand::FocusWindow { .. } => {
+                "focus_changed"
+            }
+            _ => "workspace_updated",
+        };
+        let mut extras = [None; 3];
+        if workspace_motion && matches!(command, ManagerCommand::FocusWindow { .. }) {
+            extras[0] = Some("workspace_activated");
+        }
+        if layout_changed
+            && matches!(
+                command,
+                ManagerCommand::MoveDirection { .. } | ManagerCommand::DropTile { .. }
+            )
+        {
+            extras[1] = Some("tiling_direction_changed");
+        }
+        if (event_name == "focused_container_moved"
+            || matches!(command, ManagerCommand::CycleStack { .. }))
+            && (transition.focused_monitor_before != transition.focused_monitor_after
+                || transition.focused_window_before != transition.focused_window_after)
+        {
+            extras[2] = Some("focus_changed");
+        }
+        (extras, event_name)
+    }
+    fn refreshed_model(
+        current: &WorkspaceModel,
+        last_displays: &[DisplayInfo],
+        next: WorkspaceModel,
+        displays: &[DisplayInfo],
+        disconnected: &mut Disconnected,
+    ) -> Option<WorkspaceModel> {
+        if displays == last_displays {
+            // Installation committed the model before placement failed.
+            // Keep intervening user changes and the reconnect cache.
+            Some(current.clone())
+        } else {
+            disconnected.reconcile(
+                current,
+                &display_keys(last_displays),
+                next,
+                &display_keys(displays),
+            )
+        }
+    }
+    fn supersede_reload(pending_reload: &mut Option<PendingReload>) {
+        if let Some(previous) = pending_reload.take() {
+            let _ = previous
+                .reply
+                .send(IpcResponse::err("Superseded by another reload."));
+        }
+    }
+    fn settle_reload(
+        pending_reload: &mut Option<PendingReload>,
+        now_ms: u64,
+        frame: impl FnMut(HandleFingerprint) -> Option<Rect>,
+    ) {
+        if let Some(pending) = pending_reload
+            && let Some(result) = pending.result(now_ms, frame)
+        {
+            let _ = pending.reply.send(result);
+            *pending_reload = None;
+        }
+    }
     #[cfg(test)]
     mod tests {
         use super::*;
+        use crate::win32::PlatformError;
+        const FP: HandleFingerprint = HandleFingerprint { hwnd: 41, pid: 22 };
+
+        #[derive(Default)]
+        struct PlacementBackend {
+            bounds: Option<Rect>,
+            reject: bool,
+        }
+
+        impl PlatformBackend for PlacementBackend {
+            fn is_window_valid(&self, fp: HandleFingerprint) -> bool {
+                fp == FP
+            }
+            fn is_window_minimized(&self, _: isize) -> bool {
+                false
+            }
+            fn is_window_maximized(&self, _: isize) -> bool {
+                false
+            }
+            fn extended_frame_bounds(&self, _: isize) -> Option<Rect> {
+                self.bounds
+            }
+            fn set_bounds(
+                &mut self,
+                fp: HandleFingerprint,
+                target: Rect,
+            ) -> Result<(), PlatformError> {
+                if self.reject {
+                    return Err(PlatformError::AccessDenied(fp.hwnd));
+                }
+                self.bounds = Some(target);
+                Ok(())
+            }
+            fn set_cloaked(&mut self, _: HandleFingerprint, _: bool) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            fn focus_window(&mut self, _: HandleFingerprint) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            fn foreground_hwnd(&self) -> Option<isize> {
+                None
+            }
+        }
+
+        fn empty_model() -> WorkspaceModel {
+            let area = Rect::new(0, 0, 1200, 800);
+            WorkspaceModel::new(
+                vec![crate::layout::MonitorSpec {
+                    id: "primary".into(),
+                    monitor_rect: area,
+                    work_rect: area,
+                    dpi: 96,
+                    inner_gap_logical_px: 10,
+                    outer_gap_logical_px: 8,
+                    initial_workspace: 1,
+                }],
+                0,
+            )
+            .unwrap()
+        }
+
+        fn failed_install() -> Controller<PlacementBackend> {
+            let mut controller = Controller::new(
+                empty_model(),
+                PlacementBackend {
+                    reject: true,
+                    ..Default::default()
+                },
+                RecoveryJournal::in_memory(),
+            );
+            let mut next = empty_model();
+            next.open_window(WindowId(1), Some(FP), None, None, None)
+                .unwrap();
+            assert!(matches!(
+                controller.install_desktop(next, MotionConfig::default().motion, 0, false),
+                Err(crate::controller::ControllerError::Platform(
+                    PlatformError::AccessDenied(41)
+                ))
+            ));
+            controller
+        }
+
+        #[test]
+        fn failed_install_commits_model_before_reporting_placement_error() {
+            let controller = failed_install();
+            assert_eq!(controller.model().focused_window(), Some(WindowId(1)));
+            assert_eq!(controller.model().generation(), 1);
+            assert!(controller.has_pending_settle());
+            assert_eq!(controller.backend().bounds, None);
+        }
+
+        #[test]
+        fn same_display_retry_preserves_intervening_command_after_failed_install() {
+            let mut controller = failed_install();
+            controller.backend_mut().reject = false;
+            let change = controller
+                .execute_command(ManagerCommand::ToggleFullscreen, 1)
+                .unwrap();
+            let expected = change.after[0].rect;
+            controller.backend_mut().bounds = None;
+            let retry = refreshed_model(
+                controller.model(),
+                &[],
+                empty_model(),
+                &[],
+                &mut Disconnected::default(),
+            )
+            .unwrap();
+            controller
+                .install_desktop(retry, MotionConfig::default().motion, 2, false)
+                .unwrap();
+            assert_eq!(controller.model().generation(), change.generation + 1);
+            assert_eq!(controller.backend().bounds, Some(expected));
+            assert!(matches!(
+                controller.model().window(WindowId(1)).unwrap().mode,
+                WindowMode::Fullscreen { .. }
+            ));
+        }
+
+        #[test]
+        fn overlapping_checked_reloads_only_confirm_the_matching_revision_once() {
+            use sha2::{Digest, Sha256};
+            let path =
+                std::env::temp_dir().join(format!("motionwm-overlap-{}.toml", std::process::id()));
+            let (tx, rx) = mpsc::channel();
+            let queue = |bytes: &str| {
+                let (reply, rx) = mpsc::channel();
+                let req = IpcRequest::ReloadChecked {
+                    path: path.clone(),
+                    sha256: crate::hex_bytes(&Sha256::digest(bytes.as_bytes())),
+                };
+                tx.send(IpcCommand::Request { req, reply }).unwrap();
+                rx
+            };
+            let first = queue("# one");
+            let second = queue("# two");
+            let mut pending = None;
+            let accept = |bytes: &str, target: Rect, pending: &mut Option<PendingReload>| {
+                std::fs::write(&path, bytes).unwrap();
+                let outcome = drain_requests(&rx, false, |req| {
+                    reload_config(Some(&path), req).unwrap();
+                    IpcResponse::ok("accepted")
+                });
+                assert!(outcome.reloaded);
+                supersede_reload(pending);
+                *pending = Some(PendingReload {
+                    reply: outcome.reload_reply.unwrap(),
+                    deadline_ms: 1200,
+                    targets: vec![(FP, target)],
+                });
+            };
+            let a = Rect::new(0, 0, 600, 600);
+            let b = Rect::new(0, 0, 1200, 600);
+            accept("# one", a, &mut pending);
+            assert!(first.try_recv().is_err());
+            accept("# two", b, &mut pending);
+            let old = first.try_recv().unwrap();
+            assert!(!old.ok && old.message.contains("Superseded"));
+            settle_reload(&mut pending, 10, |_| Some(a));
+            assert!(second.try_recv().is_err());
+            settle_reload(&mut pending, 20, |_| Some(b));
+            settle_reload(&mut pending, 30, |_| Some(b));
+            assert!(second.try_recv().unwrap().ok);
+            for replies in [first, second] {
+                assert!(matches!(
+                    replies.try_recv(),
+                    Err(mpsc::TryRecvError::Disconnected)
+                ));
+            }
+            std::fs::remove_file(path).unwrap();
+        }
+
+        #[test]
+        fn command_focus_and_bar_decisions_are_independent() {
+            use crate::layout::Direction::Left;
+            use ManagerCommand::*;
+            use TransitionKind::{ReflowOrSwap, SmallAdjustment};
+            let window = WindowId(1);
+            let mut model = empty_model();
+            model
+                .open_window(window, Some(FP), None, None, None)
+                .unwrap();
+            let mut t =
+                crate::commands::CommandDispatcher::dispatch(&mut model, FocusWindow { window }, 0)
+                    .unwrap();
+            let route = RouteWindow {
+                window,
+                handle: FP,
+                monitor: 0,
+                workspace: 1,
+            };
+            let drop = DropTile { x: 1, y: 2 };
+            // OS focus, desktop fallback, suppress stale foreground (unchanged / changed), primary event.
+            for (command, os, desktop, always, changed, event) in [
+                (
+                    FocusWindow { window },
+                    true,
+                    false,
+                    false,
+                    false,
+                    "focus_changed",
+                ),
+                (Stack(Left), true, false, false, false, "workspace_updated"),
+                (Unstack, true, false, false, false, "workspace_updated"),
+                (drop, true, false, false, true, "workspace_updated"),
+                (
+                    SwitchWorkspace {
+                        monitor: None,
+                        workspace: 1,
+                    },
+                    true,
+                    true,
+                    true,
+                    true,
+                    "workspace_activated",
+                ),
+                (
+                    RecentWorkspace,
+                    true,
+                    true,
+                    true,
+                    true,
+                    "workspace_activated",
+                ),
+                (
+                    MoveWorkspace { monitor: 0 },
+                    true,
+                    true,
+                    true,
+                    true,
+                    "focused_container_moved",
+                ),
+                (
+                    SendToWorkspace {
+                        monitor: None,
+                        workspace: 1,
+                    },
+                    true,
+                    true,
+                    true,
+                    true,
+                    "focused_container_moved",
+                ),
+                (
+                    MoveAndFollow {
+                        window: None,
+                        monitor: None,
+                        workspace: 1,
+                    },
+                    true,
+                    false,
+                    true,
+                    true,
+                    "focused_container_moved",
+                ),
+                (
+                    CycleStack { reverse: false },
+                    true,
+                    false,
+                    true,
+                    true,
+                    "workspace_updated",
+                ),
+                (route, true, true, true, true, "workspace_updated"),
+                (
+                    FocusDirection { direction: Left },
+                    true,
+                    false,
+                    false,
+                    true,
+                    "focus_changed",
+                ),
+                (
+                    MoveDirection { direction: Left },
+                    true,
+                    false,
+                    false,
+                    true,
+                    "focused_container_moved",
+                ),
+                (
+                    SwapDirection { direction: Left },
+                    true,
+                    false,
+                    false,
+                    true,
+                    "focused_container_moved",
+                ),
+                (
+                    MoveToSlot { slot: 0 },
+                    true,
+                    false,
+                    false,
+                    true,
+                    "focused_container_moved",
+                ),
+                (
+                    ToggleFloating,
+                    true,
+                    false,
+                    false,
+                    true,
+                    "workspace_updated",
+                ),
+                (
+                    ToggleFullscreen,
+                    true,
+                    false,
+                    false,
+                    true,
+                    "workspace_updated",
+                ),
+                (
+                    ToggleMinimized,
+                    true,
+                    false,
+                    false,
+                    true,
+                    "workspace_updated",
+                ),
+                (
+                    CloseWindow {
+                        window: Some(window),
+                    },
+                    false,
+                    false,
+                    false,
+                    true,
+                    "workspace_updated",
+                ),
+                (
+                    MinimizeWindow { window },
+                    false,
+                    false,
+                    false,
+                    true,
+                    "workspace_updated",
+                ),
+                (TogglePause, false, false, false, false, "pause_changed"),
+                (
+                    ToggleSplitAxis,
+                    false,
+                    false,
+                    false,
+                    false,
+                    "tiling_direction_changed",
+                ),
+                (EndUserDrag, false, false, false, false, "workspace_updated"),
+            ] {
+                for focus_changed in [false, true] {
+                    t.focused_window_before = (!focus_changed).then_some(window);
+                    let close = matches!(command, CloseWindow { .. } | MinimizeWindow { .. });
+                    assert_eq!(
+                        crate::controller::placement_focus(command, ReflowOrSwap, &t, || Some(
+                            FP.hwnd
+                        )),
+                        (os || (close && focus_changed), desktop),
+                        "{command:?}"
+                    );
+                    assert_eq!(
+                        suppress_foreground(command, &t, false),
+                        if focus_changed { changed } else { always },
+                        "{command:?}"
+                    );
+                    let (extra, primary) = bar_events(command, &t, Some(window), true, false);
+                    assert_eq!(primary, event, "{command:?}");
+                    assert_eq!(
+                        extra[0],
+                        matches!(command, FocusWindow { .. }).then_some("workspace_activated")
+                    );
+                    assert_eq!(
+                        extra[2],
+                        (focus_changed
+                            && (event == "focused_container_moved"
+                                || matches!(command, CycleStack { .. })))
+                        .then_some("focus_changed")
+                    );
+                }
+            }
+            assert_eq!(
+                crate::controller::placement_focus(route, ReflowOrSwap, &t, || None),
+                (false, true)
+            );
+            assert!(!suppress_foreground(route, &t, true));
+            assert_eq!(
+                crate::controller::placement_focus(drop, SmallAdjustment, &t, || None),
+                (false, false)
+            );
+            t.after[0].rect.x += 20;
+            assert_eq!(
+                bar_events(drop, &t, Some(window), false, false).1,
+                "workspace_updated"
+            );
+            t.after[0].monitor += 1;
+            assert_eq!(
+                bar_events(drop, &t, Some(window), false, true),
+                (
+                    [
+                        None,
+                        Some("tiling_direction_changed"),
+                        Some("focus_changed")
+                    ],
+                    "focused_container_moved"
+                )
+            );
+        }
 
         #[test]
         fn checked_reload_requires_the_active_file_and_exact_revision() {

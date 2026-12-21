@@ -253,113 +253,6 @@ pub enum CaptureEvent {
     },
 }
 
-/// Disposition of a completed asynchronous GPU readback relative to newer WGC frames.
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub(crate) enum CompletionDisposition {
-    /// Superseded by a newer invalidating frame or already-completed higher sequence.
-    Obsolete,
-    /// Validated cleanly, but a newer valid-size frame is already queued for validation.
-    /// May be used ONLY as a provisional visual texture; MUST NOT authorize native handoff.
-    ProvisionalOnly,
-    /// Matches the latest received frame with no newer unvalidated frame pending.
-    Current,
-}
-
-/// Monotonic sequence tracker guaranteeing bounded 1-slot frame coalescing without
-/// losing newer frames or allowing stale readbacks to authorize handoff.
-#[derive(Copy, Clone, Debug, Default)]
-pub(crate) struct FrameSequencer {
-    newest_received_seq: u64,
-    newest_submitted_seq: u64,
-    newest_completed_seq: u64,
-    newest_invalidating_seq: u64,
-    pending_valid_seq: Option<u64>,
-}
-
-impl FrameSequencer {
-    pub(crate) fn reset(&mut self) {
-        *self = Self::default();
-    }
-
-    pub(crate) fn newest_received_seq(&self) -> u64 {
-        self.newest_received_seq
-    }
-
-    #[cfg(test)]
-    pub(crate) fn newest_submitted_seq(&self) -> u64 {
-        self.newest_submitted_seq
-    }
-
-    #[cfg(test)]
-    pub(crate) fn newest_completed_seq(&self) -> u64 {
-        self.newest_completed_seq
-    }
-
-    #[cfg(test)]
-    pub(crate) fn newest_invalidating_seq(&self) -> u64 {
-        self.newest_invalidating_seq
-    }
-
-    pub(crate) fn has_pending_frame(&self) -> bool {
-        self.pending_valid_seq.is_some()
-    }
-
-    pub(crate) fn on_frame_received(&mut self, invalidating: bool) -> u64 {
-        self.newest_received_seq = self.newest_received_seq.saturating_add(1);
-        let seq = self.newest_received_seq;
-        if invalidating {
-            self.newest_invalidating_seq = seq;
-            self.pending_valid_seq = None;
-        } else {
-            self.pending_valid_seq = Some(seq);
-        }
-        seq
-    }
-
-    pub(crate) fn on_external_invalidation(&mut self) -> u64 {
-        self.on_frame_received(true)
-    }
-
-    pub(crate) fn is_obsolete(&self, seq: u64) -> bool {
-        seq <= self.newest_invalidating_seq || seq < self.newest_completed_seq
-    }
-
-    pub(crate) fn mark_submitted(&mut self, seq: u64) {
-        if self.pending_valid_seq == Some(seq) {
-            self.pending_valid_seq = None;
-        }
-        self.newest_submitted_seq = self.newest_submitted_seq.max(seq);
-    }
-
-    pub(crate) fn restore_pending_after_slot_busy(&mut self, seq: u64) {
-        if seq > self.newest_invalidating_seq && self.pending_valid_seq.is_none_or(|p| seq > p) {
-            self.pending_valid_seq = Some(seq);
-        }
-    }
-
-    pub(crate) fn on_validation_completed(&mut self, seq: u64) -> CompletionDisposition {
-        if self.is_obsolete(seq) {
-            return CompletionDisposition::Obsolete;
-        }
-        self.newest_completed_seq = self.newest_completed_seq.max(seq);
-        if self.pending_valid_seq.is_some_and(|p| p > seq) {
-            CompletionDisposition::ProvisionalOnly
-        } else {
-            CompletionDisposition::Current
-        }
-    }
-
-    /// Returns `true` only when `seq` is still the latest frame received, no newer
-    /// invalidation occurred, and neither an in-flight readback nor a newer queued
-    /// frame is waiting to be validated.
-    pub(crate) fn is_quiescent_with_latest(&self, seq: u64, has_in_flight: bool) -> bool {
-        !has_in_flight
-            && self.pending_valid_seq.is_none()
-            && seq > self.newest_invalidating_seq
-            && seq == self.newest_received_seq
-    }
-}
-
 /// Returns `true` when `target` is high-risk enough to stay continuously monitored by
 /// WGC after provisional `FrameReady` until native handoff commits (plus brief passive
 /// post-handoff learning), while keeping fast native Rust adjustments zero-overhead.
@@ -396,97 +289,6 @@ fn cold_pair_needs_preview(
     painted_margin_since: Option<i64>,
 ) -> bool {
     pair == PairCapture::Cold && !emitted_preview && painted_margin_since.is_some()
-}
-
-/// Unified confirmation requirements ensuring rapid reversals can NEVER bypass mixed-DPI
-/// stability checks and multi-stage clients never drop to 32 ms after an unstable frame.
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub(crate) struct ConfirmationRequirements {
-    pub needs_reversal_guard: bool,
-    pub needs_stability_peak: bool,
-    pub min_elapsed_100ns: i64,
-    pub dwell_100ns: i64,
-    pub max_hold_100ns: i64,
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn compute_confirmation_requirements(
-    prof: &AppRepaintProfiler,
-    pid: u32,
-    adaptive_protection: bool,
-    is_reversed_growth: bool,
-    dpi_changed: bool,
-    large_change: bool,
-    large_shrink: bool,
-    was_uncloaked_resize: bool,
-    saw_transient: bool,
-    saw_blank_pane: bool,
-    content_changed: bool,
-    saw_reflow_delta: bool,
-) -> ConfirmationRequirements {
-    let is_multi_stage = prof.is_multi_stage_app(pid);
-    let rev_guard = if is_reversed_growth {
-        prof.reversal_guard_100ns(pid, adaptive_protection, saw_transient, content_changed)
-    } else {
-        0
-    };
-    let rev_dwell = if is_reversed_growth {
-        let ms: i64 = if is_multi_stage || saw_blank_pane {
-            65
-        } else if saw_transient {
-            40
-        } else {
-            55
-        };
-        ms * 10_000
-    } else {
-        0
-    };
-
-    // A size-correct Chromium frame can be a crop of the old swap chain.
-    // Reuse the app's repaint guard until we observe the layout change.
-    let waiting_for_reflow = adaptive_protection
-        && large_shrink
-        && !saw_reflow_delta
-        && prof.stats(pid).engine_hint == ClientEngineHint::ChromiumElectron;
-    let needs_stability_peak = adaptive_protection
-        && (waiting_for_reflow
-            || dpi_changed
-            || ((large_change || was_uncloaked_resize) && (saw_blank_pane || is_multi_stage)));
-    let (stab_dwell, stab_min_elapsed) = if needs_stability_peak {
-        prof.stability_window_100ns(
-            pid,
-            saw_blank_pane,
-            large_change,
-            was_uncloaked_resize,
-            dpi_changed,
-            saw_reflow_delta,
-        )
-    } else {
-        (0, 0)
-    };
-
-    let shrink_guard = if waiting_for_reflow {
-        prof.reversal_guard_100ns(pid, true, false, content_changed)
-    } else {
-        0
-    };
-    let min_elapsed_100ns = rev_guard.max(stab_min_elapsed).max(shrink_guard);
-    let dwell_100ns = rev_dwell.max(stab_dwell);
-    let max_hold_ms: i64 = if dpi_changed || (is_reversed_growth && is_multi_stage) {
-        460
-    } else if large_change && is_multi_stage {
-        210
-    } else {
-        180
-    };
-    ConfirmationRequirements {
-        needs_reversal_guard: is_reversed_growth,
-        needs_stability_peak,
-        min_elapsed_100ns,
-        dwell_100ns,
-        max_hold_100ns: max_hold_ms * 10_000,
-    }
 }
 
 /// Returns `true` if a WGC frame's content dimensions represent an unsettled/invalidating
@@ -845,6 +647,11 @@ impl Drop for HybridCaptureManager {
     }
 }
 
+mod confirm;
+pub(crate) use confirm::{
+    CompletionDisposition, ConfirmationRequirements, FrameSequencer, PaintEvidence, ResizeFacts,
+    compute_confirmation_requirements,
+};
 #[cfg(windows)]
 mod worker;
 

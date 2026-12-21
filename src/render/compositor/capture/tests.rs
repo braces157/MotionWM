@@ -160,7 +160,19 @@ fn a_large_chromium_crop_cannot_confirm_on_the_first_quiet_frame() {
     prof.set_client_engine_hint(10, ClientEngineHint::ChromiumElectron);
     let requirements = |shrink, reflow| {
         compute_confirmation_requirements(
-            &prof, 10, true, false, false, true, shrink, false, false, false, true, reflow,
+            &prof,
+            ResizeFacts {
+                pid: 10,
+                adaptive_protection: true,
+                large_change: true,
+                large_shrink: shrink,
+                ..Default::default()
+            },
+            PaintEvidence {
+                content_changed: true,
+                saw_reflow_delta: reflow,
+                ..Default::default()
+            },
         )
     };
     // The wide layout was still clipped at 300 ms despite valid bounds at 46 ms.
@@ -192,13 +204,21 @@ fn rapid_reversal_never_bypasses_mixed_dpi_stability_and_keeps_fast_native_path(
     // Electron rapid reversal + mixed DPI after transient: MUST require BOTH reversal
     // guard AND mixed-DPI stability peak, NEVER dropping to 32 ms!
     let req_electron_rev_dpi = compute_confirmation_requirements(
-        &prof, 10, true, true,  // is_reversed_growth
-        true,  // dpi_changed
-        true,  // large_change
-        false, // large_shrink
-        false, true, // saw_transient
-        true, // saw_blank_pane
-        true, false,
+        &prof,
+        ResizeFacts {
+            pid: 10,
+            adaptive_protection: true,
+            is_reversed_growth: true,
+            dpi_changed: true,
+            large_change: true,
+            ..Default::default()
+        },
+        PaintEvidence {
+            saw_transient: true,
+            saw_blank_pane: true,
+            content_changed: true,
+            ..Default::default()
+        },
     );
     assert!(req_electron_rev_dpi.needs_reversal_guard);
     assert!(req_electron_rev_dpi.needs_stability_peak);
@@ -215,7 +235,16 @@ fn rapid_reversal_never_bypasses_mixed_dpi_stability_and_keeps_fast_native_path(
 
     // Fast native app same-DPI non-reversed adjustment: zero extra hold!
     let req_native_fast = compute_confirmation_requirements(
-        &prof, 20, true, false, false, false, false, false, false, false, true, false,
+        &prof,
+        ResizeFacts {
+            pid: 20,
+            adaptive_protection: true,
+            ..Default::default()
+        },
+        PaintEvidence {
+            content_changed: true,
+            ..Default::default()
+        },
     );
     assert!(!req_native_fast.needs_reversal_guard);
     assert!(!req_native_fast.needs_stability_peak);
@@ -510,20 +539,7 @@ fn same_frame_seq_provisional_and_ready_each_receive_own_texture() {
 #[cfg(windows)]
 #[test]
 fn monitor_scoped_submission_does_not_supersede_other_monitors_target_setup() {
-    let shared = Arc::new(CaptureShared {
-        state: Mutex::new(WorkerCommandState {
-            batch_seq: 1,
-            ..Default::default()
-        }),
-        wake: Condvar::new(),
-        frame_signal: AtomicBool::new(false),
-        shutdown: AtomicBool::new(false),
-        active_sessions: AtomicUsize::new(0),
-        profiler: Mutex::new(AppRepaintProfiler::default()),
-        recycled_textures: Mutex::default(),
-        validated_frames: Mutex::new(Vec::new()),
-    });
-
+    let shared = test_shared();
     // Monitor 1 submits a scoped workspace update while monitor 0 is still opening targets.
     {
         let mut guard = shared.state.lock().unwrap();
@@ -549,4 +565,209 @@ fn monitor_scoped_submission_does_not_supersede_other_monitors_target_setup() {
         guard.replace_monitors.clear();
     }
     assert!(worker::is_target_superseded(&shared, 1, 0, WindowId(11)));
+}
+
+#[cfg(windows)]
+fn test_shared() -> Arc<CaptureShared> {
+    Arc::new(CaptureShared {
+        state: Mutex::new(WorkerCommandState {
+            batch_seq: 1,
+            ..Default::default()
+        }),
+        wake: Condvar::new(),
+        frame_signal: AtomicBool::new(false),
+        shutdown: AtomicBool::new(false),
+        active_sessions: AtomicUsize::new(0),
+        profiler: Mutex::new(AppRepaintProfiler::default()),
+        recycled_textures: Mutex::default(),
+        validated_frames: Mutex::new(Vec::new()),
+    })
+}
+
+#[cfg(windows)]
+fn mixed_dpi_target() -> CaptureTarget {
+    let mut target = CaptureTarget {
+        generation: 1,
+        content_epoch: 0,
+        window: WindowId(1),
+        hwnd: 1,
+        pid: 20,
+        old_width: 1354,
+        old_height: 1736,
+        target_width: 1408,
+        target_height: 1736,
+        not_before_ns: 0,
+        is_reversed_growth: false,
+        previous_content_hash: None,
+        deadline_ns: 1_000_000_000,
+        monitor_deadline_ns: 0,
+        adaptive_protection: true,
+        was_uncloaked_resize: false,
+        source_dpi: 168,
+        target_dpi: 168,
+        monitor_id: 0,
+        hdr_white_level: None,
+        cache_only: false,
+        pair: PairCapture::None,
+        category: TransitionCategory::SmallAdjustment,
+        engine_hint: ClientEngineHint::NativeFast,
+    };
+
+    target.target_dpi = 192;
+    target
+}
+
+#[cfg(windows)]
+fn stable_sample() -> confirm::Sample {
+    use crate::render::compositor::validation::{ResizeGridResult, analyze_resize_grid};
+    let mut analysis = analyze_resize_grid(&ResizeGridResult::default(), 100, 100, 200, 100);
+    analysis.content_hash = 123;
+    confirm::Sample {
+        analysis,
+        frame_seq: 1,
+        qpc: 100 * 10_000,
+        frame_ns: Some(100_000_000),
+        slot: (1, 2),
+        exact_size: true,
+    }
+}
+
+#[cfg(windows)]
+fn completed_frame() -> FrameSequencer {
+    let mut seq = FrameSequencer::default();
+    let frame = seq.on_frame_received(false);
+    seq.mark_submitted(frame);
+    seq.on_validation_completed(frame);
+    seq
+}
+
+#[cfg(windows)]
+#[test]
+fn timer_and_arrival_confirm_identical_evidence_at_the_same_deadline() {
+    use confirm::{Check, PaintState, PollResult};
+    let shared = test_shared();
+    let target = mixed_dpi_target();
+    let seq = completed_frame();
+    let sample = stable_sample();
+    for (origin, now, expected) in [
+        (Some(0), 379, false),
+        (Some(0), 380, true),
+        (None, 214, false),
+        (None, 215, true),
+    ] {
+        let check = Check {
+            target: &target,
+            shared: &shared,
+            origin_qpc: origin,
+            startup_us: Some(42),
+            newest_received_seq: 1,
+        };
+        let mut timer = PaintState::default();
+        let mut arrival = PaintState::default();
+        let now = now * 10_000;
+        for state in [&mut timer, &mut arrival] {
+            assert!(matches!(
+                state.valid(&check, &sample, None, false, || None),
+                PollResult::Rejected(RejectReason::AwaitingStabilityDwell)
+            ));
+        }
+        let timed = timer.on_timer(&check, &seq, now);
+        let arrived = arrival.valid(&check, &sample, None, false, || Some(now));
+        if !expected {
+            assert!(timed.is_none());
+            assert!(matches!(
+                arrived,
+                PollResult::Rejected(RejectReason::AwaitingStabilityDwell)
+            ));
+            continue;
+        }
+        for result in [timed.unwrap(), arrived] {
+            let PollResult::Ready {
+                frame,
+                capture_startup_us: Some(42),
+                newest_received_seq: 1,
+                saw_transient: false,
+                saw_blank_pane: false,
+                reason: HandoffReason::ValidatedFrame,
+            } = result
+            else {
+                panic!("expected validated frame")
+            };
+            assert_eq!(frame.frame_seq, 1);
+            assert_eq!(frame.content_hash, 123);
+            assert_eq!(frame.frame_ns, Some(100_000_000));
+            assert_eq!(frame.readback_slot, Some((1, 2)));
+            assert_eq!(frame.client_paint_ms, origin.map(|_| 100.0));
+        }
+        assert!(timer.on_timer(&check, &seq, now).is_none());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn invalidation_during_stability_dwell_discards_the_candidate() {
+    use confirm::{Check, PaintState, PollResult};
+    let shared = test_shared();
+    let target = mixed_dpi_target();
+    let check = Check {
+        target: &target,
+        shared: &shared,
+        origin_qpc: None,
+        startup_us: None,
+        newest_received_seq: 1,
+    };
+    let mut paint = PaintState::default();
+    let mut seq = completed_frame();
+    let mut sample = stable_sample();
+    assert!(matches!(
+        paint.valid(&check, &sample, None, false, || None),
+        PollResult::Rejected(RejectReason::AwaitingStabilityDwell)
+    ));
+    seq.on_external_invalidation();
+    paint.invalidate(true);
+    assert!(paint.on_timer(&check, &seq, 500 * 10_000).is_none());
+    sample.frame_seq = seq.on_frame_received(false);
+    seq.mark_submitted(sample.frame_seq);
+    seq.on_validation_completed(sample.frame_seq);
+    sample.qpc = 500 * 10_000;
+    assert!(matches!(
+        paint.valid(&check, &sample, None, false, || None),
+        PollResult::Rejected(RejectReason::AwaitingStabilityDwell)
+    ));
+    assert!(paint.on_timer(&check, &seq, 615 * 10_000 - 1).is_none());
+    let check = Check {
+        newest_received_seq: sample.frame_seq,
+        ..check
+    };
+    assert!(matches!(
+        paint.on_timer(&check, &seq, 615 * 10_000),
+        Some(PollResult::Ready {
+            saw_transient: true,
+            ..
+        })
+    ));
+}
+
+#[cfg(windows)]
+#[test]
+fn structural_growth_restarts_dwell_but_does_not_extend_max_hold() {
+    use confirm::{Check, PaintState, PollResult};
+    let target = mixed_dpi_target();
+    let shared = test_shared();
+    let check = Check {
+        target: &target,
+        shared: &shared,
+        origin_qpc: Some(0),
+        startup_us: None,
+        newest_received_seq: 1,
+    };
+    for (now, ready) in [(559, false), (560, true)] {
+        let mut sample = stable_sample();
+        let mut paint = PaintState::default();
+        paint.valid(&check, &sample, None, false, || None);
+        sample.analysis.interior_edge_density += 10.0;
+        sample.qpc = now * 10_000;
+        let result = paint.valid(&check, &sample, None, false, || None);
+        assert_eq!(matches!(result, PollResult::Ready { .. }), ready);
+    }
 }

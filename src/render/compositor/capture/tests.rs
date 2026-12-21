@@ -990,3 +990,52 @@ fn provisional_growth_restarts_reversal_dwell_without_retaining_the_preview_text
         assert!(frame.captured.is_none());
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn evict_windows_prunes_pending_targets_before_worker_consumption() {
+    let shared = test_shared();
+    let evicted = WindowId(7);
+    let kept = WindowId(8);
+    {
+        let mut guard = shared.commands();
+        guard.targets.push(CaptureTarget {
+            window: evicted,
+            ..mixed_dpi_target()
+        });
+        guard.targets.push(CaptureTarget {
+            window: kept,
+            ..mixed_dpi_target()
+        });
+        guard.warm_targets.push(CaptureTarget {
+            window: evicted,
+            cache_only: true,
+            ..mixed_dpi_target()
+        });
+        guard.warm_targets.push(CaptureTarget {
+            window: kept,
+            cache_only: true,
+            ..mixed_dpi_target()
+        });
+    }
+    let mgr = HybridCaptureManager {
+        shared: Arc::clone(&shared),
+        #[cfg(windows)]
+        worker: None,
+    };
+    mgr.evict_windows(&[evicted]);
+    let guard = shared.commands();
+    assert_eq!(guard.evict_windows, vec![evicted]);
+    assert_eq!(
+        guard.targets.iter().map(|t| t.window).collect::<Vec<_>>(),
+        vec![kept]
+    );
+    assert_eq!(
+        guard
+            .warm_targets
+            .iter()
+            .map(|t| t.window)
+            .collect::<Vec<_>>(),
+        vec![kept]
+    );
+}

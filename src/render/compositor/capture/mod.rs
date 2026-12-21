@@ -628,6 +628,8 @@ impl HybridCaptureManager {
                     guard.evict_windows.push(w);
                 }
             }
+            guard.targets.retain(|t| !windows.contains(&t.window));
+            guard.warm_targets.retain(|t| !windows.contains(&t.window));
             guard.batch_seq = guard.batch_seq.wrapping_add(1);
             drop(guard);
             self.shared.wake.notify_one();

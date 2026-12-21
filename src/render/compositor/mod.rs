@@ -77,6 +77,18 @@ mod active {
         }
     }
 
+    fn notify_committed_handoffs(
+        compositor: &mut HybridCompositor,
+        capture: &HybridCaptureManager,
+    ) {
+        let handoffs = compositor.take_committed_handoffs();
+        #[cfg(test)]
+        let (handoffs, capture) = tests::observe(handoffs, capture);
+        for (generation, window, monitor) in handoffs {
+            capture.notify_handoff_committed(generation, window, monitor);
+        }
+    }
+
     /// Unified presenter abstracting `hybrid`, `legacy`, and `native` renderer modes
     /// with live hot-reload switching and safe automatic fallback.
     pub enum ActiveRenderer {
@@ -501,9 +513,7 @@ mod active {
                             capture.recycle_texture(texture);
                         }
                     }
-                    for (gen_id, win, mon) in compositor.take_committed_handoffs() {
-                        capture.notify_handoff_committed(gen_id, win, mon);
-                    }
+                    notify_committed_handoffs(compositor, capture);
                     if got {
                         compositor.update_capture_session_count(capture.active_session_count());
                     }
@@ -536,9 +546,7 @@ mod active {
                     ..
                 } => {
                     compositor.present_frame(timeline, now_ns, workspace_area);
-                    for (gen_id, win, mon) in compositor.take_committed_handoffs() {
-                        capture.notify_handoff_committed(gen_id, win, mon);
-                    }
+                    notify_committed_handoffs(compositor, capture);
                 }
             }
         }
@@ -553,9 +561,7 @@ mod active {
                     ..
                 } => {
                     compositor.tick_post_slide_hold(now_ns);
-                    for (gen_id, win, mon) in compositor.take_committed_handoffs() {
-                        capture.notify_handoff_committed(gen_id, win, mon);
-                    }
+                    notify_committed_handoffs(compositor, capture);
                 }
             }
         }
@@ -692,6 +698,67 @@ mod active {
                         diag.revoked_readiness_count,
                     )
                 }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::cell::RefCell;
+
+        type Handoff = (u64, WindowId, u32);
+
+        thread_local! {
+            static PENDING: RefCell<Vec<Handoff>> = const { RefCell::new(Vec::new()) };
+            static NOTIFIED: RefCell<Vec<Handoff>> = const { RefCell::new(Vec::new()) };
+        }
+
+        pub(super) fn observe(
+            mut handoffs: Vec<Handoff>,
+            capture: &HybridCaptureManager,
+        ) -> (Vec<Handoff>, CaptureSpy<'_>) {
+            PENDING.with_borrow_mut(|pending| handoffs.append(pending));
+            (handoffs, CaptureSpy(capture))
+        }
+
+        pub(super) struct CaptureSpy<'a>(&'a HybridCaptureManager);
+
+        impl CaptureSpy<'_> {
+            pub(super) fn notify_handoff_committed(
+                &self,
+                generation: u64,
+                window: WindowId,
+                monitor: u32,
+            ) {
+                self.0.notify_handoff_committed(generation, window, monitor);
+                NOTIFIED.with_borrow_mut(|sent| sent.push((generation, window, monitor)));
+            }
+        }
+
+        #[test]
+        fn each_hybrid_entry_point_forwards_committed_handoffs_once() {
+            let mut renderer = ActiveRenderer::try_build_hybrid(
+                &[],
+                Instant::now(),
+                &MotionConfig::default(),
+                Arc::new(|| {}),
+            )
+            .unwrap();
+            let mut timeline = MotionTimeline::with_capacity(0);
+            for generation in 1..=3 {
+                let batch = [(generation, WindowId(4), 0), (generation, WindowId(5), 1)];
+                PENDING.set(batch.to_vec());
+                match generation {
+                    1 => assert!(!renderer.drain_capture_events()),
+                    2 => renderer.present_frame(&mut timeline, 0, None),
+                    _ => renderer.tick_post_slide_hold(0),
+                }
+                assert_eq!(NOTIFIED.take(), batch);
+                assert!(!renderer.drain_capture_events());
+                renderer.present_frame(&mut timeline, 0, None);
+                renderer.tick_post_slide_hold(0);
+                assert!(NOTIFIED.take().is_empty());
             }
         }
     }

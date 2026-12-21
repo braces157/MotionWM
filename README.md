@@ -7,7 +7,7 @@
 
 <p align="center"><strong>A tiling window manager for Windows 11, written in Rust.</strong></p>
 
-MotionWM gives each monitor four workspaces with independent layouts. Keep a grid on one workspace, a main pane with a stack on another, and switch between them without moving the windows on your other monitor.
+MotionWM starts each monitor with four independent workspaces and opens more on demand. Keep a grid on one workspace, a main pane with a stack on another, and switch between them without moving the windows on your other monitor.
 
 With three apps side by side, press **Left Win + Up** to give the focused app the top half of the screen if there’s no monitor above. The other two apps share the bottom half. Drag a title bar to the center of another tile to swap them, or drop it near an edge to reorder them.
 

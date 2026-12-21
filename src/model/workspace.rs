@@ -1,6 +1,43 @@
 use super::*;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(from = "LayoutFlagsV1", into = "LayoutFlagsV1")]
+pub(super) enum LayoutSource {
+    Default,
+    Automatic,
+    Manual,
+}
+
+// Version 1 stores two independent fields alongside the workspace mode.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct LayoutFlagsV1 {
+    manual_layout: bool,
+    automatic_layout: bool,
+}
+
+impl From<LayoutFlagsV1> for LayoutSource {
+    fn from(flags: LayoutFlagsV1) -> Self {
+        if flags.manual_layout {
+            Self::Manual
+        } else if flags.automatic_layout {
+            Self::Automatic
+        } else {
+            Self::Default
+        }
+    }
+}
+
+impl From<LayoutSource> for LayoutFlagsV1 {
+    fn from(source: LayoutSource) -> Self {
+        Self {
+            manual_layout: source == LayoutSource::Manual,
+            automatic_layout: source == LayoutSource::Automatic,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AutoLayout {
     pub workspace: u8,
@@ -22,10 +59,16 @@ impl AuthoritativeMonitor {
 impl AuthoritativeWorkspace {
     pub(super) fn set_manual(&mut self, mode: LayoutMode) {
         self.mode = mode;
-        self.manual_layout = true;
-        self.automatic_layout = false;
+        self.layout_source = LayoutSource::Manual;
         if mode != LayoutMode::Dwindle {
             self.preselect = None;
+        }
+    }
+
+    // Preserve automatic provenance until refresh_layouts reconciles the rules.
+    pub(super) fn apply_default(&mut self, mode: LayoutMode) {
+        if self.layout_source != LayoutSource::Manual {
+            self.mode = mode;
         }
     }
 
@@ -159,8 +202,7 @@ impl WorkspaceModel {
         let i = usize::from(workspace - 1);
         let mode = m.default_mode_for(i);
         let ws = &mut m.workspaces[i];
-        ws.manual_layout = false;
-        ws.automatic_layout = false;
+        ws.layout_source = LayoutSource::Default;
         ws.preselect = None;
         ws.mode = mode;
     }
@@ -172,7 +214,7 @@ impl WorkspaceModel {
                 let ws = &mut m.workspaces[i];
                 ws.scrolling_columns = m.options.columns(i);
                 ws.scroll_start = ws.viewport().start;
-                if ws.manual_layout {
+                if ws.layout_source == LayoutSource::Manual {
                     continue;
                 }
                 let rule = self
@@ -186,10 +228,10 @@ impl WorkspaceModel {
                     .max_by_key(|r| (r.min_tiles, r.monitor.is_some()));
                 if let Some(r) = rule {
                     ws.mode = r.mode;
-                    ws.automatic_layout = true;
-                } else if ws.automatic_layout {
+                    ws.layout_source = LayoutSource::Automatic;
+                } else if ws.layout_source == LayoutSource::Automatic {
                     ws.mode = default;
-                    ws.automatic_layout = false;
+                    ws.layout_source = LayoutSource::Default;
                 }
             }
         }

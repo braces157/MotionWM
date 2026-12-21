@@ -9,7 +9,6 @@ use crate::render::compositor::state::{HandoffReason, WaitReason};
 
 const NS_PER_MS: u64 = 1_000_000;
 pub const HANDOFF_BOUNDS_TOLERANCE_PX: u32 = 2;
-pub const ALIGNED_CROSSFADE_NS: u64 = 16 * NS_PER_MS;
 pub const COLD_ENTER_MIN_HOLD_NS: u64 = 16 * NS_PER_MS;
 pub const ENTER_PROBE_DELAY_NS: u64 = 16 * NS_PER_MS;
 pub const BASE_REPAINT_LIMIT_NS: u64 = 120 * NS_PER_MS;
@@ -145,14 +144,13 @@ pub fn check_native_alignment(
     }
 }
 
-/// Per-tile timing plan governing WGC probing, post-slide wait, and handoff crossfade.
+/// Per-tile timing plan governing WGC probing and the post-slide wait.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct HandoffPlan {
     pub probe_not_before_ns: u64,
     pub slide_end_ns: u64,
     pub hard_deadline_ns: u64,
     pub present_grace_ns: u64,
-    pub handoff_fade_ns: u64,
     pub wait_reason: Option<WaitReason>,
     pub is_reversed_growth: bool,
 }
@@ -187,7 +185,6 @@ impl HandoffPlan {
                 slide_end_ns,
                 hard_deadline_ns: slide_end_ns,
                 present_grace_ns: 0,
-                handoff_fade_ns: 0,
                 wait_reason: None,
                 is_reversed_growth: false,
             },
@@ -200,12 +197,11 @@ impl HandoffPlan {
                     slide_end_ns,
                     hard_deadline_ns: slide_end_ns.saturating_add(extra),
                     present_grace_ns,
-                    handoff_fade_ns: 0,
                     wait_reason: Some(WaitReason::DividerRepaint),
                     is_reversed_growth: false,
                 }
             }
-            TileTransitionShape::Grow { cached_dest, .. } => {
+            TileTransitionShape::Grow { .. } => {
                 if is_reversed_growth {
                     let extra = adaptive_extra_ns.clamp(220 * NS_PER_MS, REVERSAL_MAX_EXTRA_NS);
                     Self {
@@ -213,7 +209,6 @@ impl HandoffPlan {
                         slide_end_ns,
                         hard_deadline_ns: slide_end_ns.saturating_add(extra),
                         present_grace_ns: present_grace_ns.max(16 * NS_PER_MS),
-                        handoff_fade_ns: if cached_dest { ALIGNED_CROSSFADE_NS } else { 0 },
                         wait_reason: Some(WaitReason::ReversalStability),
                         is_reversed_growth: true,
                     }
@@ -235,13 +230,12 @@ impl HandoffPlan {
                         slide_end_ns,
                         hard_deadline_ns: base,
                         present_grace_ns,
-                        handoff_fade_ns: if cached_dest { ALIGNED_CROSSFADE_NS } else { 0 },
                         wait_reason: Some(WaitReason::ExposedRegionPaint),
                         is_reversed_growth: false,
                     }
                 }
             }
-            TileTransitionShape::Reshape { cached_dest } => {
+            TileTransitionShape::Reshape { .. } => {
                 let hard = slide_end_ns
                     .saturating_add(BASE_TRANSFER_EXTRA_NS.max(adaptive_extra_ns))
                     .max(start_ns.saturating_add(LARGE_REFLOW_MIN_BUDGET_NS));
@@ -250,7 +244,6 @@ impl HandoffPlan {
                     slide_end_ns,
                     hard_deadline_ns: hard,
                     present_grace_ns,
-                    handoff_fade_ns: if cached_dest { ALIGNED_CROSSFADE_NS } else { 0 },
                     wait_reason: Some(WaitReason::ExposedRegionPaint),
                     is_reversed_growth,
                 }
@@ -271,7 +264,6 @@ impl HandoffPlan {
                     slide_end_ns,
                     hard_deadline_ns: slide_end_ns.saturating_add(extra),
                     present_grace_ns: present_grace_ns.max(16 * NS_PER_MS),
-                    handoff_fade_ns: if cached_dest { ALIGNED_CROSSFADE_NS } else { 0 },
                     wait_reason: Some(WaitReason::DpiTransferSettle),
                     is_reversed_growth,
                 }
@@ -317,15 +309,9 @@ impl HandoffPlan {
         }
     }
 
-    /// Selects the handoff fade duration for retiring the compositor stage.
-    ///
-    /// Because `MonitorStage` holds an opaque stationary wallpaper visual behind
-    /// `tiles_layer`, fading `node.group` opacity from `1.0 -> 0.0` would flash desktop
-    /// wallpaper for 16 ms instead of crossfading to the native window. Smooth visual
-    /// crossfading happens inside `node.group` (Layer 4 `validated_visual` fading in
-    /// over `source_layer` before stage hide), followed by a clean 0 ms atomic stage cut
-    /// once native bounds and validated content are pixel-aligned.
-    pub fn fade_duration_ns(
+    /// The opaque stage would expose wallpaper during a fade. Retire it atomically
+    /// once the native window is ready, even for a cached or validated layout.
+    pub const fn fade_duration_ns(
         &self,
         _shape: TileTransitionShape,
         _has_validated_gpu_surface: bool,
@@ -375,6 +361,29 @@ mod tests {
     }
 
     #[test]
+    fn cached_growth_retires_the_stage_atomically_even_when_aligned() {
+        let shape = TileTransitionShape::Grow {
+            cached_dest: true,
+            is_divider: false,
+        };
+        let plan = HandoffPlan::build(
+            shape,
+            0,
+            180 * NS_PER_MS,
+            8_333_333,
+            Rect::new(0, 0, 64, 64),
+            Rect::new(0, 0, 128, 64),
+            false,
+            false,
+            0,
+        );
+        assert_eq!(
+            plan.fade_duration_ns(shape, true, HandoffReason::ValidatedFrame),
+            0
+        );
+    }
+
+    #[test]
     fn popout_plan_uses_the_slide_deadline_without_wait_or_fade() {
         let from = Rect::new(119, 32, 1354, 1736);
         let to = crate::timeline::Pose::exit_popout(from).rect;
@@ -393,7 +402,14 @@ mod tests {
         assert_eq!(plan.slide_end_ns, 260 * NS_PER_MS);
         assert_eq!(plan.hard_deadline_ns, plan.slide_end_ns);
         assert_eq!(plan.present_grace_ns, 0);
-        assert_eq!(plan.handoff_fade_ns, 0);
+        assert_eq!(
+            plan.fade_duration_ns(
+                TileTransitionShape::PopOut,
+                false,
+                HandoffReason::MotionCompleted
+            ),
+            0
+        );
         assert_eq!(plan.wait_reason, None);
         assert!(!plan.is_reversed_growth);
         assert!(!TileTransitionShape::PopOut.exposes_new_pixels());

@@ -206,12 +206,16 @@ impl Bindings {
 
 impl HotkeyRouter {
     pub fn configure(&mut self, cfg: &MotionConfig) -> Result<(), String> {
-        self.bindings = Bindings::compile(cfg)?;
+        self.install_bindings(cfg, Bindings::compile(cfg)?);
+        Ok(())
+    }
+
+    pub(crate) fn install_bindings(&mut self, cfg: &MotionConfig, bindings: Bindings) {
+        self.bindings = bindings;
         self.pending_binding = None;
         self.set_resize_step_percent(cfg.input.resize_step_percent);
         self.change_mode(Mode::Custom(None));
         self.held_direction = None;
-        Ok(())
     }
     pub(super) fn change_mode(&mut self, mode: Mode) {
         self.mode_epoch = self.mode_epoch.wrapping_add(1);
@@ -296,7 +300,7 @@ mod tests {
     }
     #[test]
     fn modes_and_reload_keep_release_ownership() {
-        let config = MotionConfig::from_toml_str(
+        let prepared = crate::config::PreparedConfig::from_toml_str(
             r#"
             [bindings]
             "Win+Q" = "unbind"
@@ -308,7 +312,7 @@ mod tests {
         )
         .unwrap();
         let mut r = HotkeyRouter::default();
-        r.configure(&config).unwrap();
+        r.install_bindings(&prepared.config, prepared.bindings);
         key(&mut r, vk::LWIN, true);
         assert_eq!(key(&mut r, vk::KEY_Q, true), InputAction::PassThrough);
         r.reset_modifiers();

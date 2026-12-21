@@ -58,8 +58,6 @@ impl WinEventWatcher {
             OBJID_WINDOW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
         };
 
-        *EVENT_TX.lock().expect("event tx lock") = Some(tx);
-
         unsafe extern "system" fn win_event_cb(
             _hook: HWINEVENTHOOK,
             event: u32,
@@ -115,6 +113,8 @@ impl WinEventWatcher {
         if hooks.is_empty() {
             return Err("SetWinEventHook failed to register any WinEvent range".to_owned());
         }
+        // Out-of-context events are delivered by this thread's message loop.
+        *EVENT_TX.lock().expect("event tx lock") = Some(tx);
         Ok(Self { hooks })
     }
 }

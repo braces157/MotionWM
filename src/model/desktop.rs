@@ -339,10 +339,8 @@ impl Session {
                     return false;
                 }
                 ws.ensure_focus();
-                if !ws.manual_layout
-                    && let Some(mode) = mon.options.profile(i).and_then(|p| p.mode)
-                {
-                    ws.mode = mode;
+                if let Some(mode) = mon.options.profile(i).and_then(|p| p.mode) {
+                    ws.apply_default(mode);
                 }
                 if i < mon.workspaces.len() {
                     mon.workspaces[i] = ws;
@@ -550,6 +548,82 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn v1_layout_flags_round_trip_and_preserve_precedence() {
+        use crate::config::MotionConfig;
+        use LayoutMode::{Dwindle, EqualColumns, Grid, Rows, Scrolling};
+
+        let mut original = screens();
+        open(&mut original, 1, 0, 1, None);
+        open(&mut original, 2, 1, 1, None);
+        let rule = AutoLayout {
+            monitor: None,
+            workspace: 1,
+            min_tiles: 1,
+            mode: Grid,
+        };
+        original.configure_auto_layouts(&[rule]);
+        original.set_workspace_layout_mode(1, 1, Dwindle).unwrap();
+        let session = Session::capture(&original, &keys(), ids(&original));
+        let wire = serde_json::to_value(session).unwrap();
+        assert_eq!(wire["version"], 1);
+        for (monitor, slot, manual, automatic) in [
+            (0, 1, false, false),
+            (0, 0, false, true),
+            (1, 0, true, false),
+        ] {
+            let ws = &wire["screens"][monitor]["workspaces"][slot];
+            assert_eq!(ws["manual_layout"], manual);
+            assert_eq!(ws["automatic_layout"], automatic);
+            assert!(ws.get("layout_source").is_none());
+        }
+        let saved: Session = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&saved).unwrap(), wire);
+
+        let cfg = MotionConfig::from_toml_str(
+            "[[workspaces]]\nname = 'main'\nworkspace = 1\nmode = 'rows'",
+        )
+        .unwrap();
+        let mut live = screens();
+        open(&mut live, 1, 0, 1, None);
+        open(&mut live, 2, 1, 1, None);
+        live.configure_profiles(&cfg, false);
+        assert!(saved.restore(
+            &mut live,
+            &keys(),
+            ids(&original),
+            &[],
+            &mut Disconnected::default()
+        ));
+        let modes = |m: &WorkspaceModel| [0, 1].map(|i| m.workspace_layout_mode(i, 1).unwrap());
+        assert_eq!(modes(&live), [Rows, Dwindle]);
+        assert_eq!(live.workspace_layout_mode(0, 2), Some(EqualColumns));
+        let mut cfg = std::sync::Arc::try_unwrap(cfg).unwrap();
+        cfg.workspaces[0].mode = Some(Scrolling);
+        cfg.auto_layouts.push(rule);
+        live.configure_profiles(&cfg, false);
+        assert_eq!(modes(&live), [Grid, Dwindle]);
+        live.move_workspace(0).unwrap();
+        assert_eq!(modes(&live), [Dwindle, Scrolling]);
+        live.refresh_layouts();
+        assert_eq!(modes(&live), [Dwindle, Grid]);
+        live.configure_auto_layouts(&[]);
+        assert_eq!(modes(&live), [Dwindle, Scrolling]);
+        live.reset_layout(0, 1);
+        assert_eq!(modes(&live), [Scrolling, Scrolling]);
+    }
+
+    #[test]
+    fn v1_missing_layout_flags_default_to_false() {
+        let expected = serde_json::to_value(AuthoritativeWorkspace::default()).unwrap();
+        let mut legacy = expected.clone();
+        let fields = legacy.as_object_mut().unwrap();
+        fields.remove("manual_layout");
+        fields.remove("automatic_layout");
+        let restored: AuthoritativeWorkspace = serde_json::from_value(legacy).unwrap();
+        assert_eq!(serde_json::to_value(restored).unwrap(), expected);
     }
 
     #[test]

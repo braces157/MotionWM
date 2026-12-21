@@ -274,6 +274,33 @@ pub struct RuleEngine {
     rules: Vec<WindowRule>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct RuleDecision<'a> {
+    pub action: WindowRuleAction,
+    pub reason: &'a str,
+    matched_rule: bool,
+}
+
+impl RuleDecision<'_> {
+    fn fallback(action: WindowRuleAction, reason: &'static str) -> Self {
+        Self {
+            action,
+            reason,
+            matched_rule: false,
+        }
+    }
+
+    /// Fixed-size windows keep their original placement unless a float rule won.
+    pub fn float_options(self) -> Option<(bool, bool)> {
+        match self.action {
+            WindowRuleAction::Float { centered, topmost } if self.matched_rule => {
+                Some((centered, topmost))
+            }
+            _ => None,
+        }
+    }
+}
+
 impl Default for RuleEngine {
     fn default() -> Self {
         Self::with_builtin_defaults(Vec::new()).expect("builtin rules are valid")
@@ -321,15 +348,20 @@ impl RuleEngine {
     }
 
     pub fn evaluate(&self, id: &WindowIdentity) -> WindowRuleAction {
-        self.explain(id).0
+        self.decide(id).action
     }
 
     pub fn explain(&self, id: &WindowIdentity) -> (WindowRuleAction, &str) {
+        let decision = self.decide(id);
+        (decision.action, decision.reason)
+    }
+
+    pub fn decide(&self, id: &WindowIdentity) -> RuleDecision<'_> {
         use WindowRuleAction::*;
         if id.process_name.eq_ignore_ascii_case("SnippingTool")
             || id.class_name.eq_ignore_ascii_case("tooltips_class32")
         {
-            return (Ignore, "system overlay");
+            return RuleDecision::fallback(Ignore, "system overlay");
         }
         for rule in &self.rules {
             if rule.matches(id) {
@@ -338,17 +370,21 @@ impl RuleEngine {
                 {
                     break;
                 }
-                return (rule.action, &rule.name);
+                return RuleDecision {
+                    action: rule.action,
+                    reason: &rule.name,
+                    matched_rule: true,
+                };
             }
         }
         if id.process_inaccessible {
-            return (Ignore, "inaccessible process");
+            return RuleDecision::fallback(Ignore, "inaccessible process");
         }
         if id.is_tool_window {
-            return (Ignore, "tool or non-activating window");
+            return RuleDecision::fallback(Ignore, "tool or non-activating window");
         }
         if !id.is_resizable {
-            return (
+            return RuleDecision::fallback(
                 Float {
                     centered: true,
                     topmost: true,
@@ -356,7 +392,7 @@ impl RuleEngine {
                 "fixed size",
             );
         }
-        (Tile, "default")
+        RuleDecision::fallback(Tile, "default")
     }
 }
 

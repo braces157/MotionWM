@@ -1,0 +1,785 @@
+use super::*;
+
+pub(super) enum IpcCommand {
+    Request {
+        req: IpcRequest,
+        reply: Sender<IpcResponse>,
+    },
+}
+
+pub(super) struct PendingReload {
+    pub(super) reply: Sender<IpcResponse>,
+    pub(super) deadline_ms: u64,
+    pub(super) targets: Vec<(HandleFingerprint, Rect)>,
+}
+
+impl PendingReload {
+    pub(super) fn result(
+        &self,
+        now_ms: u64,
+        mut frame: impl FnMut(HandleFingerprint) -> Option<Rect>,
+    ) -> Option<IpcResponse> {
+        if self.targets.iter().all(|&(fp, target)| {
+            frame(fp).is_some_and(|bounds| Controller::<Win32Backend>::bounds_match(target, bounds))
+        }) {
+            Some(IpcResponse::ok("reloaded configuration"))
+        } else if now_ms >= self.deadline_ms {
+            Some(IpcResponse::err(
+                "Configuration loaded, but Windows did not confirm all requested window bounds.",
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+pub(super) struct IpcDrainOutcome {
+    pub(super) reset_previews: bool,
+    pub(super) reloaded: bool,
+    pub(super) reload_reply: Option<Sender<IpcResponse>>,
+}
+
+pub(super) fn display_keys(displays: &[DisplayInfo]) -> Vec<String> {
+    displays
+        .iter()
+        .map(|d| {
+            if d.stable_id.is_empty()
+                || displays
+                    .iter()
+                    .filter(|other| other.stable_id == d.stable_id)
+                    .count()
+                    > 1
+            {
+                d.device_name.clone()
+            } else {
+                d.stable_id.clone()
+            }
+        })
+        .collect()
+}
+
+pub(super) fn desktop_model(
+    displays: &[DisplayInfo],
+    config: &MotionConfig,
+) -> Option<WorkspaceModel> {
+    if displays
+        .iter()
+        .any(|d| d.work_rect.is_empty() || d.monitor_rect.is_empty())
+    {
+        return None;
+    }
+    let primary = displays.iter().position(|d| d.is_primary).unwrap_or(0);
+    let specs = displays
+        .iter()
+        .map(|d| d.to_monitor_spec(1, config.gap_config()))
+        .collect();
+    let mut model = WorkspaceModel::new(specs, primary).ok()?;
+    apply_layout_defaults(&mut model, None, config);
+    Some(model)
+}
+
+pub(super) fn drain_requests(
+    ipc_rx: &Receiver<IpcCommand>,
+    reload_requested: bool,
+    mut handle: impl FnMut(&IpcRequest) -> IpcResponse,
+) -> IpcDrainOutcome {
+    let mut reset_previews = false;
+    let mut reloaded = false;
+    let mut reload_reply = None;
+    let requests = reload_requested
+        .then_some((IpcRequest::Reload, None))
+        .into_iter()
+        .chain(
+            ipc_rx
+                .try_iter()
+                .map(|IpcCommand::Request { req, reply }| (req, Some(reply))),
+        );
+    for (req, reply) in requests {
+        let resp = handle(&req);
+        reset_previews |=
+            resp.ok && !matches!(req, IpcRequest::Status | IpcRequest::Explain { .. });
+        if resp.ok && matches!(req, IpcRequest::Reload | IpcRequest::ReloadChecked { .. }) {
+            // One accepted revision per placement pass. Leave subsequent requests
+            // queued so a later reload cannot acknowledge different bytes.
+            reloaded = true;
+            reload_reply = reply;
+            break;
+        }
+        if let Some(reply) = reply {
+            let _ = reply.send(resp);
+        } else if !resp.ok {
+            eprintln!("MotionWM reload failed: {}", resp.message);
+        }
+    }
+    IpcDrainOutcome {
+        reset_previews,
+        reloaded,
+        reload_reply,
+    }
+}
+
+fn apply_layout_defaults(
+    model: &mut WorkspaceModel,
+    previous: Option<&crate::config::LayoutSection>,
+    config: &MotionConfig,
+) {
+    let configured_modes = config.layout.modes();
+    model.configure_workspaces(
+        if config.layout.persistent_empty_workspaces {
+            config.layout.local_workspaces_per_monitor
+        } else {
+            1
+        },
+        config.layout.max_workspaces_per_monitor,
+        config.layout.default_mode,
+        &configured_modes,
+    );
+    for monitor in 0..model.monitor_count() {
+        let open = model.open_workspace_count(monitor);
+        for ws_num in 1..=(open as u8) {
+            let mode = config.layout.mode_for_workspace(ws_num);
+            if previous.is_some_and(|old| old.mode_for_workspace(ws_num) == mode) {
+                continue;
+            }
+            model.reset_layout(monitor, ws_num);
+        }
+    }
+    model.configure_profiles(config, false);
+}
+
+pub(super) fn reload_response(error: Option<crate::controller::ControllerError>) -> IpcResponse {
+    match error {
+        Some(err) => IpcResponse::err(format!(
+            "Configuration loaded, but window placement failed. MotionWM will retry. {err}"
+        )),
+        None => IpcResponse::ok("reloaded configuration"),
+    }
+}
+
+pub(super) fn reload_config(
+    path: Option<&Path>,
+    request: &IpcRequest,
+) -> Result<PreparedConfig, String> {
+    use sha2::{Digest, Sha256};
+    let IpcRequest::ReloadChecked {
+        path: expected,
+        sha256,
+    } = request
+    else {
+        return load_or_default_config(path);
+    };
+    let active = path.ok_or("the session uses built-in defaults")?;
+    // Resolve paths lexically. Never open a path supplied by an IPC client.
+    let absolute = |p: &Path| std::path::absolute(p).map_err(|e| e.to_string());
+    if absolute(active)? != absolute(expected)? {
+        return Err("the session is using a different configuration file".into());
+    }
+    let contents = std::fs::read_to_string(active).map_err(|e| e.to_string())?;
+    if &crate::hex_bytes(&Sha256::digest(contents.as_bytes())) != sha256 {
+        return Err("configuration changed after save. Reload the file in Settings.".into());
+    }
+    PreparedConfig::from_toml_str(&contents).map_err(|e| e.to_string())
+}
+
+pub(super) fn load_or_default_config(path: Option<&Path>) -> Result<PreparedConfig, String> {
+    match path {
+        Some(p) => PreparedConfig::load_file(p),
+        None => PreparedConfig::new(MotionConfig::default()),
+    }
+    .map_err(|e| e.to_string())
+}
+
+pub(super) fn refreshed_model(
+    current: &WorkspaceModel,
+    last_displays: &[DisplayInfo],
+    next: WorkspaceModel,
+    displays: &[DisplayInfo],
+    disconnected: &mut Disconnected,
+) -> Option<WorkspaceModel> {
+    if displays == last_displays {
+        // Installation committed the model before placement failed.
+        // Keep intervening user changes and the reconnect cache.
+        Some(current.clone())
+    } else {
+        disconnected.reconcile(
+            current,
+            &display_keys(last_displays),
+            next,
+            &display_keys(displays),
+        )
+    }
+}
+
+impl DesktopState {
+    pub(super) fn supersede_reload(&mut self) {
+        if let Some(previous) = self.pending_reload.take() {
+            let _ = previous
+                .reply
+                .send(IpcResponse::err("Superseded by another reload."));
+        }
+    }
+
+    pub(super) fn settle_reload(
+        &mut self,
+        now_ms: u64,
+        frame: impl FnMut(HandleFingerprint) -> Option<Rect>,
+    ) {
+        if let Some(pending) = &self.pending_reload
+            && let Some(result) = pending.result(now_ms, frame)
+        {
+            let _ = pending.reply.send(result);
+            self.pending_reload = None;
+        }
+    }
+
+    pub(super) fn defer_reload(
+        &mut self,
+        reply: Sender<IpcResponse>,
+        now_ms: u64,
+        targets: Vec<(HandleFingerprint, Rect)>,
+    ) {
+        self.pending_reload = Some(PendingReload {
+            reply,
+            deadline_ms: now_ms.saturating_add(1200),
+            targets,
+        });
+    }
+
+    pub(super) fn take_due_refresh(&mut self, now_ms: u64, model: &WorkspaceModel) -> bool {
+        if self.refresh_at.is_some_and(|due| now_ms >= due)
+            && !model.is_paused()
+            && model.dragging_window().is_none()
+        {
+            self.refresh_at = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn retry(&mut self, now_ms: u64) {
+        self.refresh_at = Some(now_ms.saturating_add(1000));
+    }
+
+    // install_desktop commits its model even when native placement fails.
+    // Keep any earlier display notification on success.
+    pub(super) fn install<B: PlatformBackend>(
+        &mut self,
+        controller: &mut Controller<B>,
+        model: WorkspaceModel,
+        motion: crate::config::MotionSection,
+        now_ns: u64,
+        focus: bool,
+    ) -> Result<(), crate::controller::ControllerError> {
+        let result = controller.install_desktop(model, motion, now_ns, focus);
+        self.placement_pending = result.is_err();
+        if self.placement_pending {
+            self.retry(now_ns / 1_000_000);
+        }
+        result
+    }
+}
+
+impl LiveSession {
+    pub(super) fn refresh_displays(&mut self, now_ns: u64) {
+        let now_ms = now_ns / 1_000_000;
+        if !self
+            .desktop
+            .take_due_refresh(now_ms, self.controller.model())
+        {
+            return;
+        }
+        let Ok(report) = inspect_displays(self.config.gap_config()) else {
+            self.desktop.retry(now_ms);
+            return;
+        };
+        if report.displays == self.desktop.displays && !self.desktop.placement_pending {
+            return;
+        }
+        let Some(mut model) = desktop_model(&report.displays, &self.config).and_then(|next| {
+            refreshed_model(
+                self.controller.model(),
+                &self.desktop.displays,
+                next,
+                &report.displays,
+                &mut self.desktop.disconnected,
+            )
+        }) else {
+            self.desktop.retry(now_ms);
+            return;
+        };
+        model.configure_profiles(
+            &self.config,
+            tabs_available(&self.config, self.bars.server.as_ref()),
+        );
+        self.renderer.cancel_and_hide();
+        self.pacer.set_active(false);
+        self.renderer.clear_capture();
+        self.focus.pending = None;
+        self.focus.launcher = None;
+        self.focus.hover.clear();
+        let focus = self
+            .controller
+            .backend()
+            .foreground_hwnd()
+            .is_some_and(|h| self.windows.by_hwnd.contains_key(&h));
+        let placement = self.desktop.install(
+            &mut self.controller,
+            model,
+            self.config.motion,
+            now_ns,
+            focus,
+        );
+
+        if let Err(err) = placement {
+            eprintln!("Display placement failed: {err}");
+        }
+        if self.desktop.displays != report.displays {
+            self.desktop.displays = report.displays;
+            self.renderer.rebuild(&self.desktop.displays, &self.config);
+        }
+        sync_visible_windows(self.controller.model(), &mut self.renderer);
+        let focused = self.controller.model().focused_window();
+        apply_all_decorations(
+            &mut self.controller,
+            &self.windows.by_hwnd,
+            focused,
+            &self.config,
+        );
+        self.focus.last_foreground = self.controller.backend().foreground_hwnd();
+        ensure_bars(
+            &mut self.bars.child,
+            self.controller.model(),
+            &self.config,
+            self.bars.server.as_ref(),
+        );
+        if !self.desktop.placement_pending
+            && let Some(ws) = self.bars.server.as_ref()
+        {
+            ws.update_snapshot(build_bar_snapshot(self.controller.model(), &self.windows));
+            ws.publish_event("monitor_updated", json!({}));
+        }
+    }
+
+    pub(super) fn process_ipc(
+        &mut self,
+        ipc_rx: &Receiver<IpcCommand>,
+        reload_requested: bool,
+        kb_hook: &KeyboardHookGuard,
+        now_ns: u64,
+    ) -> bool {
+        let now_ms = now_ns / 1_000_000;
+        let previous_paused = self.controller.model().is_paused();
+        let previous = Arc::clone(&self.config);
+        let ipc_outcome = self.drain_ipc_requests(ipc_rx, reload_requested, kb_hook);
+        let reset_previews = ipc_outcome.reset_previews;
+
+        if ipc_outcome.reloaded {
+            self.desktop.supersede_reload();
+            if !self.config.appearance.hover_highlight {
+                self.focus.hover.clear();
+                self.focus.hover_dirty = false;
+            }
+            let ignored_hwnds: Vec<isize> = self
+                .windows
+                .by_hwnd
+                .iter_mut()
+                .filter_map(|(&hwnd, meta)| {
+                    let decision = self.rules.decide(&meta.identity());
+                    meta.float_options = decision.float_options();
+                    (decision.action == WindowRuleAction::Ignore).then_some(hwnd)
+                })
+                .collect();
+            for hwnd in ignored_hwnds {
+                self.unmanage_window(hwnd, true, now_ns);
+            }
+            let highlighted = self.focus.hover.highlighted(
+                self.controller.model().focused_window(),
+                self.config.appearance.hover_highlight,
+            );
+            apply_all_decorations(
+                &mut self.controller,
+                &self.windows.by_hwnd,
+                highlighted,
+                &self.config,
+            );
+        }
+
+        let layout_changed = ipc_outcome.reloaded
+            && (self.desktop.placement_pending
+                || previous.layout != self.config.layout
+                || previous.auto_layouts != self.config.auto_layouts
+                || previous.gaps != self.config.gaps
+                || previous.workspaces != self.config.workspaces
+                || previous.appearance != self.config.appearance);
+        if reset_previews
+            || layout_changed
+            || (self.renderer.is_visible()
+                && !self.controller.has_active_previews()
+                && !self.renderer.has_post_slide_hold())
+        {
+            self.renderer.cancel_and_hide();
+            self.controller.cancel_previews();
+            self.pacer.set_active(false);
+            self.renderer.clear_capture();
+        }
+        if previous.motion != self.config.motion || previous.appearance != self.config.appearance {
+            self.renderer
+                .reconfigure_or_switch(&self.desktop.displays, &self.config);
+            sync_visible_windows(self.controller.model(), &mut self.renderer);
+        }
+        if ipc_outcome.reloaded
+            && let Some(ws) = &self.bars.server
+        {
+            ws.set_appearance(&self.config.appearance);
+        }
+        let mut placement_error = None;
+        if layout_changed {
+            let mut next = self.controller.model().clone();
+            apply_layout_defaults(&mut next, Some(&previous.layout), &self.config);
+            next.configure_profiles(
+                &self.config,
+                tabs_available(&self.config, self.bars.server.as_ref()),
+            );
+            let placement = self.desktop.install(
+                &mut self.controller,
+                next,
+                self.config.motion,
+                now_ns,
+                false,
+            );
+
+            if let Err(err) = placement {
+                eprintln!("Reload placement failed: {err}");
+                placement_error = Some(err);
+            }
+            sync_visible_windows(self.controller.model(), &mut self.renderer);
+        }
+        if let Some(reply) = ipc_outcome.reload_reply {
+            if layout_changed && placement_error.is_none() {
+                self.desktop
+                    .defer_reload(reply, now_ms, self.controller.pending_bounds());
+            } else {
+                let _ = reply.send(reload_response(placement_error));
+            }
+        }
+        if (ipc_outcome.reloaded || previous_paused != self.controller.model().is_paused())
+            && let Some(ws) = &self.bars.server
+        {
+            ensure_bars(
+                &mut self.bars.child,
+                self.controller.model(),
+                &self.config,
+                Some(ws),
+            );
+            ws.update_snapshot(build_bar_snapshot(self.controller.model(), &self.windows));
+            ws.publish_event("workspace_updated", json!({}));
+        }
+
+        reset_previews
+    }
+
+    fn drain_ipc_requests(
+        &mut self,
+        ipc_rx: &Receiver<IpcCommand>,
+        reload_requested: bool,
+        kb_hook: &KeyboardHookGuard,
+    ) -> IpcDrainOutcome {
+        drain_requests(ipc_rx, reload_requested, |req| match *req {
+            IpcRequest::Explain { hwnd } => {
+                let handle = hwnd.or_else(|| self.controller.backend().foreground_hwnd());
+                let meta = handle
+                    .and_then(|h| self.windows.by_hwnd.get(&h))
+                    .filter(|m| self.controller.backend().is_window_valid(m.fingerprint));
+                let identity = meta.map(ManagedMeta::identity).or_else(|| {
+                    handle
+                        .and_then(|h| self.controller.backend().inspect_window(h))
+                        .map(|w| w.identity)
+                });
+                if let Some(id) = identity {
+                    let (action, reason) = self.rules.explain(&id);
+                    let placement = meta
+                        .and_then(|m| self.controller.model().window(m.window_id))
+                        .map_or_else(
+                            || "unmanaged".to_owned(),
+                            |w| {
+                                format!(
+                                    "monitor={} workspace={} mode={:?} stack={:?} minimum={:?}",
+                                    w.monitor,
+                                    w.workspace,
+                                    w.mode,
+                                    self.controller.model().stack_members(w.id),
+                                    w.min_size
+                                )
+                            },
+                        );
+                    IpcResponse::ok(format!(
+                        "hwnd={} process={} class={} resizable={} rule={reason:?} action={action:?} {placement}",
+                        handle.unwrap_or_default(),
+                        id.process_name,
+                        id.class_name,
+                        id.is_resizable
+                    ))
+                } else {
+                    IpcResponse::err(
+                        "window unavailable or excluded before matching (hidden, cloaked, owned or child)",
+                    )
+                }
+            }
+            IpcRequest::Status => IpcResponse {
+                ok: true,
+                message: format!(
+                    "running (paused={}, gen={}, displays={}, managed={}, hidden={}, layout={}, {})",
+                    self.controller.model().is_paused(),
+                    self.controller.model().generation(),
+                    self.controller.model().monitor_count(),
+                    self.windows.by_hwnd.len(),
+                    self.controller.recovery().hidden_count(),
+                    active_layout(self.controller.model()).as_str(),
+                    self.renderer.status_detail()
+                ),
+                paused: Some(self.controller.model().is_paused()),
+                generation: Some(self.controller.model().generation()),
+                managed_windows: Some(self.windows.by_hwnd.len()),
+                hidden_windows: Some(self.controller.recovery().hidden_count()),
+            },
+            IpcRequest::TogglePause => {
+                let next = !self.controller.model().is_paused();
+                self.controller.model_mut().set_paused(next);
+                IpcResponse::ok(format!("paused={next}"))
+            }
+            IpcRequest::Reload | IpcRequest::ReloadChecked { .. } => {
+                match reload_config(self.config_path.as_deref(), req) {
+                    Ok(new) if new.config.bar_compat != self.config.bar_compat => IpcResponse::err(
+                        "bar access or listener changed. Restart MotionWM to apply this file.",
+                    ),
+                    Ok(new) => {
+                        kb_hook.install_bindings(&new.config, new.bindings);
+                        self.controller.set_motion(new.config.motion);
+                        self.config = new.config;
+                        self.rules = new.rules;
+
+                        IpcResponse::ok("reloaded configuration")
+                    }
+                    Err(err) => IpcResponse::err(format!("reload rejected: {err}")),
+                }
+            }
+            IpcRequest::Recover => {
+                let rep = self.controller.recover_windows();
+                IpcResponse::ok(format!(
+                    "recovered: restored={}, skipped_stale={}, failed={}",
+                    rep.restored, rep.skipped_stale, rep.failed
+                ))
+            }
+            IpcRequest::Stop => {
+                self.shutdown_flag.store(true, Ordering::Release);
+                IpcResponse::ok("stopping live MotionWM session")
+            }
+        })
+    }
+}
+
+pub(super) fn spawn_ipc_server(
+    ipc_tx: Sender<IpcCommand>,
+    ipc_shutdown: Arc<AtomicBool>,
+    ipc_wake: Arc<dyn Fn() + Send + Sync>,
+) -> std::io::Result<thread::JoinHandle<()>> {
+    thread::Builder::new()
+        .name("motionwm-ipc-server".to_owned())
+        .spawn(move || {
+            while !ipc_shutdown.load(Ordering::Acquire) {
+                let tx_clone = ipc_tx.clone();
+                let wake_req = Arc::clone(&ipc_wake);
+                let _ = serve_one_request(DEFAULT_IPC_PIPE, |req| {
+                    let (r_tx, r_rx) = mpsc::channel();
+                    if tx_clone
+                        .send(IpcCommand::Request {
+                            req: req.clone(),
+                            reply: r_tx,
+                        })
+                        .is_err()
+                    {
+                        return IpcResponse::err("session shutting down");
+                    }
+                    wake_req();
+                    r_rx.recv_timeout(Duration::from_secs(2))
+                        .unwrap_or_else(|_| IpcResponse::err("session timed out"))
+                });
+            }
+        })
+}
+
+pub(super) fn window_identities(
+    by_hwnd: &HashMap<isize, ManagedMeta>,
+) -> HashMap<WindowId, Identity> {
+    use windows::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    by_hwnd
+        .values()
+        .filter_map(|meta| {
+            let handle = meta.fingerprint;
+            if Win32Backend::current_pid(handle.hwnd) != Some(handle.pid) {
+                return None;
+            }
+            let process =
+                unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, handle.pid) }
+                    .ok()?;
+            let [mut created, mut exit, mut kernel, mut user] = [FILETIME::default(); 4];
+            let valid = unsafe {
+                GetProcessTimes(process, &mut created, &mut exit, &mut kernel, &mut user)
+            };
+            let _ = unsafe { CloseHandle(process) };
+            valid.ok()?;
+            let started =
+                (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+            Some((
+                meta.window_id,
+                Identity {
+                    handle,
+                    started,
+                    class: meta.bar_meta.class_name.clone(),
+                },
+            ))
+        })
+        .collect()
+}
+
+pub(super) fn active_layout(model: &WorkspaceModel) -> crate::model::LayoutMode {
+    let monitor = model.focused_monitor();
+    model
+        .active_workspace(monitor)
+        .and_then(|ws| model.workspace_layout_mode(monitor, ws))
+        .expect("active workspace")
+}
+
+pub(super) fn model_needs_bars(model: &WorkspaceModel, config: &MotionConfig) -> bool {
+    config.appearance.border_width > 0 || (config.appearance.stack_tabs && model.has_any_stack())
+}
+
+fn bars_executable(server: &CompatWsServer) -> Option<PathBuf> {
+    let endpoint = server.local_addr();
+    if !endpoint.ip().is_loopback() || endpoint.port() == 0 {
+        return None;
+    }
+    let ui = std::env::current_exe()
+        .ok()?
+        .with_file_name("MotionWMSettings.exe");
+    ui.is_file().then_some(ui)
+}
+
+// The layout needs to reserve tab space on the very first stack command.
+pub(super) fn tabs_available(config: &MotionConfig, server: Option<&CompatWsServer>) -> bool {
+    config.appearance.stack_tabs && server.and_then(bars_executable).is_some()
+}
+
+pub(super) fn ensure_bars(
+    child: &mut Option<std::process::Child>,
+    model: &WorkspaceModel,
+    config: &MotionConfig,
+    server: Option<&CompatWsServer>,
+) {
+    if let Some(process) = child {
+        if matches!(process.try_wait(), Ok(None)) {
+            return;
+        }
+        *child = None;
+    }
+    if let Some(server) = server
+        && model_needs_bars(model, config)
+    {
+        *child = start_bars(server);
+    }
+}
+
+fn start_bars(server: &CompatWsServer) -> Option<std::process::Child> {
+    use std::os::windows::process::CommandExt;
+    let ui = bars_executable(server)?;
+    let endpoint = server.local_addr();
+    let mut cmd = std::process::Command::new(ui);
+    cmd.env("MOTIONWM_BAR_PID", std::process::id().to_string())
+        .env("MOTIONWM_BAR_TOKEN", server.session_token())
+        .arg("--bars")
+        .arg("--endpoint")
+        .arg(endpoint.to_string())
+        .creation_flags(0x08000000);
+    cmd.spawn().ok()
+}
+
+pub(super) fn build_bar_snapshot(
+    model: &WorkspaceModel,
+    windows: &WindowRegistry,
+) -> BarStateSnapshot {
+    let ((resize, _), name) = KeyboardHookGuard::mode_snapshot();
+    bar_snapshot_for_mode(model, resize, name, windows)
+}
+
+pub(super) fn bar_snapshot_for_mode(
+    model: &WorkspaceModel,
+    in_resize_mode: bool,
+    name: Option<String>,
+    windows: &WindowRegistry,
+) -> BarStateSnapshot {
+    let mut snapshot = BarStateSnapshot::from_model(model, in_resize_mode, &|win_id| {
+        windows.get(win_id).map(|m| m.bar_meta.clone())
+    });
+    snapshot.custom_mode = name;
+    snapshot
+}
+
+impl Bars {
+    pub(super) fn start(
+        controller: &mut Controller<Win32Backend>,
+        config: &MotionConfig,
+        windows: &WindowRegistry,
+        initial_highlighted: Option<WindowId>,
+        compat_tx: Sender<CompatCommand>,
+        wake_fn: &Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        // Start GlazeWM-compatible WebSocket server for YASB / Caelestia / Zebar / custom bars.
+        let initial_snap = build_bar_snapshot(controller.model(), windows);
+        let bar_ws = if config.bar_compat.enabled {
+            let ws_wake = Arc::clone(wake_fn);
+            match CompatWsServer::start_with_wake(
+                &config.bar_compat.bind_addr,
+                initial_snap,
+                Some(compat_tx),
+                &config.bar_compat.trusted_clients,
+                move || ws_wake(),
+            ) {
+                Ok(server) => {
+                    println!(
+                        "Bar compatibility WebSocket listening on ws://{} (YASB/Caelestia/Zebar)",
+                        server.local_addr()
+                    );
+                    Some(server)
+                }
+                Err(err) => {
+                    eprintln!("warning: bar compatibility WebSocket unavailable: {err}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut bars_child = None;
+        if let Some(ws) = &bar_ws {
+            ws.set_appearance(&config.appearance);
+            ensure_bars(&mut bars_child, controller.model(), config, Some(ws));
+            if tabs_available(config, bar_ws.as_ref()) {
+                controller.model_mut().configure_profiles(config, true);
+                reapply_visible_bounds(controller, &windows.by_hwnd, initial_highlighted, config);
+                ws.update_snapshot(build_bar_snapshot(controller.model(), windows));
+                ws.publish_event("workspace_updated", json!({}));
+            }
+        }
+
+        Self {
+            server: bar_ws,
+            child: bars_child,
+            binding_mode: ((false, None), None),
+        }
+    }
+}

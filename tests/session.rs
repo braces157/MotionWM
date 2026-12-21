@@ -366,6 +366,39 @@ fn duplicate_startup_guard_blocks_second_instance_until_released() {
 }
 
 #[cfg(windows)]
+fn request_when_ready(pipe: &str, request: &IpcRequest) -> IpcResponse {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match send_request(pipe, request) {
+            Err(IpcError::ConnectFailed(_)) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            result => return result.expect("IPC client roundtrip"),
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn local_named_pipe_ipc_roundtrip_long_request() {
+    let pipe = format!(r"\\.\pipe\motionwm-test-long-{}", std::process::id());
+    let server_pipe = pipe.clone();
+    let request = IpcRequest::ReloadChecked {
+        path: PathBuf::from("資料/".repeat(3000)).join("motionwm.toml"),
+        sha256: "ab".repeat(32),
+    };
+    assert!(serde_json::to_vec(&request).unwrap().len() > 8192);
+    let server = std::thread::spawn(move || {
+        serve_one_request(&server_pipe, |_| IpcResponse::ok("received"))
+    });
+    assert_eq!(
+        request_when_ready(&pipe, &request),
+        IpcResponse::ok("received")
+    );
+    assert_eq!(server.join().unwrap().unwrap(), request);
+}
+
+#[cfg(windows)]
 #[test]
 fn local_named_pipe_ipc_roundtrip_status_and_stop() {
     let pipe_name = format!(r"\\.\pipe\motionwm-test-ipc-{}", std::process::id());
@@ -387,9 +420,7 @@ fn local_named_pipe_ipc_roundtrip_status_and_stop() {
         })
     });
 
-    // Brief yield so server calls CreateNamedPipeW before client connects.
-    std::thread::sleep(std::time::Duration::from_millis(25));
-    let resp = send_request(&pipe_name, &IpcRequest::Status).expect("IPC client roundtrip");
+    let resp = request_when_ready(&pipe_name, &IpcRequest::Status);
     assert!(resp.ok);
     assert_eq!(resp.message, expected);
     assert_eq!(resp.generation, Some(42));

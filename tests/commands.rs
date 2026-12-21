@@ -802,6 +802,13 @@ fn route_is_explainable_and_preserves_fixed_size_and_shell_exclusions() {
         action="route"
         workspace=3
         monitor=1
+
+        [[rules]]
+        name="fixed size"
+        process_equals="dialog.exe"
+        action="float"
+        centered=false
+        topmost=true
     "#,
     )
     .unwrap();
@@ -816,10 +823,15 @@ fn route_is_explainable_and_preserves_fixed_size_and_shell_exclusions() {
     assert_eq!(action.destination(0, 2), Some((1, 3)));
     assert_eq!(action.destination(0, 1), Some((0, 3)));
     id.is_resizable = false;
-    assert!(matches!(
-        rules.evaluate(&id),
-        WindowRuleAction::Float { .. }
-    ));
+    let decision = rules.decide(&id);
+    assert!(matches!(decision.action, WindowRuleAction::Float { .. }));
+    assert_eq!(decision.reason, "fixed size");
+    assert_eq!(decision.float_options(), None);
+    let dialog = WindowIdentity {
+        process_name: "dialog".into(),
+        ..id.clone()
+    };
+    assert_eq!(rules.decide(&dialog).float_options(), Some((false, true)));
     id.is_tool_window = true;
     assert_eq!(rules.evaluate(&id), WindowRuleAction::Ignore);
     id.process_name = "Reticle".into();

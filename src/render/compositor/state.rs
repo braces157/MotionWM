@@ -278,12 +278,6 @@ impl WindowStateMachine {
                 if !matches!(self.state, WindowCompositorState::Idle) {
                     self.interrupted_count = self.interrupted_count.saturating_add(1);
                 }
-                // Pass through Cancelled conceptually while preserving exact pose,
-                // then immediately prepare the replacement generation.
-                self.state = WindowCompositorState::Cancelled {
-                    generation: prev,
-                    preserved_pose: current_pose,
-                };
                 self.last_generation = new_generation;
                 self.state = WindowCompositorState::Preparing {
                     generation: new_generation,

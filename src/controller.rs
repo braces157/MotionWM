@@ -1,6 +1,9 @@
 use std::collections::HashMap;
 use std::fmt;
 
+mod policy;
+pub(crate) use policy::{FocusPolicy, MotionIntent};
+
 use crate::commands::{CommandDispatcher, ManagerCommand};
 use crate::config::MotionSection;
 use crate::lab::{LifecycleAction, PreviewLifecycle};
@@ -373,14 +376,21 @@ impl<B: PlatformBackend> Controller<B> {
         now_ns: u64,
         prepare: impl FnOnce(&mut MotionTimeline, &[TrackTarget], TransitionKind, Option<WindowId>),
     ) -> Result<ModelTransition, ControllerError> {
-        let scroll = command.scroll_step(&self.model);
-        let slide = command
-            .workspace_switch(&self.model)
-            .and_then(|(monitor, workspace)| {
-                let old = self.model.active_workspace(monitor)?;
-                Some((monitor, (i32::from(workspace) - i32::from(old)).signum()))
-            })
-            .or(scroll);
+        let intent = MotionIntent::new(command, &self.model);
+        self.execute_with_intent(intent, now_ns, prepare)
+    }
+
+    pub(crate) fn execute_with_intent(
+        &mut self,
+        intent: MotionIntent,
+        now_ns: u64,
+        prepare: impl FnOnce(&mut MotionTimeline, &[TrackTarget], TransitionKind, Option<WindowId>),
+    ) -> Result<ModelTransition, ControllerError> {
+        let MotionIntent {
+            command,
+            scroll,
+            slide,
+        } = intent;
         let closing = match command {
             ManagerCommand::CloseWindow { window } => window
                 .or_else(|| self.model.focused_window())
@@ -613,49 +623,9 @@ impl<B: PlatformBackend> Controller<B> {
             }
         }
 
-        // Native focus events, startup discovery and background reflows must not
-        // promote a window. Only explicit navigation or focus-changing commands request OS focus.
-        let moved_tile = matches!(command, ManagerCommand::DropTile { .. })
-            && kind != TransitionKind::SmallAdjustment;
-        let should_focus = moved_tile
-            || matches!(command, ManagerCommand::RouteWindow { handle, .. } if self.backend.foreground_hwnd() == Some(handle.hwnd))
-            || matches!(
-                command,
-                ManagerCommand::SwitchWorkspace { .. }
-                    | ManagerCommand::MoveWorkspace { .. }
-                    | ManagerCommand::RecentWorkspace
-                    | ManagerCommand::SendToWorkspace { .. }
-                    | ManagerCommand::CycleStack { .. }
-                    | ManagerCommand::Stack(_)
-                    | ManagerCommand::Unstack
-                    | ManagerCommand::MoveAndFollow { .. }
-                    | ManagerCommand::FocusDirection { .. }
-                    | ManagerCommand::MoveDirection { .. }
-                    | ManagerCommand::MoveToSlot { .. }
-                    | ManagerCommand::SwapDirection { .. }
-                    | ManagerCommand::ToggleFloating
-                    | ManagerCommand::ToggleFullscreen
-                    | ManagerCommand::ToggleMinimized
-                    | ManagerCommand::FocusWindow { .. }
-            )
-            || (matches!(
-                command,
-                ManagerCommand::CloseWindow { .. } | ManagerCommand::MinimizeWindow { .. }
-            ) && transition.focused_window_after != transition.focused_window_before);
-        let placement = self.apply_placement(
-            &transition,
-            kind,
-            now_ms,
-            should_focus,
-            matches!(
-                command,
-                ManagerCommand::SwitchWorkspace { .. }
-                    | ManagerCommand::MoveWorkspace { .. }
-                    | ManagerCommand::RecentWorkspace
-                    | ManagerCommand::SendToWorkspace { .. }
-                    | ManagerCommand::RouteWindow { .. }
-            ),
-        );
+        let (should_focus, desktop) = FocusPolicy::after(command, &transition)
+            .placement(kind, || self.backend.foreground_hwnd());
+        let placement = self.apply_placement(&transition, kind, now_ms, should_focus, desktop);
         if let Err(ControllerError::Journal(err)) = placement {
             return Err(ControllerError::Journal(err));
         }

@@ -871,7 +871,10 @@ fn process_client_message(
                 "paused" => client_ok(raw, json!(hub.snapshot.read().unwrap().paused)),
                 "tiling-direction" => client_ok(raw, snapshot().tiling_direction_json()),
                 "binding-modes" => client_ok(raw, snapshot().binding_modes_json()),
-                "app-metadata" => client_ok(raw, json!({ "version": "motionwm-0.1.0" })),
+                "app-metadata" => client_ok(
+                    raw,
+                    json!({ "version": concat!("motionwm-", env!("CARGO_PKG_VERSION")) }),
+                ),
                 other => client_error(raw, &format!("unsupported query '{other}'")),
             }
         }

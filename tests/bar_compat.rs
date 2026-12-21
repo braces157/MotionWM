@@ -164,7 +164,7 @@ fn websocket_server_serves_yasb_caelestia_queries_events_and_commands() {
     );
     assert_eq!(
         ws_roundtrip(&mut client, "query app-metadata")["data"]["version"],
-        "motionwm-0.1.0"
+        concat!("motionwm-", env!("CARGO_PKG_VERSION"))
     );
 
     // 5. Bar click -> command focus --workspace 2 reaches runtime command channel.
@@ -200,6 +200,8 @@ fn hex_border_color_converts_to_win32_bgr_colorref() {
     assert_eq!(parse_hex_color_colorref("#47434f"), Some(0x004f_4347));
     assert_eq!(parse_hex_color_colorref("ceb8f8"), None);
     assert_eq!(parse_hex_color_colorref("#zzzzzz"), None);
+    assert_eq!(parse_hex_color_colorref("#aé123"), None);
+    assert_eq!(parse_hex_color_colorref("#+1abcd"), None);
 }
 
 #[test]

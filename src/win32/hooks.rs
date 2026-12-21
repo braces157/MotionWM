@@ -2,7 +2,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 
-use crate::input::{HotkeyRouter, InputAction, KeyEvent, KeyboardInput, StartMask, vk};
+use crate::input::{HotkeyRouter, KeyEvent, KeyboardInput, StartMask, vk};
 use crate::win32::events::{clear_raw_left_win_down, raw_left_win_down};
 
 struct HookState {
@@ -118,7 +118,7 @@ fn route_key(ev: KeyEvent, injected: bool, tag: usize) -> bool {
     }
     let old_mode = state.router.custom_mode_id();
     let (decision, input) = state.router.route_input(ev);
-    if decision.action == InputAction::PassThrough {
+    if decision.is_app_key_press(ev) {
         PASSED_APP_KEY_SEQ.fetch_add(1, Ordering::Relaxed);
     }
     let mut wake = old_mode != state.router.custom_mode_id();
@@ -151,11 +151,6 @@ impl KeyboardHookGuard {
             WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
         };
 
-        *KEYBOARD_STATE.lock().expect("keyboard state lock") = Some(HookState {
-            router: HotkeyRouter::new(resize_step_percent),
-            tx,
-        });
-
         unsafe extern "system" fn ll_keyboard_proc(
             code: i32,
             wparam: WPARAM,
@@ -184,6 +179,11 @@ impl KeyboardHookGuard {
         let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0) }
             .map_err(|e| format!("SetWindowsHookExW(WH_KEYBOARD_LL) failed: {e}"))?;
 
+        // Callbacks run on this thread when it pumps messages.
+        *KEYBOARD_STATE.lock().expect("keyboard state lock") = Some(HookState {
+            router: HotkeyRouter::new(resize_step_percent),
+            tx,
+        });
         Ok(Self { hook })
     }
 
@@ -209,10 +209,19 @@ impl KeyboardHookGuard {
     }
 
     pub fn configure(&self, cfg: &crate::config::MotionConfig) {
+        let bindings = crate::input::Bindings::compile(cfg).expect("validated bindings");
+        self.install_bindings(cfg, bindings);
+    }
+
+    pub(crate) fn install_bindings(
+        &self,
+        cfg: &crate::config::MotionConfig,
+        bindings: crate::input::Bindings,
+    ) {
         if let Ok(mut guard) = KEYBOARD_STATE.lock()
             && let Some(state) = guard.as_mut()
         {
-            state.router.configure(cfg).expect("validated bindings");
+            state.router.install_bindings(cfg, bindings);
         }
     }
 }

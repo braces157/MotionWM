@@ -1,12 +1,139 @@
 use std::fs;
 use std::path::PathBuf;
 
+use motionwm::commands::{CommandDispatcher, ManagerCommand};
 use motionwm::displays::{DisplayInfo, GapConfig};
 use motionwm::layout::{
     Command, Direction, LOCAL_WORKSPACES, LayoutEngine, LayoutError, MonitorSpec, Rect,
     ReplayFixture, ResizeAxis, Visibility, WindowId, run_replay, scale_logical_px,
     verify_layout_invariants,
 };
+use motionwm::model::WorkspaceModel;
+
+#[test]
+fn replay_and_live_partitions_match_exact_pixel_boundaries() {
+    // With a three-pixel gap, four tiles first allow gaps at span 14.
+    for (span, gap, resize, extents) in [
+        (3, 0, 0, vec![0, 1, 1, 1]),
+        (13, 0, 0, vec![3, 3, 3, 4]),
+        (14, 3, 0, vec![1, 1, 1, 2]),
+        (104, 3, 25, vec![25, 76]),
+        (207, 3, 0, [vec![10; 14], vec![11; 2]].concat()),
+        (220, 3, 0, [vec![10; 15], vec![11; 2]].concat()),
+    ] {
+        let area = Rect::new(-300, 20, span, span);
+        let spec = MonitorSpec {
+            id: "test".into(),
+            monitor_rect: area,
+            work_rect: area,
+            dpi: 96,
+            inner_gap_logical_px: 3,
+            outer_gap_logical_px: 0,
+            initial_workspace: 1,
+        };
+        let mut replay = LayoutEngine::new(vec![spec.clone()], 0).unwrap();
+        let mut live = WorkspaceModel::new(vec![spec], 0).unwrap();
+        for id in 1..=extents.len() as u32 {
+            let window = WindowId(id);
+            replay
+                .apply(
+                    Command::Open {
+                        window,
+                        monitor: None,
+                        workspace: None,
+                    },
+                    0,
+                )
+                .unwrap();
+            live.open_window(window, None, None, None, None).unwrap();
+        }
+        if resize != 0 {
+            replay
+                .apply(
+                    Command::Resize {
+                        axis: ResizeAxis::Width,
+                        delta_percent: resize,
+                    },
+                    1,
+                )
+                .unwrap();
+            live.resize_focused(ResizeAxis::Width, resize).unwrap();
+        }
+        for vertical in [false, true] {
+            if vertical {
+                replay.apply(Command::ToggleSplitAxis, 2).unwrap();
+                live.toggle_split_axis();
+            }
+            let mut actual = Vec::new();
+            live.collect_visible_placements(&mut actual);
+            assert_eq!(actual, replay.visible_placements());
+            assert_eq!(actual.len(), extents.len());
+            let mut offset = 0;
+            for (tile, &extent) in actual.iter().zip(&extents) {
+                let expected = if vertical {
+                    Rect::new(area.x, area.y + offset, span, extent)
+                } else {
+                    Rect::new(area.x + offset, area.y, extent, span)
+                };
+                assert_eq!(tile.rect, expected);
+                offset += extent + gap;
+            }
+        }
+    }
+}
+
+#[test]
+fn visibility_changes_hide_then_show_in_placement_order() {
+    let mut replay = LayoutEngine::new(desktop_specs(), 1).unwrap();
+    let mut live = WorkspaceModel::new(desktop_specs(), 1).unwrap();
+    for (id, monitor, workspace) in [(5, 0, 2), (8, 1, 1), (3, 1, 1), (7, 1, 2), (2, 1, 2)] {
+        let window = WindowId(id);
+        replay
+            .apply(
+                Command::Open {
+                    window,
+                    monitor: Some(monitor),
+                    workspace: Some(workspace),
+                },
+                0,
+            )
+            .unwrap();
+        live.open_window(window, None, Some(monitor), Some(workspace), None)
+            .unwrap();
+    }
+    let replay = replay
+        .apply(
+            Command::SwitchWorkspace {
+                monitor: None,
+                workspace: 1,
+            },
+            1,
+        )
+        .unwrap();
+    let live = CommandDispatcher::dispatch(
+        &mut live,
+        ManagerCommand::SwitchWorkspace {
+            monitor: None,
+            workspace: 1,
+        },
+        1,
+    )
+    .unwrap();
+    assert_eq!(replay.visibility_changes, live.visibility_changes);
+    use Visibility::{Hidden, Visible};
+    assert_eq!(
+        live.visibility_changes
+            .iter()
+            .map(|v| (v.window.0, v.before, v.after))
+            .collect::<Vec<_>>(),
+        [
+            (7, Visible, Hidden),
+            (2, Visible, Hidden),
+            (8, Hidden, Visible),
+            (3, Hidden, Visible)
+        ]
+    );
+}
 
 fn desktop_specs() -> Vec<MonitorSpec> {
     vec![

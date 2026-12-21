@@ -1789,6 +1789,59 @@ fn sync_composed_pose_at_or_after_deadline_reaches_endpoint_and_ignores_inactive
 }
 
 #[test]
+fn deferred_cancel_and_last_source_removal_reject_stale_launches() {
+    let targets = [1, 2].map(|id| TrackTarget {
+        window: WindowId(id),
+        start: Pose::opaque(Rect::new(0, 0, 600, 800)),
+        end: Pose::opaque(Rect::new(0, 0, 1200, 800)),
+        native_scale: true,
+    });
+    let mut timeline = MotionTimeline::with_capacity(2);
+    let mut frame = Vec::with_capacity(2);
+    for cancel in [true, false] {
+        timeline.start_timed(1, 0, TransitionKind::ReflowOrSwap, &targets, 200);
+        timeline.defer_launch(Some(500_000_000));
+        timeline.remove_source(WindowId(1));
+        assert_eq!(timeline.deferred_started_ns(), Some(0));
+        assert_eq!(timeline.scheduled_end_ms(), Some(500));
+        timeline.evaluate_frame(300_000_000, &mut frame);
+        assert_eq!(frame.len(), 1);
+        assert_eq!(frame[0].window, WindowId(2));
+        if cancel {
+            timeline.cancel();
+        } else {
+            timeline.remove_source(WindowId(2));
+        }
+        timeline.launch_deferred(310_000_000);
+        assert_eq!(timeline.scheduled_end_ms(), None);
+        assert_eq!(timeline.deferred_started_ns(), None);
+        assert_eq!(timeline.track_count(), 0);
+        assert_eq!(
+            timeline.evaluate_frame(320_000_000, &mut frame),
+            FrameStatus::Idle
+        );
+        assert!(frame.is_empty());
+    }
+
+    timeline.start_timed(2, 0, TransitionKind::ReflowOrSwap, &targets, 200);
+    timeline.defer_launch(None);
+    timeline.start_timed(3, 10_000_000, TransitionKind::ReflowOrSwap, &targets, 100);
+    timeline.launch_deferred_with_duration(50_000_000, 200_000_000);
+    assert_eq!(timeline.scheduled_end_ms(), Some(110));
+    assert!(matches!(
+        timeline.evaluate_frame(110_000_000, &mut frame),
+        FrameStatus::Completed { .. }
+    ));
+    assert_eq!(timeline.track_count(), 2);
+    timeline.launch_deferred(120_000_000);
+    assert_eq!(
+        timeline.evaluate_frame(130_000_000, &mut frame),
+        FrameStatus::Idle
+    );
+    assert_eq!(timeline.track_count(), 2);
+}
+
+#[test]
 fn deferred_launch_holds_at_start_until_launched_and_rebases_deadline() {
     let mut timeline = MotionTimeline::with_capacity(2);
     timeline.set_motion(MotionSection {

@@ -448,31 +448,7 @@ fn monitor_deadline_honors_paired_reveal_tail_with_bounded_fallback() {
 #[cfg(windows)]
 #[test]
 fn same_frame_seq_provisional_and_ready_each_receive_own_texture() {
-    use windows::Win32::Graphics::Direct3D11::{D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT};
-    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
-
     let gpu = crate::render::d3d11::D3d11Context::new().expect("D3D11 device");
-    let make_tex = |w: u32| {
-        let desc = D3D11_TEXTURE2D_DESC {
-            Width: w,
-            Height: 64,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: 0,
-            CPUAccessFlags: 0,
-            MiscFlags: 0,
-        };
-        let mut tex = None;
-        unsafe { gpu.device().CreateTexture2D(&desc, None, Some(&mut tex)) }.expect("tex");
-        tex.unwrap()
-    };
-
     let mgr = HybridCaptureManager::spawn(
         Instant::now(),
         Some(gpu.clone()),
@@ -483,33 +459,14 @@ fn same_frame_seq_provisional_and_ready_each_receive_own_texture() {
     // both queued before the UI drains either event.
     {
         let mut frames = mgr.shared.validated_frames.lock().unwrap();
-        frames.push(ValidatedGpuFrame {
-            generation: 7,
-            window: WindowId(3),
-            monitor_id: 1,
-            frame_seq: 5,
-            frame_token: 101,
-            texture: make_tex(100),
-            owner: Arc::new(()),
-            width: 100,
-            height: 64,
-            frame_qpc_100ns: 1000,
-            capture_scale: SnapshotScale {
-                dpi_x: 96,
-                hdr_white_level: None,
-            },
-            dominant_bg_bgra: None,
-            interior_edge_density: 1.0,
-            dark_band_mask: (0, 0),
-            content_hash: 0xAA,
-        });
+        frames.push(snapshot(&gpu));
         frames.push(ValidatedGpuFrame {
             generation: 7,
             window: WindowId(3),
             monitor_id: 1,
             frame_seq: 5,
             frame_token: 102,
-            texture: make_tex(200),
+            texture: make_tex(&gpu, 200),
             owner: Arc::new(()),
             width: 200,
             height: 64,
@@ -568,7 +525,7 @@ fn monitor_scoped_submission_does_not_supersede_other_monitors_target_setup() {
 }
 
 #[cfg(windows)]
-fn test_shared() -> Arc<CaptureShared> {
+pub(super) fn test_shared() -> Arc<CaptureShared> {
     Arc::new(CaptureShared {
         state: Mutex::new(WorkerCommandState {
             batch_seq: 1,
@@ -585,7 +542,7 @@ fn test_shared() -> Arc<CaptureShared> {
 }
 
 #[cfg(windows)]
-fn mixed_dpi_target() -> CaptureTarget {
+pub(super) fn mixed_dpi_target() -> CaptureTarget {
     let mut target = CaptureTarget {
         generation: 1,
         content_epoch: 0,
@@ -770,4 +727,61 @@ fn structural_growth_restarts_dwell_but_does_not_extend_max_hold() {
         let result = paint.valid(&check, &sample, None, false, || None);
         assert_eq!(matches!(result, PollResult::Ready { .. }), ready);
     }
+}
+
+#[cfg(windows)]
+fn make_tex(
+    gpu: &crate::render::d3d11::D3d11Context,
+    w: u32,
+) -> windows::Win32::Graphics::Direct3D11::ID3D11Texture2D {
+    use windows::Win32::Graphics::Direct3D11::{D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT};
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: w,
+        Height: 64,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: 0,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let mut tex = None;
+    unsafe { gpu.device().CreateTexture2D(&desc, None, Some(&mut tex)) }.expect("tex");
+    tex.unwrap()
+}
+
+#[cfg(windows)]
+fn snapshot(gpu: &crate::render::d3d11::D3d11Context) -> ValidatedGpuFrame {
+    ValidatedGpuFrame {
+        generation: 7,
+        window: WindowId(3),
+        monitor_id: 1,
+        frame_seq: 5,
+        frame_token: 101,
+        texture: make_tex(gpu, 100),
+        owner: Arc::new(()),
+        width: 100,
+        height: 64,
+        frame_qpc_100ns: 1000,
+        capture_scale: SnapshotScale {
+            dpi_x: 96,
+            hdr_white_level: None,
+        },
+        dominant_bg_bgra: None,
+        interior_edge_density: 1.0,
+        dark_band_mask: (0, 0),
+        content_hash: 0xAA,
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn test_snapshot() -> ValidatedGpuFrame {
+    snapshot(&crate::render::d3d11::D3d11Context::new().expect("D3D11 device"))
 }

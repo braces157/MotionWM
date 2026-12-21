@@ -157,7 +157,7 @@ pub mod live {
     use super::HoverHighlight;
     use crate::commands::ManagerCommand;
     use crate::compat_ws::{BarStateSnapshot, BarWindowMeta, CompatCommand, CompatWsServer};
-    use crate::config::MotionConfig;
+    use crate::config::{MotionConfig, PreparedConfig};
     use crate::controller::{Controller, ExternalWindowEvent};
     use crate::displays::{DisplayInfo, inspect_displays};
     use crate::input::{InputAction, broadcast_wincast_toggle_cached, cursor_position};
@@ -691,10 +691,11 @@ pub mod live {
         let _instance_guard = SingleInstanceGuard::acquire(DEFAULT_INSTANCE_MUTEX)
             .map_err(|e| format!("single-instance guard: {e}"))?;
 
-        let mut config = load_or_default_config(config_path.as_deref())?;
-        let mut rules = config
-            .build_rule_engine()
-            .map_err(|e| format!("rule engine: {e}"))?;
+        let PreparedConfig {
+            mut config,
+            mut rules,
+            bindings,
+        } = load_or_default_config(config_path.as_deref())?;
 
         let display_report = inspect_displays(config.gap_config())
             .map_err(|e| format!("display inspection: {e}"))?;
@@ -733,7 +734,7 @@ pub mod live {
         let _sys_window = SystemEventWindow::create()?;
         let _win_events = WinEventWatcher::install(sys_tx)?;
         let kb_hook = KeyboardHookGuard::install(config.input.resize_step_percent, input_tx)?;
-        kb_hook.configure(&config);
+        kb_hook.install_bindings(&config, bindings);
 
         // Prepare per-monitor click-through renderer and compositor clock pacer.
         let origin = Instant::now();
@@ -3099,20 +3100,17 @@ pub mod live {
                 }
                 IpcRequest::Reload | IpcRequest::ReloadChecked { .. } => {
                     match reload_config(config_path, &req) {
-                        Ok(new_cfg) if new_cfg.bar_compat != config.bar_compat => IpcResponse::err(
+                        Ok(new) if new.config.bar_compat != config.bar_compat => IpcResponse::err(
                             "bar access or listener changed. Restart MotionWM to apply this file.",
                         ),
-                        Ok(new_cfg) => match new_cfg.build_rule_engine() {
-                            Ok(new_rules) => {
-                                kb_hook.configure(&new_cfg);
-                                controller.set_motion(new_cfg.motion);
-                                *config = new_cfg;
-                                *rules = new_rules;
-                                reloaded = true;
-                                IpcResponse::ok("reloaded configuration")
-                            }
-                            Err(err) => IpcResponse::err(format!("reload rule error: {err}")),
-                        },
+                        Ok(new) => {
+                            kb_hook.install_bindings(&new.config, new.bindings);
+                            controller.set_motion(new.config.motion);
+                            *config = new.config;
+                            *rules = new.rules;
+                            reloaded = true;
+                            IpcResponse::ok("reloaded configuration")
+                        }
                         Err(err) => IpcResponse::err(format!("reload rejected: {err}")),
                     }
                 }
@@ -3428,10 +3426,7 @@ pub mod live {
         }
     }
 
-    fn reload_config(
-        path: Option<&Path>,
-        request: &IpcRequest,
-    ) -> Result<Arc<MotionConfig>, String> {
+    fn reload_config(path: Option<&Path>, request: &IpcRequest) -> Result<PreparedConfig, String> {
         use sha2::{Digest, Sha256};
         let IpcRequest::ReloadChecked {
             path: expected,
@@ -3450,14 +3445,15 @@ pub mod live {
         if &crate::hex_bytes(&Sha256::digest(contents.as_bytes())) != sha256 {
             return Err("configuration changed after save. Reload the file in Settings.".into());
         }
-        MotionConfig::from_toml_str(&contents).map_err(|e| e.to_string())
+        PreparedConfig::from_toml_str(&contents).map_err(|e| e.to_string())
     }
 
-    fn load_or_default_config(path: Option<&Path>) -> Result<Arc<MotionConfig>, String> {
+    fn load_or_default_config(path: Option<&Path>) -> Result<PreparedConfig, String> {
         match path {
-            Some(p) => MotionConfig::load_file(p).map_err(|e| e.to_string()),
-            None => Ok(Arc::new(MotionConfig::default())),
+            Some(p) => PreparedConfig::load_file(p),
+            None => PreparedConfig::new(MotionConfig::default()),
         }
+        .map_err(|e| e.to_string())
     }
 
     fn pump_win32_messages() {

@@ -209,10 +209,19 @@ impl KeyboardHookGuard {
     }
 
     pub fn configure(&self, cfg: &crate::config::MotionConfig) {
+        let bindings = crate::input::Bindings::compile(cfg).expect("validated bindings");
+        self.install_bindings(cfg, bindings);
+    }
+
+    pub(crate) fn install_bindings(
+        &self,
+        cfg: &crate::config::MotionConfig,
+        bindings: crate::input::Bindings,
+    ) {
         if let Ok(mut guard) = KEYBOARD_STATE.lock()
             && let Some(state) = guard.as_mut()
         {
-            state.router.configure(cfg).expect("validated bindings");
+            state.router.install_bindings(cfg, bindings);
         }
     }
 }

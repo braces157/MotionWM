@@ -6,6 +6,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::displays::GapConfig;
+use crate::input::Bindings;
 use crate::layout::{
     DEFAULT_INNER_GAP_LOGICAL_PX, DEFAULT_OUTER_GAP_LOGICAL_PX, LOCAL_WORKSPACES,
     MAX_LOCAL_WORKSPACES,
@@ -397,20 +398,49 @@ impl fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
-impl MotionConfig {
-    pub fn from_toml_str(input: &str) -> Result<Arc<Self>, ConfigError> {
-        let cfg: Self = toml::from_str(input).map_err(|e| ConfigError::Parse(e.to_string()))?;
-        cfg.validate()?;
-        Ok(Arc::new(cfg))
+/// The live session installs the same rules and bindings that passed validation.
+#[derive(Debug)]
+pub(crate) struct PreparedConfig {
+    pub config: Arc<MotionConfig>,
+    pub rules: RuleEngine,
+    pub bindings: Bindings,
+}
+
+impl PreparedConfig {
+    pub fn new(config: MotionConfig) -> Result<Self, ConfigError> {
+        let (rules, bindings) = config.compile()?;
+        Ok(Self {
+            config: Arc::new(config),
+            rules,
+            bindings,
+        })
     }
 
-    pub fn load_file(path: &Path) -> Result<Arc<Self>, ConfigError> {
+    pub fn from_toml_str(input: &str) -> Result<Self, ConfigError> {
+        Self::new(toml::from_str(input).map_err(|e| ConfigError::Parse(e.to_string()))?)
+    }
+
+    pub fn load_file(path: &Path) -> Result<Self, ConfigError> {
         let raw = fs::read_to_string(path)
             .map_err(|e| ConfigError::Io(format!("{}: {e}", path.display())))?;
         Self::from_toml_str(&raw)
     }
+}
+
+impl MotionConfig {
+    pub fn from_toml_str(input: &str) -> Result<Arc<Self>, ConfigError> {
+        Ok(PreparedConfig::from_toml_str(input)?.config)
+    }
+
+    pub fn load_file(path: &Path) -> Result<Arc<Self>, ConfigError> {
+        Ok(PreparedConfig::load_file(path)?.config)
+    }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
+        self.compile().map(|_| ())
+    }
+
+    fn compile(&self) -> Result<(RuleEngine, Bindings), ConfigError> {
         if self.bar_compat.enabled
             && !self
                 .bar_compat
@@ -493,7 +523,7 @@ impl MotionConfig {
                 )));
             }
         }
-        crate::input::Bindings::compile(self).map_err(ConfigError::Validation)?;
+        let bindings = Bindings::compile(self).map_err(ConfigError::Validation)?;
         let mut seen = std::collections::HashSet::new();
         for r in &self.auto_layouts {
             if !(1..=self.layout.max_workspaces_per_monitor).contains(&usize::from(r.workspace))
@@ -583,8 +613,7 @@ impl MotionConfig {
             }
         }
         // Validate every user rule cleanly before accepting config swap.
-        let _ = RuleEngine::with_builtin_defaults(self.rules.clone())?;
-        Ok(())
+        Ok((self.build_rule_engine()?, bindings))
     }
 
     pub fn gap_config(&self) -> GapConfig {

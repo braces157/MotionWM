@@ -1242,6 +1242,49 @@ mod win_worker {
         captured: Option<ValidatedGpuFrame>,
     }
 
+    impl PendingConfirmation {
+        fn timer_due(
+            &self,
+            reqs: super::ConfirmationRequirements,
+            origin_qpc: Option<i64>,
+            now_qpc: i64,
+        ) -> bool {
+            let elapsed_ok = reqs.min_elapsed_100ns == 0
+                || origin_qpc
+                    .is_none_or(|sub| now_qpc.saturating_sub(sub) >= reqs.min_elapsed_100ns);
+            let dwell_ok = now_qpc.saturating_sub(self.first_stable_qpc_100ns) >= reqs.dwell_100ns;
+            let max_hold_done =
+                now_qpc.saturating_sub(self.started_qpc_100ns) >= reqs.max_hold_100ns;
+            elapsed_ok && (dwell_ok || max_hold_done)
+        }
+        fn arrival_due(
+            &self,
+            reqs: super::ConfirmationRequirements,
+            origin_qpc: Option<i64>,
+            now_qpc: i64,
+            grew_struct: bool,
+        ) -> bool {
+            let elapsed_ok = reqs.min_elapsed_100ns == 0
+                || origin_qpc
+                    .is_none_or(|sub| now_qpc.saturating_sub(sub) >= reqs.min_elapsed_100ns);
+            let dwell_ok = !grew_struct
+                && now_qpc.saturating_sub(self.first_stable_qpc_100ns) >= reqs.dwell_100ns;
+            let max_hold_done =
+                now_qpc.saturating_sub(self.started_qpc_100ns) >= reqs.max_hold_100ns;
+            elapsed_ok && (dwell_ok || max_hold_done)
+        }
+    }
+    #[derive(Default)]
+    struct PendingCandidates {
+        quiescence: Option<PendingQuiescence>,
+        confirmation: Option<PendingConfirmation>,
+    }
+    impl PendingCandidates {
+        fn invalidate(&mut self) {
+            self.quiescence = None;
+            self.confirmation = None;
+        }
+    }
     enum PollResult {
         Pending,
         Rejected(RejectReason),
@@ -1302,8 +1345,7 @@ mod win_worker {
         /// Bounded 1-slot coalesced newest valid-dimension WGC frame preserved across
         /// asynchronous GPU readback completion so newer frames are never lost.
         pending_frame: Option<(u64, FrameGuard)>,
-        pending_quiescence: Option<PendingQuiescence>,
-        pending_confirmation: Option<PendingConfirmation>,
+        pending: PendingCandidates,
         pool: Direct3D11CaptureFramePool,
         session: GraphicsCaptureSession,
         frame_arrived_token: Option<i64>,
@@ -1409,8 +1451,7 @@ mod win_worker {
                 sequencer: FrameSequencer::default(),
                 in_flight: None,
                 pending_frame: None,
-                pending_quiescence: None,
-                pending_confirmation: None,
+                pending: PendingCandidates::default(),
                 pool,
                 session,
                 frame_arrived_token,
@@ -1438,8 +1479,7 @@ mod win_worker {
             if mark_transient {
                 self.saw_transient_resize = true;
             }
-            self.pending_quiescence = None;
-            self.pending_confirmation = None;
+            self.pending.invalidate();
             if let Some(qpc) = invalidation_qpc_100ns {
                 self.last_invalidation_qpc_100ns = Some(
                     self.last_invalidation_qpc_100ns
@@ -1493,8 +1533,8 @@ mod win_worker {
             self.saw_blank_pane = false;
             self.emitted_provisional_for_valid = false;
             self.sequencer.reset();
-            self.pending_quiescence = None;
-            self.pending_confirmation = None;
+            self.pending.quiescence = None;
+            self.pending.confirmation = None;
             self.listening.store(true, Ordering::Release);
             Some(self)
         }
@@ -1856,7 +1896,7 @@ mod win_worker {
                 && !self.sequencer.has_pending_frame()
                 && let Some(now_qpc) = qpc_100ns()
             {
-                if let Some(conf) = &self.pending_confirmation
+                if let Some(conf) = &self.pending.confirmation
                     && self
                         .sequencer
                         .is_quiescent_with_latest(conf.frame_seq, false)
@@ -1881,16 +1921,8 @@ mod win_worker {
                         )
                     };
                     let origin_qpc = self.submitted_100ns.or(self.opened_qpc_100ns);
-                    let elapsed_ok = reqs.min_elapsed_100ns == 0
-                        || origin_qpc.is_none_or(|sub| {
-                            now_qpc.saturating_sub(sub) >= reqs.min_elapsed_100ns
-                        });
-                    let dwell_ok =
-                        now_qpc.saturating_sub(conf.first_stable_qpc_100ns) >= reqs.dwell_100ns;
-                    let max_hold_done =
-                        now_qpc.saturating_sub(conf.started_qpc_100ns) >= reqs.max_hold_100ns;
-                    if elapsed_ok && (dwell_ok || max_hold_done) {
-                        let done = self.pending_confirmation.take().unwrap();
+                    if conf.timer_due(reqs, origin_qpc, now_qpc) {
+                        let done = self.pending.confirmation.take().unwrap();
                         return PollResult::Ready {
                             dominant_bg_bgra: done.last_analysis.dominant_interior_bgra,
                             edge_bands: done.last_analysis.edge_bands,
@@ -1911,7 +1943,7 @@ mod win_worker {
                         };
                     }
                 }
-                if let Some(q) = &self.pending_quiescence
+                if let Some(q) = &self.pending.quiescence
                     && self.sequencer.is_quiescent_with_latest(q.frame_seq, false)
                 {
                     let wait_100ns = {
@@ -1921,7 +1953,7 @@ mod win_worker {
                     if now_qpc.saturating_sub(q.first_qpc_100ns) >= wait_100ns
                         || super::margin_settled(q.painted_margin_since, now_qpc)
                     {
-                        let done = self.pending_quiescence.take().unwrap();
+                        let done = self.pending.quiescence.take().unwrap();
                         return PollResult::Ready {
                             dominant_bg_bgra: done.dominant_bg,
                             edge_bands: done.edge_bands,
@@ -2036,8 +2068,8 @@ mod win_worker {
                     self.saw_blank_pane = true;
                     self.first_valid_qpc_100ns = None;
                     self.emitted_provisional_for_valid = false;
-                    self.pending_quiescence = None;
-                    self.pending_confirmation = None;
+                    self.pending.quiescence = None;
+                    self.pending.confirmation = None;
                     if !monitoring
                         && horizontal_transfer
                         && reason == RejectReason::DarkBlankFill
@@ -2096,8 +2128,8 @@ mod win_worker {
                         self.saw_blank_pane = true;
                         self.first_valid_qpc_100ns = None;
                         self.emitted_provisional_for_valid = false;
-                        self.pending_confirmation = None;
-                        self.pending_quiescence = None;
+                        self.pending.confirmation = None;
+                        self.pending.quiescence = None;
                         return PollResult::Revoked {
                             frame_seq: inflight.frame_seq,
                             reason,
@@ -2106,7 +2138,7 @@ mod win_worker {
                     self.saw_blank_pane = true;
                     self.first_valid_qpc_100ns = None;
                     self.emitted_provisional_for_valid = false;
-                    self.pending_confirmation = None;
+                    self.pending.confirmation = None;
                     let origin_qpc = self.submitted_100ns.or(self.opened_qpc_100ns);
                     let paint_ms = origin_qpc.map(|sub| {
                         (inflight.frame_qpc.saturating_sub(sub).max(0) as f64) / 10_000.0
@@ -2115,7 +2147,7 @@ mod win_worker {
                     // page margin remains painted. Track its uninterrupted coverage
                     // separately. A weak sample clears it, even on a matching hash.
                     let (previous, prev_emitted) =
-                        self.pending_quiescence.as_ref().map_or((None, false), |q| {
+                        self.pending.quiescence.as_ref().map_or((None, false), |q| {
                             (q.painted_margin_since, q.emitted_preview)
                         });
                     let paired_margin =
@@ -2172,7 +2204,7 @@ mod win_worker {
                     } else {
                         None
                     };
-                    match &mut self.pending_quiescence {
+                    match &mut self.pending.quiescence {
                         Some(q) if q.exposed_hash == analysis.exposed_hash => {
                             q.painted_margin_since = painted_margin_since;
                             q.emitted_preview = emitted_preview;
@@ -2186,7 +2218,7 @@ mod win_worker {
                             }
                         }
                         _ => {
-                            self.pending_quiescence = Some(PendingQuiescence {
+                            self.pending.quiescence = Some(PendingQuiescence {
                                 painted_margin_since,
                                 emitted_preview,
                                 first_qpc_100ns: inflight.frame_qpc,
@@ -2208,7 +2240,7 @@ mod win_worker {
                     // The first covered capture may supply a preview. It never
                     // enters the cache or authorizes handoff on its own.
                     if needs_preview
-                        && let Some(q) = &mut self.pending_quiescence
+                        && let Some(q) = &mut self.pending.quiescence
                         && let Some(frame) = q.captured.take()
                     {
                         q.emitted_preview = true;
@@ -2227,7 +2259,7 @@ mod win_worker {
                     PollResult::Rejected(reason)
                 }
                 FrameVerdict::Valid => {
-                    self.pending_quiescence = None;
+                    self.pending.quiescence = None;
                     let cached_preview = matches!(target.pair, PairCapture::Cached { .. });
                     let captured = if needs_snapshot_copy
                         && exact_size
@@ -2332,7 +2364,7 @@ mod win_worker {
                     // animating 60-120 Hz apps never starve confirmation dwell, and surface this
                     // frame ONLY as a provisional GPU texture (NEVER authorizing handoff yet!).
                     if provisional_only {
-                        if let Some(existing) = &mut self.pending_confirmation {
+                        if let Some(existing) = &mut self.pending.confirmation {
                             if existing.peak.observe_growth(&analysis) {
                                 existing.first_stable_qpc_100ns = inflight.frame_qpc;
                                 existing.saw_reflow_delta = true;
@@ -2347,7 +2379,7 @@ mod win_worker {
                             if reqs.needs_reversal_guard || reqs.needs_stability_peak {
                                 // Keep timing evidence only. The queued frame must validate
                                 // before the sequencer can authorize a handoff.
-                                self.pending_confirmation = Some(new_confirmation(None));
+                                self.pending.confirmation = Some(new_confirmation(None));
                             }
                         }
                         return PollResult::Provisional {
@@ -2387,7 +2419,7 @@ mod win_worker {
                     let base_reqs = requirements();
                     if base_reqs.needs_reversal_guard || base_reqs.needs_stability_peak {
                         let now_qpc = qpc_100ns().unwrap_or(inflight.frame_qpc);
-                        if let Some(existing) = &mut self.pending_confirmation {
+                        if let Some(existing) = &mut self.pending.confirmation {
                             let grew_struct = if base_reqs.needs_stability_peak {
                                 existing.peak.observe_growth(&analysis)
                             } else {
@@ -2424,17 +2456,8 @@ mod win_worker {
                                     existing.saw_reflow_delta,
                                 )
                             };
-                            let elapsed_ok = reqs.min_elapsed_100ns == 0
-                                || origin_qpc.is_none_or(|sub| {
-                                    now_qpc.saturating_sub(sub) >= reqs.min_elapsed_100ns
-                                });
-                            let dwell_ok = !grew_struct
-                                && now_qpc.saturating_sub(existing.first_stable_qpc_100ns)
-                                    >= reqs.dwell_100ns;
-                            let max_hold_done = now_qpc.saturating_sub(existing.started_qpc_100ns)
-                                >= reqs.max_hold_100ns;
-                            if elapsed_ok && (dwell_ok || max_hold_done) {
-                                let done = self.pending_confirmation.take().unwrap();
+                            if existing.arrival_due(reqs, origin_qpc, now_qpc, grew_struct) {
+                                let done = self.pending.confirmation.take().unwrap();
                                 return PollResult::Ready {
                                     dominant_bg_bgra: done.last_analysis.dominant_interior_bgra,
                                     edge_bands: done.last_analysis.edge_bands,
@@ -2468,7 +2491,7 @@ mod win_worker {
                             } else {
                                 None
                             };
-                            self.pending_confirmation = Some(new_confirmation(captured));
+                            self.pending.confirmation = Some(new_confirmation(captured));
                             if provisional_copy.is_some() {
                                 return PollResult::Provisional {
                                     dominant_bg_bgra: analysis.dominant_interior_bgra,
@@ -2490,7 +2513,7 @@ mod win_worker {
                         });
                     }
 
-                    self.pending_confirmation = None;
+                    self.pending.confirmation = None;
                     PollResult::Ready {
                         dominant_bg_bgra: analysis.dominant_interior_bgra,
                         edge_bands: analysis.edge_bands,
@@ -2590,6 +2613,24 @@ mod win_worker {
         }
     }
 
+    fn prepare_refresh(
+        phase: &mut EntryPhase,
+        next_cache_seq: &mut u64,
+        shared: &CaptureShared,
+        active_batch_seq: u64,
+    ) -> Option<u64> {
+        if let EntryPhase::PostHandoffWatch {
+            refresh_cache_on_valid,
+            ..
+        } = phase
+        {
+            *refresh_cache_on_valid = false;
+        }
+        let cache_seq = *next_cache_seq;
+        *next_cache_seq = cache_seq.wrapping_add(1).max(1);
+        (!shared.shutdown.load(Ordering::Acquire) && is_current_batch(shared, active_batch_seq))
+            .then_some(cache_seq)
+    }
     struct ActiveEntry {
         target: CaptureTarget,
         started_at: Instant,
@@ -2645,8 +2686,8 @@ mod win_worker {
                 session.release_in_flight(v);
             }
             session.pending_frame = None;
-            session.pending_confirmation = None;
-            session.pending_quiescence = None;
+            session.pending.confirmation = None;
+            session.pending.quiescence = None;
             session.listening.store(false, Ordering::Release);
             if target.cache_only {
                 return;
@@ -3142,7 +3183,7 @@ mod win_worker {
                                 // post-handoff watch without emitting a new static frame, promote
                                 // its already-validated pre-timeout snapshot into the cache.
                                 if refresh_cache_on_valid
-                                    && let Some(conf) = s.pending_confirmation.take()
+                                    && let Some(conf) = s.pending.confirmation.take()
                                     && let Some(mut frame) = conf.captured
                                 {
                                     let (w, h) = (frame.width, frame.height);
@@ -3333,20 +3374,14 @@ mod win_worker {
                                 // using the already-open WGC session (zero UI events / zero flash).
                                 if let Some(mut frame) = captured {
                                     let (w, h) = (frame.width, frame.height);
-                                    if let EntryPhase::PostHandoffWatch {
-                                        refresh_cache_on_valid,
-                                        ..
-                                    } = &mut active[i].phase
-                                    {
-                                        *refresh_cache_on_valid = false;
-                                    }
-                                    let cache_seq = next_cache_seq;
-                                    next_cache_seq = next_cache_seq.wrapping_add(1).max(1);
-                                    frame.generation = 0;
-                                    frame.frame_seq = cache_seq;
-                                    if !shared.shutdown.load(Ordering::Acquire)
-                                        && is_current_batch(&shared, active_batch_seq)
-                                    {
+                                    if let Some(cache_seq) = prepare_refresh(
+                                        &mut active[i].phase,
+                                        &mut next_cache_seq,
+                                        &shared,
+                                        active_batch_seq,
+                                    ) {
+                                        frame.generation = 0;
+                                        frame.frame_seq = cache_seq;
                                         let frame_token = store_validated_frame(
                                             &shared,
                                             &mut next_frame_token,
@@ -3672,7 +3707,94 @@ mod win_worker {
 
     #[cfg(test)]
     mod pool_tests {
+        use super::super::{AppRepaintProfiler, AtomicUsize, Condvar, Mutex, WorkerCommandState};
         use super::*;
+
+        #[test]
+        fn timer_and_arrival_confirm_identical_evidence_at_the_same_deadline() {
+            let conf = stable_candidate();
+            let reqs = super::super::ConfirmationRequirements {
+                needs_reversal_guard: true,
+                needs_stability_peak: true,
+                min_elapsed_100ns: 380,
+                dwell_100ns: 115,
+                max_hold_100ns: 460,
+            };
+            for (origin, now, expected) in [
+                (Some(0), 379, false),
+                (Some(0), 380, true),
+                (None, 314, false),
+                (None, 315, true),
+                (Some(200), 560, false),
+            ] {
+                assert_eq!(conf.timer_due(reqs, origin, now), expected);
+                assert_eq!(conf.arrival_due(reqs, origin, now, false), expected);
+            }
+            assert!(!conf.arrival_due(reqs, Some(0), 380, true));
+            assert!(conf.arrival_due(reqs, Some(0), 560, true));
+        }
+
+        fn stable_candidate() -> PendingConfirmation {
+            let analysis = analyze_resize_grid(&ResizeGridResult::default(), 100, 100, 200, 100);
+            PendingConfirmation {
+                started_qpc_100ns: 100,
+                first_stable_qpc_100ns: 200,
+                frame_seq: 1,
+                after_transient: true,
+                content_changed: true,
+                last_analysis: analysis,
+                peak: StructuralPeak::from_analysis(&analysis),
+                saw_reflow_delta: false,
+                frame_ns: Some(20000),
+                client_paint_ms: Some(0.01),
+                readback_slot: Some((1, 2)),
+                captured: None,
+            }
+        }
+
+        #[test]
+        fn invalidation_during_stability_dwell_discards_the_candidate() {
+            let mut seq = FrameSequencer::default();
+            let frame = seq.on_frame_received(false);
+            seq.mark_submitted(frame);
+            seq.on_validation_completed(frame);
+            let mut pending = PendingCandidates {
+                confirmation: Some(stable_candidate()),
+                ..Default::default()
+            };
+            assert!(seq.is_quiescent_with_latest(frame, false));
+            seq.on_external_invalidation();
+            pending.invalidate();
+            assert!(!seq.is_quiescent_with_latest(frame, false));
+            assert!(pending.confirmation.is_none());
+        }
+
+        #[test]
+        fn batch_replaced_immediately_before_cache_publication_consumes_refresh_without_publishing()
+        {
+            let shared = Arc::new(CaptureShared {
+                state: Mutex::new(WorkerCommandState {
+                    batch_seq: 1,
+                    ..Default::default()
+                }),
+                wake: Condvar::new(),
+                frame_signal: AtomicBool::new(false),
+                shutdown: AtomicBool::new(false),
+                active_sessions: AtomicUsize::new(0),
+                profiler: Mutex::new(AppRepaintProfiler::default()),
+                recycled_textures: Mutex::default(),
+                validated_frames: Mutex::new(Vec::new()),
+            });
+
+            let mut phase = EntryPhase::Validating.after_handoff(Instant::now());
+            let mut next = 1;
+            assert!(phase.needs_snapshot_copy());
+            shared.state.lock().unwrap().batch_seq = 2;
+            assert_eq!(prepare_refresh(&mut phase, &mut next, &shared, 1), None);
+            assert!(!phase.needs_snapshot_copy());
+            assert_eq!(next, 2);
+            assert!(shared.validated_frames.lock().unwrap().is_empty());
+        }
 
         #[test]
         fn warm_pool_limits_two_buffers_and_evicts_oldest_first() {

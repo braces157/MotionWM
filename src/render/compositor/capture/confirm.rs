@@ -228,7 +228,7 @@ mod state {
     };
     use crate::render::win_capture::qpc_100ns;
 
-    pub(in super::super) struct Check<'a> {
+    pub(in super::super) struct ConfirmationContext<'a> {
         pub target: &'a CaptureTarget,
         pub shared: &'a CaptureShared,
         pub origin_qpc: Option<i64>,
@@ -236,7 +236,7 @@ mod state {
         pub newest_received_seq: u64,
     }
 
-    impl Check<'_> {
+    impl ConfirmationContext<'_> {
         fn requirements(&self, evidence: PaintEvidence) -> ConfirmationRequirements {
             let t = self.target;
             let large_change = (t.target_width - t.old_width).abs() > 300
@@ -410,16 +410,20 @@ mod state {
         }
 
         pub fn take_confirming_frame(&mut self) -> Option<Frame> {
-            if !matches!(self.candidate, Candidate::Confirming(_)) {
+            let Candidate::Confirming(conf) = &mut self.candidate else {
                 return None;
-            }
-            let Candidate::Confirming(done) = std::mem::take(&mut self.candidate) else {
-                unreachable!()
             };
-            Some(done.frame)
+            let frame = std::mem::take(&mut conf.frame);
+            self.candidate = Candidate::None;
+            Some(frame)
         }
 
-        fn finish_if_due(&mut self, check: &Check<'_>, now: i64, grew: bool) -> Option<PollResult> {
+        fn finish_if_due(
+            &mut self,
+            check: &ConfirmationContext<'_>,
+            now: i64,
+            grew: bool,
+        ) -> Option<PollResult> {
             let Candidate::Confirming(conf) = &self.candidate else {
                 return None;
             };
@@ -437,11 +441,11 @@ mod state {
         // The caller drains the frame pool and all pending GPU work before checking time.
         pub fn on_timer(
             &mut self,
-            check: &Check<'_>,
+            check: &ConfirmationContext<'_>,
             seq: &FrameSequencer,
             now: i64,
         ) -> Option<PollResult> {
-            match &self.candidate {
+            match &mut self.candidate {
                 Candidate::Confirming(c)
                     if seq.is_quiescent_with_latest(c.frame.frame_seq, false) =>
                 {
@@ -462,10 +466,9 @@ mod state {
                     {
                         return None;
                     }
-                    let Candidate::Quiescent(done) = std::mem::take(&mut self.candidate) else {
-                        unreachable!()
-                    };
-                    Some(check.ready(done.frame, self.evidence(), HandoffReason::StaticQuiescence))
+                    let frame = std::mem::take(&mut q.frame);
+                    self.candidate = Candidate::None;
+                    Some(check.ready(frame, self.evidence(), HandoffReason::StaticQuiescence))
                 }
                 _ => None,
             }
@@ -481,7 +484,7 @@ mod state {
 
         pub fn on_frame(
             &mut self,
-            check: &Check<'_>,
+            check: &ConfirmationContext<'_>,
             sample: Sample,
             provisional_only: bool,
             phase: EntryPhase,
@@ -684,7 +687,7 @@ mod state {
 
         pub fn valid(
             &mut self,
-            check: &Check<'_>,
+            check: &ConfirmationContext<'_>,
             sample: &Sample,
             captured: Option<ValidatedGpuFrame>,
             provisional_only: bool,
@@ -1060,8 +1063,12 @@ impl WgcSession {
             })
     }
 
-    fn check<'a>(&self, target: &'a CaptureTarget, shared: &'a CaptureShared) -> Check<'a> {
-        Check {
+    fn check<'a>(
+        &self,
+        target: &'a CaptureTarget,
+        shared: &'a CaptureShared,
+    ) -> ConfirmationContext<'a> {
+        ConfirmationContext {
             target,
             shared,
             origin_qpc: self.submitted_100ns.or(self.opened_qpc_100ns),

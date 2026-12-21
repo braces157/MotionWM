@@ -523,16 +523,14 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
                 frames.clear();
             }
         } else if batch.finish_active {
-            let mut retained_post_watch = Vec::new();
             for mut leftover in std::mem::take(&mut self.active) {
                 if !leftover.target.cache_only && matches!(leftover.tracker, Tracker::Wgc(_)) {
                     leftover.phase = leftover.phase.after_handoff(Instant::now());
-                    retained_post_watch.push(leftover);
+                    self.active.push(leftover);
                 } else {
                     self.park(leftover);
                 }
             }
-            self.active = retained_post_watch;
         }
         for w in batch.evict_windows {
             for entry in &mut self.active {
@@ -600,28 +598,18 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
                     .set_client_engine_hint(target.pid, target.engine_hint);
             }
             self.ensure_context();
-            let tracker = self
-                .capture_ctx
-                .as_mut()
-                .and_then(|ctx| {
-                    let reused = self
-                        .warm
-                        .take(&mut previous, &target)
-                        .and_then(|s| s.retarget(ctx, &target, submitted));
-                    reused.or_else(|| WgcSession::open(ctx, &target, submitted, &self.shared))
-                })
-                .map_or(
-                    Tracker::Fallback {
-                        ticks_remaining: None,
-                    },
-                    |s| Tracker::Wgc(Box::new(s)),
-                );
-            self.active.push(ActiveEntry {
-                target,
-                started_at: Instant::now(),
-                phase: EntryPhase::Validating,
-                tracker,
-            });
+            let tracker = match self.capture_ctx.as_mut().and_then(|ctx| {
+                self.warm
+                    .take(&mut previous, &target)
+                    .and_then(|s| s.retarget(ctx, &target, submitted))
+                    .or_else(|| WgcSession::open(ctx, &target, submitted, &self.shared))
+            }) {
+                Some(session) => Tracker::Wgc(Box::new(session)),
+                None => Tracker::Fallback {
+                    ticks_remaining: None,
+                },
+            };
+            self.active.push(ActiveEntry::validating(target, tracker));
         }
 
         for entry in previous {
@@ -671,12 +659,10 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
                     .and_then(|s| s.retarget(ctx, &target, None))
                     .or_else(|| WgcSession::open(ctx, &target, None, &self.shared))
             }) {
-                self.active.push(ActiveEntry {
+                self.active.push(ActiveEntry::validating(
                     target,
-                    started_at: Instant::now(),
-                    phase: EntryPhase::Validating,
-                    tracker: Tracker::Wgc(Box::new(session)),
-                });
+                    Tracker::Wgc(Box::new(session)),
+                ));
             }
         }
     }
@@ -703,12 +689,10 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
                         && let Some(session) = WgcSession::open(ctx, &target, None, &self.shared)
                     {
                         s.release_in_flight(&mut ctx.validator);
-                        self.active.push(ActiveEntry {
+                        self.active.push(ActiveEntry::validating(
                             target,
-                            started_at: Instant::now(),
-                            phase: EntryPhase::Validating,
-                            tracker: Tracker::Wgc(Box::new(session)),
-                        });
+                            Tracker::Wgc(Box::new(session)),
+                        ));
                         return Some(Step::Removed);
                     }
 
@@ -1034,6 +1018,15 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
 }
 
 impl ActiveEntry {
+    fn validating(target: CaptureTarget, tracker: Tracker) -> Self {
+        Self {
+            target,
+            started_at: Instant::now(),
+            phase: EntryPhase::Validating,
+            tracker,
+        }
+    }
+
     fn release(&mut self, ctx: &mut Option<CaptureContext>) {
         if let (Tracker::Wgc(s), Some(c)) = (&mut self.tracker, ctx.as_mut()) {
             s.release_in_flight(&mut c.validator);

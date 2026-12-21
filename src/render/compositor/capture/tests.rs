@@ -591,7 +591,7 @@ fn completed_frame() -> FrameSequencer {
 #[cfg(windows)]
 #[test]
 fn timer_and_arrival_confirm_identical_evidence_at_the_same_deadline() {
-    use confirm::{Check, PaintState, PollResult};
+    use confirm::{ConfirmationContext, PaintState, PollResult};
     let shared = test_shared();
     let target = mixed_dpi_target();
     let seq = completed_frame();
@@ -602,7 +602,7 @@ fn timer_and_arrival_confirm_identical_evidence_at_the_same_deadline() {
         (None, 214, false),
         (None, 215, true),
     ] {
-        let check = Check {
+        let check = ConfirmationContext {
             target: &target,
             shared: &shared,
             origin_qpc: origin,
@@ -653,10 +653,10 @@ fn timer_and_arrival_confirm_identical_evidence_at_the_same_deadline() {
 #[cfg(windows)]
 #[test]
 fn invalidation_during_stability_dwell_discards_the_candidate() {
-    use confirm::{Check, PaintState, PollResult};
+    use confirm::{ConfirmationContext, PaintState, PollResult};
     let shared = test_shared();
     let target = mixed_dpi_target();
-    let check = Check {
+    let check = ConfirmationContext {
         target: &target,
         shared: &shared,
         origin_qpc: None,
@@ -682,7 +682,7 @@ fn invalidation_during_stability_dwell_discards_the_candidate() {
         PollResult::Rejected(RejectReason::AwaitingStabilityDwell)
     ));
     assert!(paint.on_timer(&check, &seq, 615 * 10_000 - 1).is_none());
-    let check = Check {
+    let check = ConfirmationContext {
         newest_received_seq: sample.frame_seq,
         ..check
     };
@@ -698,10 +698,10 @@ fn invalidation_during_stability_dwell_discards_the_candidate() {
 #[cfg(windows)]
 #[test]
 fn structural_growth_restarts_dwell_but_does_not_extend_max_hold() {
-    use confirm::{Check, PaintState, PollResult};
+    use confirm::{ConfirmationContext, PaintState, PollResult};
     let target = mixed_dpi_target();
     let shared = test_shared();
-    let check = Check {
+    let check = ConfirmationContext {
         target: &target,
         shared: &shared,
         origin_qpc: Some(0),
@@ -939,5 +939,54 @@ mod worker_tests {
             WarmPool::new(CapturePoolConfig::default()).park_until(now),
             Some(now + Duration::from_secs(3))
         );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn provisional_growth_restarts_reversal_dwell_without_retaining_the_preview_texture() {
+    use confirm::{ConfirmationContext, PaintState, PollResult};
+    let target = CaptureTarget {
+        is_reversed_growth: true,
+        adaptive_protection: false,
+        ..mixed_dpi_target()
+    };
+    let shared = test_shared();
+    let check = ConfirmationContext {
+        target: &target,
+        shared: &shared,
+        origin_qpc: None,
+        startup_us: None,
+        newest_received_seq: 3,
+    };
+    for provisional in [true, false] {
+        let mut state = PaintState::default();
+        let mut sample = stable_sample();
+        state.valid(&check, &sample, None, false, || None);
+        sample.frame_seq = 2;
+        sample.qpc = 155 * 10_000;
+        sample.analysis.interior_edge_density += 10.0;
+        let result = state.valid(&check, &sample, Some(test_snapshot()), provisional, || None);
+        if !provisional {
+            // Current reversal-only frames do not track a structural peak.
+            assert!(matches!(result, PollResult::Ready { .. }));
+            continue;
+        }
+        let PollResult::Provisional(frame) = result else {
+            panic!("queued frame should only preview")
+        };
+        assert!(frame.captured.unwrap().into_unique_texture().is_some());
+        sample.frame_seq = 3;
+        sample.qpc = 210 * 10_000 - 1;
+        assert!(matches!(
+            state.valid(&check, &sample, None, false, || None),
+            PollResult::Rejected(RejectReason::AwaitingReversalGuard)
+        ));
+        sample.qpc += 1;
+        let PollResult::Ready { frame, .. } = state.valid(&check, &sample, None, false, || None)
+        else {
+            panic!("reversal dwell should have elapsed")
+        };
+        assert!(frame.captured.is_none());
     }
 }

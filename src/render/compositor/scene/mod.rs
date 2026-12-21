@@ -88,20 +88,13 @@ pub const MAX_TRANSACTION_WAIT_NS: u64 = 220 * 1_000_000;
 const ELECTRON_CLOSE_WAIT_NS: u64 = 720_000_000;
 const EXIT_DURATION_NS: u64 = 180_000_000;
 
-/// Selects the unique monitor stage that owns a capture event for `(monitor_id, generation)`,
-/// strictly excluding `MonitorLeave` nodes so cross-monitor transfers never route to the
-/// departing monitor regardless of display enumeration order.
-pub(crate) fn select_capture_target_stage(
-    candidates: &[(u32, u64, bool, TileTransitionShape)],
-    monitor_id: u32,
-    generation: u64,
-) -> Option<usize> {
-    candidates.iter().position(|&(mon, gen_id, active, shape)| {
-        mon == monitor_id
-            && gen_id == generation
-            && active
-            && !matches!(shape, TileTransitionShape::MonitorLeave)
-    })
+fn accepts_capture(
+    stage: (u32, u64),
+    event: (u32, u64),
+    eligible: bool,
+    shape: TileTransitionShape,
+) -> bool {
+    stage == event && eligible && shape != TileTransitionShape::MonitorLeave
 }
 
 /// A destination-size Chromium capture can still contain a temporary scroll

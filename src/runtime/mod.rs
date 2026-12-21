@@ -607,64 +607,62 @@ pub mod live {
 
         fn pointer(&mut self, foreground: Option<isize>, now_ns: u64) -> bool {
             let now_ms = now_ns / 1_000_000;
-            // Share the throttled hit test for hover decoration and opt-in pointer focus.
             let mouse_moved = take_mouse_moved();
-            if mouse_moved {
-                self.focus.hover_dirty = true;
-            }
-            let pointer_enabled = self.pointer_enabled();
-            if !pointer_enabled {
-                self.focus.hover_dirty = false;
-            }
-            if self.focus.hover_dirty
-                && self.can_poll_pointer()
-                && self.focus.hover.can_poll(now_ms)
+            self.focus.hover_dirty =
+                self.pointer_enabled() && (self.focus.hover_dirty || mouse_moved);
+            if !self.focus.hover_dirty
+                || !self.can_poll_pointer()
+                || !self.focus.hover.can_poll(now_ms)
             {
-                self.focus.hover_dirty = false;
-                let fg_allows_hover = foreground.is_none_or(|fg| {
-                    self.windows.by_hwnd.contains_key(&fg)
-                        || !is_managed_window_fullscreen(
-                            &self.controller,
-                            fg,
-                            self.controller.model().focused_monitor(),
+                return mouse_moved;
+            }
+            self.focus.hover_dirty = false;
+            let fg_allows_hover = foreground.is_none_or(|fg| {
+                self.windows.by_hwnd.contains_key(&fg)
+                    || !is_managed_window_fullscreen(
+                        &self.controller,
+                        fg,
+                        self.controller.model().focused_monitor(),
+                    )
+            });
+            if !fg_allows_hover {
+                return mouse_moved;
+            }
+            let Some(cursor) = cursor_position() else {
+                return mouse_moved;
+            };
+            let hit = Win32Backend::window_at_point(cursor.0, cursor.1)
+                .and_then(|hwnd| self.windows.by_hwnd.get(&hwnd))
+                .filter(|meta| {
+                    self.controller.backend().is_revealed(meta.fingerprint)
+                        && !matches!(
+                            self.controller
+                                .model()
+                                .window(meta.window_id)
+                                .map(|w| w.mode),
+                            Some(WindowMode::NativeFullscreen { .. })
                         )
-                });
-                if fg_allows_hover && let Some(cursor) = cursor_position() {
-                    let hit = Win32Backend::window_at_point(cursor.0, cursor.1)
-                        .and_then(|hwnd| self.windows.by_hwnd.get(&hwnd))
-                        .filter(|meta| {
-                            self.controller.backend().is_revealed(meta.fingerprint)
-                                && !matches!(
-                                    self.controller
-                                        .model()
-                                        .window(meta.window_id)
-                                        .map(|w| w.mode),
-                                    Some(WindowMode::NativeFullscreen { .. })
-                                )
-                        })
-                        .map(|meta| meta.window_id);
-                    let focused = self.controller.model().focused_window();
-                    let changed = self.focus.hover.update(cursor, hit, focused, now_ms);
-                    if self.config.layout.focus_follows_cursor
-                        && let Some(window) = hit
-                        && Some(window) != focused
-                        && changed.is_some()
-                        && self.focus.pending.is_none()
-                        && !mouse_pressed()
-                        && self.controller.model().window(window).is_some_and(|w| {
-                            self.controller.model().active_workspace(w.monitor) == Some(w.workspace)
-                        })
-                    {
-                        self.execute_and_animate(ManagerCommand::FocusWindow { window }, now_ns);
-                    } else if self.config.appearance.hover_highlight
-                        && let Some((old_hi, new_hi)) = changed
-                    {
-                        for id in [old_hi, new_hi].into_iter().flatten() {
-                            if let Some(meta) = self.windows.get(id) {
-                                decorate(&mut self.controller, meta, new_hi, &self.config);
-                                self.focus.decorations.schedule(id, now_ms);
-                            }
-                        }
+                })
+                .map(|meta| meta.window_id);
+            let focused = self.controller.model().focused_window();
+            let changed = self.focus.hover.update(cursor, hit, focused, now_ms);
+            if self.config.layout.focus_follows_cursor
+                && let Some(window) = hit
+                && Some(window) != focused
+                && changed.is_some()
+                && !mouse_pressed()
+                && self.controller.model().window(window).is_some_and(|w| {
+                    self.controller.model().active_workspace(w.monitor) == Some(w.workspace)
+                })
+            {
+                self.execute_and_animate(ManagerCommand::FocusWindow { window }, now_ns);
+            } else if self.config.appearance.hover_highlight
+                && let Some((old_hi, new_hi)) = changed
+            {
+                for id in [old_hi, new_hi].into_iter().flatten() {
+                    if let Some(meta) = self.windows.get(id) {
+                        decorate(&mut self.controller, meta, new_hi, &self.config);
+                        self.focus.decorations.schedule(id, now_ms);
                     }
                 }
             }

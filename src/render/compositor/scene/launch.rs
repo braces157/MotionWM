@@ -351,7 +351,6 @@ impl HybridCompositor {
                                 ..probe
                             });
                         }
-                        // Start capture immediately and cover the full deferred probe window.
                         HandoffPlan {
                             probe_not_before_ns: 0,
                             hard_deadline_ns: probe.hard_deadline_ns.max(

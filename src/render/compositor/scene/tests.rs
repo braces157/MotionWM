@@ -79,19 +79,15 @@ fn cross_monitor_capture_event_routes_to_entering_stage_in_both_display_orders()
     let enter = TileTransitionShape::MonitorEnter { cached_dest: false };
     let leave = TileTransitionShape::MonitorLeave;
 
-    // Order A: Portrait (mon 0, MonitorLeave) enumerated BEFORE Primary (mon 1, MonitorEnter).
-    // Previously find_map picked mon 0 and failed upload_validated with E_FAIL!
-    let order_a = [(0, 42, true, leave), (1, 42, true, enter)];
-    assert_eq!(select_capture_target_stage(&order_a, 1, 42), Some(1));
-    // Even if a stale event arrives for the departing monitor, MonitorLeave is excluded.
-    assert_eq!(select_capture_target_stage(&order_a, 0, 42), None);
-
-    // Order B: Primary (mon 0, MonitorEnter) enumerated BEFORE Portrait (mon 1, MonitorLeave).
-    let order_b = [(0, 42, true, enter), (1, 42, true, leave)];
-    assert_eq!(select_capture_target_stage(&order_b, 0, 42), Some(0));
-    assert_eq!(select_capture_target_stage(&order_b, 1, 42), None);
-    // Stale generation never matches.
-    assert_eq!(select_capture_target_stage(&order_b, 0, 41), None);
+    for (arrival, departure) in [(1, 0), (0, 1)] {
+        let stage = (arrival, 42);
+        let other = (departure, 42);
+        assert!(accepts_capture(stage, stage, true, enter));
+        assert!(!accepts_capture(other, other, true, leave));
+        assert!(!accepts_capture(stage, other, true, enter));
+        assert!(!accepts_capture(stage, (arrival, 41), true, enter));
+        assert!(!accepts_capture(stage, stage, false, enter));
+    }
 }
 
 #[test]

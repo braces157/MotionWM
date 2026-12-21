@@ -709,8 +709,6 @@ mod active {
 
         type Handoff = (u64, WindowId, u32);
 
-        // The scene drain and capture worker queue are private to their modules.
-        // Inject at the drain boundary so no real windows or worker timing are needed.
         thread_local! {
             static PENDING: RefCell<Vec<Handoff>> = const { RefCell::new(Vec::new()) };
             static NOTIFIED: RefCell<Vec<Handoff>> = const { RefCell::new(Vec::new()) };

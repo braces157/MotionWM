@@ -392,7 +392,7 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
                     Step::Superseded => break,
                 }
             }
-            if i == self.active.len() && !self.shared.shutdown.load(Ordering::Acquire) {
+            if i == self.active.len() {
                 self.wait_for_frames();
             }
         }
@@ -430,43 +430,45 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
     }
 
     fn wait_for_frames(&self) {
-        if !self.active.is_empty() && !self.shared.shutdown.load(Ordering::Acquire) {
-            let has_inflight = self
+        if self.active.is_empty() || self.shared.shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        let has_inflight = self
+            .active
+            .iter()
+            .any(|entry| entry.tracker.has_in_flight_readback());
+        let wait_dur = if has_inflight {
+            Duration::from_millis(1)
+        } else if self.active.iter().all(|entry| {
+            matches!(entry.phase, EntryPhase::PostHandoffWatch { .. })
+                && entry.tracker.has_frame_arrived_callback()
+        }) {
+            let now = Instant::now();
+            let earliest = self
                 .active
                 .iter()
-                .any(|entry| entry.tracker.has_in_flight_readback());
-            let wait_dur = if has_inflight {
-                Duration::from_millis(1)
-            } else if self.active.iter().all(|entry| {
-                matches!(entry.phase, EntryPhase::PostHandoffWatch { .. })
-                    && entry.tracker.has_frame_arrived_callback()
-            }) {
-                let now = Instant::now();
-                let earliest = self
-                    .active
-                    .iter()
-                    .filter_map(|entry| match entry.phase {
-                        EntryPhase::PostHandoffWatch { until, .. } => Some(until),
-                        _ => None,
-                    })
-                    .chain(self.warm.next_expiry())
-                    .min();
-                earliest.map_or(Duration::from_millis(PROBE_ACTIVE_WAIT_MS), |until| {
-                    until.saturating_duration_since(now)
+                .filter_map(|entry| match entry.phase {
+                    EntryPhase::PostHandoffWatch { until, .. } => Some(until),
+                    _ => None,
                 })
-            } else {
-                Duration::from_millis(PROBE_ACTIVE_WAIT_MS)
-            };
-            if !wait_dur.is_zero() {
-                let guard = self.shared.commands();
-                if guard.batch_seq == self.active_batch_seq
-                    && guard.handoff_committed.is_empty()
-                    && !self.shared.shutdown.load(Ordering::Acquire)
-                    && !self.shared.frame_signal.swap(false, Ordering::AcqRel)
-                {
-                    let _ = self.shared.wake.wait_timeout(guard, wait_dur);
-                }
-            }
+                .chain(self.warm.next_expiry())
+                .min();
+            earliest.map_or(Duration::from_millis(PROBE_ACTIVE_WAIT_MS), |until| {
+                until.saturating_duration_since(now)
+            })
+        } else {
+            Duration::from_millis(PROBE_ACTIVE_WAIT_MS)
+        };
+        if wait_dur.is_zero() {
+            return;
+        }
+        let guard = self.shared.commands();
+        if guard.batch_seq == self.active_batch_seq
+            && guard.handoff_committed.is_empty()
+            && !self.shared.shutdown.load(Ordering::Acquire)
+            && !self.shared.frame_signal.swap(false, Ordering::AcqRel)
+        {
+            let _ = self.shared.wake.wait_timeout(guard, wait_dur);
         }
     }
 

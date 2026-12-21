@@ -369,7 +369,6 @@ impl LiveSession {
         now_ns: u64,
     ) -> bool {
         let now_ms = now_ns / 1_000_000;
-        // Drain named-pipe CLI IPC requests.
         let previous_paused = self.controller.model().is_paused();
         let previous = Arc::clone(&self.config);
         let ipc_outcome = self.drain_ipc_requests(ipc_rx, reload_requested, kb_hook);

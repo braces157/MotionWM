@@ -507,7 +507,6 @@ impl LiveSession {
     }
 
     fn render(&mut self, tick_rx: &Receiver<()>) {
-        // Apply redraw-readiness notifications and render compositor-clock-paced frames.
         let got_ready = self.renderer.drain_capture_events();
         if got_ready
             && self.renderer.try_launch_pending(
@@ -551,7 +550,6 @@ impl LiveSession {
 
     fn settle(&mut self, foreground: Option<isize>, mouse_moved: bool, now_ns: u64) {
         let now_ms = now_ns / 1_000_000;
-        // Watchdog, bounded settle checks, and delayed border re-assertion.
         // Reassert Electron borders after the overlay retires. The first
         // decoration still happens immediately when focus changes.
         if !self.controller.model().is_paused() && !self.renderer.is_visible() {

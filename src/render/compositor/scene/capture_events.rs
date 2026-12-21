@@ -20,18 +20,14 @@ impl MonitorStage {
         let was_pending_reveal =
             revoke && self.pending_reveal_handoffs.contains(&(generation, window));
         let eligible = node.sm.is_active() || (self.visible && was_pending_reveal);
-        // Only the indexed stage can own this event. Keep the selector's
-        // generation and MonitorLeave checks without scanning other monitors.
-        select_capture_target_stage(
-            &[(
-                self.monitor_id,
-                self.active_generation,
-                eligible,
-                node.shape,
-            )],
-            monitor_id,
-            generation,
-        )?;
+        if !accepts_capture(
+            (self.monitor_id, self.active_generation),
+            (monitor_id, generation),
+            eligible,
+            node.shape,
+        ) {
+            return None;
+        }
         Some(CaptureNode {
             node,
             reveals: &mut self.pending_reveal_handoffs,

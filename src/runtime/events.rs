@@ -75,7 +75,6 @@ impl PendingHides {
 impl LiveSession {
     pub(super) fn system_events(&mut self, sys_rx: &Receiver<SystemEvent>, now_ns: u64) {
         let now_ms = now_ns / 1_000_000;
-        // Drain WinEvents & system display/power broadcasts.
         while let Some(ev) = self
             .pending_hides
             .next_event(sys_rx, &self.windows.by_hwnd, now_ms)
@@ -544,7 +543,6 @@ impl LiveSession {
     ) -> bool {
         let now_ms = now_ns / 1_000_000;
         let mut reload_requested = false;
-        // Drain keyboard actions (highest priority: immediate response).
         let mut inputs = input_rx.try_iter().peekable();
         while let Some(input) = inputs.next() {
             let single = input.single_command().is_some();

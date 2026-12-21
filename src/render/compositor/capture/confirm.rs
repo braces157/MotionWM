@@ -770,7 +770,6 @@ mod state {
     }
 }
 
-// Drain and validate WGC samples before consulting the static-window timer.
 #[cfg(windows)]
 use super::{
     CaptureContext, CaptureShared, CaptureTarget, InFlightReadback, RejectReason, WgcSession,

@@ -506,40 +506,37 @@ impl OverlayPresenter {
                 frame.frame_qpc_100ns,
             );
         }
-        let mut dirty = false;
-        for overlay in &mut self.overlays {
-            let Some(scene) = overlay.resize.as_mut() else {
-                continue;
-            };
-            if !scene.phase.is_animating() || scene.generation != ready.generation {
-                continue;
+        Self::update_animating_scenes(device, &mut self.overlays, |scene| {
+            if scene.generation != ready.generation {
+                return Ok(false);
             }
-            match device.mark_tile_ready(scene, ready, now_ns) {
-                Ok(changed) => dirty |= changed,
-                Err(err) => {
-                    SlideDevice::fallback(err);
-                    overlay.hide();
-                }
-            }
-        }
-        if dirty && let Err(err) = device.commit() {
-            SlideDevice::fallback(err);
-        }
+            device.mark_tile_ready(scene, ready, now_ns)
+        });
     }
 
     pub fn poll_handoffs(&mut self, now_ns: u64) {
         let Some(device) = &self.slide_device else {
             return;
         };
+        Self::update_animating_scenes(device, &mut self.overlays, |scene| {
+            device.poll_scene_handoffs(scene, now_ns)
+        });
+    }
+
+    fn update_animating_scenes(
+        device: &SlideDevice,
+        overlays: &mut [MonitorOverlay],
+        mut update: impl FnMut(&mut ResizeScene) -> windows::core::Result<bool>,
+    ) {
         let mut dirty = false;
-        for overlay in &mut self.overlays {
+        for overlay in overlays {
             let Some(scene) = overlay.resize.as_mut() else {
                 continue;
             };
             if !scene.phase.is_animating() {
                 continue;
             }
-            match device.poll_scene_handoffs(scene, now_ns) {
+            match update(scene) {
                 Ok(changed) => dirty |= changed,
                 Err(err) => {
                     SlideDevice::fallback(err);

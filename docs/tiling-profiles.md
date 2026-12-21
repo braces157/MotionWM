@@ -55,7 +55,7 @@ An app can close its window, hide in the notification area, or decline a close r
 
 ## Starting profiles
 
-Set `default_mode` in the [configuration](../config.example.toml) to choose one starting profile. To assign different profiles to the initial workspaces on each monitor, add `workspace_modes` to the existing `[layout]` section with one entry per configured slot (between `workspaces_per_monitor` and `max_workspaces_per_monitor`). The entries apply in order on each monitor and override `default_mode`.
+Set `default_mode` in the [configuration](../config.example.toml) to choose one starting profile. To assign different profiles to the initial workspaces on each monitor, add `workspace_modes` to the existing `[layout]` section with one entry per configured slot (between `local_workspaces_per_monitor` and `max_workspaces_per_monitor`). The entries apply in order on each monitor and override `default_mode`.
 
 ```toml
 workspace_modes = ["equal_columns", "grid", "vertical_stack", "dwindle"]

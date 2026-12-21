@@ -1,3 +1,4 @@
+use super::presentation::{RevealSource, queue_native_reveal};
 use super::*;
 
 impl HybridCompositor {
@@ -724,31 +725,15 @@ impl HybridCompositor {
                                         dirty = true;
                                     }
                                     NodeAction::RevealNativeAndIdle { generation, reason } => {
-                                        if !stage
-                                            .pending_reveal_handoffs
-                                            .contains(&(generation, window))
-                                        {
-                                            stage
-                                                .pending_reveal_handoffs
-                                                .push((generation, window));
-                                        }
-                                        self.diag.mark_retired_on_monitor(
+                                        queue_native_reveal(
+                                            &mut stage.pending_reveal_handoffs,
+                                            &mut self.diag,
+                                            RevealSource::Capture(monitor_id),
                                             generation,
                                             window,
-                                            Some(monitor_id),
                                             now_ns,
                                             reason,
                                         );
-                                        if self.config.diagnostics {
-                                            eprintln!(
-                                                "[hybrid] retire gen={generation} win={} mon={monitor_id} at_ms={:.1} reason={reason:?}",
-                                                window.0,
-                                                now_ns as f64 / 1e6
-                                            );
-                                        }
-                                        // Keep this node's final painted visual alive on the stage
-                                        // until ALL sibling nodes on this monitor finish so we never
-                                        // expose wallpaper over a completed tile while a neighbor waits.
                                     }
                                     _ => {}
                                 }

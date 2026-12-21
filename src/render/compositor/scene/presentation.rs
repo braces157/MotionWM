@@ -1,5 +1,42 @@
 use super::*;
 
+pub(super) enum RevealSource {
+    Motion(u32),
+    Capture(u32),
+}
+
+// Eligibility is revocable until retire_idle_stages hides the last sibling.
+pub(super) fn queue_native_reveal(
+    pending: &mut Vec<(u64, WindowId)>,
+    diag: &mut DiagnosticsRecorder,
+    source: RevealSource,
+    generation: u64,
+    window: WindowId,
+    now_ns: u64,
+    reason: HandoffReason,
+) {
+    if !pending.contains(&(generation, window)) {
+        pending.push((generation, window));
+    }
+    let monitor_id = match source {
+        RevealSource::Motion(id) | RevealSource::Capture(id) => id,
+    };
+    diag.mark_retired_on_monitor(generation, window, Some(monitor_id), now_ns, reason);
+    if diag.is_enabled() {
+        let at_ms = now_ns as f64 / 1e6;
+        match source {
+            RevealSource::Motion(_) => eprintln!(
+                "[hybrid] retire gen={generation} win={} at_ms={at_ms:.1} reason={reason:?}",
+                window.0
+            ),
+            RevealSource::Capture(_) => eprintln!(
+                "[hybrid] retire gen={generation} win={} mon={monitor_id} at_ms={at_ms:.1} reason={reason:?}",
+                window.0
+            ),
+        }
+    }
+}
+
 impl HybridCompositor {
     /// Evaluates one frame tick on the compositor clock, advancing static fallback
     /// poses if needed, checking deadlines, verifying native alignment before handoff,
@@ -190,29 +227,15 @@ impl HybridCompositor {
                             if is_dead_popout_node(node) {
                                 dead_popouts.push(node.window);
                             } else {
-                                if !stage
-                                    .pending_reveal_handoffs
-                                    .contains(&(generation, node.window))
-                                {
-                                    stage
-                                        .pending_reveal_handoffs
-                                        .push((generation, node.window));
-                                }
-                                self.diag.mark_retired_on_monitor(
+                                queue_native_reveal(
+                                    &mut stage.pending_reveal_handoffs,
+                                    &mut self.diag,
+                                    RevealSource::Motion(stage.monitor_id),
                                     generation,
                                     node.window,
-                                    Some(stage.monitor_id),
                                     now_ns,
                                     reason,
                                 );
-                                if self.config.diagnostics {
-                                    eprintln!(
-                                        "[hybrid] retire gen={generation} win={} at_ms={:.1} reason={reason:?}",
-                                        node.window.0,
-                                        now_ns as f64 / 1e6
-                                    );
-                                }
-                                // Keep painted visual intact until `retire_idle_stages` hides the stage.
                             }
                         }
                         _ => {}
@@ -324,29 +347,15 @@ impl HybridCompositor {
                             NodeAction::RevealNativeAndIdle { generation, reason }
                                 if !is_dead_popout_node(node) =>
                             {
-                                if !stage
-                                    .pending_reveal_handoffs
-                                    .contains(&(generation, node.window))
-                                {
-                                    stage
-                                        .pending_reveal_handoffs
-                                        .push((generation, node.window));
-                                }
-                                self.diag.mark_retired_on_monitor(
+                                queue_native_reveal(
+                                    &mut stage.pending_reveal_handoffs,
+                                    &mut self.diag,
+                                    RevealSource::Motion(stage.monitor_id),
                                     generation,
                                     node.window,
-                                    Some(stage.monitor_id),
                                     now_ns,
                                     reason,
                                 );
-                                if self.config.diagnostics {
-                                    eprintln!(
-                                        "[hybrid] retire gen={generation} win={} at_ms={:.1} reason={reason:?}",
-                                        node.window.0,
-                                        now_ns as f64 / 1e6
-                                    );
-                                }
-                                // Keep painted visual intact until `retire_idle_stages` hides the stage.
                             }
                             _ => {}
                         }
@@ -362,29 +371,15 @@ impl HybridCompositor {
                     NodeAction::RevealNativeAndIdle { generation, reason }
                         if !is_dead_popout_node(node) =>
                     {
-                        if !stage
-                            .pending_reveal_handoffs
-                            .contains(&(generation, node.window))
-                        {
-                            stage
-                                .pending_reveal_handoffs
-                                .push((generation, node.window));
-                        }
-                        self.diag.mark_retired_on_monitor(
+                        queue_native_reveal(
+                            &mut stage.pending_reveal_handoffs,
+                            &mut self.diag,
+                            RevealSource::Motion(stage.monitor_id),
                             generation,
                             node.window,
-                            Some(stage.monitor_id),
                             now_ns,
                             reason,
                         );
-                        if self.config.diagnostics {
-                            eprintln!(
-                                "[hybrid] retire gen={generation} win={} at_ms={:.1} reason={reason:?}",
-                                node.window.0,
-                                now_ns as f64 / 1e6
-                            );
-                        }
-                        // Keep painted visual intact until `retire_idle_stages` hides the stage.
                     }
                     NodeAction::BeginHandoff {
                         started_ns,

@@ -1494,13 +1494,7 @@ fn wrong_monitor_and_stale_scale_frames_recycle_without_installing_a_surface() {
         let node = &comp.stages[0].nodes[&window];
         assert!(!node.has_validated_gpu_surface);
         assert_eq!(node.authoritative, AuthoritativeContent::SourceSnapshot);
-        assert!(
-            comp.pending_launch
-                .as_ref()
-                .unwrap()
-                .staged_surfaces
-                .is_empty()
-        );
+        assert!(comp.pending_launch.as_ref().unwrap().entries[&(0, window)].waiting());
     }
     comp.cancel_and_hide();
 }
@@ -1583,10 +1577,8 @@ fn late_workspace_frame_gets_the_full_configured_motion() {
     }
     .unwrap();
     let pending = comp.pending_launch.as_mut().unwrap();
-    pending
-        .staged_surfaces
-        .insert((0, WindowId(1)), (Rc::new(surface), (128, 64)));
-    pending.waiting_windows.clear();
+    pending.entries.get_mut(&(0, WindowId(1))).unwrap().content =
+        LaunchContent::Staged((Rc::new(surface), (128, 64)));
     assert!(comp.try_launch_pending(&mut timeline, ready));
     let mut tracks = Vec::new();
     timeline.evaluate_frame(ready + 90_000_000, &mut tracks);
@@ -1777,13 +1769,10 @@ fn pending_launch_guards_revocation_bounds_fallback_and_undersized_painted_growt
             Some(full_frame),
             t1 + 10_000_000,
         );
-        assert!(
-            comp.pending_launch
-                .as_ref()
-                .unwrap()
-                .staged_surfaces
-                .contains_key(&(0, w1))
-        );
+        assert!(matches!(
+            comp.pending_launch.as_ref().unwrap().entries[&(0, w1)].content,
+            LaunchContent::Staged(_)
+        ));
         comp.on_capture_event(
             CaptureEvent::ReadinessRevoked {
                 generation: 12,
@@ -1796,8 +1785,7 @@ fn pending_launch_guards_revocation_bounds_fallback_and_undersized_painted_growt
             t1 + 20_000_000,
         );
         let pending = comp.pending_launch.as_ref().unwrap();
-        assert!(!pending.staged_surfaces.contains_key(&(0, w1)));
-        assert!(pending.waiting_windows.contains(&(0, w1)));
+        assert!(pending.entries[&(0, w1)].waiting());
         assert!(!comp.try_launch_pending(&mut timeline, t1 + 20_000_000));
         comp.cancel_and_hide();
     }
@@ -2078,10 +2066,8 @@ fn cold_electron_close_runs_exit_once_and_waits_for_real_width() {
         )
     }
     .unwrap();
-    pending
-        .staged_surfaces
-        .insert((0, survivor), (Rc::new(surface), (1280, 720)));
-    pending.waiting_windows.clear();
+    pending.entries.get_mut(&(0, survivor)).unwrap().content =
+        LaunchContent::Staged((Rc::new(surface), (1280, 720)));
     let ready = pending.deadline_ns + 1_000_000;
     assert_eq!(
         timeline.scheduled_end_ms(),

@@ -176,11 +176,10 @@ impl HybridCompositor {
         let recent_reversal = (is_monitor_transfer && self.last_transition_was_rapid_transfer)
             || self.last_transition_was_rapid_reversal;
 
-        let mut waiting_windows = Vec::new();
+        let mut entries = HashMap::new();
         let local_reflow = self.last_transition_kind == TransitionKind::ReflowOrSwap;
         let mut mode = LaunchMode::Normal;
         let mut slow_browser_growth = false;
-        let mut staged_surfaces = HashMap::new();
         if self.config.gpu_surface_cache
             && (timeline.is_fresh_start() || local_reflow)
             && !self.last_transition_was_divider
@@ -207,8 +206,8 @@ impl HybridCompositor {
                             is_divider: false,
                         } | TileTransitionShape::Reshape { cached_dest: false }
                             | TileTransitionShape::MonitorEnter { cached_dest: false }
-                    ) && !waiting_windows.contains(&key)
-                    {
+                    ) {
+                        let entry = entries.entry(key).or_insert_with(LaunchEntry::default);
                         if needs_painted_growth(self.last_transition_kind, timeline, node) {
                             mode = LaunchMode::PaintedGrowth;
                         } else if local_reflow && node.local_path.is_none() && node.was_uncloaked {
@@ -226,7 +225,7 @@ impl HybridCompositor {
                                     let size =
                                         (meta.content_width as i32, meta.content_height as i32);
                                     if covers_destination(size, end) {
-                                        staged_surfaces.insert(key, (surface, size));
+                                        entry.content = LaunchContent::Staged((surface, size));
                                     }
                                 }
                                 if node.has_reflow_backdrop() {
@@ -254,13 +253,13 @@ impl HybridCompositor {
                                     ) == TransitionCategory::SplitToFull;
                             }
                         }
-                        waiting_windows.push(key);
+                        entry.required = true;
                     }
                 }
             }
         }
 
-        if !waiting_windows.is_empty() || mode == LaunchMode::LocalReshape {
+        if entries.values().any(|entry| entry.required) || mode == LaunchMode::LocalReshape {
             let has_attached_popout = self.stages.iter().any(|s| {
                 s.visible
                     && !s.is_workspace_slide
@@ -292,7 +291,6 @@ impl HybridCompositor {
                 } else {
                     probe_start_ns
                 };
-            let mut deferred_plans = HashMap::new();
             let mut capture_targets = Vec::new();
             let mut exit_started = false;
 
@@ -401,16 +399,16 @@ impl HybridCompositor {
                         (node.end_pose.rect.width, node.end_pose.rect.height),
                     );
 
-                    deferred_plans.insert(
-                        (stage.monitor_id, node.window),
-                        DeferredNodeLaunch {
-                            effective_shape,
-                            category,
-                            adaptive_extra,
-                            is_reversed_growth,
-                            large_shrink,
-                        },
-                    );
+                    entries
+                        .entry((stage.monitor_id, node.window))
+                        .or_default()
+                        .plan = Some(DeferredNodeLaunch {
+                        effective_shape,
+                        category,
+                        adaptive_extra,
+                        is_reversed_growth,
+                        large_shrink,
+                    });
 
                     let probe_plan = HandoffPlan::build(
                         effective_shape,
@@ -486,20 +484,16 @@ impl HybridCompositor {
                 return Vec::new();
             }
             timeline.defer_launch(cold_close.then_some(deadline_ns));
-            let required_wait_keys = waiting_windows.clone();
-            waiting_windows.retain(|key| !staged_surfaces.contains_key(key));
-            let ready = mode == LaunchMode::LocalReshape && waiting_windows.is_empty();
-            self.pending_launch = Some(PendingLaunch {
+            let pending = PendingLaunch {
                 generation: timeline.generation(),
                 deadline_ns,
                 mode,
-                waiting_windows,
-                required_wait_keys,
-                staged_surfaces,
-                deferred_plans,
+                entries,
                 is_monitor_transfer,
                 recent_reversal,
-            });
+            };
+            let ready = mode == LaunchMode::LocalReshape && pending.ready();
+            self.pending_launch = Some(pending);
             if ready {
                 self.try_launch_pending(timeline, now_ns);
             }
@@ -766,7 +760,7 @@ impl HybridCompositor {
         let Some(pending) = &self.pending_launch else {
             return false;
         };
-        if now_ns < pending.deadline_ns && !pending.waiting_windows.is_empty() {
+        if now_ns < pending.deadline_ns && !pending.ready() {
             return false;
         }
         let mut pending = self.pending_launch.take().unwrap();
@@ -778,8 +772,7 @@ impl HybridCompositor {
         let reshape = pending.mode == LaunchMode::LocalReshape;
         // A close can receive its final staged image on the tick that
         // crosses the cutoff. Only a missing image should force a snap.
-        let close_ready =
-            pending.mode == LaunchMode::CloseReflow && pending.waiting_windows.is_empty();
+        let close_ready = pending.mode == LaunchMode::CloseReflow && pending.ready();
         if strict && now_ns >= pending.deadline_ns && !close_ready {
             timeline.cancel();
             return false;
@@ -837,7 +830,10 @@ impl HybridCompositor {
                     // Recommitting from the initial pose would resurrect the exit.
                     continue;
                 }
-                let key = (stage.monitor_id, node.window);
+                let entry = pending
+                    .entries
+                    .remove(&(stage.monitor_id, node.window))
+                    .unwrap_or_default();
                 let native_reflow = reshape
                     && matches!(node.shape, TileTransitionShape::Reshape { .. })
                     && node.has_reflow_backdrop();
@@ -848,7 +844,7 @@ impl HybridCompositor {
                     tile_timing.duration_ns = tile_timing.duration_ns.min(EXIT_DURATION_NS);
                 }
                 if !matches!(node.shape, TileTransitionShape::MonitorLeave)
-                    && let Some((surf, size)) = pending.staged_surfaces.remove(&key)
+                    && let LaunchContent::Staged((surf, size)) = entry.content
                     && (if native_reflow {
                         node.schedule_reshape(&self.dev.dcomp, surf, size, tile_timing, begin_qpc)
                     } else {
@@ -869,7 +865,7 @@ impl HybridCompositor {
                         stage.monitor_id,
                         node.authoritative.as_str(),
                     );
-                } else if strict && pending.required_wait_keys.contains(&key) {
+                } else if strict && entry.required {
                     timeline.cancel();
                     return false;
                 }
@@ -888,7 +884,7 @@ impl HybridCompositor {
                 }
 
                 let (mut effective_shape, adaptive_extra, is_reversed_growth, large_shrink) =
-                    match pending.deferred_plans.remove(&key) {
+                    match entry.plan {
                         Some(d) => {
                             node.category = d.category;
                             (

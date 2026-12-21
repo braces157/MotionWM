@@ -179,18 +179,15 @@ impl HybridCompositor {
                         .as_mut()
                         .filter(|p| p.generation == generation)
                     {
-                        if let Some(surf) = uploaded_surface {
-                            let key = (stage.monitor_id, window);
-                            let full_coverage = pending.mode == LaunchMode::Normal
-                                || covers_destination(prov_tex_size, node.end_pose.rect);
-                            if full_coverage
-                                && (pending.waiting_windows.contains(&key)
-                                    || (pending.staged_surfaces.contains_key(&key)
-                                        && node.validated_reason.is_none()))
-                            {
-                                pending.staged_surfaces.insert(key, (surf, prov_tex_size));
-                                pending.waiting_windows.retain(|&k| k != key);
-                            }
+                        if let Some(surf) = uploaded_surface
+                            && pending.accepts(prov_tex_size, node.end_pose.rect)
+                            && let Some(entry) =
+                                pending.entries.get_mut(&(stage.monitor_id, window))
+                            && (entry.waiting()
+                                || (matches!(entry.content, LaunchContent::Staged(_))
+                                    && node.validated_reason.is_none()))
+                        {
+                            entry.content = LaunchContent::Staged((surf, prov_tex_size));
                         }
                     } else if let Some(ref surf) = uploaded_surface
                         && (node.shape.exposes_new_pixels()
@@ -275,14 +272,10 @@ impl HybridCompositor {
                             .pending_launch
                             .as_mut()
                             .filter(|p| p.generation == generation)
+                            && let Some(entry) =
+                                pending.entries.get_mut(&(stage.monitor_id, window))
                         {
-                            let key = (stage.monitor_id, window);
-                            pending.staged_surfaces.remove(&key);
-                            if pending.required_wait_keys.contains(&key)
-                                && !pending.waiting_windows.contains(&key)
-                            {
-                                pending.waiting_windows.push(key);
-                            }
+                            entry.content = LaunchContent::Missing;
                         }
                         if was_pending_reveal {
                             stage
@@ -632,23 +625,23 @@ impl HybridCompositor {
                         .as_mut()
                         .filter(|p| p.generation == generation)
                     {
-                        let key = (stage.monitor_id, window);
+                        let accepts = pending.accepts(uploaded_tex_size, node.end_pose.rect);
+                        let entry = pending
+                            .entries
+                            .entry((stage.monitor_id, window))
+                            .or_default();
                         if let Some(surf) = uploaded_surface {
                             if node.shape == TileTransitionShape::Shrink {
                                 node.staged_shrink = Some((surf, uploaded_tex_size));
-                            } else if pending.mode == LaunchMode::Normal
-                                || covers_destination(uploaded_tex_size, node.end_pose.rect)
-                            {
-                                pending
-                                    .staged_surfaces
-                                    .insert(key, (surf, uploaded_tex_size));
+                            } else if accepts {
+                                entry.content = LaunchContent::Staged((surf, uploaded_tex_size));
                             }
                         }
-                        let ready_to_release = pending.staged_surfaces.contains_key(&key)
-                            || (pending.mode == LaunchMode::Normal
-                                && (keep_preview || node.shape == TileTransitionShape::Shrink));
-                        if ready_to_release {
-                            pending.waiting_windows.retain(|&k| k != key);
+                        if entry.waiting()
+                            && pending.mode == LaunchMode::Normal
+                            && (keep_preview || node.shape == TileTransitionShape::Shrink)
+                        {
+                            entry.content = LaunchContent::Preview;
                         }
                         node.validated_ready_at_ns = Some(now_ns);
                         node.validated_reason = Some(reason);

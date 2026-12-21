@@ -426,16 +426,45 @@ enum LaunchMode {
     LocalReshape,
 }
 
+#[derive(Default)]
+enum LaunchContent {
+    #[default]
+    Missing,
+    // Normal launches may keep an existing preview without installing a surface.
+    Preview,
+    Staged(StagedSurface),
+}
+
+#[derive(Default)]
+struct LaunchEntry {
+    plan: Option<DeferredNodeLaunch>,
+    required: bool,
+    content: LaunchContent,
+}
+
+impl LaunchEntry {
+    fn waiting(&self) -> bool {
+        self.required && matches!(self.content, LaunchContent::Missing)
+    }
+}
+
 struct PendingLaunch {
     generation: u64,
     deadline_ns: u64,
     mode: LaunchMode,
-    waiting_windows: Vec<(u32, WindowId)>,
-    required_wait_keys: Vec<(u32, WindowId)>,
-    staged_surfaces: HashMap<(u32, WindowId), StagedSurface>,
-    deferred_plans: HashMap<(u32, WindowId), DeferredNodeLaunch>,
+    entries: HashMap<(u32, WindowId), LaunchEntry>,
     is_monitor_transfer: bool,
     recent_reversal: bool,
+}
+
+impl PendingLaunch {
+    fn ready(&self) -> bool {
+        !self.entries.values().any(LaunchEntry::waiting)
+    }
+
+    fn accepts(&self, size: (i32, i32), end: Rect) -> bool {
+        self.mode == LaunchMode::Normal || covers_destination(size, end)
+    }
 }
 
 /// Persistent DirectComposition visual stage owned for a single physical monitor.
@@ -833,10 +862,7 @@ impl HybridCompositor {
         self.pending_hidden_paint.remove(&window);
         self.pool.remove_window(window);
         if let Some(pending) = &mut self.pending_launch {
-            pending.waiting_windows.retain(|&(_, w)| w != window);
-            pending.required_wait_keys.retain(|&(_, w)| w != window);
-            pending.staged_surfaces.retain(|&(_, w), _| w != window);
-            pending.deferred_plans.retain(|&(_, w), _| w != window);
+            pending.entries.retain(|&(_, w), _| w != window);
         }
         let mut dirty = false;
         for stage in &mut self.stages {

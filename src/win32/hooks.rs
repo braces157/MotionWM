@@ -151,11 +151,6 @@ impl KeyboardHookGuard {
             WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
         };
 
-        *KEYBOARD_STATE.lock().expect("keyboard state lock") = Some(HookState {
-            router: HotkeyRouter::new(resize_step_percent),
-            tx,
-        });
-
         unsafe extern "system" fn ll_keyboard_proc(
             code: i32,
             wparam: WPARAM,
@@ -184,6 +179,11 @@ impl KeyboardHookGuard {
         let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0) }
             .map_err(|e| format!("SetWindowsHookExW(WH_KEYBOARD_LL) failed: {e}"))?;
 
+        // Callbacks run on this thread when it pumps messages.
+        *KEYBOARD_STATE.lock().expect("keyboard state lock") = Some(HookState {
+            router: HotkeyRouter::new(resize_step_percent),
+            tx,
+        });
         Ok(Self { hook })
     }
 

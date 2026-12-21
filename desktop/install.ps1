@@ -29,7 +29,7 @@ if ($RunAsAdmin -and -not $isAdmin) {
 $root = Split-Path -Parent $PSScriptRoot
 $engine = Join-Path $root 'target\release\motionwm.exe'
 $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-$icon = Join-Path $root 'assets\brand\icons\favicon.ico'
+$icon = Join-Path $root 'assets\brand\icons\motionwm.ico'
 $installDir = Join-Path $env:LOCALAPPDATA 'Programs\MotionWM'
 $tray = Join-Path $installDir 'MotionWMTray.exe'
 $configDir = Join-Path $env:APPDATA 'MotionWM'
@@ -72,11 +72,8 @@ if ($EngineOnly) {
 $options = @(
     '/nologo', '/target:winexe', '/platform:x64', '/langversion:5', '/optimize+'
     '/reference:System.Windows.Forms.dll', '/reference:System.Drawing.dll'
-    "/out:$(Join-Path $installDir 'MotionWMTray.new.exe')"
+    "/win32icon:$icon", "/out:$(Join-Path $installDir 'MotionWMTray.new.exe')"
 )
-if (Test-Path -LiteralPath $icon -PathType Leaf) {
-    $options += "/win32icon:$icon"
-}
 & $compiler @options (Join-Path $PSScriptRoot 'MotionWMTray.cs') (Join-Path $PSScriptRoot 'WincastShortcut.cs')
 if ($LASTEXITCODE -ne 0) {
     throw 'Tray compilation failed.'

@@ -2,7 +2,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 
-use crate::input::{HotkeyRouter, InputAction, KeyEvent, KeyboardInput, StartMask, vk};
+use crate::input::{HotkeyRouter, KeyEvent, KeyboardInput, StartMask, vk};
 use crate::win32::events::{clear_raw_left_win_down, raw_left_win_down};
 
 struct HookState {
@@ -118,7 +118,7 @@ fn route_key(ev: KeyEvent, injected: bool, tag: usize) -> bool {
     }
     let old_mode = state.router.custom_mode_id();
     let (decision, input) = state.router.route_input(ev);
-    if decision.action == InputAction::PassThrough {
+    if decision.is_app_key_press(ev) {
         PASSED_APP_KEY_SEQ.fetch_add(1, Ordering::Relaxed);
     }
     let mut wake = old_mode != state.router.custom_mode_id();

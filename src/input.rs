@@ -55,6 +55,13 @@ pub mod vk {
     pub const OEM_6: u16 = 0xDD; // ]
     pub const OEM_PLUS: u16 = 0xBB;
     pub const OEM_MINUS: u16 = 0xBD;
+
+    pub(super) fn is_modifier(key: u16) -> bool {
+        matches!(
+            key,
+            LWIN | RWIN | CTRL | LCTRL | RCTRL | SHIFT | LSHIFT | RSHIFT | ALT | LALT | RALT
+        )
+    }
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -98,6 +105,11 @@ pub struct KeyDecision {
 }
 
 impl KeyDecision {
+    /// Windows sees the modifiers of a WM chord even when we own its key.
+    pub(crate) fn is_app_key_press(self, ev: KeyEvent) -> bool {
+        self.action == InputAction::PassThrough && ev.is_key_down && !vk::is_modifier(ev.vk)
+    }
+
     fn plain(action: InputAction) -> Self {
         Self {
             action,
@@ -360,21 +372,7 @@ impl HotkeyRouter {
             return InputAction::PassThrough;
         }
         let ctrl = held(vk::CTRL) || held(vk::LCTRL) || held(vk::RCTRL);
-        if held(vk::RWIN)
-            || matches!(
-                key,
-                vk::CTRL
-                    | vk::LCTRL
-                    | vk::RCTRL
-                    | vk::SHIFT
-                    | vk::LSHIFT
-                    | vk::RSHIFT
-                    | vk::ALT
-                    | vk::LALT
-                    | vk::RALT
-                    | vk::RWIN
-            )
-        {
+        if held(vk::RWIN) || vk::is_modifier(key) {
             return InputAction::PassThrough;
         }
 
@@ -619,6 +617,29 @@ pub fn cursor_position() -> Option<(i32, i32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_passed_app_presses_advance_activity() {
+        let mut router = HotkeyRouter::default();
+        let mut activity = 0;
+        for (vk, is_key_down, expected) in [
+            (vk::LWIN, true, 0),
+            (vk::KEY_H, true, 0),
+            (vk::KEY_H, false, 0),
+            (vk::LWIN, false, 0),
+            (vk::LWIN, true, 0),
+            (vk::LWIN, false, 0),
+            (vk::LSHIFT, true, 0),
+            (vk::KEY_H, true, 1),
+            (vk::KEY_H, false, 1),
+            (vk::LSHIFT, false, 1),
+        ] {
+            let ev = KeyEvent { vk, is_key_down };
+            let (decision, _) = router.route_input(ev);
+            activity += u64::from(decision.is_app_key_press(ev));
+            assert_eq!(activity, expected, "{ev:?}");
+        }
+    }
 
     #[test]
     fn held_directions_repeat_at_a_bounded_rate_and_taps_are_immediate() {

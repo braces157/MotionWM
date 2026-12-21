@@ -70,3 +70,12 @@ harness = false
 lto = "thin"
 codegen-units = 1
 opt-level = 3
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"

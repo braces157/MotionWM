@@ -25,7 +25,7 @@ use crate::render::compositor::validation::{
 
 const PROBE_ACTIVE_WAIT_MS: u64 = 3;
 const POST_HANDOFF_WATCH_MS: u64 = 350;
-pub const SETTLE_TOLERANCE_PX: i32 = 2;
+pub use crate::render::win_capture::SETTLE_TOLERANCE_PX;
 
 /// Preview eligibility for a tile whose neighbors share the stage.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -502,8 +502,7 @@ pub(crate) fn frame_is_invalidating_size(
     if width <= 0 || height <= 0 {
         return true;
     }
-    width.abs_diff(target_w) > SETTLE_TOLERANCE_PX as u32
-        || height.abs_diff(target_h) > SETTLE_TOLERANCE_PX as u32
+    !crate::render::win_capture::bounds_settled(width, height, target_w, target_h)
 }
 
 /// Returns `true` when an in-flight GPU readback from `frame_qpc_100ns` has been
@@ -660,22 +659,6 @@ impl HybridCaptureManager {
         prof.set_client_engine_hint(pid, hint);
     }
 
-    /// Queries adaptive post-slide wait ceiling for `pid` based on observed repaint history.
-    #[allow(dead_code)]
-    pub fn adaptive_post_slide_extra_ns(
-        &self,
-        pid: u32,
-        base_extra_ns: u64,
-        is_reversed: bool,
-    ) -> u64 {
-        let prof = self
-            .shared
-            .profiler
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        prof.adaptive_post_slide_extra_ns(pid, base_extra_ns, is_reversed)
-    }
-
     /// Queries transition-category-aware post-slide wait ceiling for `(pid, category)`.
     pub fn category_adaptive_extra_ns(
         &self,
@@ -743,7 +726,7 @@ impl HybridCaptureManager {
         guard.batch_seq = guard.batch_seq.wrapping_add(1);
         #[cfg(windows)]
         {
-            guard.submitted_100ns = win_worker::qpc_100ns();
+            guard.submitted_100ns = crate::render::win_capture::qpc_100ns();
         }
         guard.transition_active = true;
         guard.finish_active = false;
@@ -831,7 +814,7 @@ impl HybridCaptureManager {
             guard.submitted_100ns = if targets.is_empty() {
                 None
             } else {
-                win_worker::qpc_100ns()
+                crate::render::win_capture::qpc_100ns()
             };
             guard.invalidate |= invalidate;
         }
@@ -872,27 +855,21 @@ mod win_worker {
 
     use windows::Foundation::TypedEventHandler;
     use windows::Graphics::Capture::{
-        Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem,
-        GraphicsCaptureSession,
+        Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
     };
     use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
     use windows::Graphics::DirectX::DirectXPixelFormat;
     use windows::Graphics::SizeInt32;
-    use windows::Win32::Foundation::{HWND, LPARAM, RPC_E_CHANGED_MODE, WPARAM};
+    use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Direct3D11::{
         D3D11_BOX, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Texture2D,
     };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
-    use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
     use windows::Win32::System::WinRT::Direct3D11::{
         CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
     };
     use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-    use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        SMTO_ABORTIFHUNG, SMTO_NORMAL, SendMessageTimeoutW, WM_NULL,
-    };
     use windows::core::Interface;
 
     use super::{
@@ -915,29 +892,10 @@ mod win_worker {
     use crate::render::d3d11::D3d11Context;
     use crate::win32::{PlatformBackend, Win32Backend};
 
-    pub(super) fn qpc_100ns() -> Option<i64> {
-        let (mut ticks, mut freq) = (0i64, 0i64);
-        unsafe {
-            QueryPerformanceFrequency(&mut freq).ok()?;
-            QueryPerformanceCounter(&mut ticks).ok()?;
-        }
-        if freq <= 0 {
-            return None;
-        }
-        i64::try_from(i128::from(ticks) * 10_000_000 / i128::from(freq)).ok()
-    }
-
-    fn frame_qpc_to_origin_ns(origin: Instant, frame_qpc_100ns: i64) -> Option<u64> {
-        let now_qpc = qpc_100ns()?;
-        let now_ns = origin.elapsed().as_nanos() as u64;
-        let age_100ns = now_qpc.saturating_sub(frame_qpc_100ns).max(0) as u64;
-        Some(now_ns.saturating_sub(age_100ns.saturating_mul(100)))
-    }
-
-    fn bounds_settled(actual_w: i32, actual_h: i32, target_w: i32, target_h: i32) -> bool {
-        actual_w.abs_diff(target_w) <= SETTLE_TOLERANCE_PX as u32
-            && actual_h.abs_diff(target_h) <= SETTLE_TOLERANCE_PX as u32
-    }
+    use crate::render::win_capture::{
+        FrameGuard, RoInitGuard, bounds_settled, fallback_bounds_ready, frame_qpc_to_origin_ns,
+        qpc_100ns,
+    };
 
     fn is_current_batch(shared: &CaptureShared, batch_seq: u64) -> bool {
         shared
@@ -966,24 +924,6 @@ mod win_worker {
             || guard.replace_all
             || guard.replace_monitors.contains(&monitor_id)
             || guard.evict_windows.contains(&window)
-    }
-
-    struct RoInitGuard(bool);
-    impl RoInitGuard {
-        fn init() -> Self {
-            match unsafe { RoInitialize(RO_INIT_MULTITHREADED) } {
-                Ok(()) => Self(true),
-                Err(err) if err.code() == RPC_E_CHANGED_MODE => Self(false),
-                Err(_) => Self(false),
-            }
-        }
-    }
-    impl Drop for RoInitGuard {
-        fn drop(&mut self) {
-            if self.0 {
-                unsafe { RoUninitialize() };
-            }
-        }
     }
 
     const POOL_BYTE_LIMIT: u64 = 64 * 1024 * 1024;
@@ -1186,13 +1126,6 @@ mod win_worker {
                 dark_band_mask,
                 content_hash,
             })
-        }
-    }
-
-    struct FrameGuard(Direct3D11CaptureFrame);
-    impl Drop for FrameGuard {
-        fn drop(&mut self) {
-            let _ = self.0.Close();
         }
     }
 
@@ -2771,35 +2704,6 @@ mod win_worker {
         }
     }
 
-    fn fallback_bounds_ready(backend: &Win32Backend, target: &CaptureTarget) -> bool {
-        if target.hwnd == 0 {
-            return false;
-        }
-        let Some(bounds) = backend.extended_frame_bounds(target.hwnd) else {
-            return false;
-        };
-        if !bounds_settled(
-            bounds.width,
-            bounds.height,
-            target.target_width,
-            target.target_height,
-        ) {
-            return false;
-        }
-        let res = unsafe {
-            SendMessageTimeoutW(
-                HWND(target.hwnd as *mut _),
-                WM_NULL,
-                WPARAM(0),
-                LPARAM(0),
-                SMTO_ABORTIFHUNG | SMTO_NORMAL,
-                16,
-                None,
-            )
-        };
-        res.0 != 0
-    }
-
     pub(super) fn run_capture_worker<F>(
         shared: Arc<CaptureShared>,
         origin: Instant,
@@ -3330,7 +3234,12 @@ mod win_worker {
                             }
                         }
                         None => {
-                            if fallback_bounds_ready(&backend, &target) {
+                            if fallback_bounds_ready(
+                                &backend,
+                                target.hwnd,
+                                target.target_width,
+                                target.target_height,
+                            ) {
                                 *ticks_remaining = Some(2);
                             }
                             PollResult::Pending

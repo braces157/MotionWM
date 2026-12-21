@@ -2535,6 +2535,10 @@ mod win_worker {
         fn has_in_flight_readback(&self) -> bool {
             matches!(self, Self::Wgc(session) if session.in_flight.is_some())
         }
+
+        fn has_frame_arrived_callback(&self) -> bool {
+            matches!(self, Self::Wgc(session) if session.frame_arrived_token.is_some())
+        }
     }
 
     #[derive(Copy, Clone, Debug)]
@@ -3627,10 +3631,10 @@ mod win_worker {
                     .any(|entry| entry.tracker.has_in_flight_readback());
                 let wait_dur = if has_inflight {
                     Duration::from_millis(1)
-                } else if active
-                    .iter()
-                    .all(|entry| matches!(entry.phase, EntryPhase::PostHandoffWatch { .. }))
-                {
+                } else if active.iter().all(|entry| {
+                    matches!(entry.phase, EntryPhase::PostHandoffWatch { .. })
+                        && entry.tracker.has_frame_arrived_callback()
+                }) {
                     let now = Instant::now();
                     let earliest = active
                         .iter()

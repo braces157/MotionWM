@@ -652,11 +652,11 @@ impl Drop for CompatWsServer {
                 wake.signal();
             }
         }
-        let _ = TcpStream::connect_timeout(&self.local_addr, Duration::from_millis(50));
+        let woke = TcpStream::connect_timeout(&self.local_addr, Duration::from_millis(50)).is_ok();
         if let Ok(mut subs) = self.hub.subscribers.lock() {
             subs.clear();
         }
-        if let Some(handle) = self.accept_thread.take() {
+        if woke && let Some(handle) = self.accept_thread.take() {
             let _ = handle.join();
         }
     }

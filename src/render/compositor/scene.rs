@@ -3929,12 +3929,6 @@ mod win_scene {
                         return;
                     }
                     let scale = stage.scale;
-                    if !self
-                        .pool
-                        .can_admit_cache_only(window, frame.width, frame.height, scale)
-                    {
-                        return;
-                    }
                     let title_hash = query_window_title_hash(hwnd);
                     self.pool.check_content_drift_and_bump_epoch(
                         window,
@@ -3945,6 +3939,12 @@ mod win_scene {
                         dominant_bg_bgra,
                         interior_edge_density,
                     );
+                    if !self
+                        .pool
+                        .can_admit_cache_only(window, frame.width, frame.height, scale)
+                    {
+                        return;
+                    }
                     let raw_bounds = Win32Backend::raw_window_rect(hwnd).unwrap_or(ext);
                     let min_gen = self.pool.min_generation(window);
                     if self

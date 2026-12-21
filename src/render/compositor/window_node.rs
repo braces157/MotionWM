@@ -100,6 +100,18 @@ pub fn plan_initial_authoritative_content(
             show_backdrop_bands: false,
             source_covers_end: true,
         },
+        TileTransitionShape::PopOut => AuthoritativeLayerPlan {
+            content: if has_source_snapshot {
+                AuthoritativeContent::SourceSnapshot
+            } else {
+                AuthoritativeContent::None
+            },
+            attach_source_layer: has_source_snapshot,
+            attach_live_layer: false,
+            attach_validated_layer: false,
+            show_backdrop_bands: false,
+            source_covers_end: true,
+        },
         TileTransitionShape::MonitorLeave => AuthoritativeLayerPlan {
             content: if has_source_snapshot {
                 AuthoritativeContent::SourceSnapshot
@@ -806,6 +818,22 @@ mod win_node {
             self.source_backing.is_some()
         }
 
+        pub fn has_validated_source_backing(&self) -> bool {
+            matches!(self.source_backing, Some(StillSource::GpuSurface(_)))
+        }
+
+        pub fn take_source_backing_for_exit(
+            &mut self,
+        ) -> Option<(StillSource, (i32, i32), u32, Rect)> {
+            let source = self.source_backing.take()?;
+            Some((
+                source,
+                self.source_content_size,
+                self.source_backing_dpi,
+                self.source_frame,
+            ))
+        }
+
         /// A workspace return can interrupt the split or arrive after its cut.
         pub fn take_departing_thumbnail(&mut self) -> Option<StillSource> {
             if !matches!(
@@ -1223,6 +1251,7 @@ mod win_node {
             self.current_pose = pose;
             let rect = pose.rect;
             let popin = matches!(self.shape, TileTransitionShape::PopIn);
+            let popout = matches!(self.shape, TileTransitionShape::PopOut);
             unsafe {
                 self.group.SetOffsetX2((rect.x - area.x) as f32)?;
                 self.group.SetOffsetY2((rect.y - area.y) as f32)?;
@@ -1233,6 +1262,13 @@ mod win_node {
                         .SetBottom2(rect.height.max(self.end_pose.rect.height).max(1) as f32)?;
                     let sx = rect.width.max(1) as f32 / self.end_pose.rect.width.max(1) as f32;
                     let sy = rect.height.max(1) as f32 / self.end_pose.rect.height.max(1) as f32;
+                    self.popin_scale.SetScaleX2(sx)?;
+                    self.popin_scale.SetScaleY2(sy)?;
+                } else if popout {
+                    let (sw, sh) = self.popout_source_size();
+                    self.clip.SetRight2(sw as f32)?;
+                    self.clip.SetBottom2(sh as f32)?;
+                    let (sx, sy) = popout_scale_factors(rect, (sw, sh));
                     self.popin_scale.SetScaleX2(sx)?;
                     self.popin_scale.SetScaleY2(sy)?;
                 } else {
@@ -1263,6 +1299,22 @@ mod win_node {
             Ok(())
         }
 
+        fn popout_source_size(&self) -> (i32, i32) {
+            let sw = if self.source_content_size.0 > 0 {
+                self.source_content_size.0
+            } else {
+                self.source_frame.width
+            }
+            .max(1);
+            let sh = if self.source_content_size.1 > 0 {
+                self.source_content_size.1
+            } else {
+                self.source_frame.height
+            }
+            .max(1);
+            (sw, sh)
+        }
+
         /// Commits GPU-clock DirectComposition animations for position, clip, pop-in scale,
         /// opacity, shrink reveal ramp, and animated borders on one unified timing curve.
         pub(crate) fn commit_gpu_animations(
@@ -1275,6 +1327,7 @@ mod win_node {
             begin_qpc: i64,
         ) -> Result<()> {
             let popin = matches!(self.shape, TileTransitionShape::PopIn);
+            let popout = matches!(self.shape, TileTransitionShape::PopOut);
             unsafe {
                 if from.rect.x != to.rect.x {
                     let ax = win_sched::create_curve_animation(
@@ -1314,6 +1367,28 @@ mod win_node {
                     let sx1 = to.rect.width.max(1) as f32 / self.end_pose.rect.width.max(1) as f32;
                     let sy1 =
                         to.rect.height.max(1) as f32 / self.end_pose.rect.height.max(1) as f32;
+                    if (sx0 - sx1).abs() > 1e-4 {
+                        let asx =
+                            win_sched::create_curve_animation(device, timing, begin_qpc, sx0, sx1)?;
+                        self.popin_scale.SetScaleX(&asx)?;
+                    } else {
+                        self.popin_scale.SetScaleX2(sx1)?;
+                    }
+                    if (sy0 - sy1).abs() > 1e-4 {
+                        let asy =
+                            win_sched::create_curve_animation(device, timing, begin_qpc, sy0, sy1)?;
+                        self.popin_scale.SetScaleY(&asy)?;
+                    } else {
+                        self.popin_scale.SetScaleY2(sy1)?;
+                    }
+                } else if popout {
+                    let (sw, sh) = self.popout_source_size();
+                    self.clip
+                        .SetRight2(from.rect.width.max(to.rect.width).max(sw) as f32)?;
+                    self.clip
+                        .SetBottom2(from.rect.height.max(to.rect.height).max(sh) as f32)?;
+                    let (sx0, sy0) = popout_scale_factors(from.rect, (sw, sh));
+                    let (sx1, sy1) = popout_scale_factors(to.rect, (sw, sh));
                     if (sx0 - sx1).abs() > 1e-4 {
                         let asx =
                             win_sched::create_curve_animation(device, timing, begin_qpc, sx0, sx1)?;
@@ -1591,6 +1666,32 @@ mod win_node {
             self.group_fade = Some(fx);
             Ok(())
         }
+    }
+
+    fn popout_scale_factors(rect: Rect, source_size: (i32, i32)) -> (f32, f32) {
+        let sw = source_size.0.max(1) as f32;
+        let sh = source_size.1.max(1) as f32;
+        (
+            rect.width.max(1) as f32 / sw,
+            rect.height.max(1) as f32 / sh,
+        )
+    }
+
+    #[test]
+    fn popout_scale_maps_the_full_source_to_the_inset_exit_pose() {
+        let source = Rect::new(119, 32, 1354, 1736);
+        let start = Pose::opaque(source);
+        let end = Pose::exit_popout(source);
+        let size = (source.width, source.height);
+        assert_eq!(popout_scale_factors(start.rect, size), (1.0, 1.0));
+        let (sx, sy) = popout_scale_factors(end.rect, size);
+        assert!((sx - end.rect.width as f32 / source.width as f32).abs() < 1e-6);
+        assert!((sy - end.rect.height as f32 / source.height as f32).abs() < 1e-6);
+        assert!(sx > 0.0 && sx < 1.0);
+        assert!(sy > 0.0 && sy < 1.0);
+        assert_eq!(end.alpha, 0);
+        assert!(end.rect.y > source.y);
+        assert!(end.rect.width < source.width && end.rect.height < source.height);
     }
 
     #[test]
@@ -2005,6 +2106,7 @@ mod tests {
         let shapes = [
             TileTransitionShape::ConstantSize,
             TileTransitionShape::PopIn,
+            TileTransitionShape::PopOut,
             TileTransitionShape::MonitorLeave,
             TileTransitionShape::MonitorEnter { cached_dest: false },
             TileTransitionShape::MonitorEnter { cached_dest: true },
@@ -2051,6 +2153,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn popout_plan_requires_a_retained_source_snapshot() {
+        use crate::render::compositor::handoff::TileTransitionShape;
+
+        let with_source =
+            plan_initial_authoritative_content(TileTransitionShape::PopOut, true, true, true);
+        assert_eq!(with_source.content, AuthoritativeContent::SourceSnapshot);
+        assert!(with_source.attach_source_layer);
+        assert!(!with_source.attach_live_layer);
+        assert!(!with_source.attach_validated_layer);
+        assert!(!with_source.show_backdrop_bands);
+        assert!(with_source.source_covers_end);
+        assert_eq!(with_source.visible_layout_layers(), 1);
+
+        let cold =
+            plan_initial_authoritative_content(TileTransitionShape::PopOut, true, false, true);
+        assert_eq!(cold.content, AuthoritativeContent::None);
+        assert_eq!(cold.visible_layout_layers(), 0);
     }
 
     #[derive(Clone)]

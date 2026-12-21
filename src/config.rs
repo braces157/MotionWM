@@ -100,6 +100,7 @@ pub enum Easing {
     Smooth,
     Linear,
     Glide,
+    Hyprland,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
@@ -157,14 +158,16 @@ impl MotionSection {
         capture_retention_ms: 45_000,
         adaptive_repaint_protection: true,
         diagnostics: false,
-        workspace_easing: Easing::EaseOut,
-        window_easing: Easing::EaseOut,
-        workspace_switch_ms: 500,
-        move_and_follow_ms: 220,
-        monitor_transfer_ms: 240,
-        open_ms: 330,
-        small_adjustment_ms: 105,
-        reflow_or_swap_ms: 310,
+        // Hyprland reference preset measured from the supplied clip and kept
+        // in lockstep with config.example.toml: easeOutQuart 1 - (1 - t)^4.
+        workspace_easing: Easing::Hyprland,
+        window_easing: Easing::Hyprland,
+        workspace_switch_ms: 240,
+        move_and_follow_ms: 200,
+        monitor_transfer_ms: 300,
+        open_ms: 230,
+        small_adjustment_ms: 95,
+        reflow_or_swap_ms: 260,
         swap_ms: None,
     };
 

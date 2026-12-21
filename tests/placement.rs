@@ -471,11 +471,14 @@ fn closing_a_tile_prepares_the_survivor_before_it_expands_and_forgets_hidden_sou
     let mut prepared = false;
     ctrl.execute_with_preview(close(2), 1_000_000_000, |_, targets| {
         assert_eq!(changes.get(), before);
-        assert_eq!(targets.len(), 1);
-        assert_eq!(targets[0].window, WindowId(1));
-        assert_eq!(targets[0].start.rect.width, 1354);
-        assert_eq!(targets[0].end.rect.width, 2729);
-        assert!(targets[0].native_scale);
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].window, WindowId(2));
+        assert_eq!(targets[0].start.alpha, 255);
+        assert_eq!(targets[0].end.alpha, 0);
+        assert_eq!(targets[1].window, WindowId(1));
+        assert_eq!(targets[1].start.rect.width, 1354);
+        assert_eq!(targets[1].end.rect.width, 2729);
+        assert!(targets[1].native_scale);
         prepared = true;
     })
     .unwrap();
@@ -917,9 +920,11 @@ fn a_tray_hide_reflows_the_survivor_and_the_same_handle_can_reopen() {
         2_000_000_000,
         |_, tracks| {
             prepared = true;
-            assert_eq!(tracks.len(), 1);
-            assert_eq!(tracks[0].window, WindowId(1));
-            assert_eq!(tracks[0].end.rect.width, 2729);
+            assert_eq!(tracks.len(), 2);
+            assert_eq!(tracks[0].window, WindowId(2));
+            assert_eq!(tracks[0].end.alpha, 0);
+            assert_eq!(tracks[1].window, WindowId(1));
+            assert_eq!(tracks[1].end.rect.width, 2729);
         },
     )
     .unwrap();
@@ -1061,11 +1066,13 @@ fn inactive_workspace_tray_hide_releases_shell_cloak_without_unhiding_app() {
         "releasing shell cloak must not unhide an app-hidden tray window"
     );
     assert!(ctrl.backend().windows[&2].app_cloaked);
+    assert_eq!(ctrl.backend().windows[&1].bounds.width, 1354);
+    ctrl.execute_command(switch(4), 2_000_000_000).unwrap();
     assert_eq!(ctrl.backend().windows[&1].bounds.width, 2729);
 }
 
 #[test]
-fn failed_cloak_release_on_close_or_minimize_still_reflows_and_keeps_recovery_record() {
+fn failed_cloak_release_on_close_or_minimize_preserves_hidden_bounds_and_recovery_record() {
     let mut ctrl = controller();
     open(&mut ctrl, 1, 1, 0);
     open(&mut ctrl, 2, 1, 500_000_000);
@@ -1083,6 +1090,8 @@ fn failed_cloak_release_on_close_or_minimize_still_reflows_and_keeps_recovery_re
     .unwrap();
     assert!(ctrl.model().window(WindowId(2)).is_none());
     assert!(ctrl.recovery().contains(fp2));
+    assert_eq!(ctrl.backend().windows[&1].bounds.width, 1354);
+    ctrl.execute_command(switch(4), 2_000_000_000).unwrap();
     assert_eq!(ctrl.backend().windows[&1].bounds.width, 2729);
 
     let mut min_ctrl = controller();
@@ -1111,6 +1120,8 @@ fn failed_cloak_release_on_close_or_minimize_still_reflows_and_keeps_recovery_re
         motionwm::model::WindowMode::Minimized { .. }
     ));
     assert!(min_ctrl.recovery().contains(min_fp2));
+    assert_eq!(min_ctrl.backend().windows[&1].bounds.width, 1354);
+    min_ctrl.execute_command(switch(4), 2_000_000_000).unwrap();
     assert_eq!(min_ctrl.backend().windows[&1].bounds.width, 2729);
 }
 
@@ -1533,7 +1544,16 @@ fn a_minimized_window_leaving_management_must_remain_reachable() {
 
 #[test]
 fn a_third_workspace_does_not_drop_the_still_visible_first_tile() {
+    use motionwm::config::{Easing, MotionSection};
+
     let mut ctrl = controller();
+    // This visibility bound was measured against the legacy ease-out curve
+    // over a 500 ms workspace switch; keep that curve explicit here.
+    ctrl.set_motion(MotionSection {
+        workspace_easing: Easing::EaseOut,
+        workspace_switch_ms: 500,
+        ..MotionSection::DEFAULT
+    });
     open(&mut ctrl, 1, 1, 0);
     ctrl.execute_command(switch(3), 1_000_000_000).unwrap();
     open(&mut ctrl, 2, 1, 2_000_000_000);
@@ -1888,83 +1908,164 @@ fn move_out_of_split() -> Controller<MockBackend> {
 }
 
 #[test]
-fn background_reflow_runs_once_after_the_foreground_paint_budget() {
+fn hidden_survivor_keeps_its_painted_split_after_settle() {
     let mut ctrl = move_out_of_split();
     let calls = ctrl.backend().windows[&1].set_bounds_calls;
-    ctrl.poll_settle_checks(1499);
-    assert_eq!(ctrl.backend().windows[&1].set_bounds_calls, calls);
-    ctrl.poll_settle_checks(1500);
-    ctrl.poll_settle_checks(1800);
-    assert!(ctrl.backend().windows[&1].shell_cloaked);
-    assert_eq!(ctrl.backend().windows[&1].bounds.width, 2729);
-    let calls_before_switch_back = ctrl.backend().windows[&1].set_bounds_calls;
-    assert_eq!(calls_before_switch_back, calls + 1);
+    for tick in [1499, 1500, 2000] {
+        ctrl.poll_settle_checks(tick);
+        let survivor = &ctrl.backend().windows[&1];
+        assert!(survivor.shell_cloaked);
+        assert_eq!(survivor.bounds.width, 1354);
+        assert_eq!(survivor.set_bounds_calls, calls);
+    }
+    assert!(!ctrl.has_pending_settle());
+    assert!(ctrl.take_hidden_resized_windows().is_empty());
+}
 
-    ctrl.execute_command(switch(2), 2_000_000_000).unwrap();
-    assert!(!ctrl.backend().windows[&1].shell_cloaked);
-    assert_eq!(ctrl.backend().windows[&1].bounds.width, 2729);
-    assert_eq!(
-        ctrl.backend().windows[&1].set_bounds_calls,
-        calls_before_switch_back
+#[test]
+fn move_back_reuses_the_original_split_before_and_after_settle() {
+    for delay in [120, 1000] {
+        let mut ctrl = move_out_of_split();
+        let calls = ctrl.backend().windows[&1].set_bounds_calls;
+        ctrl.poll_settle_checks(1000 + delay);
+        ctrl.execute_command(
+            ManagerCommand::MoveAndFollow {
+                window: Some(WindowId(2)),
+                monitor: None,
+                workspace: 2,
+            },
+            (1000 + delay) * 1_000_000,
+        )
+        .unwrap();
+        ctrl.poll_settle_checks(2500);
+        let survivor = &ctrl.backend().windows[&1];
+        assert!(!survivor.shell_cloaked);
+        assert_eq!(survivor.bounds.width, 1354);
+        assert_eq!(survivor.set_bounds_calls, calls);
+    }
+}
+
+fn assert_resize_under_preview(
+    ctrl: &mut Controller<MockBackend>,
+    command: ManagerCommand,
+    now_ns: u64,
+    incoming: &[isize],
+    width: i32,
+) {
+    ctrl.backend_mut().event_log.clear();
+    // Every native bounds or cloak mutation increments this shared counter.
+    let changes = ctrl.backend().changes.clone();
+    let before = changes.get();
+    let mut prepared = false;
+    ctrl.execute_with_preview(command, now_ns, |_, tracks| {
+        assert_eq!(changes.get(), before);
+        for &id in incoming {
+            assert!(tracks.iter().any(|t| t.window == WindowId(id as u32)));
+        }
+        prepared = true;
+    })
+    .unwrap();
+    assert!(prepared);
+    let events = &ctrl.backend().event_log;
+    let first_reveal = events.iter().position(|e| e.ends_with(":false")).unwrap();
+    for &id in incoming {
+        let resize = format!("bounds:{id}");
+        assert!(events[..first_reveal].contains(&resize), "{events:?}");
+        assert_eq!(events.iter().filter(|e| **e == resize).count(), 1);
+        assert!(events.contains(&format!("cloak:{id}:false")));
+        assert_eq!(ctrl.backend().windows[&id].bounds.width, width);
+        assert!(!ctrl.backend().windows[&id].shell_cloaked);
+    }
+}
+
+#[test]
+fn focusing_a_hidden_survivor_resizes_it_between_preview_and_reveal() {
+    let mut ctrl = move_out_of_split();
+    ctrl.poll_settle_checks(2000);
+    assert_eq!(ctrl.backend().windows[&1].bounds.width, 1354);
+    assert_resize_under_preview(
+        &mut ctrl,
+        ManagerCommand::FocusWindow {
+            window: WindowId(1),
+        },
+        2_000_000_000,
+        &[1],
+        2729,
     );
 }
 
 #[test]
-fn fast_return_keeps_the_original_split_and_cancels_hidden_growth() {
+fn an_early_switch_resizes_the_survivor_between_preview_and_reveal() {
     let mut ctrl = move_out_of_split();
-    let calls = ctrl.backend().windows[&1].set_bounds_calls;
-    ctrl.execute_command(
-        ManagerCommand::MoveAndFollow {
-            window: Some(WindowId(2)),
-            monitor: None,
-            workspace: 2,
-        },
-        1_120_000_000,
-    )
-    .unwrap();
-    ctrl.poll_settle_checks(1800);
-    assert!(!ctrl.backend().windows[&1].shell_cloaked);
-    assert_eq!(ctrl.backend().windows[&1].bounds.width, 1354);
-    assert_eq!(ctrl.backend().windows[&1].set_bounds_calls, calls);
+    assert_resize_under_preview(&mut ctrl, switch(2), 1_100_000_000, &[1], 2729);
 }
 
 #[test]
-fn a_return_after_background_growth_requests_the_split_before_reveal() {
-    let mut ctrl = move_out_of_split();
-    ctrl.poll_settle_checks(1600);
-    assert_eq!(ctrl.backend().windows[&1].bounds.width, 2729);
-    ctrl.backend_mut().event_log.clear();
-    ctrl.execute_command(
-        ManagerCommand::MoveAndFollow {
-            window: Some(WindowId(2)),
-            monitor: None,
-            workspace: 2,
+fn three_tiles_keep_painted_thirds_until_focus_or_switch_prepares_the_new_split() {
+    for command in [
+        ManagerCommand::FocusWindow {
+            window: WindowId(1),
         },
-        2_000_000_000,
-    )
-    .unwrap();
-    let events = &ctrl.backend().event_log;
-    let resize = events.iter().position(|e| e == "bounds:1").unwrap();
-    let reveal = events.iter().position(|e| e == "cloak:1:false").unwrap();
-    assert!(resize < reveal, "{events:?}");
-    assert_eq!(events.iter().filter(|e| *e == "bounds:1").count(), 1);
-    assert_eq!(ctrl.backend().windows[&1].bounds.width, 1354);
+        switch(1),
+    ] {
+        let mut ctrl = controller();
+        ctrl.execute_command(switch(1), 0).unwrap();
+        for id in 1..=3 {
+            open(&mut ctrl, id, 1, u64::from(id) * 100_000_000);
+        }
+        let original = [1, 2].map(|id| ctrl.backend().windows[&id].clone());
+        ctrl.execute_command(
+            ManagerCommand::MoveAndFollow {
+                window: Some(WindowId(3)),
+                monitor: None,
+                workspace: 2,
+            },
+            1_000_000_000,
+        )
+        .unwrap();
+        for tick in [1000, 1500, 2000] {
+            ctrl.poll_settle_checks(tick);
+            for (id, old) in [1, 2].into_iter().zip(&original) {
+                let survivor = &ctrl.backend().windows[&id];
+                assert!(survivor.shell_cloaked);
+                assert!((895..=896).contains(&old.bounds.width), "{old:?}");
+                assert_eq!(survivor.bounds, old.bounds);
+                assert_eq!(survivor.set_bounds_calls, old.set_bounds_calls);
+            }
+        }
+        if matches!(command, ManagerCommand::FocusWindow { .. }) {
+            // Explorer may reveal the selected app before the foreground event.
+            ctrl.backend_mut()
+                .windows
+                .get_mut(&1)
+                .unwrap()
+                .shell_cloaked = false;
+            ctrl.backend_mut().foreground = Some(1);
+        }
+        assert_resize_under_preview(&mut ctrl, command, 2_100_000_000, &[1, 2], 1354);
+    }
 }
 
 #[test]
-fn an_early_switch_resizes_the_survivor_before_uncloaking() {
-    let mut ctrl = move_out_of_split();
+fn monitor_removal_reports_hidden_resizes_once() {
+    let mut ctrl = controller();
+    open(&mut ctrl, 1, 0, 0);
+    ctrl.execute_command(
+        ManagerCommand::SwitchWorkspace {
+            monitor: Some(0),
+            workspace: 2,
+        },
+        500_000_000,
+    )
+    .unwrap();
+    ctrl.execute_command(switch(2), 700_000_000).unwrap();
     let calls = ctrl.backend().windows[&1].set_bounds_calls;
-    ctrl.backend_mut().event_log.clear();
-    ctrl.execute_command(switch(2), 1_100_000_000).unwrap();
-    let events = &ctrl.backend().event_log;
-    let resize = events.iter().position(|e| e == "bounds:1").unwrap();
-    let reveal = events.iter().position(|e| e == "cloak:1:false").unwrap();
-    assert!(resize < reveal, "{events:?}");
-    assert_eq!(ctrl.backend().windows[&1].bounds.width, 2729);
-    assert!(!ctrl.backend().windows[&1].shell_cloaked);
-    ctrl.poll_settle_checks(1800);
+    ctrl.execute_command(ManagerCommand::RemoveMonitor { monitor: 0 }, 1_000_000_000)
+        .unwrap();
+    assert!(ctrl.backend().windows[&1].shell_cloaked);
     assert_eq!(ctrl.backend().windows[&1].set_bounds_calls, calls + 1);
+    assert_eq!(ctrl.take_hidden_resized_windows(), [WindowId(1)]);
+    assert!(ctrl.take_hidden_resized_windows().is_empty());
 }
 
 #[test]

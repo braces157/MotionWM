@@ -288,6 +288,14 @@ mod active {
             }
         }
 
+        pub fn has_active_validation_plans(&self) -> bool {
+            match self {
+                Self::Native { .. } => false,
+                Self::Legacy { overlays, .. } => overlays.has_post_slide_hold(),
+                Self::Hybrid { compositor, .. } => compositor.has_active_validation_plans(),
+            }
+        }
+
         pub fn set_visible_windows(&mut self, visible: &[WindowId]) {
             if let Self::Hybrid { compositor, .. } = self {
                 compositor.set_visible_windows(visible);
@@ -366,6 +374,7 @@ mod active {
             &mut self,
             generation: u64,
             timeline: &mut MotionTimeline,
+            workspace_area: Option<Rect>,
             hwnd_by_window: &HashMap<WindowId, isize>,
             hidden_windows: &[WindowId],
         ) {
@@ -376,6 +385,10 @@ mod active {
                     redraw_probe,
                     ..
                 } => {
+                    if workspace_area.is_some() {
+                        redraw_probe.finish();
+                        return;
+                    }
                     let mut probe_targets = overlays.after_placement(timeline, hwnd_by_window);
                     probe_targets.retain(|t| !hidden_windows.contains(&t.window));
                     if !probe_targets.is_empty() {
@@ -389,19 +402,41 @@ mod active {
                     capture,
                     ..
                 } => {
-                    let mut capture_targets = compositor.after_placement(
-                        timeline,
-                        hwnd_by_window,
-                        hidden_windows,
-                        |pid, category, engine_hint, base| {
-                            capture.set_client_engine_hint(pid, engine_hint);
-                            capture.category_adaptive_extra_ns(pid, category, base)
-                        },
-                    );
+                    let mut capture_targets = if let Some(area) = workspace_area {
+                        compositor.after_placement_workspace(
+                            area,
+                            timeline,
+                            hwnd_by_window,
+                            hidden_windows,
+                            |pid, category, engine_hint, base| {
+                                capture.set_client_engine_hint(pid, engine_hint);
+                                capture.category_adaptive_extra_ns(pid, category, base)
+                            },
+                        )
+                    } else {
+                        compositor.after_placement(
+                            timeline,
+                            hwnd_by_window,
+                            hidden_windows,
+                            |pid, category, engine_hint, base| {
+                                capture.set_client_engine_hint(pid, engine_hint);
+                                capture.category_adaptive_extra_ns(pid, category, base)
+                            },
+                        )
+                    };
                     capture_targets.retain(|t| !hidden_windows.contains(&t.window));
                     if !capture_targets.is_empty() {
-                        capture.track(generation, capture_targets);
-                    } else {
+                        if workspace_area.is_some() {
+                            capture.track_monitor(
+                                generation,
+                                capture_targets[0].monitor_id,
+                                capture_targets,
+                            );
+                        } else {
+                            capture.track(generation, capture_targets);
+                        }
+                    } else if workspace_area.is_none() || !compositor.has_active_validation_plans()
+                    {
                         capture.finish();
                     }
                     compositor.update_capture_session_count(capture.active_session_count());
@@ -540,6 +575,32 @@ mod active {
             }
         }
 
+        /// Retains a closing window's validated still before `remove_source`
+        /// releases its node and texture-pool entry.
+        pub fn stage_exit_source(
+            &mut self,
+            model: &crate::model::WorkspaceModel,
+            window: WindowId,
+            handle: crate::model::HandleFingerprint,
+        ) {
+            if let Self::Hybrid { compositor, .. } = self {
+                let mut visible = Vec::new();
+                model.collect_visible_placements(&mut visible);
+                if let Some(tile) = visible.iter().find(|tile| tile.window == window) {
+                    compositor.stage_exit_source(tile, handle);
+                }
+            }
+        }
+
+        pub fn mark_pending_hidden_paint(&mut self, windows: &[WindowId]) {
+            if windows.is_empty() {
+                return;
+            }
+            if let Self::Hybrid { compositor, .. } = self {
+                compositor.mark_pending_hidden_paint(windows);
+            }
+        }
+
         pub fn evict_hidden_windows(&mut self, windows: &[WindowId]) {
             if windows.is_empty() {
                 return;
@@ -551,7 +612,12 @@ mod active {
                         redraw_probe.evict_window(w);
                     }
                 }
-                Self::Hybrid { capture, .. } => {
+                Self::Hybrid {
+                    compositor,
+                    capture,
+                    ..
+                } => {
+                    compositor.on_windows_hidden(windows);
                     capture.evict_windows(windows);
                 }
             }

@@ -87,7 +87,8 @@ fn opening_popin_is_87_percent_and_retargeting_reverses_from_visible_position() 
         }],
     );
 
-    // Sample partway through motion (60 ms of 220 ms).
+    // Sample partway through motion.
+    let duration_ms = TransitionKind::MoveAndFollow.duration_ms();
     let status = tl.evaluate_frame(60_000_000, &mut frame);
     assert!(matches!(status, FrameStatus::Active { .. }));
     let mid_x = frame[0].pose.rect.x;
@@ -114,10 +115,111 @@ fn opening_popin_is_87_percent_and_retargeting_reverses_from_visible_position() 
     assert!(frame[0].pose.rect.x < mid_x);
 
     // Completion lands on exact target.
-    let end_status = tl.evaluate_frame(60_000_000 + 220_000_000, &mut frame);
+    let end_status = tl.evaluate_frame(60_000_000 + duration_ms * 1_000_000, &mut frame);
     assert!(matches!(end_status, FrameStatus::Completed { .. }));
     assert_eq!(frame[0].pose.rect, left_rect);
     assert!(!tl.is_active());
+}
+
+#[test]
+fn default_motion_matches_the_hyprland_preset_curve_and_durations() {
+    use motionwm::config::{Easing, MotionConfig, MotionSection};
+
+    let config = MotionConfig::from_toml_str("").unwrap();
+    assert_eq!(config.motion, MotionSection::DEFAULT);
+    assert_eq!(config.motion.workspace_easing, Easing::Hyprland);
+    assert_eq!(config.motion.window_easing, Easing::Hyprland);
+
+    // config.example.toml is the documented Hyprland preset; defaults must not drift.
+    let example = MotionConfig::load_file(std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/config.example.toml"
+    )))
+    .unwrap();
+    assert_eq!(example.motion.workspace_easing, Easing::Hyprland);
+    assert_eq!(example.motion.window_easing, Easing::Hyprland);
+    assert_eq!(
+        example.motion.workspace_switch_ms,
+        config.motion.workspace_switch_ms
+    );
+    assert_eq!(
+        example.motion.move_and_follow_ms,
+        config.motion.move_and_follow_ms
+    );
+    assert_eq!(
+        example.motion.monitor_transfer_ms,
+        config.motion.monitor_transfer_ms
+    );
+    assert_eq!(example.motion.open_ms, config.motion.open_ms);
+    assert_eq!(
+        example.motion.small_adjustment_ms,
+        config.motion.small_adjustment_ms
+    );
+    assert_eq!(
+        example.motion.reflow_or_swap_ms,
+        config.motion.reflow_or_swap_ms
+    );
+    for (kind, expected_ms) in [
+        (TransitionKind::WorkspaceSwitch, 240),
+        (TransitionKind::MoveAndFollow, 200),
+        (TransitionKind::MonitorTransfer, 300),
+        (TransitionKind::Open, 230),
+        (TransitionKind::SmallAdjustment, 95),
+        (TransitionKind::ReflowOrSwap, 260),
+    ] {
+        assert_eq!(kind.duration_ms(), expected_ms);
+    }
+
+    // Hyprland easeOutQuart: 1 - (1 - t)^4, derivative 4 * (1 - t)^3.
+    let curve = config.motion.window_easing;
+    assert_eq!(curve.sample(-1.0), 0.0);
+    assert_eq!(curve.sample(0.0), 0.0);
+    assert_eq!(curve.sample(1.0), 1.0);
+    assert_eq!(curve.sample(2.0), 1.0);
+    assert!((curve.sample(0.25) - 0.683_593_75).abs() < 1e-12);
+    assert!((curve.sample(0.5) - 0.9375).abs() < 1e-12);
+    assert!((curve.sample(0.75) - 0.996_093_75).abs() < 1e-12);
+    let mut previous = 0.0;
+    for step in 1..1000 {
+        let t = f64::from(step) / 1000.0;
+        let value = curve.sample(t);
+        assert!(
+            previous < value && value < 1.0,
+            "non-monotonic hyprland curve at {t}"
+        );
+        let slope = (curve.sample(t + 1e-6) - curve.sample(t - 1e-6)) / 2e-6;
+        assert!(slope > 0.0, "hyprland curve stalled at {t}");
+        assert!(
+            (slope - 4.0 * (1.0 - t).powi(3)).abs() < 1e-5,
+            "hyprland derivative mismatch at {t}: {slope}"
+        );
+        previous = value;
+    }
+
+    // The default timeline uses that curve and finishes at the new deadline.
+    let track = TrackTarget {
+        window: WindowId(1),
+        start: Pose::opaque(Rect::new(0, 0, 100, 100)),
+        end: Pose::opaque(Rect::new(1000, 0, 100, 100)),
+        native_scale: false,
+    };
+    let mut timeline = MotionTimeline::with_capacity(1);
+    let mut frame = Vec::new();
+    timeline.start_or_retarget(1, 0, TransitionKind::WorkspaceSwitch, &[track]);
+    timeline.evaluate_frame(120_000_000, &mut frame);
+    assert_eq!(
+        frame[0].pose,
+        Pose::interpolate(track.start, track.end, curve.sample(0.5))
+    );
+    assert!(matches!(
+        timeline.evaluate_frame(239_000_000, &mut frame),
+        FrameStatus::Active { .. }
+    ));
+    assert!(matches!(
+        timeline.evaluate_frame(240_000_000, &mut frame),
+        FrameStatus::Completed { .. }
+    ));
+    assert_eq!(frame[0].pose, track.end);
 }
 
 #[test]
@@ -346,12 +448,24 @@ fn legacy_motion_settings_keep_original_easing_and_invalid_motion_is_rejected() 
             ..MotionSection::default()
         }
     );
+    assert_eq!(config.motion.window_easing, Easing::Hyprland);
+    assert_eq!(config.motion.workspace_easing, Easing::Hyprland);
+    let legacy = MotionConfig::from_toml_str(
+        "[motion]\nwindow_easing = 'ease_out'\nworkspace_easing = 'ease_out'",
+    )
+    .unwrap();
     for i in 0..=100 {
         let t = f64::from(i) / 100.0;
-        assert_eq!(config.motion.window_easing.sample(t), ease_out_motion(t));
-        assert_eq!(config.motion.workspace_easing.sample(t), ease_out_motion(t));
+        assert_eq!(legacy.motion.window_easing.sample(t), ease_out_motion(t));
+        assert_eq!(legacy.motion.workspace_easing.sample(t), ease_out_motion(t));
     }
-    for curve in [Easing::EaseOut, Easing::Smooth, Easing::Linear] {
+    for curve in [
+        Easing::EaseOut,
+        Easing::Smooth,
+        Easing::Linear,
+        Easing::Glide,
+        Easing::Hyprland,
+    ] {
         assert_eq!(curve.sample(-1.0), 0.0);
         assert_eq!(curve.sample(2.0), 1.0);
         for i in 0..100 {
@@ -375,9 +489,18 @@ fn legacy_motion_settings_keep_original_easing_and_invalid_motion_is_rejected() 
 
 #[test]
 fn interrupted_workspace_strip_redirects_smoothly_at_both_refresh_rates() {
+    use motionwm::config::{Easing, MotionSection};
+
     const WIDTH: i32 = 2757;
     let slide = TransitionKind::WorkspaceSwitch;
-    let duration = slide.duration_ns();
+    // These velocity bounds were measured against the legacy ease-out curve
+    // over a 500 ms workspace switch; keep that curve explicit here.
+    let legacy = MotionSection {
+        workspace_easing: Easing::EaseOut,
+        workspace_switch_ms: 500,
+        ..MotionSection::DEFAULT
+    };
+    let duration = legacy.workspace_switch_ms * 1_000_000;
     let pose = |x| Pose::opaque(Rect::new(x, 32, 2729, 1736));
     let strip = |end| {
         [0, 1].map(|i| TrackTarget {
@@ -394,6 +517,7 @@ fn interrupted_workspace_strip_redirects_smoothly_at_both_refresh_rates() {
             for reverse in [false, true] {
                 for step in [1, 3, 6, 9, 12, 15, 18, 21] {
                     let mut tl = MotionTimeline::with_capacity(2);
+                    tl.set_motion(legacy);
                     let mut frame = Vec::with_capacity(2);
                     tl.start_or_retarget(1, 0, slide, &strip(direction));
                     let now = step * dt;
@@ -437,11 +561,21 @@ fn interrupted_workspace_strip_redirects_smoothly_at_both_refresh_rates() {
 
 #[test]
 fn rapid_three_width_slide_never_exceeds_the_normal_launch_speed() {
+    use motionwm::config::{Easing, MotionSection};
+
     let kind = TransitionKind::WorkspaceSwitch;
+    // The launch-speed bound was measured against the legacy ease-out curve
+    // over a 500 ms workspace switch; keep that curve explicit here.
+    let legacy = MotionSection {
+        workspace_easing: Easing::EaseOut,
+        workspace_switch_ms: 500,
+        ..MotionSection::DEFAULT
+    };
     for hz in [60, 120] {
         let dt = 1_000_000_000 / hz;
-        let step_limit = (2757.0 * 3.5 * dt as f64 / kind.duration_ns() as f64).ceil() as i32;
+        let step_limit = (2757.0 * 3.5 * dt as f64 / 500_000_000.0).ceil() as i32;
         let mut tl = MotionTimeline::with_capacity(1);
+        tl.set_motion(legacy);
         let mut frame = Vec::with_capacity(1);
         let pose = |x| Pose::opaque(Rect::new(x, 32, 2729, 1736));
         let mut previous = 0;
@@ -462,7 +596,7 @@ fn rapid_three_width_slide_never_exceeds_the_normal_launch_speed() {
             assert!((1..=step_limit).contains(&(x - previous)));
             previous = x;
         }
-        for tick in 2..=kind.duration_ns().div_ceil(dt) {
+        for tick in 2..=500_000_000u64.div_ceil(dt) {
             tl.evaluate_frame((tick + 2) * dt, &mut frame);
             let x = frame[0].pose.rect.x;
             assert!(
@@ -724,7 +858,7 @@ fn zero_steady_state_heap_allocations_during_redirected_resizes() {
     tl.start_or_retarget(1, 0, TransitionKind::SmallAdjustment, &grow);
     let _ = tl.evaluate_frame(8_333_333, &mut frame);
 
-    // Retarget every 4 ticks (~33 ms < 105 ms) so every retarget takes the
+    // Retarget every 4 ticks (~33 ms < 95 ms) so every retarget takes the
     // active window_continuation_slope path with zero heap allocations.
     ALLOC_COUNT.store(0, Ordering::SeqCst);
     COUNTING_THIS_THREAD.with(|c| c.set(true));

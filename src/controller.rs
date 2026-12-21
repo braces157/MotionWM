@@ -13,9 +13,6 @@ use crate::win32::{PlatformBackend, PlatformError};
 /// Normal settle delay (ms) before rechecking extended frame bounds (from docs/EXPERIMENTS.md).
 pub const NORMAL_SETTLE_DELAY_MS: u64 = 250;
 
-// Give the foreground client its first paint before resizing a cloaked sibling.
-const HIDDEN_REFLOW_DELAY_MS: u64 = 500;
-
 /// Faster settle delay (ms) after cross-monitor DPI transfers so WM_DPICHANGED
 /// size drift is corrected early enough for slow Electron apps to finish
 /// relayout before the transfer slide ends.
@@ -154,7 +151,7 @@ pub struct Controller<B: PlatformBackend> {
     current: usize,
     recovery: RecoveryJournal,
     settle_queue: HashMap<WindowId, SettleTarget>,
-    hidden_reflows: HashMap<(usize, u8), u64>,
+    hidden_resized_windows: Vec<WindowId>,
     drag_start: Option<Rect>,
     last_command_generation: u64,
 }
@@ -169,7 +166,7 @@ impl<B: PlatformBackend> Controller<B> {
             current: 0,
             recovery,
             settle_queue: HashMap::new(),
-            hidden_reflows: HashMap::new(),
+            hidden_resized_windows: Vec::new(),
             drag_start: None,
             last_command_generation: 0,
         }
@@ -237,7 +234,7 @@ impl<B: PlatformBackend> Controller<B> {
     }
 
     pub fn has_pending_settle(&self) -> bool {
-        (!self.settle_queue.is_empty() || !self.hidden_reflows.is_empty())
+        !self.settle_queue.is_empty()
             && !self.model.is_paused()
             && self.model.dragging_window().is_none()
     }
@@ -306,7 +303,6 @@ impl<B: PlatformBackend> Controller<B> {
 
     fn remove_monitor_previews(&mut self, monitor: usize) {
         self.cancel_previews();
-        self.hidden_reflows.clear();
         self.previews.remove(monitor + 1);
         self.current = 0;
     }
@@ -389,28 +385,6 @@ impl<B: PlatformBackend> Controller<B> {
             ManagerCommand::CloseWindow { window } => window
                 .or_else(|| self.model.focused_window())
                 .and_then(|id| self.model.window(id).copied()),
-            _ => None,
-        };
-        let source_workspace = match command {
-            ManagerCommand::SendToWorkspace { monitor, workspace } => {
-                Some((monitor.unwrap_or(self.model.focused_monitor()), workspace))
-            }
-            ManagerCommand::RouteWindow {
-                monitor, workspace, ..
-            } => Some((monitor, workspace)),
-            ManagerCommand::MoveAndFollow { window, .. } => window
-                .or_else(|| self.model.focused_window())
-                .and_then(|id| self.model.window(id))
-                .map(|w| (w.monitor, w.workspace)),
-            ManagerCommand::CloseWindow { .. } => closing.map(|w| (w.monitor, w.workspace)),
-            ManagerCommand::MinimizeWindow { window } => {
-                self.model.window(window).map(|w| (w.monitor, w.workspace))
-            }
-            ManagerCommand::ToggleMinimized => self
-                .model
-                .focused_window()
-                .and_then(|id| self.model.window(id))
-                .map(|w| (w.monitor, w.workspace)),
             _ => None,
         };
         let release = if matches!(
@@ -509,14 +483,6 @@ impl<B: PlatformBackend> Controller<B> {
         }
 
         let now_ms = now_ns / 1_000_000;
-        // A switch needs the single-window layout immediately. A move back
-        // instead uses the new split and must never apply the old target.
-        if let Some((monitor, _)) = slide
-            && let Some(workspace) = self.model.active_workspace(monitor)
-            && self.hidden_reflows.remove(&(monitor, workspace)).is_some()
-        {
-            self.place_background(monitor, workspace);
-        }
         let kind = if slide.is_some() {
             TransitionKind::WorkspaceSwitch
         } else {
@@ -610,7 +576,7 @@ impl<B: PlatformBackend> Controller<B> {
             }
             tracks
         } else {
-            reflow_tracks(&transition, kind)
+            reflow_tracks(&transition, kind, closing.map(|w| w.id))
         };
         tracks.retain(|track| {
             !self
@@ -693,26 +659,6 @@ impl<B: PlatformBackend> Controller<B> {
         if let Err(ControllerError::Journal(err)) = placement {
             return Err(ControllerError::Journal(err));
         }
-        // Only defer a split-to-single move. A fast reversal can reuse both
-        // original window sizes. Recompute the hidden placement when it is due.
-        if let Some((bg_mon, bg_ws)) = source_workspace
-            && self.model.active_workspace(bg_mon) != Some(bg_ws)
-        {
-            if kind == TransitionKind::MoveAndFollow
-                && self.timeline().is_active()
-                && tracks.len() == 1
-                && (tracks[0].start.rect.width < tracks[0].end.rect.width
-                    || tracks[0].start.rect.height < tracks[0].end.rect.height)
-            {
-                self.hidden_reflows.insert(
-                    (bg_mon, bg_ws),
-                    now_ms.saturating_add(HIDDEN_REFLOW_DELAY_MS),
-                );
-            } else {
-                self.hidden_reflows.remove(&(bg_mon, bg_ws));
-                self.place_background(bg_mon, bg_ws);
-            }
-        }
         if let ManagerCommand::RemoveMonitor { monitor } = command {
             let fallback_idx = if monitor == 0 { 0 } else { monitor - 1 };
             let open = self.model.open_workspace_count(fallback_idx) as u8;
@@ -781,7 +727,6 @@ impl<B: PlatformBackend> Controller<B> {
         };
         self.cancel_previews();
         self.settle_queue.clear();
-        self.hidden_reflows.clear();
         if model.dragging_window().is_none()
             || model.dragging_window() != self.model.dragging_window()
         {
@@ -839,10 +784,23 @@ impl<B: PlatformBackend> Controller<B> {
         let mut released = Vec::new();
         let mut placement_error = None;
 
-        // The preview is latched. Give returning windows their split bounds
-        // while still cloaked to avoid painting the previous full layout first.
-        let place_before_reveal = (kind == TransitionKind::MoveAndFollow
-            && self.timeline().is_active())
+        // Keep the old painted size until preview capture, then resize the
+        // incoming workspace under the overlay before revealing any tile.
+        let incoming_resize = kind == TransitionKind::WorkspaceSwitch
+            && transition.after.iter().any(|tile| {
+                let Some(fp) = self.model.window(tile.window).and_then(|w| w.handle) else {
+                    return false;
+                };
+                !transition.before.iter().any(|p| p.window == tile.window)
+                    && self.backend.is_window_valid(fp)
+                    && !self.hidden_by_app(fp)
+                    && self
+                        .backend
+                        .extended_frame_bounds(fp.hwnd)
+                        .is_some_and(|rect| rect != tile.rect)
+            });
+        let place_before_reveal = incoming_resize
+            || (kind == TransitionKind::MoveAndFollow && self.timeline().is_active())
             || (kind == TransitionKind::ReflowOrSwap && !outgoing.is_empty())
             || ((kind == TransitionKind::ReflowOrSwap
                 || (kind == TransitionKind::WorkspaceSwitch
@@ -932,8 +890,6 @@ impl<B: PlatformBackend> Controller<B> {
     ) -> Option<PlatformError> {
         let mut first_error = None;
         for after_p in after {
-            self.hidden_reflows
-                .remove(&(after_p.monitor, after_p.workspace));
             if self.model.dragging_window() == Some(after_p.window) {
                 continue;
             }
@@ -1002,6 +958,11 @@ impl<B: PlatformBackend> Controller<B> {
         first_error
     }
 
+    /// Drains windows that may need fresh paint after a monitor was removed.
+    pub fn take_hidden_resized_windows(&mut self) -> Vec<WindowId> {
+        std::mem::take(&mut self.hidden_resized_windows)
+    }
+
     fn place_background(&mut self, bg_mon: usize, bg_ws: u8) {
         let mut bg_placements = Vec::new();
         self.model
@@ -1020,6 +981,9 @@ impl<B: PlatformBackend> Controller<B> {
                 && self.backend.extended_frame_bounds(fp.hwnd) != Some(p.rect)
             {
                 let _ = self.backend.set_bounds(fp, p.rect);
+                if !self.hidden_resized_windows.contains(&p.window) {
+                    self.hidden_resized_windows.push(p.window);
+                }
             }
         }
     }
@@ -1265,16 +1229,6 @@ impl<B: PlatformBackend> Controller<B> {
             return Vec::new();
         }
 
-        let ready: Vec<_> = self
-            .hidden_reflows
-            .extract_if(|_, due| now_ms >= *due)
-            .map(|(workspace, _)| workspace)
-            .collect();
-        for (monitor, workspace) in ready {
-            if self.model.active_workspace(monitor) != Some(workspace) {
-                self.place_background(monitor, workspace);
-            }
-        }
         let due_ids: Vec<WindowId> = self
             .settle_queue
             .iter()
@@ -1412,7 +1366,6 @@ impl<B: PlatformBackend> Controller<B> {
     pub fn recover_windows(&mut self) -> RecoveryReport {
         self.cancel_previews();
         self.settle_queue.clear();
-        self.hidden_reflows.clear();
         self.recovery.restore_all(&mut self.backend)
     }
 }
@@ -1519,12 +1472,22 @@ fn is_position_swap(t: &ModelTransition) -> bool {
     moving >= 2
 }
 
-fn reflow_tracks(transition: &ModelTransition, kind: TransitionKind) -> Vec<TrackTarget> {
+fn reflow_tracks(
+    transition: &ModelTransition,
+    kind: TransitionKind,
+    closing_window: Option<WindowId>,
+) -> Vec<TrackTarget> {
     let mut changed = Vec::new();
     for tile in &transition.after {
         if !transition.before.contains(tile) && !changed.contains(&tile.monitor) {
             changed.push(tile.monitor);
         }
+    }
+    if let Some(closed) = closing_window
+        && let Some(before) = transition.before.iter().find(|p| p.window == closed)
+        && !changed.contains(&before.monitor)
+    {
+        changed.push(before.monitor);
     }
     let mut tracks: Vec<_> = transition
         .after
@@ -1550,6 +1513,20 @@ fn reflow_tracks(transition: &ModelTransition, kind: TransitionKind) -> Vec<Trac
             }
         })
         .collect();
+    if let Some(closed) = closing_window
+        && let Some(before) = transition.before.iter().find(|p| p.window == closed)
+        && changed.contains(&before.monitor)
+    {
+        tracks.insert(
+            0,
+            TrackTarget {
+                window: closed,
+                start: Pose::opaque(before.rect),
+                end: Pose::exit_popout(before.rect),
+                native_scale: false,
+            },
+        );
+    }
     // The presenter draws back to front. Keep the active tile above its
     // neighbors while they cross, regardless of its destination slot.
     if kind == TransitionKind::ReflowOrSwap

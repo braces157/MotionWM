@@ -158,7 +158,7 @@ pub mod live {
     use crate::commands::ManagerCommand;
     use crate::compat_ws::{BarStateSnapshot, BarWindowMeta, CompatCommand, CompatWsServer};
     use crate::config::{MotionConfig, PreparedConfig};
-    use crate::controller::{Controller, ExternalWindowEvent};
+    use crate::controller::{Controller, ExternalWindowEvent, FocusPolicy, MotionIntent};
     use crate::displays::{DisplayInfo, inspect_displays};
     use crate::input::{InputAction, broadcast_wincast_toggle_cached, cursor_position};
     use crate::ipc::{
@@ -2188,12 +2188,8 @@ pub mod live {
             return true;
         }
         let prev_hovered = hover.clear();
-        let workspace_area = command
-            .workspace_switch(controller.model())
-            .map(|(m, _)| m)
-            .or_else(|| command.scroll_step(controller.model()).map(|(m, _)| m))
-            .and_then(|monitor| controller.model().monitor_spec(monitor))
-            .map(|spec| spec.work_rect);
+        let intent = MotionIntent::new(command, controller.model());
+        let workspace_area = intent.workspace_area(controller.model());
         if config.motion.uses_compositor_slides() {
             controller.for_each_preview(|preview_area, timeline| {
                 if preview_area == workspace_area
@@ -2206,8 +2202,8 @@ pub mod live {
         }
         let previous_layout = active_layout(controller.model());
         let dragged = controller.model().dragging_window();
-        let result = controller.execute_with_preview_meta(
-            command,
+        let result = controller.execute_with_intent(
+            intent,
             now_ns,
             |timeline, targets, kind, focused_window| {
                 if renderer.mode() == crate::config::RendererMode::Hybrid
@@ -2402,7 +2398,7 @@ pub mod live {
             ws.publish_event(event_name, payload);
         }
 
-        if suppress_foreground(command, &transition, background_route) {
+        if FocusPolicy::after(command, &transition).suppress_foreground(background_route) {
             let target_win = transition.focused_window_after;
             let target_hwnd = target_win.and_then(|id| hwnd_by_win.get(&id).copied());
             *pending_focus = Some(PendingFocus::new(
@@ -3444,45 +3440,6 @@ pub mod live {
         })
     }
 
-    fn suppress_foreground(
-        command: ManagerCommand,
-        transition: &crate::model::ModelTransition,
-        background_route: bool,
-    ) -> bool {
-        !background_route
-            && matches!(
-                command,
-                ManagerCommand::SwitchWorkspace { .. }
-                    | ManagerCommand::MoveWorkspace { .. }
-                    | ManagerCommand::RecentWorkspace
-                    | ManagerCommand::SendToWorkspace { .. }
-                    | ManagerCommand::CycleStack { .. }
-                    | ManagerCommand::RouteWindow { .. }
-                    | ManagerCommand::MoveAndFollow { .. }
-                    | ManagerCommand::FocusDirection { .. }
-                    | ManagerCommand::MoveDirection { .. }
-                    | ManagerCommand::MoveToSlot { .. }
-                    | ManagerCommand::SwapDirection { .. }
-                    | ManagerCommand::DropTile { .. }
-                    | ManagerCommand::ToggleFloating
-                    | ManagerCommand::ToggleFullscreen
-                    | ManagerCommand::ToggleMinimized
-                    | ManagerCommand::CloseWindow { .. }
-                    | ManagerCommand::MinimizeWindow { .. }
-            )
-            && (transition.focused_window_after != transition.focused_window_before
-                || transition.focused_monitor_after != transition.focused_monitor_before
-                || matches!(
-                    command,
-                    ManagerCommand::SwitchWorkspace { .. }
-                        | ManagerCommand::MoveWorkspace { .. }
-                        | ManagerCommand::RecentWorkspace
-                        | ManagerCommand::SendToWorkspace { .. }
-                        | ManagerCommand::CycleStack { .. }
-                        | ManagerCommand::RouteWindow { .. }
-                        | ManagerCommand::MoveAndFollow { .. }
-                ))
-    }
     fn bar_events(
         command: ManagerCommand,
         transition: &crate::model::ModelTransition,
@@ -3938,14 +3895,12 @@ pub mod live {
                     t.focused_window_before = (!focus_changed).then_some(window);
                     let close = matches!(command, CloseWindow { .. } | MinimizeWindow { .. });
                     assert_eq!(
-                        crate::controller::placement_focus(command, ReflowOrSwap, &t, || Some(
-                            FP.hwnd
-                        )),
+                        FocusPolicy::after(command, &t).placement(ReflowOrSwap, || Some(FP.hwnd)),
                         (os || (close && focus_changed), desktop),
                         "{command:?}"
                     );
                     assert_eq!(
-                        suppress_foreground(command, &t, false),
+                        FocusPolicy::after(command, &t).suppress_foreground(false),
                         if focus_changed { changed } else { always },
                         "{command:?}"
                     );
@@ -3965,12 +3920,12 @@ pub mod live {
                 }
             }
             assert_eq!(
-                crate::controller::placement_focus(route, ReflowOrSwap, &t, || None),
+                FocusPolicy::after(route, &t).placement(ReflowOrSwap, || None),
                 (false, true)
             );
-            assert!(!suppress_foreground(route, &t, true));
+            assert!(!FocusPolicy::after(route, &t).suppress_foreground(true));
             assert_eq!(
-                crate::controller::placement_focus(drop, SmallAdjustment, &t, || None),
+                FocusPolicy::after(drop, &t).placement(SmallAdjustment, || None),
                 (false, false)
             );
             t.after[0].rect.x += 20;

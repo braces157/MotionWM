@@ -1460,8 +1460,14 @@ fn wrong_monitor_and_stale_scale_frames_recycle_without_installing_a_surface() {
     let generation = timeline.generation();
     let window = WindowId(1);
     let now = t0 + 30_000_000;
-    for (monitor_id, frame_monitor, dpi) in [(1, 1, 168), (0, 1, 168), (0, 0, 96)] {
+    for (monitor_id, frame_monitor, dpi, frame_generation) in [
+        (1, 1, 168, generation),
+        (0, 1, 168, generation),
+        (0, 0, 96, generation),
+        (0, 0, 168, generation - 1),
+    ] {
         let mut frame = make_frame(&comp.dev.gpu, generation, window, 128, 64);
+        frame.generation = frame_generation;
         frame.monitor_id = frame_monitor;
         frame.capture_scale.dpi_x = dpi;
         let texture = frame.texture.clone();

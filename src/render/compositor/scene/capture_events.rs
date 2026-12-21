@@ -1,6 +1,46 @@
 use super::presentation::{RevealSource, queue_native_reveal};
 use super::*;
 
+struct CaptureNode<'a> {
+    node: &'a mut WindowNode,
+    reveals: &'a mut Vec<(u64, WindowId)>,
+    was_pending_reveal: bool,
+    scale: SnapshotScale,
+}
+
+impl MonitorStage {
+    fn capture_node(
+        &mut self,
+        monitor_id: u32,
+        generation: u64,
+        window: WindowId,
+        revoke: bool,
+    ) -> Option<CaptureNode<'_>> {
+        let node = self.nodes.get_mut(&window)?;
+        let was_pending_reveal =
+            revoke && self.pending_reveal_handoffs.contains(&(generation, window));
+        let eligible = node.sm.is_active() || (self.visible && was_pending_reveal);
+        // Only the indexed stage can own this event. Keep the selector's
+        // generation and MonitorLeave checks without scanning other monitors.
+        select_capture_target_stage(
+            &[(
+                self.monitor_id,
+                self.active_generation,
+                eligible,
+                node.shape,
+            )],
+            monitor_id,
+            generation,
+        )?;
+        Some(CaptureNode {
+            node,
+            reveals: &mut self.pending_reveal_handoffs,
+            was_pending_reveal,
+            scale: self.scale,
+        })
+    }
+}
+
 impl HybridCompositor {
     /// Processes an asynchronous event from [`HybridCaptureManager`].
     /// Returns the captured D3D11 texture for recycling if this frame was its
@@ -21,20 +61,48 @@ impl HybridCompositor {
         captured: Option<&ValidatedGpuFrame>,
         now_ns: u64,
     ) {
-        let event_monitor_id = match event {
+        let (monitor_id, owner) = match event {
+            CaptureEvent::ProvisionalFrame {
+                monitor_id,
+                generation,
+                window,
+                ..
+            }
+            | CaptureEvent::ReadinessRevoked {
+                monitor_id,
+                generation,
+                window,
+                ..
+            }
+            | CaptureEvent::FrameReady {
+                monitor_id,
+                generation,
+                window,
+                ..
+            } => (monitor_id, Some((generation, window))),
             CaptureEvent::FrameRejected { monitor_id, .. }
-            | CaptureEvent::ProvisionalFrame { monitor_id, .. }
-            | CaptureEvent::ReadinessRevoked { monitor_id, .. }
-            | CaptureEvent::FrameReady { monitor_id, .. } => monitor_id,
-            CaptureEvent::CacheSnapshotReady { monitor_id, .. } => monitor_id,
+            | CaptureEvent::CacheSnapshotReady { monitor_id, .. } => (monitor_id, None),
         };
+        // build_all enumerates displays in stage order. Cache snapshots have
+        // no active node, and only revocation can reach an idle pending reveal.
+        let stage = self.stages.get_mut(monitor_id as usize);
         let captured = captured.filter(|frame| {
-            frame.monitor_id == event_monitor_id
-                && self
-                    .stages
-                    .get(event_monitor_id as usize)
-                    .is_some_and(|stage| frame.capture_scale == stage.scale)
+            frame.monitor_id == monitor_id
+                && stage
+                    .as_ref()
+                    .is_some_and(|s| frame.capture_scale == s.scale)
+                && owner.is_none_or(|(generation, _)| frame.generation == generation)
         });
+        let target = stage.and_then(|stage| {
+            let (generation, window) = owner?;
+            stage.capture_node(
+                monitor_id,
+                generation,
+                window,
+                matches!(event, CaptureEvent::ReadinessRevoked { .. }),
+            )
+        });
+        // Rejected textures do not suppress event diagnostics or readiness metadata.
         match event {
             CaptureEvent::FrameRejected {
                 generation,
@@ -61,33 +129,15 @@ impl HybridCompositor {
             } => {
                 self.diag
                     .mark_provisional_frame(generation, window, monitor_id, now_ns, frame_seq);
-                let target_stage_idx = {
-                    let candidates: Vec<(u32, u64, bool, TileTransitionShape)> = self
-                        .stages
-                        .iter()
-                        .map(|s| {
-                            let (active, shape) = s
-                                .nodes
-                                .get(&window)
-                                .map_or((false, TileTransitionShape::ConstantSize), |n| {
-                                    (n.sm.is_active(), n.shape)
-                                });
-                            (s.monitor_id, s.active_generation, active, shape)
-                        })
-                        .collect();
-                    select_capture_target_stage(&candidates, monitor_id, generation)
-                };
-                if target_stage_idx.is_some_and(|idx| {
-                    let stage = &self.stages[idx];
-                    stage.nodes.get(&window).is_some_and(|n| {
-                        keep_arrival_preview(
-                            self.last_transition_kind,
-                            n.local_path,
-                            n.shape,
-                            n.engine_hint,
-                            n.authoritative,
-                        )
-                    })
+                if target.as_ref().is_some_and(|target| {
+                    let n = &target.node;
+                    keep_arrival_preview(
+                        self.last_transition_kind,
+                        n.local_path,
+                        n.shape,
+                        n.engine_hint,
+                        n.authoritative,
+                    )
                 }) {
                     self.diag.record_validation_detail(
                         generation,
@@ -106,52 +156,43 @@ impl HybridCompositor {
                     interior_edge_density,
                 );
                 // Unconfirmed textures can fill a cold preview but never enter the cache.
-                let wants_provisional_surface = target_stage_idx
-                    .and_then(|idx| self.stages.get(idx))
-                    .and_then(|s| s.nodes.get(&window))
-                    .is_some_and(|n| {
-                        if !n.sm.is_active()
-                            || (n.shape == TileTransitionShape::Shrink
-                                && n.is_showing_cached_destination())
-                        {
-                            return false;
-                        }
-                        let needs_dest = n.shape.exposes_new_pixels()
-                            || n.plan.is_some_and(|p| p.wait_reason.is_some());
-                        if !needs_dest {
-                            return false;
-                        }
-                        // Replace cold SourceSnapshot immediately (even while sliding!) or
-                        // refresh live destination once already displaying Validated/Cached.
-                        (!n.has_validated_gpu_surface && n.staged_shrink.is_none())
-                            || n.last_content_hash != Some(content_hash)
-                    });
+                let wants_provisional_surface = target.as_ref().is_some_and(|target| {
+                    let n = &target.node;
+                    if n.shape == TileTransitionShape::Shrink && n.is_showing_cached_destination() {
+                        return false;
+                    }
+                    let needs_dest = n.shape.exposes_new_pixels()
+                        || n.plan.is_some_and(|p| p.wait_reason.is_some());
+                    if !needs_dest {
+                        return false;
+                    }
+                    // Replace cold SourceSnapshot immediately (even while sliding!) or
+                    // refresh live destination once already displaying Validated/Cached.
+                    (!n.has_validated_gpu_surface && n.staged_shrink.is_none())
+                        || n.last_content_hash != Some(content_hash)
+                });
                 let mut uploaded_surface = None;
                 let mut prov_tex_size = (0i32, 0i32);
                 let mut upload_ok: Option<bool> = None;
                 if wants_provisional_surface
                     && self.config.gpu_surface_cache
                     && let Some(frame) = captured
-                    && frame.generation == generation
-                    && frame.monitor_id == monitor_id
-                    && let Some(stage_idx) = target_stage_idx
+                    && let Some(target) = target.as_ref()
                 {
-                    let s = &self.stages[stage_idx];
-                    if let Some(n) = s.nodes.get(&window) {
-                        if let Ok(surf) = self.pool.create_provisional_surface(
-                            &self.dev.gpu,
-                            &self.dev.dcomp,
-                            n.end_pose.rect,
-                            &frame.texture,
-                            frame.width,
-                            frame.height,
-                        ) {
-                            prov_tex_size = (frame.width as i32, frame.height as i32);
-                            uploaded_surface = Some(surf);
-                            upload_ok = Some(true);
-                        } else {
-                            upload_ok = Some(false);
-                        }
+                    let n = &target.node;
+                    if let Ok(surf) = self.pool.create_provisional_surface(
+                        &self.dev.gpu,
+                        &self.dev.dcomp,
+                        n.end_pose.rect,
+                        &frame.texture,
+                        frame.width,
+                        frame.height,
+                    ) {
+                        prov_tex_size = (frame.width as i32, frame.height as i32);
+                        uploaded_surface = Some(surf);
+                        upload_ok = Some(true);
+                    } else {
+                        upload_ok = Some(false);
                     }
                 }
                 self.diag.record_validation_detail(
@@ -163,11 +204,7 @@ impl HybridCompositor {
                     upload_ok,
                 );
                 let mut dirty = false;
-                if let Some(stage_idx) = target_stage_idx
-                    && let Some(stage) = self.stages.get_mut(stage_idx)
-                    && let Some(node) = stage.nodes.get_mut(&window)
-                    && node.sm.is_active()
-                {
+                if let Some(CaptureNode { node, .. }) = target {
                     node.last_content_hash = Some(content_hash);
                     if let Some(bg) = dominant_bg_bgra {
                         dirty |= matches!(node.set_backdrop_color(&self.dev.gpu, bg), Ok(true));
@@ -182,8 +219,7 @@ impl HybridCompositor {
                     {
                         if let Some(surf) = uploaded_surface
                             && pending.accepts(prov_tex_size, node.end_pose.rect)
-                            && let Some(entry) =
-                                pending.entries.get_mut(&(stage.monitor_id, window))
+                            && let Some(entry) = pending.entries.get_mut(&(monitor_id, window))
                             && (entry.waiting()
                                 || (matches!(entry.content, LaunchContent::Staged(_))
                                     && node.validated_reason.is_none()))
@@ -234,55 +270,30 @@ impl HybridCompositor {
             } => {
                 self.diag
                     .record_revocation(generation, window, monitor_id, frame_seq, reason);
-                let target_stage_idx = {
-                    let candidates: Vec<(u32, u64, bool, TileTransitionShape)> = self
-                        .stages
-                        .iter()
-                        .map(|s| {
-                            let pending_reveal = s.visible
-                                && s.pending_reveal_handoffs
-                                    .iter()
-                                    .any(|&(g, w)| g == generation && w == window);
-                            let (active, shape) = s
-                                .nodes
-                                .get(&window)
-                                .map_or((false, TileTransitionShape::ConstantSize), |n| {
-                                    (n.sm.is_active() || pending_reveal, n.shape)
-                                });
-                            (s.monitor_id, s.active_generation, active, shape)
-                        })
-                        .collect();
-                    select_capture_target_stage(&candidates, monitor_id, generation)
-                };
-                if let Some(stage_idx) = target_stage_idx
-                    && let Some(stage) = self.stages.get_mut(stage_idx)
-                    && let Some(node) = stage.nodes.get_mut(&window)
+                if let Some(CaptureNode {
+                    node,
+                    reveals,
+                    was_pending_reveal,
+                    ..
+                }) = target
                 {
-                    let was_pending_reveal = stage
-                        .pending_reveal_handoffs
-                        .iter()
-                        .any(|&(g, w)| g == generation && w == window);
-                    if node.sm.is_active() || was_pending_reveal {
-                        // Revoke handoff authorization while keeping any already-visible
-                        // Layer 4 GPU texture on screen; discard unpresented pending_launch
-                        // staged surfaces so launch never installs a revoked texture.
-                        node.validated_ready_at_ns = None;
-                        node.validated_reason = None;
-                        node.staged_shrink = None;
-                        if let Some(pending) = self
-                            .pending_launch
-                            .as_mut()
-                            .filter(|p| p.generation == generation)
-                            && let Some(entry) =
-                                pending.entries.get_mut(&(stage.monitor_id, window))
-                        {
-                            entry.content = LaunchContent::Missing;
-                        }
-                        if was_pending_reveal {
-                            stage
-                                .pending_reveal_handoffs
-                                .retain(|&(g, w)| !(g == generation && w == window));
-                            let (slide_end_ns, hard_deadline_ns, wait_reason) = node
+                    // Revoke handoff authorization while keeping any already-visible
+                    // Layer 4 GPU texture on screen; discard unpresented pending_launch
+                    // staged surfaces so launch never installs a revoked texture.
+                    node.validated_ready_at_ns = None;
+                    node.validated_reason = None;
+                    node.staged_shrink = None;
+                    if let Some(pending) = self
+                        .pending_launch
+                        .as_mut()
+                        .filter(|p| p.generation == generation)
+                        && let Some(entry) = pending.entries.get_mut(&(monitor_id, window))
+                    {
+                        entry.content = LaunchContent::Missing;
+                    }
+                    if was_pending_reveal {
+                        reveals.retain(|&(g, w)| !(g == generation && w == window));
+                        let (slide_end_ns, hard_deadline_ns, wait_reason) = node
                                     .plan
                                     .map_or(
                                         (
@@ -301,21 +312,20 @@ impl HybridCompositor {
                                             )
                                         },
                                     );
-                            node.sm.rearm_wait_after_revoke(
-                                generation,
-                                slide_end_ns,
-                                hard_deadline_ns,
-                                wait_reason,
-                            );
-                        } else {
-                            node.sm.apply(NodeEvent::RevokeReadiness { generation });
-                        }
-                        if self.config.diagnostics {
-                            eprintln!(
-                                "[hybrid] revoke gen={generation} win={} mon={monitor_id} seq={frame_seq} reason={reason:?}",
-                                window.0
-                            );
-                        }
+                        node.sm.rearm_wait_after_revoke(
+                            generation,
+                            slide_end_ns,
+                            hard_deadline_ns,
+                            wait_reason,
+                        );
+                    } else {
+                        node.sm.apply(NodeEvent::RevokeReadiness { generation });
+                    }
+                    if self.config.diagnostics {
+                        eprintln!(
+                            "[hybrid] revoke gen={generation} win={} mon={monitor_id} seq={frame_seq} reason={reason:?}",
+                            window.0
+                        );
                     }
                 }
             }
@@ -354,13 +364,10 @@ impl HybridCompositor {
                 {
                     return;
                 }
-                let Some(stage) = self.stages.get(monitor_id as usize) else {
-                    return;
-                };
-                if stage.scale.dpi_x != dpi_x || frame.monitor_id != monitor_id {
+                let scale = frame.capture_scale;
+                if scale.dpi_x != dpi_x {
                     return;
                 }
-                let scale = stage.scale;
                 let title_hash = query_window_title_hash(hwnd);
                 self.pool.check_content_drift_and_bump_epoch(
                     window,
@@ -454,25 +461,6 @@ impl HybridCompositor {
                     );
                 }
 
-                // Route strictly to the destination monitor stage that owns this capture
-                // target (never a departing MonitorLeave stage on another display).
-                let target_stage_idx = {
-                    let candidates: Vec<(u32, u64, bool, TileTransitionShape)> = self
-                        .stages
-                        .iter()
-                        .map(|s| {
-                            let (active, shape) = s
-                                .nodes
-                                .get(&window)
-                                .map_or((false, TileTransitionShape::ConstantSize), |n| {
-                                    (n.sm.is_active(), n.shape)
-                                });
-                            (s.monitor_id, s.active_generation, active, shape)
-                        })
-                        .collect();
-                    select_capture_target_stage(&candidates, monitor_id, generation)
-                };
-
                 // Upload strictly validated GPU textures into the immutable GpuTexturePool!
                 // NEVER insert a `StaticQuiescence` (SuspectFlat) or `BoundsFallback` frame
                 // into the persistent destination cache — a delayed mixed-DPI Chromium partial
@@ -484,98 +472,90 @@ impl HybridCompositor {
                 if reason == HandoffReason::ValidatedFrame
                     && self.config.gpu_surface_cache
                     && let Some(frame) = captured
-                    && frame.generation == generation
-                    && frame.monitor_id == monitor_id
-                    && let Some(stage_idx) = target_stage_idx
+                    && let Some(target) = target.as_ref()
                 {
-                    let s = &self.stages[stage_idx];
-                    if let Some(n) = s.nodes.get(&window) {
-                        let (mon_id, scale, hwnd, pid, end_rect) =
-                            (s.monitor_id, s.scale, n.hwnd, n.pid, n.end_pose.rect);
-                        let dpi_x = scale.dpi_x;
-                        let raw_bounds = Win32Backend::raw_window_rect(hwnd).unwrap_or(end_rect);
-                        let title_hash = query_window_title_hash(hwnd);
-                        match self.pool.upload_validated(
-                            &self.dev.gpu,
-                            &self.dev.dcomp,
-                            window,
-                            hwnd,
-                            pid,
-                            mon_id,
-                            scale,
-                            raw_bounds,
-                            end_rect,
-                            &frame.texture,
-                            frame.width,
-                            frame.height,
-                            frame.frame_qpc_100ns,
-                            generation,
-                            dominant_bg_bgra,
-                            edge_bands,
-                            Some(interior_edge_density),
-                            Some(frame.dark_band_mask),
-                            content_hash,
-                            title_hash,
-                        ) {
-                            Ok(surf) => {
-                                uploaded_tex_size = (frame.width as i32, frame.height as i32);
-                                uploaded_surface = Some(surf);
-                                upload_ok = Some(true);
-                                if self.pool.stats().evictions > evictions_before
-                                    && let Some(ev_reason) = self.pool.last_evict_reason()
-                                {
-                                    self.diag.record_cache_eviction(
-                                        generation,
-                                        window,
-                                        monitor_id,
-                                        ev_reason.as_str(),
-                                    );
-                                }
+                    let n = &target.node;
+                    let (mon_id, scale, hwnd, pid, end_rect) =
+                        (monitor_id, target.scale, n.hwnd, n.pid, n.end_pose.rect);
+                    let dpi_x = scale.dpi_x;
+                    let raw_bounds = Win32Backend::raw_window_rect(hwnd).unwrap_or(end_rect);
+                    let title_hash = query_window_title_hash(hwnd);
+                    match self.pool.upload_validated(
+                        &self.dev.gpu,
+                        &self.dev.dcomp,
+                        window,
+                        hwnd,
+                        pid,
+                        mon_id,
+                        scale,
+                        raw_bounds,
+                        end_rect,
+                        &frame.texture,
+                        frame.width,
+                        frame.height,
+                        frame.frame_qpc_100ns,
+                        generation,
+                        dominant_bg_bgra,
+                        edge_bands,
+                        Some(interior_edge_density),
+                        Some(frame.dark_band_mask),
+                        content_hash,
+                        title_hash,
+                    ) {
+                        Ok(surf) => {
+                            uploaded_tex_size = (frame.width as i32, frame.height as i32);
+                            uploaded_surface = Some(surf);
+                            upload_ok = Some(true);
+                            if self.pool.stats().evictions > evictions_before
+                                && let Some(ev_reason) = self.pool.last_evict_reason()
+                            {
+                                self.diag.record_cache_eviction(
+                                    generation,
+                                    window,
+                                    monitor_id,
+                                    ev_reason.as_str(),
+                                );
                             }
-                            Err(err) => {
-                                upload_ok = Some(false);
-                                if self.config.diagnostics {
-                                    eprintln!(
-                                        "[hybrid-diag] upload_failed gen={generation} win={} mon={mon_id} dpi={dpi_x} frame={}x{} expected={}x{} err={err}",
-                                        window.0,
-                                        frame.width,
-                                        frame.height,
-                                        end_rect.width,
-                                        end_rect.height,
-                                    );
-                                }
+                        }
+                        Err(err) => {
+                            upload_ok = Some(false);
+                            if self.config.diagnostics {
+                                eprintln!(
+                                    "[hybrid-diag] upload_failed gen={generation} win={} mon={mon_id} dpi={dpi_x} frame={}x{} expected={}x{} err={err}",
+                                    window.0,
+                                    frame.width,
+                                    frame.height,
+                                    end_rect.width,
+                                    end_rect.height,
+                                );
                             }
                         }
                     }
                 } else if reason == HandoffReason::StaticQuiescence
                     && self.config.gpu_surface_cache
                     && let Some(frame) = captured
-                    && frame.generation == generation
-                    && frame.monitor_id == monitor_id
                     && frame.frame_seq == frame_seq
-                    && let Some(stage_idx) = target_stage_idx
+                    && let Some(target) = target.as_ref()
                 {
                     // Upload a transient surface for StaticQuiescence (never inserting into
                     // the persistent LRU cache) so static dark-theme apps present their
                     // settled frame cleanly on Layer 4 before overlay handoff.
-                    let s = &self.stages[stage_idx];
-                    if let Some(n) = s.nodes.get(&window) {
-                        match self.pool.create_provisional_surface(
-                            &self.dev.gpu,
-                            &self.dev.dcomp,
-                            n.end_pose.rect,
-                            &frame.texture,
-                            frame.width,
-                            frame.height,
-                        ) {
-                            Ok(surf) => {
-                                uploaded_tex_size = (frame.width as i32, frame.height as i32);
-                                uploaded_surface = Some(surf);
-                                upload_ok = Some(true);
-                            }
-                            Err(_) => {
-                                upload_ok = Some(false);
-                            }
+                    let n = &target.node;
+                    match self.pool.create_provisional_surface(
+                        &self.dev.gpu,
+                        &self.dev.dcomp,
+                        n.end_pose.rect,
+                        &frame.texture,
+                        frame.width,
+                        frame.height,
+                    ) {
+                        Ok(surf) => {
+                            uploaded_tex_size = (frame.width as i32, frame.height as i32);
+                            uploaded_surface = Some(surf);
+                            upload_ok = Some(true);
+                        }
+                        Err(_) => {
+                            upload_ok = Some(false);
                         }
                     }
                 }
@@ -592,11 +572,7 @@ impl HybridCompositor {
                 let mut dirty = false;
                 let backend = Win32Backend::new();
 
-                if let Some(stage_idx) = target_stage_idx
-                    && let Some(stage) = self.stages.get_mut(stage_idx)
-                    && let Some(node) = stage.nodes.get_mut(&window)
-                    && node.sm.is_active()
-                {
+                if let Some(CaptureNode { node, reveals, .. }) = target {
                     let keep_preview = keep_arrival_preview(
                         self.last_transition_kind,
                         node.local_path,
@@ -627,10 +603,7 @@ impl HybridCompositor {
                         .filter(|p| p.generation == generation)
                     {
                         let accepts = pending.accepts(uploaded_tex_size, node.end_pose.rect);
-                        let entry = pending
-                            .entries
-                            .entry((stage.monitor_id, window))
-                            .or_default();
+                        let entry = pending.entries.entry((monitor_id, window)).or_default();
                         if let Some(surf) = uploaded_surface {
                             if node.shape == TileTransitionShape::Shrink {
                                 node.staged_shrink = Some((surf, uploaded_tex_size));
@@ -726,7 +699,7 @@ impl HybridCompositor {
                                     }
                                     NodeAction::RevealNativeAndIdle { generation, reason } => {
                                         queue_native_reveal(
-                                            &mut stage.pending_reveal_handoffs,
+                                            reveals,
                                             &mut self.diag,
                                             RevealSource::Capture(monitor_id),
                                             generation,

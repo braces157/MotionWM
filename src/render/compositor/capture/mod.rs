@@ -689,7 +689,9 @@ pub(crate) enum CompletionDisposition {
     Current,
 }
 
+#[cfg(any(windows, test))]
 mod confirm;
+#[cfg(any(windows, test))]
 pub(crate) use confirm::{
     ConfirmationRequirements, FrameSequencer, PaintEvidence, ResizeFacts,
     compute_confirmation_requirements,

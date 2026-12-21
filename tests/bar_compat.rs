@@ -200,6 +200,8 @@ fn hex_border_color_converts_to_win32_bgr_colorref() {
     assert_eq!(parse_hex_color_colorref("#47434f"), Some(0x004f_4347));
     assert_eq!(parse_hex_color_colorref("ceb8f8"), None);
     assert_eq!(parse_hex_color_colorref("#zzzzzz"), None);
+    assert_eq!(parse_hex_color_colorref("#aé123"), None);
+    assert_eq!(parse_hex_color_colorref("#+1abcd"), None);
 }
 
 #[test]

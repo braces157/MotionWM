@@ -599,7 +599,7 @@ impl MotionConfig {
     }
 }
 
-fn is_valid_hex_color(s: &str) -> bool {
+pub(crate) fn is_valid_hex_color(s: &str) -> bool {
     let bytes = s.as_bytes();
     bytes.len() == 7 && bytes[0] == b'#' && bytes[1..].iter().all(u8::is_ascii_hexdigit)
 }

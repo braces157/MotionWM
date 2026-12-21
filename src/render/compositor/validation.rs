@@ -3328,6 +3328,75 @@ mod tests {
     }
 
     #[test]
+    fn dual_axis_growth_keeps_the_first_worst_band_and_ordered_strip_hash() {
+        let mut grid = ResizeGridResult {
+            full: make_grid(|x, y| {
+                if x == 10 || x == 11 || y == 9 {
+                    flat_cell([32, 32, 32, 255])
+                } else {
+                    rich_cell([120, 144, 160, 255])
+                }
+            }),
+            right_strip: [rich_cell([80, 90, 100, 255]); STRIP_CELLS],
+            right_seam_strip: [flat_cell([16, 16, 16, 255]); STRIP_CELLS],
+            bottom_strip: [flat_cell([24, 24, 24, 255]); STRIP_CELLS],
+            bottom_seam_strip: [flat_cell([8, 8, 8, 255]); STRIP_CELLS],
+            has_right_strip: true,
+            has_right_seam: true,
+            has_bottom_strip: true,
+            has_bottom_seam: true,
+        };
+        let tied = analyze_resize_grid(&grid, 800, 400, 1600, 1280);
+        assert_eq!(tied.worst_band_dark_bgr, Some([16; 3]));
+        assert!(tied.worst_band_is_seam);
+        assert_eq!((tied.dark_cols, tied.dark_rows), (0x0c00, 0x0200));
+        assert_eq!((tied.seam_dark_cols, tied.seam_dark_rows), (0x0200, 0x0040));
+        assert_eq!(tied.max_contiguous_dark_px, 200);
+        assert_eq!(tied.exposed_hash, 0xa78e_bfed_0bfe_40bd);
+
+        // A darker bottom strip must still displace a partial horizontal band.
+        grid.right_seam_strip[0] = grid.right_strip[0];
+        grid.full.fill(grid.right_strip[0]);
+        let stronger = analyze_resize_grid(&grid, 800, 400, 1600, 1280);
+        assert_eq!(stronger.worst_band_dark_bgr, Some([24; 3]));
+        assert!(!stronger.worst_band_is_seam);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reused_readback_clears_disappearing_strips_and_seams() {
+        let d3d = crate::render::d3d11::D3d11Context::new().expect("D3D11 context");
+        let texture = create_test_bgra_texture(&d3d, 512, 512, true, |_, _| [80, 90, 100, 255]);
+        let mut validator = GpuGridValidator::new(d3d);
+        for compute in [true, false] {
+            if !compute {
+                validator.disable_compute_for_test();
+            }
+            let mut out = ResizeGridResult::default();
+            for old_width in [128, 512] {
+                let ticket = validator
+                    .dispatch_for_resize(&texture, old_width, 128, 512, 512)
+                    .unwrap();
+                assert_eq!(ticket.is_compute, compute);
+                assert!(
+                    validator
+                        .try_read_resize_grid(ticket, false, &mut out)
+                        .unwrap()
+                );
+                let grew = old_width == 128;
+                assert_eq!(out.has_right_strip, grew);
+                assert_eq!(out.has_right_seam, grew);
+                assert!(out.has_bottom_strip && out.has_bottom_seam);
+                assert_eq!(out.right_strip == [TileCell::default(); STRIP_CELLS], !grew);
+                assert_eq!(
+                    out.right_seam_strip == [TileCell::default(); STRIP_CELLS],
+                    !grew
+                );
+            }
+        }
+    }
+
+    #[test]
     fn transfer_preview_rejects_a_dark_seam_tied_with_the_outer_margin() {
         for bg in [[0, 0, 0, 255], [23, 17, 13, 255]] {
             let mut grid = ResizeGridResult {

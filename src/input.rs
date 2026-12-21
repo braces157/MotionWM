@@ -586,18 +586,29 @@ pub(crate) fn wincast_receiver() -> Result<windows::Win32::Foundation::HWND, Str
 
 #[cfg(windows)]
 pub fn broadcast_wincast_toggle(message_name: &str) -> Result<(), String> {
+    broadcast_wincast_toggle_cached(message_name, &mut None)
+}
+
+#[cfg(windows)]
+pub(crate) fn broadcast_wincast_toggle_cached(
+    name: &str,
+    cache: &mut Option<(String, u32)>,
+) -> Result<(), String> {
     use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, RegisterWindowMessageW};
-    use windows::core::PCWSTR;
+    use windows::core::HSTRING;
 
-    let wide: Vec<u16> = message_name
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let msg = unsafe { RegisterWindowMessageW(PCWSTR(wide.as_ptr())) };
-    if msg == 0 {
-        return Err(format!("RegisterWindowMessageW('{message_name}') failed"));
-    }
+    let msg = match cache {
+        Some((key, id)) if key == name => *id,
+        _ => {
+            let id = unsafe { RegisterWindowMessageW(&HSTRING::from(name)) };
+            if id == 0 {
+                return Err(format!("RegisterWindowMessageW('{name}') failed"));
+            }
+            *cache = Some((name.to_owned(), id));
+            id
+        }
+    };
     let hwnd = wincast_receiver()?;
     unsafe { PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0)) }
         .map_err(|e| format!("Wincast toggle failed: {e}"))

@@ -160,7 +160,7 @@ pub mod live {
     use crate::config::MotionConfig;
     use crate::controller::{Controller, ExternalWindowEvent};
     use crate::displays::{DisplayInfo, inspect_displays};
-    use crate::input::{InputAction, cursor_position};
+    use crate::input::{InputAction, broadcast_wincast_toggle_cached, cursor_position};
     use crate::ipc::{
         DEFAULT_INSTANCE_MUTEX, DEFAULT_IPC_PIPE, IpcRequest, IpcResponse, SingleInstanceGuard,
         serve_one_request,
@@ -1161,7 +1161,7 @@ pub mod live {
                                 launcher_focus =
                                     LauncherFocus::begin(&controller, meta, &config, pid, now_ms);
                             }
-                            if broadcast_wincast_toggle(
+                            if broadcast_wincast_toggle_cached(
                                 &config.input.bare_win_message,
                                 &mut wincast_message,
                             )
@@ -3155,27 +3155,6 @@ pub mod live {
             .active_workspace(monitor)
             .and_then(|ws| model.workspace_layout_mode(monitor, ws))
             .expect("active workspace")
-    }
-
-    fn broadcast_wincast_toggle(
-        name: &str,
-        cache: &mut Option<(String, u32)>,
-    ) -> Result<(), String> {
-        use windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW;
-        use windows::core::HSTRING;
-        let msg = match cache {
-            Some((key, id)) if key == name => *id,
-            _ => {
-                let id = unsafe { RegisterWindowMessageW(&HSTRING::from(name)) };
-                if id == 0 {
-                    return Err(format!("RegisterWindowMessageW('{name}') failed"));
-                }
-                *cache = Some((name.to_owned(), id));
-                id
-            }
-        };
-        let hwnd = crate::input::wincast_receiver()?;
-        unsafe { PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0)) }.map_err(|e| e.to_string())
     }
 
     fn model_needs_bars(model: &WorkspaceModel, config: &MotionConfig) -> bool {

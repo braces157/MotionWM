@@ -1810,6 +1810,92 @@ mod win_node {
     }
 
     #[test]
+    fn configure_layers_keeps_live_in_reserve_while_frozen_or_cached_pixels_own_the_tile() {
+        use windows::Win32::Graphics::DirectComposition::DCompositionCreateDevice3;
+        let gpu = D3d11Context::new().unwrap();
+        let device: IDCompositionDesktopDevice =
+            unsafe { DCompositionCreateDevice3(gpu.dxgi_device()) }.unwrap();
+        let mut node =
+            WindowNode::new(WindowId(1), &gpu, &device, 0.0, DEFAULT_BACKDROP_BGRA).unwrap();
+        let rect = Rect::new(0, 0, 64, 64);
+        let frozen = StillSource::DwmFrozen {
+            visual: unsafe { device.CreateVisual() }.unwrap(),
+            _thumb: SharedThumbHandle(0),
+        };
+        let cached = StillSource::GpuSurface(Rc::new(node.backdrop_surface.clone()));
+        for (shape, content, backing, expected) in [
+            (
+                TileTransitionShape::Shrink,
+                AuthoritativeContent::SourceSnapshot,
+                Some(frozen),
+                AuthoritativeContent::SourceSnapshot,
+            ),
+            (
+                TileTransitionShape::ConstantSize,
+                AuthoritativeContent::CachedDestination,
+                Some(cached),
+                AuthoritativeContent::CachedDestination,
+            ),
+            (
+                TileTransitionShape::Grow {
+                    cached_dest: false,
+                    is_divider: false,
+                },
+                AuthoritativeContent::None,
+                None,
+                AuthoritativeContent::None,
+            ),
+            (
+                TileTransitionShape::Shrink,
+                AuthoritativeContent::None,
+                None,
+                AuthoritativeContent::LiveWindow,
+            ),
+        ] {
+            node.shape = shape;
+            let live = LiveThumbVisual {
+                hwnd: 1,
+                visual: unsafe { device.CreateVisual() }.unwrap(),
+                _thumb: SharedThumbHandle(0),
+                origin: (0, 0),
+            };
+            node.configure_layers(
+                &gpu,
+                &device,
+                content,
+                backing,
+                (64, 64),
+                96,
+                96,
+                true,
+                Some(live),
+                None,
+                None,
+                DEFAULT_BACKDROP_BGRA,
+                false,
+                rect,
+                Pose::opaque(rect),
+                Pose::opaque(rect),
+                rect,
+            )
+            .unwrap();
+            assert_eq!(node.authoritative, expected);
+            assert!(node.live.is_some());
+            assert_eq!(
+                node.has_source_backing(),
+                content != AuthoritativeContent::None
+            );
+            if content == AuthoritativeContent::CachedDestination {
+                assert!(node.has_validated_source_backing());
+                assert!(matches!(
+                    node.detached_thumbnail,
+                    Some(StillSource::DwmFrozen { .. })
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn cold_shrink_binds_live_content_without_reusing_a_stale_surface() {
         use windows::Win32::Graphics::DirectComposition::DCompositionCreateDevice3;
         let gpu = D3d11Context::new().unwrap();

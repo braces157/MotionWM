@@ -1934,6 +1934,44 @@ mod tests {
         );
     }
 
+    #[test]
+    fn reconfigure_keeps_exact_variant_cap_but_reserves_a_global_slot() {
+        let now = Instant::now();
+        let mut pool = TexturePoolCore::default();
+        for (i, width) in [32, 64].into_iter().enumerate() {
+            let meta = mk_meta(
+                1,
+                width,
+                32,
+                96,
+                1,
+                TextureValidity::Valid,
+                now + Duration::from_millis(i as u64),
+                i as i64,
+            );
+            assert!(pool.insert_validated(meta, width, |_| true));
+        }
+        let config = TexturePoolConfig {
+            max_variants_per_window: 2,
+            ..Default::default()
+        };
+        pool.reconfigure(config, |_| true);
+        assert_eq!(pool.stats().active_entries, 2);
+        assert_eq!(pool.stats().evictions, 0);
+
+        pool.reconfigure(
+            TexturePoolConfig {
+                max_surfaces: 2,
+                ..config
+            },
+            |_| true,
+        );
+        assert_eq!(pool.stats().active_entries, 1);
+        assert_eq!(pool.stats().total_bytes, 64 * 32 * 4);
+        assert_eq!(pool.stats().evictions, 1);
+        assert_eq!(pool.last_evict_reason(), Some(CacheEvictReason::SurfaceCap));
+    }
+
     #[cfg(windows)]
     fn upload_fixture() -> (
         crate::render::d3d11::D3d11Context,
@@ -1995,6 +2033,56 @@ mod tests {
         assert!(!pool.can_admit_cache_only(window, 512, 0, sdr(96)));
         pool.set_cache_enabled(false);
         assert!(!pool.can_admit_cache_only(window, 64, 64, sdr(96)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pinned_window_passes_global_preflight_and_rejected_upload_remains_presentable() {
+        let (gpu, dcomp, tex) = upload_fixture();
+        let window = WindowId(1);
+        let mut pool = GpuTexturePool::new(TexturePoolConfig {
+            max_variants_per_window: 1,
+            ..Default::default()
+        });
+        let upload = |pool: &mut GpuTexturePool, width| {
+            let rect = Rect::new(0, 0, width, 64);
+            pool.upload_validated(
+                &gpu,
+                &dcomp,
+                window,
+                1,
+                100,
+                0,
+                sdr(96),
+                rect,
+                rect,
+                &tex,
+                width as u32,
+                64,
+                100,
+                1,
+                None,
+                None,
+                None,
+                None,
+                0,
+                0,
+            )
+            .unwrap()
+        };
+        let pinned = upload(&mut pool, 64);
+        let before = pool.stats();
+        assert!(pool.can_admit_cache_only(window, 32, 64, sdr(96)));
+        let active = upload(&mut pool, 32);
+        assert_eq!(pool.stats(), before);
+        assert_eq!(Rc::strong_count(&active), 1);
+        let visual = unsafe { dcomp.CreateVisual() }.unwrap();
+        unsafe { visual.SetContent(active.as_ref()) }.unwrap();
+        let (_, cached) = pool
+            .lookup(window, 64, 64, sdr(96), DESTINATION_CACHE_MAX_AGE)
+            .unwrap();
+        assert!(Rc::ptr_eq(&cached, &pinned));
+        assert!(!Rc::ptr_eq(&active, &cached));
     }
 
     #[cfg(windows)]

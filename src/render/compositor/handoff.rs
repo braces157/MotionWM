@@ -375,6 +375,29 @@ mod tests {
     }
 
     #[test]
+    fn cached_growth_retires_the_stage_atomically_even_when_aligned() {
+        let shape = TileTransitionShape::Grow {
+            cached_dest: true,
+            is_divider: false,
+        };
+        let plan = HandoffPlan::build(
+            shape,
+            0,
+            180 * NS_PER_MS,
+            8_333_333,
+            Rect::new(0, 0, 64, 64),
+            Rect::new(0, 0, 128, 64),
+            false,
+            false,
+            0,
+        );
+        assert_eq!(
+            plan.fade_duration_ns(shape, true, HandoffReason::ValidatedFrame),
+            0
+        );
+    }
+
+    #[test]
     fn popout_plan_uses_the_slide_deadline_without_wait_or_fade() {
         let from = Rect::new(119, 32, 1354, 1736);
         let to = crate::timeline::Pose::exit_popout(from).rect;

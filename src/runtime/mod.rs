@@ -1,0 +1,895 @@
+use crate::layout::WindowId;
+
+const HOVER_POLL_INTERVAL_MS: u64 = 16;
+
+/// Tracks which unfocused managed window currently receives the visual border
+/// highlight on mouse hover without changing OS or WM keyboard focus.
+#[derive(Copy, Clone, Default, Eq, PartialEq, Debug)]
+pub struct HoverHighlight {
+    hovered: Option<WindowId>,
+    last_cursor: Option<(i32, i32)>,
+    last_poll_ms: Option<u64>,
+}
+
+impl HoverHighlight {
+    pub fn hovered(&self) -> Option<WindowId> {
+        self.hovered
+    }
+
+    pub fn highlighted(&self, focused: Option<WindowId>, enabled: bool) -> Option<WindowId> {
+        if enabled {
+            self.hovered.or(focused)
+        } else {
+            focused
+        }
+    }
+
+    pub fn clear(&mut self) -> Option<WindowId> {
+        self.last_cursor = None;
+        self.hovered.take()
+    }
+
+    pub fn can_poll(&self, now_ms: u64) -> bool {
+        self.last_poll_ms
+            .is_none_or(|prev| now_ms.saturating_sub(prev) >= HOVER_POLL_INTERVAL_MS)
+    }
+
+    pub fn wait_ms(&self, now_ms: u64, idle_wait: u32) -> u32 {
+        match self.last_poll_ms {
+            Some(prev) => prev
+                .saturating_add(HOVER_POLL_INTERVAL_MS)
+                .saturating_sub(now_ms)
+                .min(u64::from(idle_wait)) as u32,
+            None => 0,
+        }
+    }
+
+    pub fn update(
+        &mut self,
+        cursor: (i32, i32),
+        hit: Option<WindowId>,
+        focused: Option<WindowId>,
+        now_ms: u64,
+    ) -> Option<(Option<WindowId>, Option<WindowId>)> {
+        if !self.can_poll(now_ms) || self.last_cursor == Some(cursor) {
+            return None;
+        }
+        self.last_poll_ms = Some(now_ms);
+        self.last_cursor = Some(cursor);
+
+        let prev_highlight = self.highlighted(focused, true);
+        self.hovered = hit.filter(|&id| Some(id) != focused);
+        let next_highlight = self.highlighted(focused, true);
+        (prev_highlight != next_highlight).then_some((prev_highlight, next_highlight))
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests;
+
+#[cfg(windows)]
+#[path = "."]
+pub mod live {
+    use std::collections::HashMap;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use serde_json::json;
+
+    use super::HoverHighlight;
+    use crate::commands::ManagerCommand;
+    use crate::compat_ws::{BarStateSnapshot, BarWindowMeta, CompatCommand, CompatWsServer};
+    use crate::config::{MotionConfig, PreparedConfig};
+    use crate::controller::{Controller, ExternalWindowEvent, FocusPolicy, MotionIntent};
+    use crate::displays::{DisplayInfo, inspect_displays};
+    use crate::input::{InputAction, broadcast_wincast_toggle_cached, cursor_position};
+    use crate::ipc::{
+        DEFAULT_INSTANCE_MUTEX, DEFAULT_IPC_PIPE, IpcRequest, IpcResponse, SingleInstanceGuard,
+        serve_one_request,
+    };
+    use crate::layout::{Rect, WindowId};
+    use crate::model::desktop::{Disconnected, Identity, Session};
+    use crate::model::{HandleFingerprint, WindowMode, WorkspaceModel};
+    use crate::recovery::{EMERGENCY_STOP_EVENT_NAME, RecoveryJournal};
+    use crate::render::clock::CompositorPacer;
+    use crate::render::compositor::ActiveRenderer;
+    use crate::rules::{RuleEngine, WindowIdentity, WindowRuleAction};
+    use crate::timeline::{TrackTarget, TransitionKind};
+    use crate::win32::events::{SystemEvent, SystemEventWindow, WinEventWatcher, take_mouse_moved};
+    use crate::win32::hooks::KeyboardHookGuard;
+    use crate::win32::launcher_border::LauncherBorder;
+    use crate::win32::{PlatformBackend, Win32Backend};
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::System::SystemInformation::GetTickCount64;
+    use windows::Win32::System::Threading::{
+        ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetCurrentThreadId, SetPriorityClass,
+    };
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PostMessageW, PostThreadMessageW,
+        QS_ALLINPUT, WM_CLOSE, WM_NULL,
+    };
+
+    mod events;
+    mod reload;
+    mod session;
+
+    use events::*;
+    use reload::*;
+    pub use session::run_live_session;
+    use session::*;
+
+    #[cfg(test)]
+    mod tests;
+
+    struct ManagedMeta {
+        window_id: WindowId,
+        fingerprint: HandleFingerprint,
+        drag_pointer: Option<(i32, i32)>,
+        identity_at_open: WindowIdentity,
+        float_options: Option<(bool, bool)>,
+        had_caption: bool,
+        bar_meta: BarWindowMeta,
+    }
+
+    impl ManagedMeta {
+        fn identity(&self) -> WindowIdentity {
+            WindowIdentity {
+                process_name: self.bar_meta.process_name.clone(),
+                class_name: self.bar_meta.class_name.clone(),
+                title: self.bar_meta.title.clone(),
+                ..self.identity_at_open.clone()
+            }
+        }
+    }
+
+    struct WindowRegistry {
+        next_win_id: u32,
+        by_hwnd: HashMap<isize, ManagedMeta>,
+        hwnd_by_win: HashMap<WindowId, isize>,
+    }
+
+    impl WindowRegistry {
+        fn new() -> Self {
+            Self {
+                next_win_id: 1,
+                by_hwnd: HashMap::new(),
+                hwnd_by_win: HashMap::new(),
+            }
+        }
+
+        fn allocate(&mut self) -> WindowId {
+            let id = WindowId(self.next_win_id);
+            self.next_win_id += 1;
+            id
+        }
+
+        fn register(
+            &mut self,
+            hwnd: isize,
+            window_id: WindowId,
+            win: crate::win32::DiscoveredWindow,
+            float_options: Option<(bool, bool)>,
+        ) {
+            self.hwnd_by_win.insert(window_id, hwnd);
+            self.by_hwnd.insert(
+                hwnd,
+                ManagedMeta {
+                    window_id,
+                    fingerprint: win.fingerprint,
+                    drag_pointer: None,
+                    identity_at_open: win.identity.clone(),
+                    float_options,
+                    had_caption: Win32Backend::window_has_caption(hwnd),
+                    bar_meta: BarWindowMeta {
+                        process_name: win.identity.process_name,
+                        class_name: win.identity.class_name,
+                        title: win.identity.title,
+                    },
+                },
+            );
+        }
+
+        fn remove(&mut self, hwnd: isize) -> Option<ManagedMeta> {
+            let meta = self.by_hwnd.remove(&hwnd)?;
+            self.hwnd_by_win.remove(&meta.window_id);
+            Some(meta)
+        }
+
+        fn get(&self, id: WindowId) -> Option<&ManagedMeta> {
+            self.by_hwnd.get(self.hwnd_by_win.get(&id)?)
+        }
+    }
+
+    #[derive(Default)]
+    struct FocusTracker {
+        last_foreground: Option<isize>,
+        launcher: Option<LauncherFocus>,
+        pending: Option<PendingFocus>,
+        decorations: PendingDecorations,
+        due: Vec<WindowId>,
+        hover: HoverHighlight,
+        hover_dirty: bool,
+    }
+
+    #[derive(Default)]
+    struct DesktopState {
+        displays: Vec<DisplayInfo>,
+        disconnected: Disconnected,
+        refresh_at: Option<u64>,
+        placement_pending: bool,
+        pending_reload: Option<PendingReload>,
+    }
+
+    struct Activity {
+        last_wm_tick: u64,
+        last_input: u32,
+        last_key_seq: u64,
+        cursor: Option<(i32, i32)>,
+        title_foreground: Option<isize>,
+    }
+
+    struct Bars {
+        server: Option<CompatWsServer>,
+        child: Option<std::process::Child>,
+        binding_mode: ((bool, Option<usize>), Option<String>),
+    }
+
+    struct LiveSession {
+        bars: Bars,
+        windows: WindowRegistry,
+        focus: FocusTracker,
+        activity: Activity,
+        pending_hides: PendingHides,
+        last_settle_poll: Instant,
+        wincast_message: Option<(String, u32)>,
+        pacer: CompositorPacer,
+        renderer: ActiveRenderer,
+        origin: Instant,
+        desktop: DesktopState,
+        shutdown_flag: Arc<AtomicBool>,
+        controller: Controller<Win32Backend>,
+        config: Arc<MotionConfig>,
+        config_path: Option<PathBuf>,
+        rules: RuleEngine,
+    }
+
+    struct Inbox {
+        input: Receiver<crate::input::KeyboardInput>,
+        bar: Receiver<CompatCommand>,
+        system: Receiver<SystemEvent>,
+        ipc: Receiver<IpcCommand>,
+        ticks: Receiver<()>,
+    }
+
+    // Grace window after a manager-initiated focus change so stale OS foreground
+    // events from cloaked windows or another monitor cannot hijack focus back.
+    const FOCUS_GRACE_MS: u64 = 160;
+    const FOCUS_RETRY_MS: u64 = 25;
+
+    fn wincast_pid() -> Option<u32> {
+        let receiver = crate::input::wincast_receiver().ok()?;
+        Win32Backend::current_pid(receiver.0 as isize)
+    }
+
+    // Electron may reset its DWM border for a compositor frame on both
+    // activation and deactivation. Cover only that outline, never the client.
+    struct LauncherFocus {
+        border: LauncherBorder,
+        owner: HandleFingerprint,
+        bounds: Rect,
+        launcher_pid: u32,
+        // No expiry while Wincast has focus. Bound both failed opens and returns.
+        expires_ms: Option<u64>,
+    }
+
+    impl LauncherFocus {
+        fn begin(
+            controller: &Controller<Win32Backend>,
+            meta: &ManagedMeta,
+            config: &MotionConfig,
+            launcher_pid: u32,
+            now_ms: u64,
+        ) -> Option<Self> {
+            let owner = meta.fingerprint;
+            if controller.model().is_paused()
+                || controller.model().focused_window() != Some(meta.window_id)
+                || !controller.backend().is_revealed(owner)
+            {
+                return None;
+            }
+            let bounds = controller.backend().extended_frame_bounds(owner.hwnd)?;
+            let color =
+                crate::win32::parse_hex_color_colorref(&config.appearance.focused_border_hex)?;
+            let border =
+                LauncherBorder::show(owner.hwnd, bounds, color, config.appearance.rounded_corners)?;
+            Some(Self {
+                border,
+                owner,
+                bounds,
+                launcher_pid,
+                expires_ms: Some(now_ms.saturating_add(FOCUS_GRACE_MS)),
+            })
+        }
+
+        fn keep(&mut self, backend: &Win32Backend, foreground: Option<isize>, now_ms: u64) -> bool {
+            if !backend.is_revealed(self.owner)
+                || backend.extended_frame_bounds(self.owner.hwnd) != Some(self.bounds)
+            {
+                return false;
+            }
+            if let Some(hwnd) = foreground
+                && Win32Backend::current_pid(hwnd) == Some(self.launcher_pid)
+            {
+                if self.expires_ms.is_some() && !self.border.below_launcher(hwnd) {
+                    return false;
+                }
+                self.expires_ms = None;
+            } else if foreground.is_some() && foreground != Some(self.owner.hwnd) {
+                return false;
+            } else if self.expires_ms.is_none() {
+                // Activation raises the owner in the Z order. Keep the outline
+                // above it until the 35 and 110 ms decoration passes have run.
+                if !self.border.cover_return() {
+                    return false;
+                }
+                self.expires_ms = Some(now_ms.saturating_add(FOCUS_GRACE_MS));
+            }
+            self.expires_ms.is_none_or(|deadline| now_ms < deadline)
+        }
+    }
+
+    #[derive(Copy, Clone, Eq, PartialEq, Debug)]
+    enum FocusPollAction {
+        IgnoreStale,
+        Retry,
+        Resolved,
+        Expired,
+    }
+
+    #[derive(Copy, Clone, Eq, PartialEq, Debug)]
+    struct PendingFocus {
+        expected_hwnd: Option<isize>,
+        expected_window: Option<WindowId>,
+        started_ms: u64,
+        until_ms: u64,
+        retried: bool,
+    }
+
+    impl PendingFocus {
+        fn new(
+            expected_hwnd: Option<isize>,
+            expected_window: Option<WindowId>,
+            now_ms: u64,
+        ) -> Self {
+            Self {
+                expected_hwnd,
+                expected_window,
+                started_ms: now_ms,
+                until_ms: now_ms.saturating_add(FOCUS_GRACE_MS),
+                retried: false,
+            }
+        }
+
+        fn poll(
+            &mut self,
+            observed_hwnd: Option<isize>,
+            now_ms: u64,
+            user_mouse_pressed: bool,
+        ) -> FocusPollAction {
+            if user_mouse_pressed {
+                return FocusPollAction::Expired;
+            }
+            if self.expected_hwnd.is_some() && observed_hwnd == self.expected_hwnd {
+                return FocusPollAction::Resolved;
+            }
+            if self.expected_hwnd.is_none() && observed_hwnd.is_none() {
+                return FocusPollAction::Resolved;
+            }
+            if now_ms >= self.until_ms {
+                return FocusPollAction::Expired;
+            }
+            if !self.retried && now_ms >= self.started_ms.saturating_add(FOCUS_RETRY_MS) {
+                self.retried = true;
+                return FocusPollAction::Retry;
+            }
+            FocusPollAction::IgnoreStale
+        }
+    }
+
+    // Electron/Chromium coding apps (VS Code, Antigravity, Cursor, etc.) can
+    // overwrite DWMWA_BORDER_COLOR asynchronously on WM_ACTIVATE or focus IPC
+    // after MotionWM's immediate decoration pass. Re-assert borders on a short
+    // bounded schedule, then return to zero idle wakeups.
+    const DECORATION_REASSERT_DELAYS_MS: [u64; 4] = [35, 110, 260, 450];
+
+    #[derive(Copy, Clone, Eq, PartialEq, Debug)]
+    struct DecorationSchedule {
+        origin_ms: u64,
+        next_step: usize,
+    }
+
+    #[derive(Default)]
+    struct PendingDecorations(HashMap<WindowId, DecorationSchedule>);
+
+    impl PendingDecorations {
+        fn schedule(&mut self, window: WindowId, now_ms: u64) {
+            self.0.insert(
+                window,
+                DecorationSchedule {
+                    origin_ms: now_ms,
+                    next_step: 0,
+                },
+            );
+        }
+
+        fn remove(&mut self, window: WindowId) {
+            self.0.remove(&window);
+        }
+
+        fn drain_due(&mut self, now_ms: u64, out: &mut Vec<WindowId>) {
+            out.clear();
+            self.0.retain(|&window, sched| {
+                let mut due = false;
+                while let Some(&delay) = DECORATION_REASSERT_DELAYS_MS.get(sched.next_step) {
+                    if now_ms >= sched.origin_ms.saturating_add(delay) {
+                        sched.next_step += 1;
+                        due = true;
+                    } else {
+                        break;
+                    }
+                }
+                if due {
+                    out.push(window);
+                }
+                sched.next_step < DECORATION_REASSERT_DELAYS_MS.len()
+            });
+        }
+
+        fn wait_ms(&self, now_ms: u64, idle_wait: u32) -> u32 {
+            self.0
+                .values()
+                .filter_map(|sched| {
+                    DECORATION_REASSERT_DELAYS_MS
+                        .get(sched.next_step)
+                        .map(|&delay| sched.origin_ms.saturating_add(delay).saturating_sub(now_ms))
+                })
+                .min()
+                .unwrap_or(u64::MAX)
+                .min(u64::from(idle_wait)) as u32
+        }
+    }
+
+    impl LiveSession {
+        fn sync_foreground(&mut self, now_ns: u64) -> Option<isize> {
+            let now_ms = now_ns / 1_000_000;
+            // Alt+Tab can reveal a shell-cloaked HWND before the workspace changes.
+            // Ignore stale foreground handles during our own focus transition grace window.
+            let foreground = self.controller.backend().foreground_hwnd();
+            // Wincast may also be opened by its own shortcut or tray icon.
+            if foreground != self.focus.last_foreground
+                && let Some(hwnd) = foreground
+                && !self.windows.by_hwnd.contains_key(&hwnd)
+                && let Some(pid) = wincast_pid()
+                && Win32Backend::current_pid(hwnd) == Some(pid)
+            {
+                self.focus.pending = None;
+                if self.focus.launcher.is_none()
+                    && let Some(meta) = self
+                        .focus
+                        .last_foreground
+                        .and_then(|h| self.windows.by_hwnd.get(&h))
+                {
+                    self.focus.launcher =
+                        LauncherFocus::begin(&self.controller, meta, &self.config, pid, now_ms);
+                }
+            }
+            if let Some(guard) = &mut self.focus.launcher
+                && !guard.keep(self.controller.backend(), foreground, now_ms)
+            {
+                self.focus.launcher = None;
+            }
+            let run_os_focus_sync = if let Some(mut pf) = self.focus.pending {
+                match pf.poll(foreground, now_ms, mouse_pressed()) {
+                    FocusPollAction::Resolved => {
+                        self.focus.pending = None;
+                        if let Some(id) = pf.expected_window {
+                            let highlighted = self.focus.hover.highlighted(
+                                self.controller.model().focused_window(),
+                                self.config.appearance.hover_highlight,
+                            );
+                            if let Some(meta) = self.windows.get(id) {
+                                decorate(&mut self.controller, meta, highlighted, &self.config);
+                            }
+                            self.focus.decorations.schedule(id, now_ms);
+                        }
+                        self.focus.last_foreground = foreground;
+                        false
+                    }
+                    FocusPollAction::Retry => {
+                        self.focus.pending = Some(pf);
+                        if let Some(id) = pf.expected_window {
+                            if self.controller.model().focused_window() == Some(id)
+                                && let Some(fp) =
+                                    self.controller.model().window(id).and_then(|w| w.handle)
+                            {
+                                let _ = self.controller.backend_mut().focus_window(fp);
+                                let highlighted = self.focus.hover.highlighted(
+                                    self.controller.model().focused_window(),
+                                    self.config.appearance.hover_highlight,
+                                );
+                                if let Some(meta) = self.windows.get(id) {
+                                    decorate(&mut self.controller, meta, highlighted, &self.config);
+                                }
+                                self.focus.decorations.schedule(id, now_ms);
+                            }
+                        } else if self.controller.model().focused_window().is_none() {
+                            self.controller.backend_mut().focus_desktop();
+                        }
+                        self.focus.last_foreground = self.controller.backend().foreground_hwnd();
+                        false
+                    }
+                    FocusPollAction::IgnoreStale => {
+                        self.focus.pending = Some(pf);
+                        self.focus.last_foreground = foreground;
+                        false
+                    }
+                    FocusPollAction::Expired => {
+                        self.focus.pending = None;
+                        true
+                    }
+                }
+            } else {
+                true
+            };
+            if run_os_focus_sync {
+                if let Some(hwnd) = foreground
+                    && let Some(meta) = self.windows.by_hwnd.get(&hwnd)
+                    && !self.controller.model().is_paused()
+                    && self.controller.model().focused_window() != Some(meta.window_id)
+                    && (foreground != self.focus.last_foreground
+                        || self.controller.recovery().contains(meta.fingerprint))
+                    && self.controller.backend().is_revealed(meta.fingerprint)
+                {
+                    self.execute_and_animate(
+                        ManagerCommand::FocusWindow {
+                            window: meta.window_id,
+                        },
+                        now_ns,
+                    );
+                } else {
+                    // Returning from an unmanaged window (Taskbar, Wincast, popup)
+                    // or blurring to one does not change model.focused_window(),
+                    // but Electron/coding apps still reset DWMWA_BORDER_COLOR on
+                    // WM_ACTIVATE. Re-apply and schedule bounded re-assertion.
+                    if foreground != self.focus.last_foreground
+                        && !self.controller.model().is_paused()
+                    {
+                        self.clear_hover_highlight(now_ms);
+                        let highlighted = self.focus.hover.highlighted(
+                            self.controller.model().focused_window(),
+                            self.config.appearance.hover_highlight,
+                        );
+                        for maybe_hwnd in [self.focus.last_foreground, foreground] {
+                            if let Some(hwnd) = maybe_hwnd
+                                && let Some(meta) = self.windows.by_hwnd.get(&hwnd)
+                                && self.controller.backend().is_revealed(meta.fingerprint)
+                            {
+                                decorate(&mut self.controller, meta, highlighted, &self.config);
+                                self.focus.decorations.schedule(meta.window_id, now_ms);
+                            }
+                        }
+                    }
+                    self.focus.last_foreground = foreground;
+                }
+            }
+
+            foreground
+        }
+
+        fn pointer_enabled(&self) -> bool {
+            self.config.appearance.hover_highlight || self.config.layout.focus_follows_cursor
+        }
+
+        fn can_poll_pointer(&self) -> bool {
+            self.pointer_enabled()
+                && !self.controller.model().is_paused()
+                && self.controller.model().dragging_window().is_none()
+                && !self.renderer.is_visible()
+                && self.focus.launcher.is_none()
+                && (!self.config.layout.focus_follows_cursor || self.focus.pending.is_none())
+        }
+
+        fn pointer(&mut self, foreground: Option<isize>, now_ns: u64) -> bool {
+            let now_ms = now_ns / 1_000_000;
+            // Share the throttled hit test for hover decoration and opt-in pointer focus.
+            let mouse_moved = take_mouse_moved();
+            if mouse_moved {
+                self.focus.hover_dirty = true;
+            }
+            let pointer_enabled = self.pointer_enabled();
+            if !pointer_enabled {
+                self.focus.hover_dirty = false;
+            }
+            if self.focus.hover_dirty
+                && self.can_poll_pointer()
+                && self.focus.hover.can_poll(now_ms)
+            {
+                self.focus.hover_dirty = false;
+                let fg_allows_hover = foreground.is_none_or(|fg| {
+                    self.windows.by_hwnd.contains_key(&fg)
+                        || !is_managed_window_fullscreen(
+                            &self.controller,
+                            fg,
+                            self.controller.model().focused_monitor(),
+                        )
+                });
+                if fg_allows_hover && let Some(cursor) = cursor_position() {
+                    let hit = Win32Backend::window_at_point(cursor.0, cursor.1)
+                        .and_then(|hwnd| self.windows.by_hwnd.get(&hwnd))
+                        .filter(|meta| {
+                            self.controller.backend().is_revealed(meta.fingerprint)
+                                && !matches!(
+                                    self.controller
+                                        .model()
+                                        .window(meta.window_id)
+                                        .map(|w| w.mode),
+                                    Some(WindowMode::NativeFullscreen { .. })
+                                )
+                        })
+                        .map(|meta| meta.window_id);
+                    let focused = self.controller.model().focused_window();
+                    let changed = self.focus.hover.update(cursor, hit, focused, now_ms);
+                    if self.config.layout.focus_follows_cursor
+                        && let Some(window) = hit
+                        && Some(window) != focused
+                        && changed.is_some()
+                        && self.focus.pending.is_none()
+                        && !mouse_pressed()
+                        && self.controller.model().window(window).is_some_and(|w| {
+                            self.controller.model().active_workspace(w.monitor) == Some(w.workspace)
+                        })
+                    {
+                        self.execute_and_animate(ManagerCommand::FocusWindow { window }, now_ns);
+                    } else if self.config.appearance.hover_highlight
+                        && let Some((old_hi, new_hi)) = changed
+                    {
+                        for id in [old_hi, new_hi].into_iter().flatten() {
+                            if let Some(meta) = self.windows.get(id) {
+                                decorate(&mut self.controller, meta, new_hi, &self.config);
+                                self.focus.decorations.schedule(id, now_ms);
+                            }
+                        }
+                    }
+                }
+            }
+
+            mouse_moved
+        }
+
+        fn clear_hover_highlight(&mut self, now_ms: u64) {
+            if let Some(prev_hovered) = self.focus.hover.clear() {
+                let focused = self.controller.model().focused_window();
+                let highlighted = self
+                    .focus
+                    .hover
+                    .highlighted(focused, self.config.appearance.hover_highlight);
+                for id in [Some(prev_hovered), focused].into_iter().flatten() {
+                    if let Some(meta) = self.windows.get(id) {
+                        decorate(&mut self.controller, meta, highlighted, &self.config);
+                        self.focus.decorations.schedule(id, now_ms);
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_all_decorations(
+        controller: &mut Controller<Win32Backend>,
+        by_hwnd: &HashMap<isize, ManagedMeta>,
+        highlighted: Option<WindowId>,
+        config: &MotionConfig,
+    ) {
+        for meta in by_hwnd.values() {
+            decorate(controller, meta, highlighted, config);
+        }
+    }
+
+    fn tile_covers_monitor(model: &WorkspaceModel, window: WindowId, monitor: usize) -> bool {
+        let Some(mon_rect) = model.monitor_spec(monitor).map(|s| s.monitor_rect) else {
+            return false;
+        };
+        let mut placements = Vec::with_capacity(8);
+        model.collect_visible_placements(&mut placements);
+        placements
+            .into_iter()
+            .find(|p| p.window == window)
+            .is_some_and(|p| {
+                p.rect.left() <= mon_rect.left() + 2
+                    && p.rect.top() <= mon_rect.top() + 2
+                    && p.rect.right() >= mon_rect.right() - 2
+                    && p.rect.bottom() >= mon_rect.bottom() - 2
+            })
+    }
+
+    fn is_managed_window_fullscreen(
+        controller: &Controller<Win32Backend>,
+        hwnd: isize,
+        fallback_monitor: usize,
+    ) -> bool {
+        let mon_idx = Win32Backend::raw_window_rect(hwnd)
+            .and_then(|r| monitor_for_rect(controller.model(), r))
+            .unwrap_or(fallback_monitor);
+        controller
+            .model()
+            .monitor_spec(mon_idx)
+            .is_some_and(|spec| {
+                controller
+                    .backend()
+                    .is_window_fullscreen(hwnd, spec.monitor_rect, spec.work_rect)
+            })
+    }
+
+    fn float_bounds(
+        action: WindowRuleAction,
+        win: Rect,
+        area: Rect,
+        options: Option<(bool, bool)>,
+    ) -> Option<Rect> {
+        if !matches!(action, WindowRuleAction::Float { .. }) {
+            return None;
+        }
+        if let Some((true, _)) = options {
+            Some(Rect::new(
+                area.x + ((area.width - win.width) / 2).max(0),
+                area.y + ((area.height - win.height) / 2).max(0),
+                win.width,
+                win.height,
+            ))
+        } else {
+            Some(win)
+        }
+    }
+
+    fn decorate(
+        controller: &mut Controller<Win32Backend>,
+        meta: &ManagedMeta,
+        highlighted: Option<WindowId>,
+        config: &MotionConfig,
+    ) {
+        if matches!(
+            controller.model().window(meta.window_id).map(|w| w.mode),
+            Some(WindowMode::NativeFullscreen { .. })
+        ) {
+            controller.backend_mut().restore_style(meta.fingerprint);
+            let _ = controller
+                .backend_mut()
+                .apply_decorations(meta.fingerprint, None, false);
+            return;
+        }
+        let appearance = &config.appearance;
+        let focused = controller.model().focused_window() == Some(meta.window_id);
+        let opacity = if focused {
+            appearance.focused_opacity
+        } else {
+            appearance.unfocused_opacity
+        };
+        let floating = controller
+            .model()
+            .window(meta.window_id)
+            .is_some_and(|w| matches!(w.mode, WindowMode::Floating { .. }));
+        if floating && let Some(flags) = meta.float_options {
+            controller.model_mut().float_flags(meta.window_id, flags);
+        }
+        let topmost = meta.float_options.filter(|_| floating).map(|(_, top)| top);
+        controller.backend_mut().apply_style(
+            meta.fingerprint,
+            appearance.hide_title_bars && !floating,
+            opacity,
+            topmost,
+        );
+        let color = if highlighted == Some(meta.window_id) {
+            &config.appearance.focused_border_hex
+        } else {
+            &config.appearance.unfocused_border_hex
+        };
+        let _ = controller.backend_mut().apply_decorations(
+            meta.fingerprint,
+            Some(color),
+            config.appearance.rounded_corners,
+        );
+    }
+
+    fn reapply_visible_bounds(
+        controller: &mut Controller<Win32Backend>,
+        by_hwnd: &HashMap<isize, ManagedMeta>,
+        highlighted: Option<WindowId>,
+        config: &MotionConfig,
+    ) {
+        let mut visible = Vec::new();
+        controller.model().collect_visible_placements(&mut visible);
+        for p in visible {
+            if let Some(managed) = controller.model().window(p.window)
+                && !matches!(managed.mode, WindowMode::NativeFullscreen { .. })
+                && let Some(fp) = managed.handle
+            {
+                let _ = controller.backend_mut().set_bounds(fp, p.rect);
+            }
+        }
+        apply_all_decorations(controller, by_hwnd, highlighted, config);
+    }
+
+    impl LiveSession {
+        fn decorate_transition(
+            &mut self,
+            command: ManagerCommand,
+            transition: &crate::model::ModelTransition,
+            prev_hovered: Option<WindowId>,
+            now_ms: u64,
+        ) {
+            let highlighted = self.focus.hover.highlighted(
+                transition.focused_window_after,
+                self.config.appearance.hover_highlight,
+            );
+            let mut decorated = [None; 8];
+            let mut decorated_len = 0usize;
+            let mut schedule_decorate = |id: WindowId, ctrl: &mut Controller<Win32Backend>| {
+                if decorated[..decorated_len].contains(&Some(id)) {
+                    return;
+                }
+                if let Some(meta) = self.windows.get(id) {
+                    decorated[decorated_len] = Some(id);
+                    decorated_len += 1;
+                    decorate(ctrl, meta, highlighted, &self.config);
+                    self.focus.decorations.schedule(id, now_ms);
+                }
+            };
+            if let Some(prev_hov) = prev_hovered {
+                schedule_decorate(prev_hov, &mut self.controller);
+                if let Some(after) = transition.focused_window_after {
+                    schedule_decorate(after, &mut self.controller);
+                }
+            }
+            if transition.focused_window_before != transition.focused_window_after {
+                for id in [
+                    transition.focused_window_before,
+                    transition.focused_window_after,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    schedule_decorate(id, &mut self.controller);
+                }
+            } else if let Some(after) = transition.focused_window_after
+                && matches!(
+                    command,
+                    ManagerCommand::SwitchWorkspace { .. }
+                        | ManagerCommand::ToggleFloating
+                        | ManagerCommand::ToggleFullscreen
+                        | ManagerCommand::MoveWorkspace { .. }
+                        | ManagerCommand::MoveAndFollow { .. }
+                        | ManagerCommand::FocusWindow { .. }
+                        | ManagerCommand::FocusDirection { .. }
+                )
+            {
+                schedule_decorate(after, &mut self.controller);
+            }
+            if let ManagerCommand::OpenWindow { window, .. }
+            | ManagerCommand::RouteWindow { window, .. } = command
+                && Some(window) != transition.focused_window_after
+            {
+                schedule_decorate(window, &mut self.controller);
+            }
+            if let ManagerCommand::SetNativeFullscreen { window, .. }
+            | ManagerCommand::FloatRefusing { window, .. } = command
+            {
+                schedule_decorate(window, &mut self.controller);
+            }
+        }
+    }
+}

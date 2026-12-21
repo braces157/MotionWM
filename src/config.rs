@@ -632,3 +632,13 @@ pub(crate) fn is_valid_hex_color(s: &str) -> bool {
     let bytes = s.as_bytes();
     bytes.len() == 7 && bytes[0] == b'#' && bytes[1..].iter().all(u8::is_ascii_hexdigit)
 }
+
+pub(crate) fn parse_hex_rgb(s: &str) -> Option<[u8; 3]> {
+    if !is_valid_hex_color(s) {
+        return None;
+    }
+    let r = u8::from_str_radix(&s[1..3], 16).ok()?;
+    let g = u8::from_str_radix(&s[3..5], 16).ok()?;
+    let b = u8::from_str_radix(&s[5..7], 16).ok()?;
+    Some([r, g, b])
+}

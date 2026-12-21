@@ -15,13 +15,8 @@ use crate::rules::WindowIdentity;
 
 /// Converts `#RRGGBB` hex color into a Win32 `COLORREF` (`0x00BBGGRR`).
 pub fn parse_hex_color_colorref(hex: &str) -> Option<u32> {
-    if !crate::config::is_valid_hex_color(hex) {
-        return None;
-    }
-    let r = u32::from_str_radix(&hex[1..3], 16).ok()?;
-    let g = u32::from_str_radix(&hex[3..5], 16).ok()?;
-    let b = u32::from_str_radix(&hex[5..7], 16).ok()?;
-    Some((b << 16) | (g << 8) | r)
+    let [r, g, b] = crate::config::parse_hex_rgb(hex)?;
+    Some((u32::from(b) << 16) | (u32::from(g) << 8) | u32::from(r))
 }
 
 #[derive(Clone, Eq, PartialEq, Debug)]

@@ -1039,3 +1039,84 @@ fn evict_windows_prunes_pending_targets_before_worker_consumption() {
         vec![kept]
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn evict_windows_pruning_last_target_still_replaces_superseded_active_entries() {
+    use super::worker::{ActiveEntry, EntryPhase, Tracker, Worker};
+
+    let shared = test_shared();
+    let mut events = Vec::new();
+    let mut sink = |event| events.push(event);
+    let mut worker = Worker::new(Arc::clone(&shared), Instant::now(), None, &mut sink);
+    let mgr = HybridCaptureManager {
+        shared: Arc::clone(&shared),
+        worker: None,
+    };
+
+    let old_mon0 = CaptureTarget {
+        window: WindowId(1),
+        monitor_id: 0,
+        ..mixed_dpi_target()
+    };
+    let old_mon1 = CaptureTarget {
+        window: WindowId(2),
+        monitor_id: 1,
+        ..mixed_dpi_target()
+    };
+    let entry = |target| ActiveEntry {
+        target,
+        started_at: Instant::now(),
+        phase: EntryPhase::Validating,
+        tracker: Tracker::Fallback {
+            ticks_remaining: None,
+        },
+    };
+
+    // Monitor-scoped replacement pruned to empty still retires only that monitor.
+    worker.active.push(entry(old_mon0));
+    worker.active.push(entry(old_mon1));
+    let doomed_mon0 = CaptureTarget {
+        window: WindowId(3),
+        monitor_id: 0,
+        ..mixed_dpi_target()
+    };
+    mgr.track_monitor(2, 0, vec![doomed_mon0]);
+    mgr.evict_windows(&[doomed_mon0.window]);
+    let batch = {
+        let mut guard = shared.commands();
+        std::mem::take(&mut *guard)
+    };
+    worker.apply_batch(batch);
+    assert_eq!(
+        worker
+            .active
+            .iter()
+            .map(|e| e.target.window)
+            .collect::<Vec<_>>(),
+        vec![old_mon1.window]
+    );
+
+    // Whole-batch replacement pruned to empty still retires remaining active entries.
+    let doomed_all = CaptureTarget {
+        window: WindowId(4),
+        monitor_id: 1,
+        ..mixed_dpi_target()
+    };
+    mgr.track(3, vec![doomed_all]);
+    mgr.evict_windows(&[doomed_all.window]);
+    let batch = {
+        let mut guard = shared.commands();
+        std::mem::take(&mut *guard)
+    };
+    worker.apply_batch(batch);
+    assert!(worker.active.is_empty());
+
+    // finish() clears pending replacement flags so it does not override PostHandoffWatch.
+    mgr.track(4, vec![doomed_all]);
+    mgr.finish();
+    let guard = shared.commands();
+    assert!(guard.finish_active);
+    assert!(!guard.replace_all);
+    assert!(guard.replace_monitors.is_empty());
+}

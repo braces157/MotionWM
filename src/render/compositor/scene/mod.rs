@@ -265,20 +265,7 @@ impl Default for HybridCompositorConfig {
 
 /// Parses `#RRGGBB` into `[B, G, R, 255]`.
 pub fn parse_hex_bgra(hex: &str, fallback: [u8; 4]) -> [u8; 4] {
-    let Some(s) = hex.strip_prefix('#') else {
-        return fallback;
-    };
-    if s.len() != 6 {
-        return fallback;
-    }
-    let (Ok(r), Ok(g), Ok(b)) = (
-        u8::from_str_radix(&s[0..2], 16),
-        u8::from_str_radix(&s[2..4], 16),
-        u8::from_str_radix(&s[4..6], 16),
-    ) else {
-        return fallback;
-    };
-    [b, g, r, 255]
+    crate::config::parse_hex_rgb(hex).map_or(fallback, |[r, g, b]| [b, g, r, 255])
 }
 
 // A frozen DWM visual belongs to its original stage. Only the immediately

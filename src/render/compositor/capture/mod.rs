@@ -598,6 +598,8 @@ impl HybridCaptureManager {
         }
         guard.batch_seq = guard.batch_seq.wrapping_add(1);
         guard.targets.clear();
+        guard.replace_all = false;
+        guard.replace_monitors.clear();
         guard.finish_active = true;
         #[cfg(windows)]
         {

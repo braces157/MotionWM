@@ -648,6 +648,81 @@ mod direct_composition {
     }
 
     #[test]
+    fn configure_layers_derives_authoritative_state_from_attached_layers() {
+        use windows::Win32::Graphics::DirectComposition::DCompositionCreateDevice3;
+        let gpu = D3d11Context::new().unwrap();
+        let device: IDCompositionDesktopDevice =
+            unsafe { DCompositionCreateDevice3(gpu.dxgi_device()) }.unwrap();
+        let mut node =
+            WindowNode::new(WindowId(1), &gpu, &device, 0.0, DEFAULT_BACKDROP_BGRA).unwrap();
+        let rect = Rect::new(0, 0, 64, 64);
+        let frozen = StillSource::DwmFrozen {
+            visual: unsafe { device.CreateVisual() }.unwrap(),
+            _thumb: SharedThumbHandle(0),
+        };
+        let grow = TileTransitionShape::Grow {
+            cached_dest: false,
+            is_divider: false,
+        };
+        for (shape, requested, backing, with_live, expected, expected_covers) in [
+            (
+                grow,
+                AuthoritativeContent::LiveWindow,
+                None,
+                true,
+                AuthoritativeContent::None,
+                false,
+            ),
+            (
+                grow,
+                AuthoritativeContent::CachedDestination,
+                None,
+                false,
+                AuthoritativeContent::None,
+                false,
+            ),
+            (
+                TileTransitionShape::Shrink,
+                AuthoritativeContent::LiveWindow,
+                Some(frozen),
+                true,
+                AuthoritativeContent::SourceSnapshot,
+                true,
+            ),
+        ] {
+            node.shape = shape;
+            let live = with_live.then(|| LiveThumbVisual {
+                hwnd: 1,
+                visual: unsafe { device.CreateVisual() }.unwrap(),
+                _thumb: SharedThumbHandle(0),
+                origin: (0, 0),
+            });
+            node.configure_layers(
+                &gpu,
+                &device,
+                requested,
+                backing,
+                (64, 64),
+                96,
+                96,
+                true,
+                live,
+                None,
+                None,
+                DEFAULT_BACKDROP_BGRA,
+                false,
+                rect,
+                Pose::opaque(rect),
+                Pose::opaque(rect),
+                rect,
+            )
+            .unwrap();
+            assert_eq!(node.authoritative, expected);
+            assert_eq!(node.source_covers_end, expected_covers);
+        }
+    }
+
+    #[test]
     fn cold_shrink_binds_live_content_without_reusing_a_stale_surface() {
         use windows::Win32::Graphics::DirectComposition::DCompositionCreateDevice3;
         let gpu = D3d11Context::new().unwrap();

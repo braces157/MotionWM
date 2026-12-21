@@ -13,6 +13,7 @@
 mod cache;
 mod capture_events;
 mod launch;
+mod planning;
 mod prepare;
 mod presentation;
 mod stage;
@@ -405,12 +406,13 @@ fn restore_resizes_client(source: Rect, end: Rect, same_display_scale: bool) -> 
 type StagedSurface = (Rc<IDCompositionSurface>, (i32, i32));
 
 #[derive(Copy, Clone, Debug)]
-struct DeferredNodeLaunch {
+struct ResizePlan {
     effective_shape: TileTransitionShape,
     category: TransitionCategory,
     adaptive_extra: u64,
     is_reversed_growth: bool,
     large_shrink: bool,
+    was_uncloaked_resize: bool,
 }
 
 fn covers_destination(tex_size: (i32, i32), end: Rect) -> bool {
@@ -437,7 +439,7 @@ enum LaunchContent {
 
 #[derive(Default)]
 struct LaunchEntry {
-    plan: Option<DeferredNodeLaunch>,
+    plan: Option<ResizePlan>,
     required: bool,
     content: LaunchContent,
 }

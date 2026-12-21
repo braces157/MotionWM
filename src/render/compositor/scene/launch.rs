@@ -1,3 +1,4 @@
+use super::planning::{ResizeKind, StageLaunch};
 use super::*;
 
 pub(super) fn needs_painted_growth(
@@ -129,26 +130,15 @@ fn schedule_large_shrink_if_eligible(
     false
 }
 
-pub(super) fn compute_base_extra_ns(
-    is_reversed_growth: bool,
-    dpi_changed: bool,
-    is_monitor_transfer: bool,
-    extreme_growth: bool,
-    needs_reflow_guard: bool,
-) -> u64 {
-    if is_reversed_growth {
-        480 * 1_000_000
-    } else if dpi_changed || (is_monitor_transfer && extreme_growth) {
-        // First-time mixed-DPI or >2x monitor transfer needs headroom for
-        // WM_DPICHANGED + Chromium re-layout even before EWMA profiling warms up.
-        520 * 1_000_000
-    } else if is_monitor_transfer {
-        320 * 1_000_000
-    } else if needs_reflow_guard {
-        280 * 1_000_000
-    } else {
-        180 * 1_000_000
-    }
+enum Placement {
+    Immediate {
+        begin_qpc: i64,
+    },
+    Deferred {
+        probe_start_ns: u64,
+        deadline_ns: u64,
+        cold_close: bool,
+    },
 }
 
 impl HybridCompositor {
@@ -177,306 +167,233 @@ impl HybridCompositor {
             || self.last_transition_was_rapid_reversal;
 
         let mut entries = HashMap::new();
-        let local_reflow = self.last_transition_kind == TransitionKind::ReflowOrSwap;
-        let mut mode = LaunchMode::Normal;
-        let mut slow_browser_growth = false;
-        if self.config.gpu_surface_cache
-            && (timeline.is_fresh_start() || local_reflow)
-            && !self.last_transition_was_divider
-            && timeline.resize_timing().is_some()
-        {
-            for stage in &self.stages {
-                if !stage.visible || stage.is_workspace_slide || !stage.has_active_nodes() {
-                    continue;
-                }
-                for node in stage.nodes.values() {
-                    if !node.sm.is_active()
-                        || hidden_windows.contains(&node.window)
-                        || !hwnd_by_window.contains_key(&node.window)
-                        || node.is_showing_cached_destination()
-                        || node.has_validated_gpu_surface
-                    {
-                        continue;
-                    }
-                    let key = (stage.monitor_id, node.window);
-                    if matches!(
-                        node.shape,
-                        TileTransitionShape::Grow {
-                            cached_dest: false,
-                            is_divider: false,
-                        } | TileTransitionShape::Reshape { cached_dest: false }
-                            | TileTransitionShape::MonitorEnter { cached_dest: false }
-                    ) {
-                        let entry = entries.entry(key).or_insert_with(LaunchEntry::default);
-                        if needs_painted_growth(self.last_transition_kind, timeline, node) {
-                            mode = LaunchMode::PaintedGrowth;
-                        } else if local_reflow && node.local_path.is_none() && node.was_uncloaked {
-                            if matches!(node.shape, TileTransitionShape::Reshape { .. }) {
-                                mode = LaunchMode::LocalReshape;
-                                let end = node.end_pose.rect;
-                                if let Ok((meta, surface)) = self.pool.lookup_detailed(
-                                    node.window,
-                                    end.width,
-                                    end.height,
-                                    stage.scale,
-                                    DESTINATION_CACHE_MAX_AGE,
-                                    query_window_title_hash(node.hwnd),
-                                ) {
-                                    let size =
-                                        (meta.content_width as i32, meta.content_height as i32);
-                                    if covers_destination(size, end) {
-                                        entry.content = LaunchContent::Staged((surface, size));
-                                    }
-                                }
-                                if node.has_reflow_backdrop() {
-                                    // Keep the source eligible even if the cached
-                                    // destination gets revoked before launch.
-                                    continue;
-                                }
-                            } else if matches!(node.shape, TileTransitionShape::Grow { .. }) {
-                                if mode == LaunchMode::Normal {
-                                    mode = LaunchMode::CoveredReflow;
-                                }
-                                slow_browser_growth |= node.engine_hint
-                                    == ClientEngineHint::ChromiumElectron
-                                    && node.source_dpi == stage.scale.dpi_x
-                                    && node.authoritative == AuthoritativeContent::SourceSnapshot
-                                    && node.has_source_backing()
-                                    && classify_transition_category(
-                                        node.shape,
-                                        node.source_frame,
-                                        node.end_pose.rect,
-                                        false,
-                                        recent_reversal,
-                                        false,
-                                        false,
-                                    ) == TransitionCategory::SplitToFull;
-                            }
-                        }
-                        entry.required = true;
-                    }
-                }
-            }
-        }
-
-        if entries.values().any(|entry| entry.required) || mode == LaunchMode::LocalReshape {
-            let has_attached_popout = self.stages.iter().any(|s| {
-                s.visible
-                    && !s.is_workspace_slide
-                    && s.nodes
-                        .values()
-                        .any(|n| n.sm.is_active() && is_dead_popout_node(n))
-            });
-            if mode == LaunchMode::CoveredReflow
-                && timeline.is_fresh_start()
-                && (has_attached_popout || slow_browser_growth)
-                && timeline.slide_targets().any(|t| is_popout_target(&t))
-            {
-                mode = LaunchMode::CloseReflow;
-            }
-            let base_timing = timeline.resize_timing().expect("checked resize_timing");
-            let cold_close = mode == LaunchMode::CloseReflow && slow_browser_growth;
-            let probe_start_ns = if cold_close {
-                base_timing.start_ns.saturating_add(ELECTRON_CLOSE_WAIT_NS)
-            } else {
-                now_ns.saturating_add(MAX_TRANSACTION_WAIT_NS)
-            };
-            let deadline_ns =
-                if matches!(mode, LaunchMode::LocalReshape | LaunchMode::PaintedGrowth) {
-                    let grace_ms = WATCHDOG_OVERDUE_GRACE_MS.saturating_sub(50);
-                    base_timing
-                        .start_ns
-                        .saturating_add(base_timing.duration_ns)
-                        .saturating_add(grace_ms * 1_000_000)
+        let (mode, cold_close) = self.launch_requirements(
+            timeline,
+            hwnd_by_window,
+            hidden_windows,
+            recent_reversal,
+            &mut entries,
+        );
+        let (base_timing, placement) =
+            if entries.values().any(|entry| entry.required) || mode == LaunchMode::LocalReshape {
+                let base_timing = timeline.resize_timing().expect("checked resize_timing");
+                let probe_start_ns = if cold_close {
+                    base_timing.start_ns.saturating_add(ELECTRON_CLOSE_WAIT_NS)
                 } else {
-                    probe_start_ns
+                    now_ns.saturating_add(MAX_TRANSACTION_WAIT_NS)
                 };
-            let mut capture_targets = Vec::new();
-            let mut exit_started = false;
+                let deadline_ns =
+                    if matches!(mode, LaunchMode::LocalReshape | LaunchMode::PaintedGrowth) {
+                        let grace_ms = WATCHDOG_OVERDUE_GRACE_MS.saturating_sub(50);
+                        base_timing
+                            .start_ns
+                            .saturating_add(base_timing.duration_ns)
+                            .saturating_add(grace_ms * 1_000_000)
+                    } else {
+                        probe_start_ns
+                    };
+                (
+                    base_timing,
+                    Placement::Deferred {
+                        probe_start_ns,
+                        deadline_ns,
+                        cold_close,
+                    },
+                )
+            } else if let Some((base_timing, begin_qpc)) = self.immediate_timing(timeline, now_ns) {
+                (base_timing, Placement::Immediate { begin_qpc })
+            } else {
+                self.use_static_fallback();
+                return Vec::new();
+            };
 
-            for stage in &mut self.stages {
-                if !stage.visible || stage.is_workspace_slide || !stage.has_active_nodes() {
+        let mut capture_targets = Vec::new();
+        let mut exit_started = false;
+        let mut commit_ok = true;
+
+        for stage in &mut self.stages {
+            if !stage.visible || stage.is_workspace_slide || !stage.has_active_nodes() {
+                continue;
+            }
+            let launch =
+                StageLaunch::new(stage, &self.config, is_monitor_transfer, recent_reversal);
+            let dest_hwnd = HWND(stage.surface.raw_handle() as *mut _);
+            let stage_targets_start = capture_targets.len();
+            let mut stage_max_hard_deadline_ns = 0u64;
+
+            for node in stage.nodes.values_mut() {
+                if !node.sm.is_active() {
                     continue;
                 }
-                let frame_period_ns = monitor_frame_period_ns(stage.refresh_hz);
-                let dest_hwnd = HWND(stage.surface.raw_handle() as *mut _);
-                let stage_targets_start = capture_targets.len();
-                let mut stage_max_hard_deadline_ns = 0u64;
+                self.diag
+                    .mark_native_placed(stage.active_generation, node.window, now_ns);
+                attach_cloaked_live_thumbnail(&self.dev, dest_hwnd, node);
 
-                for node in stage.nodes.values_mut() {
-                    if !node.sm.is_active() {
-                        continue;
+                let mut tile_timing = timeline
+                    .track_resize_timing(node.window)
+                    .unwrap_or(base_timing);
+                // This snapshot is immutable and its HWND is gone. It can
+                // leave while WGC checks the survivors' new pixels.
+                if mode == LaunchMode::CloseReflow && is_dead_popout_node(node) {
+                    tile_timing.start_ns = now_ns;
+                    tile_timing.duration_ns = tile_timing.duration_ns.min(EXIT_DURATION_NS);
+                    let scheduled = win_sched::begin_qpc_at(&self.dev.dcomp, self.origin, now_ns)
+                        .and_then(|begin| {
+                            node.commit_gpu_animations(
+                                &self.dev.dcomp,
+                                stage.area,
+                                node.start_pose,
+                                node.end_pose,
+                                tile_timing,
+                                begin,
+                            )
+                        });
+                    if scheduled.is_err() {
+                        self.diag.record_device_error();
+                        timeline.cancel();
+                        self.cancel_and_hide();
+                        return Vec::new();
                     }
-                    self.diag
-                        .mark_native_placed(stage.active_generation, node.window, now_ns);
-                    attach_cloaked_live_thumbnail(&self.dev, dest_hwnd, node);
+                    node.sm.apply(NodeEvent::CommitMotion {
+                        generation: stage.active_generation,
+                        started_ns: now_ns,
+                        deadline_ns: now_ns.saturating_add(tile_timing.duration_ns),
+                    });
+                    exit_started = true;
+                    continue;
+                }
+                let begin_qpc = match placement {
+                    Placement::Immediate { begin_qpc } => {
+                        if is_dead_popout_node(node) {
+                            tile_timing.duration_ns = tile_timing.duration_ns.min(EXIT_DURATION_NS);
+                        }
+                        if node
+                            .commit_gpu_animations(
+                                &self.dev.dcomp,
+                                stage.area,
+                                node.start_pose,
+                                node.end_pose,
+                                tile_timing,
+                                begin_qpc,
+                            )
+                            .is_err()
+                        {
+                            commit_ok = false;
+                            break;
+                        }
 
-                    let mut tile_timing = timeline
-                        .track_resize_timing(node.window)
-                        .unwrap_or(base_timing);
-                    // This snapshot is immutable and its HWND is gone. It can
-                    // leave while WGC checks the survivors' new pixels.
-                    if mode == LaunchMode::CloseReflow && is_dead_popout_node(node) {
-                        tile_timing.start_ns = now_ns;
-                        tile_timing.duration_ns = tile_timing.duration_ns.min(EXIT_DURATION_NS);
-                        let scheduled =
-                            win_sched::begin_qpc_at(&self.dev.dcomp, self.origin, now_ns).and_then(
-                                |begin| {
-                                    node.commit_gpu_animations(
-                                        &self.dev.dcomp,
-                                        stage.area,
-                                        node.start_pose,
-                                        node.end_pose,
-                                        tile_timing,
-                                        begin,
-                                    )
-                                },
-                            );
-                        if scheduled.is_err() {
-                            self.diag.record_device_error();
-                            timeline.cancel();
-                            self.cancel_and_hide();
-                            return Vec::new();
+                        Some(begin_qpc)
+                    }
+                    Placement::Deferred { .. } => None,
+                };
+                let large_shrink = is_large_chromium_shrink(node);
+                let live_shrink = begin_qpc.is_some_and(|begin_qpc| {
+                    schedule_large_shrink_if_eligible(
+                        &self.dev,
+                        &mut self.pool,
+                        &mut self.diag,
+                        self.config.gpu_surface_cache,
+                        self.last_transition_kind,
+                        stage.monitor_id,
+                        stage.scale,
+                        stage.active_generation,
+                        node,
+                        large_shrink,
+                        begin_qpc,
+                        tile_timing.duration_ns,
+                    )
+                });
+                let resize = launch.profile(
+                    node,
+                    ResizeKind::Placement {
+                        large_shrink,
+                        live_shrink,
+                    },
+                    &mut self.diag,
+                    &adaptive_extra_fn,
+                );
+                let plan = match placement {
+                    Placement::Immediate { .. } => {
+                        let plan = launch.handoff(
+                            node,
+                            resize,
+                            tile_timing.start_ns,
+                            tile_timing.duration_ns,
+                        );
+                        node.plan = Some(plan);
+                        if live_shrink {
+                            self.warm_after_shrink_ns = Some(plan.slide_end_ns.saturating_add(
+                                crate::render::compositor::handoff::BASE_TRANSFER_EXTRA_NS,
+                            ));
                         }
                         node.sm.apply(NodeEvent::CommitMotion {
                             generation: stage.active_generation,
-                            started_ns: now_ns,
-                            deadline_ns: now_ns.saturating_add(tile_timing.duration_ns),
+                            started_ns: tile_timing.start_ns,
+                            deadline_ns: plan.slide_end_ns,
                         });
-                        exit_started = true;
-                        continue;
+                        plan
                     }
-                    let is_reversed_growth =
-                        should_guard_reversed_growth(recent_reversal, node.shape);
-                    let dpi_changed = node.source_dpi != 0 && node.source_dpi != stage.scale.dpi_x;
-                    let extreme_growth = node.end_pose.rect.width
-                        > node.source_frame.width.saturating_mul(2)
-                        || node.end_pose.rect.height > node.source_frame.height.saturating_mul(2);
-                    let was_uncloaked_resize = !node.was_uncloaked
-                        && restore_resizes_client(
-                            node.source_frame,
-                            node.end_pose.rect,
-                            node.local_path.is_none() && node.source_dpi == stage.scale.dpi_x,
-                        );
-                    let large_shrink = is_large_chromium_shrink(node);
-                    let needs_reflow_guard = was_uncloaked_resize || large_shrink;
-                    let base_extra = compute_base_extra_ns(
-                        is_reversed_growth,
-                        dpi_changed,
-                        is_monitor_transfer,
-                        extreme_growth,
-                        needs_reflow_guard,
-                    );
-                    let effective_shape = if needs_reflow_guard {
-                        TileTransitionShape::Grow {
-                            cached_dest: false,
-                            is_divider: false,
-                        }
-                    } else {
-                        node.shape
-                    };
-                    let category = classify_transition_category(
-                        effective_shape,
-                        node.source_frame,
-                        node.end_pose.rect,
-                        is_monitor_transfer,
-                        is_reversed_growth,
-                        dpi_changed,
-                        needs_reflow_guard,
-                    );
-                    node.category = category;
-                    let adaptive_extra =
-                        adaptive_extra_fn(node.pid, category, node.engine_hint, base_extra);
-                    self.diag.set_transition_profile(
-                        stage.active_generation,
-                        node.window,
-                        stage.monitor_id,
-                        category,
-                        node.engine_hint,
-                        node.source_dpi,
-                        stage.scale.dpi_x,
-                        (node.source_frame.width, node.source_frame.height),
-                        (node.end_pose.rect.width, node.end_pose.rect.height),
-                    );
-
-                    entries
-                        .entry((stage.monitor_id, node.window))
-                        .or_default()
-                        .plan = Some(DeferredNodeLaunch {
-                        effective_shape,
-                        category,
-                        adaptive_extra,
-                        is_reversed_growth,
-                        large_shrink,
-                    });
-
-                    let probe_plan = HandoffPlan::build(
-                        effective_shape,
+                    Placement::Deferred {
                         probe_start_ns,
-                        tile_timing.duration_ns,
-                        frame_period_ns,
-                        node.source_frame,
-                        node.end_pose.rect,
-                        is_monitor_transfer,
-                        is_reversed_growth,
-                        adaptive_extra,
-                    );
-                    let target_deadline_ns = probe_plan.hard_deadline_ns.max(
-                        probe_start_ns
-                            .saturating_add(tile_timing.duration_ns)
-                            .saturating_add(adaptive_extra),
-                    );
-                    if mode != LaunchMode::Normal {
-                        node.plan = Some(HandoffPlan {
-                            slide_end_ns: deadline_ns,
-                            hard_deadline_ns: deadline_ns,
-                            ..probe_plan
-                        });
+                        deadline_ns,
+                        ..
+                    } => {
+                        entries
+                            .entry((stage.monitor_id, node.window))
+                            .or_default()
+                            .plan = Some(resize);
+                        let probe =
+                            launch.handoff(node, resize, probe_start_ns, tile_timing.duration_ns);
+                        if mode != LaunchMode::Normal {
+                            node.plan = Some(HandoffPlan {
+                                slide_end_ns: deadline_ns,
+                                hard_deadline_ns: deadline_ns,
+                                ..probe
+                            });
+                        }
+                        // Start capture immediately and cover the full deferred probe window.
+                        HandoffPlan {
+                            probe_not_before_ns: 0,
+                            hard_deadline_ns: probe.hard_deadline_ns.max(
+                                probe_start_ns
+                                    .saturating_add(tile_timing.duration_ns)
+                                    .saturating_add(resize.adaptive_extra),
+                            ),
+                            ..probe
+                        }
                     }
-                    stage_max_hard_deadline_ns = stage_max_hard_deadline_ns.max(target_deadline_ns);
-
-                    let needs_probe = probe_plan.wait_reason.is_some()
-                        || (self.config.gpu_surface_cache
-                            && matches!(node.shape, TileTransitionShape::Shrink));
-                    if needs_probe
-                        && !hidden_windows.contains(&node.window)
-                        && let Some(&hwnd) = hwnd_by_window.get(&node.window)
-                    {
-                        capture_targets.push(CaptureTarget {
-                            generation: stage.active_generation,
-                            content_epoch: self.pool.content_epoch(node.window),
-                            window: node.window,
-                            hwnd,
-                            pid: node.pid,
-                            old_width: node.source_frame.width,
-                            old_height: node.source_frame.height,
-                            target_width: node.end_pose.rect.width,
-                            target_height: node.end_pose.rect.height,
-                            not_before_ns: 0,
-                            is_reversed_growth: probe_plan.is_reversed_growth,
-                            previous_content_hash: node.last_content_hash,
-                            deadline_ns: target_deadline_ns,
-                            monitor_deadline_ns: 0,
-                            adaptive_protection: self.config.adaptive_repaint_protection,
-                            was_uncloaked_resize,
-                            source_dpi: node.source_dpi,
-                            target_dpi: stage.scale.dpi_x,
-                            monitor_id: stage.monitor_id,
-                            hdr_white_level: stage.scale.hdr_white_level,
-                            cache_only: false,
-                            pair: PairCapture::None,
-                            category,
-                            engine_hint: node.engine_hint,
-                        });
-                    }
-                }
-
-                let stage_monitor_deadline = stage_max_hard_deadline_ns.saturating_add(200_000_000);
-                for target in &mut capture_targets[stage_targets_start..] {
-                    target.monitor_deadline_ns = stage_monitor_deadline;
+                };
+                stage_max_hard_deadline_ns = stage_max_hard_deadline_ns.max(plan.hard_deadline_ns);
+                // Enqueue asynchronous WGC + GPU compute shader validation for every tile
+                // that exposes new pixels OR needs settled GPU cache population.
+                let needs_probe = plan.wait_reason.is_some()
+                    || (self.config.gpu_surface_cache
+                        && matches!(node.shape, TileTransitionShape::Shrink));
+                if needs_probe
+                    && !live_shrink
+                    && !hidden_windows.contains(&node.window)
+                    && let Some(&hwnd) = hwnd_by_window.get(&node.window)
+                {
+                    capture_targets.push(launch.capture_target(
+                        node,
+                        hwnd,
+                        self.pool.content_epoch(node.window),
+                        plan,
+                        resize.was_uncloaked_resize,
+                    ));
                 }
             }
-
+            let stage_monitor_deadline = stage_max_hard_deadline_ns.saturating_add(200_000_000);
+            for target in &mut capture_targets[stage_targets_start..] {
+                target.monitor_deadline_ns = stage_monitor_deadline;
+            }
+        }
+        if let Placement::Deferred {
+            deadline_ns,
+            cold_close,
+            ..
+        } = placement
+        {
             if exit_started && unsafe { self.dev.dcomp.Commit() }.is_err() {
                 self.diag.record_device_error();
                 timeline.cancel();
@@ -500,9 +417,132 @@ impl HybridCompositor {
             return capture_targets;
         }
 
+        if commit_ok && unsafe { self.dev.dcomp.Commit() }.is_ok() {
+            timeline.commit_slide_timing(base_timing);
+            capture_targets
+        } else {
+            self.diag.record_device_error();
+            self.use_static_fallback();
+            Vec::new()
+        }
+    }
+
+    fn launch_requirements(
+        &mut self,
+        timeline: &MotionTimeline,
+        hwnd_by_window: &HashMap<WindowId, isize>,
+        hidden_windows: &[WindowId],
+        recent_reversal: bool,
+        entries: &mut HashMap<(u32, WindowId), LaunchEntry>,
+    ) -> (LaunchMode, bool) {
+        let local_reflow = self.last_transition_kind == TransitionKind::ReflowOrSwap;
+        let mut mode = LaunchMode::Normal;
+        let mut slow_browser_growth = false;
+        if !self.config.gpu_surface_cache
+            || !(timeline.is_fresh_start() || local_reflow)
+            || self.last_transition_was_divider
+            || timeline.resize_timing().is_none()
+        {
+            return (mode, false);
+        }
+        for stage in &self.stages {
+            if !stage.visible || stage.is_workspace_slide || !stage.has_active_nodes() {
+                continue;
+            }
+            for node in stage.nodes.values() {
+                if !node.sm.is_active()
+                    || hidden_windows.contains(&node.window)
+                    || !hwnd_by_window.contains_key(&node.window)
+                    || node.is_showing_cached_destination()
+                    || node.has_validated_gpu_surface
+                {
+                    continue;
+                }
+                let key = (stage.monitor_id, node.window);
+                if !matches!(
+                    node.shape,
+                    TileTransitionShape::Grow {
+                        cached_dest: false,
+                        is_divider: false,
+                    } | TileTransitionShape::Reshape { cached_dest: false }
+                        | TileTransitionShape::MonitorEnter { cached_dest: false }
+                ) {
+                    continue;
+                }
+                let entry = entries.entry(key).or_default();
+                if needs_painted_growth(self.last_transition_kind, timeline, node) {
+                    mode = LaunchMode::PaintedGrowth;
+                } else if local_reflow && node.local_path.is_none() && node.was_uncloaked {
+                    if matches!(node.shape, TileTransitionShape::Reshape { .. }) {
+                        mode = LaunchMode::LocalReshape;
+                        let end = node.end_pose.rect;
+                        if let Ok((meta, surface)) = self.pool.lookup_detailed(
+                            node.window,
+                            end.width,
+                            end.height,
+                            stage.scale,
+                            DESTINATION_CACHE_MAX_AGE,
+                            query_window_title_hash(node.hwnd),
+                        ) {
+                            let size = (meta.content_width as i32, meta.content_height as i32);
+                            if covers_destination(size, end) {
+                                entry.content = LaunchContent::Staged((surface, size));
+                            }
+                        }
+                        if node.has_reflow_backdrop() {
+                            // Keep the source eligible even if the cached
+                            // destination gets revoked before launch.
+                            continue;
+                        }
+                    } else if matches!(node.shape, TileTransitionShape::Grow { .. }) {
+                        if mode == LaunchMode::Normal {
+                            mode = LaunchMode::CoveredReflow;
+                        }
+                        slow_browser_growth |= node.engine_hint
+                            == ClientEngineHint::ChromiumElectron
+                            && node.source_dpi == stage.scale.dpi_x
+                            && node.authoritative == AuthoritativeContent::SourceSnapshot
+                            && node.has_source_backing()
+                            && classify_transition_category(
+                                node.shape,
+                                node.source_frame,
+                                node.end_pose.rect,
+                                false,
+                                recent_reversal,
+                                false,
+                                false,
+                            ) == TransitionCategory::SplitToFull;
+                    }
+                }
+                entry.required = true;
+            }
+        }
+        if mode == LaunchMode::CoveredReflow {
+            let has_attached_popout = self.stages.iter().any(|s| {
+                s.visible
+                    && !s.is_workspace_slide
+                    && s.nodes
+                        .values()
+                        .any(|n| n.sm.is_active() && is_dead_popout_node(n))
+            });
+            if timeline.is_fresh_start()
+                && (has_attached_popout || slow_browser_growth)
+                && timeline.slide_targets().any(|t| is_popout_target(&t))
+            {
+                mode = LaunchMode::CloseReflow;
+            }
+        }
+        (mode, mode == LaunchMode::CloseReflow && slow_browser_growth)
+    }
+
+    fn immediate_timing(
+        &self,
+        timeline: &mut MotionTimeline,
+        now_ns: u64,
+    ) -> Option<(crate::timeline::SlideTiming, i64)> {
         // Overlay setup and DWM synchronization can take a substantial
         // part of a short swap. Start its clock when the visual is ready.
-        if local_reflow
+        if self.last_transition_kind == TransitionKind::ReflowOrSwap
             && timeline.is_fresh_start()
             && self
                 .stages
@@ -537,222 +577,17 @@ impl HybridCompositor {
             timeline.wait_for_resize_frame(now_ns, hz);
         }
 
-        let Some(base_timing) = timeline.resize_timing() else {
-            for stage in &mut self.stages {
-                if stage.visible && !stage.is_workspace_slide {
-                    stage.static_fallback = true;
-                }
-            }
-            return Vec::new();
-        };
+        let base_timing = timeline.resize_timing()?;
+        let begin_qpc =
+            win_sched::begin_qpc_at(&self.dev.dcomp, self.origin, base_timing.start_ns).ok()?;
+        Some((base_timing, begin_qpc))
+    }
 
-        let Ok(begin_qpc) =
-            win_sched::begin_qpc_at(&self.dev.dcomp, self.origin, base_timing.start_ns)
-        else {
-            for stage in &mut self.stages {
-                if stage.visible && !stage.is_workspace_slide {
-                    stage.static_fallback = true;
-                }
-            }
-            return Vec::new();
-        };
-
-        let mut capture_targets = Vec::new();
-        let mut commit_ok = true;
-
+    fn use_static_fallback(&mut self) {
         for stage in &mut self.stages {
-            if !stage.visible || stage.is_workspace_slide || !stage.has_active_nodes() {
-                continue;
+            if stage.visible && !stage.is_workspace_slide {
+                stage.static_fallback = true;
             }
-            let frame_period_ns = monitor_frame_period_ns(stage.refresh_hz);
-            let dest_hwnd = HWND(stage.surface.raw_handle() as *mut _);
-            let stage_targets_start = capture_targets.len();
-            let mut stage_max_hard_deadline_ns = 0u64;
-
-            for node in stage.nodes.values_mut() {
-                if !node.sm.is_active() {
-                    continue;
-                }
-                self.diag
-                    .mark_native_placed(stage.active_generation, node.window, now_ns);
-
-                // If this node was cloaked before placement (e.g. MoveAndFollow returning to an
-                // occupied workspace like `move_ws7_split`!), attach its live thumbnail now that
-                // the window has been uncloaked, and validate its repaint!
-                attach_cloaked_live_thumbnail(&self.dev, dest_hwnd, node);
-
-                let mut tile_timing = timeline
-                    .track_resize_timing(node.window)
-                    .unwrap_or(base_timing);
-                if is_dead_popout_node(node) {
-                    tile_timing.duration_ns = tile_timing.duration_ns.min(EXIT_DURATION_NS);
-                }
-                if node
-                    .commit_gpu_animations(
-                        &self.dev.dcomp,
-                        stage.area,
-                        node.start_pose,
-                        node.end_pose,
-                        tile_timing,
-                        begin_qpc,
-                    )
-                    .is_err()
-                {
-                    commit_ok = false;
-                    break;
-                }
-
-                let is_reversed_growth = should_guard_reversed_growth(recent_reversal, node.shape);
-
-                let dpi_changed = node.source_dpi != 0 && node.source_dpi != stage.scale.dpi_x;
-                let extreme_growth = node.end_pose.rect.width
-                    > node.source_frame.width.saturating_mul(2)
-                    || node.end_pose.rect.height > node.source_frame.height.saturating_mul(2);
-                // Guard reflow unless a live thumbnail can follow the app directly.
-                let was_uncloaked_resize = !node.was_uncloaked
-                    && restore_resizes_client(
-                        node.source_frame,
-                        node.end_pose.rect,
-                        node.local_path.is_none() && node.source_dpi == stage.scale.dpi_x,
-                    );
-                let large_shrink = is_large_chromium_shrink(node);
-                let live_shrink = schedule_large_shrink_if_eligible(
-                    &self.dev,
-                    &mut self.pool,
-                    &mut self.diag,
-                    self.config.gpu_surface_cache,
-                    self.last_transition_kind,
-                    stage.monitor_id,
-                    stage.scale,
-                    stage.active_generation,
-                    node,
-                    large_shrink,
-                    begin_qpc,
-                    tile_timing.duration_ns,
-                );
-                // A live view already follows the native surface. Waiting for a
-                // separate readback cannot improve it. Warm the cache at rest.
-                let needs_reflow_guard = (was_uncloaked_resize || large_shrink) && !live_shrink;
-                let base_extra = compute_base_extra_ns(
-                    is_reversed_growth,
-                    dpi_changed,
-                    is_monitor_transfer,
-                    extreme_growth,
-                    needs_reflow_guard,
-                );
-                let effective_shape = if needs_reflow_guard {
-                    TileTransitionShape::Grow {
-                        cached_dest: false,
-                        is_divider: false,
-                    }
-                } else {
-                    node.shape
-                };
-                let category = classify_transition_category(
-                    effective_shape,
-                    node.source_frame,
-                    node.end_pose.rect,
-                    is_monitor_transfer,
-                    is_reversed_growth,
-                    dpi_changed,
-                    needs_reflow_guard,
-                );
-                node.category = category;
-                let adaptive_extra =
-                    adaptive_extra_fn(node.pid, category, node.engine_hint, base_extra);
-                self.diag.set_transition_profile(
-                    stage.active_generation,
-                    node.window,
-                    stage.monitor_id,
-                    category,
-                    node.engine_hint,
-                    node.source_dpi,
-                    stage.scale.dpi_x,
-                    (node.source_frame.width, node.source_frame.height),
-                    (node.end_pose.rect.width, node.end_pose.rect.height),
-                );
-
-                let plan = HandoffPlan::build(
-                    effective_shape,
-                    tile_timing.start_ns,
-                    tile_timing.duration_ns,
-                    frame_period_ns,
-                    node.source_frame,
-                    node.end_pose.rect,
-                    is_monitor_transfer,
-                    is_reversed_growth,
-                    adaptive_extra,
-                );
-
-                node.plan = Some(plan);
-                stage_max_hard_deadline_ns = stage_max_hard_deadline_ns.max(plan.hard_deadline_ns);
-                if live_shrink {
-                    // Bounds settle before Chromium repaints. A cache-only
-                    // capture at slide end can save the crop as a valid layout.
-                    self.warm_after_shrink_ns = Some(plan.slide_end_ns.saturating_add(
-                        crate::render::compositor::handoff::BASE_TRANSFER_EXTRA_NS,
-                    ));
-                }
-                node.sm.apply(NodeEvent::CommitMotion {
-                    generation: stage.active_generation,
-                    started_ns: tile_timing.start_ns,
-                    deadline_ns: plan.slide_end_ns,
-                });
-
-                // Enqueue asynchronous WGC + GPU compute shader validation for every tile
-                // that exposes new pixels OR needs settled GPU cache population.
-                let needs_probe = plan.wait_reason.is_some()
-                    || (self.config.gpu_surface_cache
-                        && matches!(node.shape, TileTransitionShape::Shrink));
-                if needs_probe
-                    && !live_shrink
-                    && !hidden_windows.contains(&node.window)
-                    && let Some(&hwnd) = hwnd_by_window.get(&node.window)
-                {
-                    capture_targets.push(CaptureTarget {
-                        generation: stage.active_generation,
-                        content_epoch: self.pool.content_epoch(node.window),
-                        window: node.window,
-                        hwnd,
-                        pid: node.pid,
-                        old_width: node.source_frame.width,
-                        old_height: node.source_frame.height,
-                        target_width: node.end_pose.rect.width,
-                        target_height: node.end_pose.rect.height,
-                        not_before_ns: plan.probe_not_before_ns,
-                        is_reversed_growth: plan.is_reversed_growth,
-                        previous_content_hash: node.last_content_hash,
-                        deadline_ns: plan.hard_deadline_ns,
-                        monitor_deadline_ns: 0,
-                        adaptive_protection: self.config.adaptive_repaint_protection,
-                        was_uncloaked_resize,
-                        source_dpi: node.source_dpi,
-                        target_dpi: stage.scale.dpi_x,
-                        monitor_id: stage.monitor_id,
-                        hdr_white_level: stage.scale.hdr_white_level,
-                        cache_only: false,
-                        pair: PairCapture::None,
-                        category,
-                        engine_hint: node.engine_hint,
-                    });
-                }
-            }
-            let stage_monitor_deadline = stage_max_hard_deadline_ns.saturating_add(200_000_000);
-            for target in &mut capture_targets[stage_targets_start..] {
-                target.monitor_deadline_ns = stage_monitor_deadline;
-            }
-        }
-        if commit_ok && unsafe { self.dev.dcomp.Commit() }.is_ok() {
-            timeline.commit_slide_timing(base_timing);
-            capture_targets
-        } else {
-            self.diag.record_device_error();
-            for stage in &mut self.stages {
-                if stage.visible && !stage.is_workspace_slide {
-                    stage.static_fallback = true;
-                }
-            }
-            Vec::new()
         }
     }
 
@@ -792,11 +627,7 @@ impl HybridCompositor {
             timeline.use_native_reflow();
         }
         let Some(base_timing) = timeline.resize_timing() else {
-            for stage in &mut self.stages {
-                if stage.visible && !stage.is_workspace_slide {
-                    stage.static_fallback = true;
-                }
-            }
+            self.use_static_fallback();
             return false;
         };
         let Ok(begin_qpc) =
@@ -806,11 +637,7 @@ impl HybridCompositor {
                 timeline.cancel();
                 return false;
             }
-            for stage in &mut self.stages {
-                if stage.visible && !stage.is_workspace_slide {
-                    stage.static_fallback = true;
-                }
-            }
+            self.use_static_fallback();
             return false;
         };
 
@@ -819,7 +646,12 @@ impl HybridCompositor {
             if !stage.visible || stage.is_workspace_slide || !stage.has_active_nodes() {
                 continue;
             }
-            let frame_period_ns = monitor_frame_period_ns(stage.refresh_hz);
+            let launch = StageLaunch::new(
+                stage,
+                &self.config,
+                pending.is_monitor_transfer,
+                pending.recent_reversal,
+            );
             for node in stage.nodes.values_mut() {
                 if !node.sm.is_active() {
                     continue;
@@ -883,25 +715,18 @@ impl HybridCompositor {
                     break;
                 }
 
-                let (mut effective_shape, adaptive_extra, is_reversed_growth, large_shrink) =
-                    match entry.plan {
-                        Some(d) => {
-                            node.category = d.category;
-                            (
-                                d.effective_shape,
-                                d.adaptive_extra,
-                                d.is_reversed_growth,
-                                d.large_shrink,
-                            )
-                        }
-                        None => (
-                            node.shape,
-                            180 * 1_000_000,
-                            should_guard_reversed_growth(pending.recent_reversal, node.shape),
-                            is_large_chromium_shrink(node),
-                        ),
-                    };
-
+                let mut resize = entry.plan.unwrap_or_else(|| ResizePlan {
+                    effective_shape: node.shape,
+                    category: node.category,
+                    adaptive_extra: 180 * 1_000_000,
+                    is_reversed_growth: should_guard_reversed_growth(
+                        pending.recent_reversal,
+                        node.shape,
+                    ),
+                    large_shrink: is_large_chromium_shrink(node),
+                    was_uncloaked_resize: false,
+                });
+                node.category = resize.category;
                 let live_shrink = !reshape
                     && schedule_large_shrink_if_eligible(
                         &self.dev,
@@ -913,25 +738,15 @@ impl HybridCompositor {
                         stage.scale,
                         stage.active_generation,
                         node,
-                        large_shrink,
+                        resize.large_shrink,
                         begin_qpc,
                         tile_timing.duration_ns,
                     );
                 if live_shrink {
-                    effective_shape = node.shape;
+                    resize.effective_shape = node.shape;
                 }
-
-                let plan = HandoffPlan::build(
-                    effective_shape,
-                    tile_timing.start_ns,
-                    tile_timing.duration_ns,
-                    frame_period_ns,
-                    node.source_frame,
-                    node.end_pose.rect,
-                    pending.is_monitor_transfer,
-                    is_reversed_growth,
-                    adaptive_extra,
-                );
+                let plan =
+                    launch.handoff(node, resize, tile_timing.start_ns, tile_timing.duration_ns);
                 node.plan = Some(plan);
                 if live_shrink {
                     self.warm_after_shrink_ns = Some(plan.slide_end_ns.saturating_add(
@@ -963,11 +778,7 @@ impl HybridCompositor {
                 self.cancel_and_hide();
                 return false;
             }
-            for stage in &mut self.stages {
-                if stage.visible && !stage.is_workspace_slide {
-                    stage.static_fallback = true;
-                }
-            }
+            self.use_static_fallback();
             false
         }
     }

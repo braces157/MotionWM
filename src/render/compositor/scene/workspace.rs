@@ -1,4 +1,5 @@
-use super::launch::{attach_cloaked_live_thumbnail, compute_base_extra_ns};
+use super::launch::attach_cloaked_live_thumbnail;
+use super::planning::{ResizeKind, StageLaunch};
 use super::*;
 
 impl HybridCompositor {
@@ -73,7 +74,7 @@ impl HybridCompositor {
             return Vec::new();
         };
 
-        let frame_period_ns = monitor_frame_period_ns(stage.refresh_hz);
+        let launch = StageLaunch::new(stage, &self.config, false, false);
         let dest_hwnd = HWND(stage.surface.raw_handle() as *mut _);
         let fallback_timing = timeline.compositor_timing(stage.refresh_hz);
         let mut capture_targets = Vec::new();
@@ -105,82 +106,23 @@ impl HybridCompositor {
                     None => (now_ns, 0),
                 },
             };
-            let effective_shape = if node.shape.exposes_new_pixels() {
-                node.shape
-            } else {
-                TileTransitionShape::Grow {
-                    cached_dest: false,
-                    is_divider: false,
-                }
-            };
-            let dpi_changed = node.source_dpi != 0 && node.source_dpi != stage.scale.dpi_x;
-            let extreme_growth = node.end_pose.rect.width
-                > node.source_frame.width.saturating_mul(2)
-                || node.end_pose.rect.height > node.source_frame.height.saturating_mul(2);
-            let base_extra = compute_base_extra_ns(false, dpi_changed, false, extreme_growth, true);
-            let category = classify_transition_category(
-                effective_shape,
-                node.source_frame,
-                node.end_pose.rect,
-                false,
-                false,
-                dpi_changed,
-                true,
+            let resize = launch.profile(
+                node,
+                ResizeKind::Workspace,
+                &mut self.diag,
+                &adaptive_extra_fn,
             );
-            node.category = category;
-            let adaptive_extra =
-                adaptive_extra_fn(node.pid, category, node.engine_hint, base_extra);
-            self.diag.set_transition_profile(
-                stage.active_generation,
-                node.window,
-                stage.monitor_id,
-                category,
-                node.engine_hint,
-                node.source_dpi,
-                stage.scale.dpi_x,
-                (node.source_frame.width, node.source_frame.height),
-                (node.end_pose.rect.width, node.end_pose.rect.height),
-            );
-            let plan = HandoffPlan::build(
-                effective_shape,
-                started_ns,
-                duration_ns,
-                frame_period_ns,
-                node.source_frame,
-                node.end_pose.rect,
-                false,
-                false,
-                adaptive_extra,
-            );
+            let plan = launch.handoff(node, resize, started_ns, duration_ns);
             node.plan = Some(plan);
             stage_max_hard_deadline_ns = stage_max_hard_deadline_ns.max(plan.hard_deadline_ns);
             if plan.wait_reason.is_some() {
-                capture_targets.push(CaptureTarget {
-                    generation: stage.active_generation,
-                    content_epoch: self.pool.content_epoch(node.window),
-                    window: node.window,
+                capture_targets.push(launch.capture_target(
+                    node,
                     hwnd,
-                    pid: node.pid,
-                    old_width: node.source_frame.width,
-                    old_height: node.source_frame.height,
-                    target_width: node.end_pose.rect.width,
-                    target_height: node.end_pose.rect.height,
-                    not_before_ns: plan.probe_not_before_ns,
-                    is_reversed_growth: false,
-                    previous_content_hash: node.last_content_hash,
-                    deadline_ns: plan.hard_deadline_ns,
-                    monitor_deadline_ns: 0,
-                    adaptive_protection: self.config.adaptive_repaint_protection,
-                    was_uncloaked_resize: true,
-                    source_dpi: node.source_dpi,
-                    target_dpi: stage.scale.dpi_x,
-                    monitor_id: stage.monitor_id,
-                    hdr_white_level: stage.scale.hdr_white_level,
-                    cache_only: false,
-                    pair: PairCapture::None,
-                    category,
-                    engine_hint: node.engine_hint,
-                });
+                    self.pool.content_epoch(node.window),
+                    plan,
+                    resize.was_uncloaked_resize,
+                ));
             }
         }
 

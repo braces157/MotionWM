@@ -18,15 +18,6 @@ use std::sync::{Arc, atomic::Ordering};
 use std::time::{Duration, Instant};
 use windows::Graphics::{DirectX::DirectXPixelFormat, SizeInt32};
 
-fn is_current_batch(shared: &CaptureShared, batch_seq: u64) -> bool {
-    shared
-        .state
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .batch_seq
-        == batch_seq
-}
-
 /// Returns true when a newer command supersedes opening `target` on
 /// `(monitor_id, window)`. A monitor-scoped submission for another display
 /// leaves unrelated monitors' setup loops intact.
@@ -36,7 +27,7 @@ pub(super) fn is_target_superseded(
     monitor_id: u32,
     window: WindowId,
 ) -> bool {
-    let guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+    let guard = shared.commands();
     if guard.batch_seq == batch_seq {
         return false;
     }
@@ -98,19 +89,14 @@ impl EntryPhase {
     }
 
     pub(super) fn after_handoff(self, now: Instant) -> Self {
-        let (confirmed_via_quiescence, refresh_cache_on_valid) = match self {
-            Self::PostHandoffWatch { .. } => return self,
-            Self::MonitoringUntilHandoff {
-                confirmed_via_quiescence,
-                ..
-            } => (confirmed_via_quiescence, false),
-            // A timeout can leave the settled destination uncached.
-            Self::Validating => (false, true),
-        };
+        if matches!(self, Self::PostHandoffWatch { .. }) {
+            return self;
+        }
         Self::PostHandoffWatch {
             until: now + Duration::from_millis(POST_HANDOFF_WATCH_MS),
-            confirmed_via_quiescence,
-            refresh_cache_on_valid,
+            confirmed_via_quiescence: self.confirmed_via_quiescence(),
+            // A timeout can leave the settled destination uncached.
+            refresh_cache_on_valid: matches!(self, Self::Validating),
         }
     }
 
@@ -280,7 +266,7 @@ pub(super) fn run_capture_worker<F>(
     Worker::new(shared, origin, shared_gpu, on_event).run();
 }
 
-enum Step {
+pub(super) enum Step {
     Next,
     Removed,
     Superseded,
@@ -316,16 +302,8 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
     ) -> Self {
         let backend = Win32Backend::new();
         let capture_ctx_attempted = shared_gpu.is_some();
-        let capture_ctx = if capture_ctx_attempted {
-            CaptureContext::new(shared_gpu)
-        } else {
-            None
-        };
-        let init_cfg = shared
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .config;
+        let capture_ctx = shared_gpu.and_then(|gpu| CaptureContext::new(Some(gpu)));
+        let init_cfg = shared.commands().config;
 
         Self {
             shared,
@@ -346,14 +324,14 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
 
     fn current(&self) -> bool {
         !self.shared.shutdown.load(Ordering::Acquire)
-            && is_current_batch(&self.shared, self.active_batch_seq)
+            && self.shared.commands().batch_seq == self.active_batch_seq
     }
 
     fn run(&mut self) {
         loop {
             self.maintain_pool();
             let (next_batch, committed_handoffs) = {
-                let mut guard = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+                let mut guard = self.shared.commands();
                 if self.active.is_empty()
                     && guard.batch_seq == self.active_batch_seq
                     && guard.handoff_committed.is_empty()
@@ -373,18 +351,15 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
                 let committed = std::mem::take(&mut guard.handoff_committed);
                 let batch = if guard.batch_seq != self.active_batch_seq {
                     self.active_batch_seq = guard.batch_seq;
-                    Some(super::WorkerCommandState {
-                        targets: std::mem::take(&mut guard.targets),
-                        warm_targets: std::mem::take(&mut guard.warm_targets),
-                        finish_active: std::mem::take(&mut guard.finish_active),
-                        replace_all: std::mem::take(&mut guard.replace_all),
-                        replace_monitors: std::mem::take(&mut guard.replace_monitors),
+                    // Drain one-shot commands but retain the manager's transition state.
+                    let retained = super::WorkerCommandState {
+                        batch_seq: guard.batch_seq,
                         submitted_100ns: guard.submitted_100ns,
-                        invalidate: std::mem::take(&mut guard.invalidate),
-                        evict_windows: std::mem::take(&mut guard.evict_windows),
+                        transition_active: guard.transition_active,
                         config: guard.config,
                         ..Default::default()
-                    })
+                    };
+                    Some(std::mem::replace(&mut *guard, retained))
                 } else {
                     None
                 };
@@ -483,7 +458,7 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
                 Duration::from_millis(PROBE_ACTIVE_WAIT_MS)
             };
             if !wait_dur.is_zero() {
-                let guard = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+                let guard = self.shared.commands();
                 if guard.batch_seq == self.active_batch_seq
                     && guard.handoff_committed.is_empty()
                     && !self.shared.shutdown.load(Ordering::Acquire)
@@ -515,9 +490,7 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
             let keep_post_watch = matches!(self.active[idx].tracker, Tracker::Wgc(_)) && {
                 let is_multi = self
                     .shared
-                    .profiler
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
+                    .profiler()
                     .is_multi_stage_app(self.active[idx].target.pid);
                 should_monitor_until_handoff(&self.active[idx].target, is_multi)
             };
@@ -539,45 +512,29 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
     }
 
     fn apply_batch(&mut self, batch: super::WorkerCommandState) {
-        let super::WorkerCommandState {
-            targets: new_targets,
-            warm_targets,
-            finish_active,
-            replace_all,
-            replace_monitors,
-            submitted_100ns: submitted,
-            invalidate,
-            evict_windows: evict_wins,
-            config: cfg,
-            ..
-        } = batch;
-        self.warm.set_config(cfg);
-        if invalidate {
+        self.warm.set_config(batch.config);
+        if batch.invalidate {
             for entry in &mut self.active {
                 entry.release(&mut self.capture_ctx);
             }
             self.active.clear();
-            self.warm = WarmPool::new(cfg);
+            self.warm = WarmPool::new(batch.config);
             if let Ok(mut frames) = self.shared.validated_frames.lock() {
                 frames.clear();
             }
-        } else if finish_active {
+        } else if batch.finish_active {
             let mut retained_post_watch = Vec::new();
             for mut leftover in std::mem::take(&mut self.active) {
                 if !leftover.target.cache_only && matches!(leftover.tracker, Tracker::Wgc(_)) {
                     leftover.phase = leftover.phase.after_handoff(Instant::now());
                     retained_post_watch.push(leftover);
-                } else if let Tracker::Wgc(s) = leftover.tracker {
-                    self.warm.park(
-                        leftover.target,
-                        *s,
-                        self.capture_ctx.as_mut().map(|c| &mut c.validator),
-                    );
+                } else {
+                    self.park(leftover);
                 }
             }
             self.active = retained_post_watch;
         }
-        for w in evict_wins {
+        for w in batch.evict_windows {
             for entry in &mut self.active {
                 if entry.target.window == w {
                     entry.release(&mut self.capture_ctx);
@@ -589,18 +546,18 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
         let has_live_validation = self.active.iter().any(|entry| {
             !entry.target.cache_only && !matches!(entry.phase, EntryPhase::PostHandoffWatch { .. })
         });
-        if !new_targets.is_empty() || invalidate {
+        if !batch.targets.is_empty() || batch.invalidate {
             self.replace_targets(
-                new_targets,
-                submitted,
-                if !invalidate && !replace_all {
-                    &replace_monitors
+                batch.targets,
+                batch.submitted_100ns,
+                if !batch.invalidate && !batch.replace_all {
+                    &batch.replace_monitors
                 } else {
                     &[]
                 },
             );
-        } else if !has_live_validation && !warm_targets.is_empty() {
-            self.warm_targets(warm_targets);
+        } else if !has_live_validation && !batch.warm_targets.is_empty() {
+            self.warm_targets(batch.warm_targets);
         }
         self.shared
             .active_sessions
@@ -639,9 +596,7 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
             }
             if !target.cache_only && target.pid != 0 {
                 self.shared
-                    .profiler
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
+                    .profiler()
                     .set_client_engine_hint(target.pid, target.engine_hint);
             }
             self.ensure_context();
@@ -676,9 +631,7 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
 
     fn warm_targets(&mut self, warm_targets: Vec<CaptureTarget>) {
         for target in warm_targets {
-            if self.shared.shutdown.load(Ordering::Acquire)
-                || !is_current_batch(&self.shared, self.active_batch_seq)
-            {
+            if !self.current() {
                 break;
             }
             if self.origin.elapsed().as_nanos() as u64 >= target.deadline_ns {
@@ -781,7 +734,12 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
                     self.active[i].phase = phase.after_handoff(Instant::now());
                     return Some(Step::Next);
                 }
-                self.active.swap_remove(i).release(&mut self.capture_ctx);
+                let expired = self.active.swap_remove(i);
+                if let Tracker::Wgc(mut s) = expired.tracker
+                    && let Some(ctx) = self.capture_ctx.as_mut()
+                {
+                    s.release_in_flight(&mut ctx.validator);
+                }
             }
             _ => return (now_ns < target.not_before_ns).then_some(Step::Next),
         }
@@ -837,7 +795,7 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
         self.handle_poll_result(i, now_ns, elapsed_ms, result)
     }
 
-    fn handle_poll_result(
+    pub(super) fn handle_poll_result(
         &mut self,
         i: usize,
         now_ns: u64,
@@ -880,9 +838,7 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
                     // A late rejection must never re-flash the overlay.
                     if target.pid != 0 {
                         self.shared
-                            .profiler
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
+                            .profiler()
                             .record_post_handoff_failure(target.pid, target.category);
                     }
                     if refresh_cache_on_valid && target.resting_after_reshape(now_ns).is_some() {
@@ -911,16 +867,10 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
             } => {
                 let content_hash = frame.content_hash;
                 let is_multi_stage = {
-                    let mut prof = self
-                        .shared
-                        .profiler
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner());
+                    let mut prof = self.shared.profiler();
                     let measured_repaint = target.target_width > target.old_width
                         || target.target_height > target.old_height
-                        || (target.source_dpi != 0
-                            && target.target_dpi != 0
-                            && target.source_dpi != target.target_dpi);
+                        || target.dpi_changed();
                     if !target.cache_only
                         && target.pid != 0
                         && reason != HandoffReason::BoundsFallback
@@ -990,7 +940,7 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
         Step::Next
     }
 
-    pub(super) fn provisional(&mut self, i: usize, frame: Frame) {
+    fn provisional(&mut self, i: usize, frame: Frame) {
         let target = self.active[i].target;
         match &mut self.active[i].phase {
             EntryPhase::PostHandoffWatch {

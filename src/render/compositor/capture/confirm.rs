@@ -1,17 +1,5 @@
 //! Sequencing, paint evidence and confirmation deadlines for a single capture.
-use super::{AppRepaintProfiler, ClientEngineHint};
-
-/// Disposition of a completed asynchronous GPU readback relative to newer WGC frames.
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub(crate) enum CompletionDisposition {
-    /// Superseded by a newer invalidating frame or already-completed higher sequence.
-    Obsolete,
-    /// Validated cleanly, but a newer valid-size frame is already queued for validation.
-    /// May be used ONLY as a provisional visual texture; MUST NOT authorize native handoff.
-    ProvisionalOnly,
-    /// Matches the latest received frame with no newer unvalidated frame pending.
-    Current,
-}
+use super::{AppRepaintProfiler, ClientEngineHint, CompletionDisposition};
 
 /// Monotonic sequence tracker guaranteeing bounded 1-slot frame coalescing without
 /// losing newer frames or allowing stale readbacks to authorize handoff.
@@ -257,16 +245,12 @@ mod state {
                 pid: t.pid,
                 adaptive_protection: t.adaptive_protection,
                 is_reversed_growth: t.is_reversed_growth,
-                dpi_changed: t.source_dpi != 0 && t.target_dpi != 0 && t.source_dpi != t.target_dpi,
+                dpi_changed: t.dpi_changed(),
                 large_change,
                 large_shrink: large_change && t.is_shrink(),
                 was_uncloaked_resize: t.was_uncloaked_resize,
             };
-            let prof = self
-                .shared
-                .profiler
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
+            let prof = self.shared.profiler();
             compute_confirmation_requirements(&prof, facts, evidence)
         }
 
@@ -293,7 +277,7 @@ mod state {
     }
 
     /// Metadata travels with the texture, including when a candidate outlives its readback.
-    #[derive(Default)]
+    #[derive(Clone, Default)]
     pub(in super::super) struct Frame {
         pub dominant_bg_bgra: Option<[u8; 4]>,
         pub edge_bands: Option<SafeEdgeBands>,
@@ -468,9 +452,7 @@ mod state {
                 {
                     let wait = check
                         .shared
-                        .profiler
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
+                        .profiler()
                         .flat_pane_quiescence_for_category_100ns(
                             check.target.pid,
                             check.target.category,
@@ -503,7 +485,7 @@ mod state {
             sample: Sample,
             provisional_only: bool,
             phase: EntryPhase,
-            mut copy: impl FnMut() -> Option<ValidatedGpuFrame>,
+            copy: impl FnOnce() -> Option<ValidatedGpuFrame>,
         ) -> PollResult {
             let target = check.target;
             let shared = check.shared;
@@ -512,7 +494,7 @@ mod state {
             let analysis = sample.analysis;
 
             let (baseline_edges, is_transparent) = {
-                let prof = shared.profiler.lock().unwrap_or_else(|p| p.into_inner());
+                let prof = shared.profiler();
                 let st = prof.stats(target.pid);
                 (st.baseline_edge_density, st.is_transparent)
             };
@@ -655,8 +637,14 @@ mod state {
                             frame.captured = q.frame.captured.take();
                         }
                     }
+
+                    // Move the only texture into a covered preview. The candidate
+                    // keeps the same metadata and can accept a later snapshot.
                     let preview = if needs_preview {
-                        frame.captured.take()
+                        frame.captured.take().map(|texture| Frame {
+                            captured: Some(texture),
+                            ..frame.clone()
+                        })
                     } else {
                         None
                     };
@@ -667,13 +655,7 @@ mod state {
                         exposed_hash: analysis.exposed_hash,
                         frame,
                     });
-                    if let Some(texture) = preview
-                        && let Candidate::Quiescent(q) = &self.candidate
-                    {
-                        let mut frame = sample.frame(Some(texture));
-                        frame.dominant_bg_bgra = q.frame.dominant_bg_bgra;
-                        frame.edge_bands = q.frame.edge_bands;
-                        frame.interior_edge_density = q.frame.interior_edge_density;
+                    if let Some(frame) = preview {
                         return PollResult::Provisional(frame);
                     }
                     PollResult::Rejected(reason)
@@ -889,11 +871,7 @@ impl WgcSession {
             }
         }
 
-        let dpi_changed = !target.cache_only
-            && target.source_dpi != 0
-            && target.target_dpi != 0
-            && target.source_dpi != target.target_dpi;
-        if dpi_changed {
+        if !target.cache_only && target.dpi_changed() {
             let cur_dpi = unsafe { GetDpiForWindow(HWND(target.hwnd as *mut _)) };
             if cur_dpi != 0 && cur_dpi != target.target_dpi {
                 let seq = self.sequencer.on_external_invalidation();
@@ -936,7 +914,7 @@ impl WgcSession {
                     Ok(true) => {
                         let disp = self.sequencer.on_validation_completed(inflight.frame_seq);
 
-                        if disp != super::CompletionDisposition::Obsolete {
+                        if disp != CompletionDisposition::Obsolete {
                             let provisional = disp == CompletionDisposition::ProvisionalOnly;
                             let result = self.process_completed_grid(
                                 ctx,
@@ -977,7 +955,7 @@ impl WgcSession {
                     {
                         Ok(true) => {
                             let disp = self.sequencer.on_validation_completed(inflight.frame_seq);
-                            if disp != super::CompletionDisposition::Obsolete {
+                            if disp != CompletionDisposition::Obsolete {
                                 let provisional_only =
                                     disp == CompletionDisposition::ProvisionalOnly;
                                 return self.process_completed_grid(

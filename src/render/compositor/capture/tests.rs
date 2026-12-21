@@ -526,19 +526,9 @@ fn monitor_scoped_submission_does_not_supersede_other_monitors_target_setup() {
 
 #[cfg(windows)]
 fn test_shared() -> Arc<CaptureShared> {
-    Arc::new(CaptureShared {
-        state: Mutex::new(WorkerCommandState {
-            batch_seq: 1,
-            ..Default::default()
-        }),
-        wake: Condvar::new(),
-        frame_signal: AtomicBool::new(false),
-        shutdown: AtomicBool::new(false),
-        active_sessions: AtomicUsize::new(0),
-        profiler: Mutex::new(AppRepaintProfiler::default()),
-        recycled_textures: Mutex::default(),
-        validated_frames: Mutex::new(Vec::new()),
-    })
+    let shared = CaptureShared::new(CapturePoolConfig::default());
+    shared.commands().batch_seq = 1;
+    shared
 }
 
 #[cfg(windows)]
@@ -788,7 +778,8 @@ fn test_snapshot() -> ValidatedGpuFrame {
 
 #[cfg(windows)]
 mod worker_tests {
-    use super::super::confirm::Frame;
+    use super::super::confirm::{Frame, PollResult};
+    use super::super::worker::Step;
     use super::super::worker::{
         ActiveEntry, EntryPhase, Tracker, WarmPool, Worker, frame_pool_bytes,
     };
@@ -817,16 +808,16 @@ mod worker_tests {
         };
         assert!(worker.active[0].phase.needs_snapshot_copy());
         shared.state.lock().unwrap().batch_seq = 2;
-        worker.provisional(0, frame());
+        worker.handle_poll_result(0, 0, 0.0, PollResult::Provisional(frame()));
         assert!(!worker.active[0].phase.needs_snapshot_copy());
         assert_eq!(worker.next_cache_seq, 2);
         assert!(shared.validated_frames.lock().unwrap().is_empty());
         worker.active_batch_seq = 2;
-        worker.provisional(0, frame());
+        worker.handle_poll_result(0, 0, 0.0, PollResult::Provisional(frame()));
         assert_eq!(worker.next_cache_seq, 2);
         worker.active[0].phase = EntryPhase::Validating.after_handoff(Instant::now());
-        worker.provisional(0, frame());
-        worker.provisional(0, frame());
+        worker.handle_poll_result(0, 0, 0.0, PollResult::Provisional(frame()));
+        worker.handle_poll_result(0, 0, 0.0, PollResult::Provisional(frame()));
         assert_eq!(worker.next_cache_seq, 3);
         assert!(matches!(
             events.as_slice(),
@@ -841,6 +832,61 @@ mod worker_tests {
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].generation, 0);
         assert_eq!(frames[0].frame_seq, 2);
+    }
+
+    #[test]
+    fn cancelled_cache_only_ready_preserves_the_entry_and_sequence() {
+        let shared = test_shared();
+        let mut events = Vec::new();
+        let mut sink = |event| events.push(event);
+        let mut worker = Worker::new(Arc::clone(&shared), Instant::now(), None, &mut sink);
+        worker.active_batch_seq = 1;
+        let target = CaptureTarget {
+            cache_only: true,
+            ..mixed_dpi_target()
+        };
+        worker.active.push(ActiveEntry {
+            target,
+            started_at: Instant::now(),
+            phase: EntryPhase::Validating,
+            tracker: Tracker::Fallback {
+                ticks_remaining: None,
+            },
+        });
+        let snapshot = test_snapshot();
+        let ready = || PollResult::Ready {
+            frame: Frame {
+                captured: Some(snapshot.clone()),
+                ..Default::default()
+            },
+            capture_startup_us: None,
+            saw_transient: false,
+            saw_blank_pane: false,
+            newest_received_seq: 1,
+            reason: HandoffReason::ValidatedFrame,
+        };
+        shared.commands().batch_seq = 2;
+        assert!(matches!(
+            worker.handle_poll_result(0, 0, 0.0, ready()),
+            Step::Superseded
+        ));
+        assert!(matches!(worker.active[0].phase, EntryPhase::Validating));
+        assert_eq!(worker.next_cache_seq, 1);
+        assert!(shared.validated_frames.lock().unwrap().is_empty());
+        worker.active_batch_seq = 2;
+        assert!(matches!(
+            worker.handle_poll_result(0, 0, 0.0, ready()),
+            Step::Removed
+        ));
+        assert!(worker.active.is_empty());
+        assert!(matches!(
+            events.as_slice(),
+            [CaptureEvent::CacheSnapshotReady {
+                frame_seq: 1,
+                frame_token: 1,
+                ..
+            }]
+        ));
     }
 
     #[test]

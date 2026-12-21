@@ -102,6 +102,12 @@ pub struct CaptureTarget {
     pub engine_hint: ClientEngineHint,
 }
 
+impl CaptureTarget {
+    fn dpi_changed(&self) -> bool {
+        self.source_dpi != 0 && self.target_dpi != 0 && self.source_dpi != self.target_dpi
+    }
+}
+
 #[cfg(windows)]
 impl CaptureTarget {
     fn pixel_format(&self) -> DirectXPixelFormat {
@@ -291,12 +297,10 @@ pub(crate) fn should_monitor_until_handoff(target: &CaptureTarget, is_multi_stag
     if target.cache_only || !target.adaptive_protection {
         return false;
     }
-    let dpi_changed =
-        target.source_dpi != 0 && target.target_dpi != 0 && target.source_dpi != target.target_dpi;
     target.engine_hint == ClientEngineHint::ChromiumElectron
         || is_multi_stage
         || target.is_reversed_growth
-        || dpi_changed
+        || target.dpi_changed()
         || matches!(
             target.category,
             TransitionCategory::LayoutReshape
@@ -382,6 +386,7 @@ struct WorkerCommandState {
     config: CapturePoolConfig,
 }
 
+#[derive(Default)]
 struct CaptureShared {
     state: Mutex<WorkerCommandState>,
     wake: Condvar,
@@ -392,7 +397,29 @@ struct CaptureShared {
     #[cfg(windows)]
     validated_frames: Mutex<Vec<ValidatedGpuFrame>>,
     #[cfg(windows)]
-    recycled_textures: Mutex<std::collections::VecDeque<RecycledTexture>>,
+    recycled_textures: Mutex<VecDeque<RecycledTexture>>,
+}
+
+impl CaptureShared {
+    fn new(config: CapturePoolConfig) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(WorkerCommandState {
+                config,
+                ..Default::default()
+            }),
+            #[cfg(windows)]
+            validated_frames: Mutex::new(Vec::with_capacity(8)),
+            ..Default::default()
+        })
+    }
+
+    fn commands(&self) -> std::sync::MutexGuard<'_, WorkerCommandState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn profiler(&self) -> std::sync::MutexGuard<'_, AppRepaintProfiler> {
+        self.profiler.lock().unwrap_or_else(|p| p.into_inner())
+    }
 }
 
 /// Off-UI-thread adaptive WGC capture & GPU validation engine.
@@ -412,19 +439,7 @@ impl HybridCaptureManager {
     where
         F: FnMut(CaptureEvent) + Send + 'static,
     {
-        let shared = Arc::new(CaptureShared {
-            state: Mutex::new(WorkerCommandState {
-                config,
-                ..Default::default()
-            }),
-            wake: Condvar::new(),
-            frame_signal: AtomicBool::new(false),
-            shutdown: AtomicBool::new(false),
-            active_sessions: AtomicUsize::new(0),
-            profiler: Mutex::new(AppRepaintProfiler::default()),
-            recycled_textures: Mutex::default(),
-            validated_frames: Mutex::new(Vec::with_capacity(8)),
-        });
+        let shared = CaptureShared::new(config);
         let worker_shared = Arc::clone(&shared);
         let worker = std::thread::Builder::new()
             .name("motionwm-hybrid-capture".to_owned())
@@ -444,17 +459,7 @@ impl HybridCaptureManager {
         F: FnMut(CaptureEvent) + Send + 'static,
     {
         let _ = origin;
-        let shared = Arc::new(CaptureShared {
-            state: Mutex::new(WorkerCommandState {
-                config,
-                ..Default::default()
-            }),
-            wake: Condvar::new(),
-            frame_signal: AtomicBool::new(false),
-            shutdown: AtomicBool::new(false),
-            active_sessions: AtomicUsize::new(0),
-            profiler: Mutex::new(AppRepaintProfiler::default()),
-        });
+        let shared = CaptureShared::new(config);
         Self {
             shared,
             worker: None,
@@ -472,7 +477,7 @@ impl HybridCaptureManager {
     }
 
     pub fn reconfigure(&self, config: CapturePoolConfig) {
-        let mut guard = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = self.shared.commands();
         guard.config = config;
         guard.batch_seq = guard.batch_seq.wrapping_add(1);
         drop(guard);
@@ -484,11 +489,7 @@ impl HybridCaptureManager {
         if pid == 0 || hint == ClientEngineHint::Unknown {
             return;
         }
-        let mut prof = self
-            .shared
-            .profiler
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let mut prof = self.shared.profiler();
         prof.set_client_engine_hint(pid, hint);
     }
 
@@ -499,11 +500,7 @@ impl HybridCaptureManager {
         category: TransitionCategory,
         base_extra_ns: u64,
     ) -> u64 {
-        let prof = self
-            .shared
-            .profiler
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let prof = self.shared.profiler();
         prof.category_adaptive_extra_ns(pid, category, base_extra_ns)
     }
 
@@ -512,7 +509,7 @@ impl HybridCaptureManager {
     /// are never interrupted). Transitions monitored high-risk targets into brief passive
     /// post-handoff learning and parks others cleanly.
     pub fn notify_handoff_committed(&self, generation: u64, window: WindowId, monitor_id: u32) {
-        let mut guard = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = self.shared.commands();
         guard
             .handoff_committed
             .push((generation, window, monitor_id));
@@ -555,7 +552,7 @@ impl HybridCaptureManager {
             target.generation = generation;
             target.cache_only = false;
         }
-        let mut guard = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = self.shared.commands();
         guard.batch_seq = guard.batch_seq.wrapping_add(1);
         #[cfg(windows)]
         {
@@ -579,7 +576,7 @@ impl HybridCaptureManager {
         if targets.is_empty() {
             return;
         }
-        let mut guard = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = self.shared.commands();
         if !guard.targets.is_empty() {
             return;
         }
@@ -592,7 +589,7 @@ impl HybridCaptureManager {
     /// Marks the active transition complete while allowing warm sessions to stay cached
     /// within the configured adaptive retention window.
     pub fn finish(&self) {
-        let mut guard = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = self.shared.commands();
         // The final pacer tick can arrive after idle warming has started.
         // Finish each transition once, even if the worker already drained
         // its targets and consumed the first finish notification.
@@ -625,7 +622,7 @@ impl HybridCaptureManager {
             if let Ok(mut frames) = self.shared.validated_frames.lock() {
                 frames.retain(|f| !windows.contains(&f.window));
             }
-            let mut guard = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut guard = self.shared.commands();
             for &w in windows {
                 if !guard.evict_windows.contains(&w) {
                     guard.evict_windows.push(w);
@@ -640,7 +637,7 @@ impl HybridCaptureManager {
     }
 
     fn submit(&self, targets: Vec<CaptureTarget>, invalidate: bool) {
-        let mut guard = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = self.shared.commands();
         guard.batch_seq = guard.batch_seq.wrapping_add(1);
         #[cfg(windows)]
         {
@@ -666,7 +663,7 @@ impl HybridCaptureManager {
 
 impl Drop for HybridCaptureManager {
     fn drop(&mut self) {
-        let mut guard = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = self.shared.commands();
         self.shared.shutdown.store(true, Ordering::Release);
         guard.batch_seq = guard.batch_seq.wrapping_add(1);
         guard.targets.clear();
@@ -678,9 +675,21 @@ impl Drop for HybridCaptureManager {
     }
 }
 
+/// Disposition of a completed asynchronous GPU readback relative to newer WGC frames.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub(crate) enum CompletionDisposition {
+    /// Superseded by a newer invalidating frame or already-completed higher sequence.
+    Obsolete,
+    /// Validated cleanly, but a newer valid-size frame is already queued for validation.
+    /// May be used ONLY as a provisional visual texture; MUST NOT authorize native handoff.
+    ProvisionalOnly,
+    /// Matches the latest received frame with no newer unvalidated frame pending.
+    Current,
+}
+
 mod confirm;
 pub(crate) use confirm::{
-    CompletionDisposition, ConfirmationRequirements, FrameSequencer, PaintEvidence, ResizeFacts,
+    ConfirmationRequirements, FrameSequencer, PaintEvidence, ResizeFacts,
     compute_confirmation_requirements,
 };
 #[cfg(windows)]
@@ -967,7 +976,7 @@ impl WgcSession {
             if !enabled.load(Ordering::Acquire) {
                 return Ok(());
             }
-            let _guard = wake_shared.state.lock().unwrap_or_else(|p| p.into_inner());
+            let _guard = wake_shared.commands();
             wake_shared.frame_signal.store(true, Ordering::Release);
             drop(_guard);
             wake_shared.wake.notify_one();
@@ -975,31 +984,23 @@ impl WgcSession {
         });
         let frame_arrived_token = pool.FrameArrived(&handler).ok();
 
-        let session = match pool.CreateCaptureSession(&item) {
-            Ok(s) => s,
-            Err(_) => {
-                if let Some(tok) = frame_arrived_token {
-                    let _ = pool.RemoveFrameArrived(tok);
-                }
-                let _ = pool.Close();
-                return None;
+        let close_pool = || {
+            if let Some(tok) = frame_arrived_token {
+                let _ = pool.RemoveFrameArrived(tok);
             }
+            let _ = pool.Close();
         };
-        if session.SetIsBorderRequired(false).is_err() {
-            let _ = session.Close();
-            if let Some(tok) = frame_arrived_token {
-                let _ = pool.RemoveFrameArrived(tok);
-            }
-            let _ = pool.Close();
+        let Ok(session) = pool.CreateCaptureSession(&item) else {
+            close_pool();
             return None;
-        }
-        let _ = session.SetIsCursorCaptureEnabled(false);
-        if session.StartCapture().is_err() {
+        };
+        let started = session.SetIsBorderRequired(false).and_then(|()| {
+            let _ = session.SetIsCursorCaptureEnabled(false);
+            session.StartCapture()
+        });
+        if started.is_err() {
             let _ = session.Close();
-            if let Some(tok) = frame_arrived_token {
-                let _ = pool.RemoveFrameArrived(tok);
-            }
-            let _ = pool.Close();
+            close_pool();
             return None;
         }
         let startup_us = open_t0.elapsed().as_micros() as u64;
@@ -1113,16 +1114,16 @@ impl WgcSession {
             return Ok(None);
         }
         let frame_qpc = frame.0.SystemRelativeTime().ok().map(|t| t.duration);
-        let Ok(sz) = frame.0.ContentSize() else {
+        let Some(sz) = frame
+            .0
+            .ContentSize()
+            .ok()
+            .filter(|sz| sz.Width > 0 && sz.Height > 0)
+        else {
             self.sequencer.on_external_invalidation();
             self.record_invalidation(&mut ctx.validator, frame_qpc.or_else(qpc_100ns), false);
             return Err((seq, RejectReason::EmptyContentSize));
         };
-        if sz.Width <= 0 || sz.Height <= 0 {
-            self.sequencer.on_external_invalidation();
-            self.record_invalidation(&mut ctx.validator, frame_qpc.or_else(qpc_100ns), false);
-            return Err((seq, RejectReason::EmptyContentSize));
-        }
         if frame_is_invalidating_size(
             sz.Width,
             sz.Height,

@@ -763,7 +763,8 @@ pub mod live {
             if win.is_minimized {
                 continue;
             }
-            let action = rules.evaluate(&win.identity);
+            let decision = rules.decide(&win.identity);
+            let action = decision.action;
             if matches!(action, WindowRuleAction::Ignore) {
                 continue;
             }
@@ -777,7 +778,7 @@ pub mod live {
                     .model()
                     .monitor_usable_rect(mon_idx)
                     .unwrap_or(win.rect),
-                float_options(action, &win.identity, rules.rules()),
+                decision.float_options(),
             );
             let already_fullscreen =
                 is_managed_window_fullscreen(&controller, win.fingerprint.hwnd, mon_idx);
@@ -809,7 +810,7 @@ pub mod live {
                         fingerprint: win.fingerprint,
                         drag_pointer: None,
                         identity_at_open: win.identity.clone(),
-                        float_options: float_options(action, &win.identity, rules.rules()),
+                        float_options: decision.float_options(),
                         had_caption: Win32Backend::window_has_caption(win.fingerprint.hwnd),
                         bar_meta: BarWindowMeta {
                             process_name: win.identity.process_name,
@@ -1507,20 +1508,17 @@ pub mod live {
                         .reply
                         .send(IpcResponse::err("Superseded by another reload."));
                 }
-                for meta in by_hwnd.values_mut() {
-                    let id = meta.identity();
-                    meta.float_options = float_options(rules.evaluate(&id), &id, rules.rules());
-                }
                 if !config.appearance.hover_highlight {
                     hover.clear();
                     hover_dirty = false;
                 }
                 let ignored_hwnds: Vec<isize> = by_hwnd
-                    .iter()
-                    .filter(|(_, meta)| {
-                        matches!(rules.evaluate(&meta.identity()), WindowRuleAction::Ignore)
+                    .iter_mut()
+                    .filter_map(|(&hwnd, meta)| {
+                        let decision = rules.decide(&meta.identity());
+                        meta.float_options = decision.float_options();
+                        (decision.action == WindowRuleAction::Ignore).then_some(hwnd)
                     })
-                    .map(|(&hwnd, _)| hwnd)
                     .collect();
                 for hwnd in ignored_hwnds {
                     unmanage_window(
@@ -2681,7 +2679,8 @@ pub mod live {
                     return;
                 }
                 if let Some(win) = controller.backend().inspect_window(hwnd) {
-                    let action = rules.evaluate(&win.identity);
+                    let decision = rules.decide(&win.identity);
+                    let action = decision.action;
                     if matches!(action, WindowRuleAction::Ignore) {
                         return;
                     }
@@ -2694,7 +2693,7 @@ pub mod live {
                         mon_idx
                             .and_then(|i| controller.model().monitor_usable_rect(i))
                             .unwrap_or(win.rect),
-                        float_options(action, &win.identity, rules.rules()),
+                        decision.float_options(),
                     );
                     if win.is_minimized || controller.model().is_paused() {
                         return;
@@ -2711,7 +2710,7 @@ pub mod live {
                             fingerprint: win.fingerprint,
                             drag_pointer: None,
                             identity_at_open: win.identity.clone(),
-                            float_options: float_options(action, &win.identity, rules.rules()),
+                            float_options: decision.float_options(),
                             had_caption: Win32Backend::window_has_caption(hwnd),
                             bar_meta: BarWindowMeta {
                                 process_name: win.identity.process_name,
@@ -3306,21 +3305,6 @@ pub mod live {
                     .backend()
                     .is_window_fullscreen(hwnd, spec.monitor_rect, spec.work_rect)
             })
-    }
-
-    fn float_options(
-        action: WindowRuleAction,
-        id: &WindowIdentity,
-        rules: &[crate::rules::WindowRule],
-    ) -> Option<(bool, bool)> {
-        match action {
-            WindowRuleAction::Float { centered, topmost }
-                if rules.iter().any(|r| r.matches(id)) =>
-            {
-                Some((centered, topmost))
-            }
-            _ => None,
-        }
     }
 
     fn float_bounds(

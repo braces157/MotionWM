@@ -16,8 +16,8 @@ use crate::layout::dwindle::{
 };
 use crate::layout::{
     DEFAULT_TILE_WEIGHT, Direction, LOCAL_WORKSPACES, LayoutError, MAX_LOCAL_WORKSPACES,
-    MIN_TILE_WEIGHT, MonitorSpec, Rect, ResizeAxis, SplitAxis, TilePlacement, Visibility,
-    VisibilityChange, WindowId,
+    MIN_TILE_WEIGHT, MonitorSpec, Rect, ResizeAxis, SplitAxis, TilePlacement, VisibilityChange,
+    WindowId, compute_visibility_changes, partition,
 };
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Default, Serialize, Deserialize)]
@@ -2040,24 +2040,7 @@ pub(crate) fn diff_visibility(
     after: &[TilePlacement],
 ) -> Vec<VisibilityChange> {
     let mut changes = Vec::new();
-    for b in before {
-        if !after.iter().any(|a| a.window == b.window) {
-            changes.push(VisibilityChange {
-                window: b.window,
-                before: Visibility::Visible,
-                after: Visibility::Hidden,
-            });
-        }
-    }
-    for a in after {
-        if !before.iter().any(|b| b.window == a.window) {
-            changes.push(VisibilityChange {
-                window: a.window,
-                before: Visibility::Hidden,
-                after: Visibility::Visible,
-            });
-        }
-    }
+    compute_visibility_changes(before, after, &mut changes);
     changes
 }
 
@@ -2101,63 +2084,5 @@ fn resize_weights(tiles: &mut [EqualTile], focused: usize, delta_percent: i32) {
         tile.weight = (weight + change) as u32;
         available -= share;
         remaining -= change;
-    }
-}
-
-fn partition(
-    usable: Rect,
-    inner_gap: i32,
-    axis: SplitAxis,
-    n: usize,
-    weight: impl Fn(usize) -> u32,
-    mut emit: impl FnMut(usize, Rect),
-) {
-    if n == 0 || usable.is_empty() {
-        return;
-    }
-    if n == 1 {
-        emit(0, usable);
-        return;
-    }
-    let (origin, span) = match axis {
-        SplitAxis::Horizontal => (usable.x, usable.width),
-        SplitAxis::Vertical => (usable.y, usable.height),
-    };
-    let gap_count = (n - 1) as i32;
-    let effective_gap = if inner_gap > 0 && span > gap_count.saturating_mul(inner_gap) + n as i32 {
-        inner_gap
-    } else {
-        0
-    };
-    let available = (span - gap_count.saturating_mul(effective_gap)).max(0) as u64;
-    let total_w: u64 = (0..n).map(|i| u64::from(weight(i))).sum();
-
-    let mut sizes = vec![0i32; n];
-    let mut rems = vec![0u64; n];
-    let mut order: Vec<usize> = (0..n).collect();
-    let mut sum_base = 0u64;
-    for i in 0..n {
-        let num = available * u64::from(weight(i));
-        let base = num / total_w;
-        sizes[i] = base as i32;
-        rems[i] = num % total_w;
-        sum_base += base;
-    }
-    let leftover = available.saturating_sub(sum_base) as usize;
-    if leftover > 0 {
-        order.sort_unstable_by(|&a, &b| rems[b].cmp(&rems[a]).then_with(|| b.cmp(&a)));
-        for &idx in order.iter().take(leftover) {
-            sizes[idx] += 1;
-        }
-    }
-
-    let mut cursor = origin;
-    for (i, extent) in sizes.into_iter().enumerate() {
-        let rect = match axis {
-            SplitAxis::Horizontal => Rect::new(cursor, usable.y, extent, usable.height),
-            SplitAxis::Vertical => Rect::new(usable.x, cursor, usable.width, extent),
-        };
-        emit(i, rect);
-        cursor = cursor.saturating_add(extent).saturating_add(effective_gap);
     }
 }

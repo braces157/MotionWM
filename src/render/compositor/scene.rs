@@ -434,6 +434,7 @@ mod win_scene {
         monitor_id: u32,
         scale: SnapshotScale,
         tile_rect: Rect,
+        start_pose: Option<Pose>,
         source_content_size: (i32, i32),
         source: StillSource,
         captured_at: Instant,
@@ -1148,6 +1149,14 @@ mod win_scene {
                 return false;
             }
 
+            let interrupted_pose = stage.nodes.get(&window).and_then(|node| {
+                (node.sm.is_active()
+                    && node.hwnd == handle.hwnd
+                    && node.pid == handle.pid
+                    && !node.current_pose.rect.is_empty()
+                    && node.current_pose.alpha > 0)
+                    .then_some(node.current_pose)
+            });
             let pooled = if self.config.gpu_surface_cache {
                 self.pool
                     .lookup_detailed(
@@ -1195,6 +1204,7 @@ mod win_scene {
                 monitor_id: stage.monitor_id,
                 scale: stage.scale,
                 tile_rect: rect,
+                start_pose: interrupted_pose,
                 source_content_size,
                 source,
                 captured_at: now,
@@ -1424,7 +1434,13 @@ mod win_scene {
                         node.engine_hint = ClientEngineHint::Unknown;
                         node.was_uncloaked = true;
                         node.category = TransitionCategory::SmallAdjustment;
-                        let source_frame = target.start.rect;
+                        let start_pose = exit.start_pose.unwrap_or(target.start);
+                        let end_pose = if exit.start_pose.is_some() {
+                            Pose::exit_popout(start_pose.rect)
+                        } else {
+                            target.end
+                        };
+                        let source_frame = start_pose.rect;
                         if node
                             .configure_layers(
                                 &self.dev.gpu,
@@ -1441,8 +1457,8 @@ mod win_scene {
                                 border_bgra,
                                 false,
                                 stage.area,
-                                target.start,
-                                target.end,
+                                start_pose,
+                                end_pose,
                                 source_frame,
                             )
                             .is_err()
@@ -6901,6 +6917,66 @@ mod win_scene {
         assert!(comp.pending_hidden_paint.contains(&win));
         comp.remove_source(win, |_| {});
         assert!(!comp.pending_hidden_paint.contains(&win));
+        comp.cancel_and_hide();
+    }
+
+    #[test]
+    fn interrupted_close_popout_starts_from_visible_mid_slide_pose() {
+        let area = Rect::new(0, 0, 1280, 720);
+        let dest = Rect::new(640, 0, 640, 720);
+        let mid_slide = Pose::opaque(Rect::new(320, 0, 640, 720));
+        let display = super::tests::test_display("primary", true, area, 96, 60);
+        let origin = Instant::now();
+        let mut comp = HybridCompositor::new(&[display], origin, Default::default()).unwrap();
+        let window = WindowId(1);
+        stage_exit_fixture(&mut comp, window, dest);
+        {
+            let node = comp.stages[0].nodes.get_mut(&window).unwrap();
+            node.sm.apply(NodeEvent::BeginPrepare {
+                generation: 1,
+                now_ns: 0,
+            });
+            node.current_pose = mid_slide;
+        }
+        let tile = crate::layout::TilePlacement {
+            window,
+            monitor: 0,
+            workspace: 1,
+            rect: dest,
+        };
+        let handle = crate::model::HandleFingerprint { hwnd: 123, pid: 42 };
+        assert!(comp.stage_exit_source(&tile, handle));
+        comp.remove_source(window, |_| {});
+
+        // Close reflow builds its track from the model rect (`dest`), while the
+        // PopOut must start from the visible `mid_slide` pose.
+        let target = TrackTarget {
+            window,
+            start: Pose::opaque(dest),
+            end: Pose::exit_popout(dest),
+            native_scale: false,
+        };
+        let mut timeline = MotionTimeline::with_capacity(1);
+        timeline.set_motion(crate::config::MotionSection {
+            compositor_slides: true,
+            reflow_or_swap_ms: 260,
+            ..Default::default()
+        });
+        let t0 = comp.origin.elapsed().as_nanos() as u64;
+        timeline.start_or_retarget(2, t0, TransitionKind::ReflowOrSwap, &[target]);
+        assert!(comp.prepare_transition(
+            &mut timeline,
+            t0,
+            None,
+            &[target],
+            &HashMap::new(),
+            None,
+            TransitionKind::ReflowOrSwap,
+            false,
+        ));
+        let node = &comp.stages[0].nodes[&window];
+        assert_eq!(node.start_pose, mid_slide);
+        assert_eq!(node.end_pose, Pose::exit_popout(mid_slide.rect));
         comp.cancel_and_hide();
     }
 }

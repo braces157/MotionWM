@@ -926,6 +926,26 @@ mod win_worker {
             == batch_seq
     }
 
+    /// Returns true when a newer command supersedes opening `target` on
+    /// `(monitor_id, window)`. A monitor-scoped submission for another display
+    /// leaves unrelated monitors' setup loops intact.
+    pub(super) fn is_target_superseded(
+        shared: &CaptureShared,
+        batch_seq: u64,
+        monitor_id: u32,
+        window: WindowId,
+    ) -> bool {
+        let guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.batch_seq == batch_seq {
+            return false;
+        }
+        guard.invalidate
+            || guard.finish_active
+            || guard.replace_all
+            || guard.replace_monitors.contains(&monitor_id)
+            || guard.evict_windows.contains(&window)
+    }
+
     struct RoInitGuard(bool);
     impl RoInitGuard {
         fn init() -> Self {
@@ -2802,10 +2822,16 @@ mod win_worker {
                             std::mem::take(&mut active)
                         };
                     for target in new_targets {
-                        if shared.shutdown.load(Ordering::Acquire)
-                            || !is_current_batch(&shared, active_batch_seq)
-                        {
+                        if shared.shutdown.load(Ordering::Acquire) {
                             break;
+                        }
+                        if is_target_superseded(
+                            &shared,
+                            active_batch_seq,
+                            target.monitor_id,
+                            target.window,
+                        ) {
+                            continue;
                         }
                         if origin.elapsed().as_nanos() as u64 >= target.deadline_ns {
                             continue;
@@ -3968,5 +3994,73 @@ mod tests {
         assert_eq!(ready.width, 200);
         assert_eq!(ready.content_hash, 0xBB);
         assert!(mgr.take_validated_frame(102).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn monitor_scoped_submission_does_not_supersede_other_monitors_target_setup() {
+        let shared = Arc::new(CaptureShared {
+            state: Mutex::new(WorkerCommandState {
+                batch_seq: 1,
+                ..Default::default()
+            }),
+            wake: Condvar::new(),
+            frame_signal: AtomicBool::new(false),
+            shutdown: AtomicBool::new(false),
+            active_sessions: AtomicUsize::new(0),
+            profiler: Mutex::new(AppRepaintProfiler::default()),
+            validated_frames: Mutex::new(Vec::new()),
+        });
+
+        // Monitor 1 submits a scoped workspace update while monitor 0 is still opening targets.
+        {
+            let mut guard = shared.state.lock().unwrap();
+            guard.batch_seq = 2;
+            guard.replace_all = false;
+            guard.replace_monitors.push(1);
+        }
+        assert!(!win_worker::is_target_superseded(
+            &shared,
+            1,
+            0,
+            WindowId(10)
+        ));
+        assert!(win_worker::is_target_superseded(
+            &shared,
+            1,
+            1,
+            WindowId(20)
+        ));
+
+        // Evicting a specific window supersedes only that window.
+        {
+            let mut guard = shared.state.lock().unwrap();
+            guard.evict_windows.push(WindowId(10));
+        }
+        assert!(win_worker::is_target_superseded(
+            &shared,
+            1,
+            0,
+            WindowId(10)
+        ));
+        assert!(!win_worker::is_target_superseded(
+            &shared,
+            1,
+            0,
+            WindowId(11)
+        ));
+
+        // Whole-batch replacement supersedes every monitor.
+        {
+            let mut guard = shared.state.lock().unwrap();
+            guard.replace_all = true;
+            guard.replace_monitors.clear();
+        }
+        assert!(win_worker::is_target_superseded(
+            &shared,
+            1,
+            0,
+            WindowId(11)
+        ));
     }
 }

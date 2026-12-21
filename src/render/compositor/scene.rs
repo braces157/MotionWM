@@ -5669,10 +5669,7 @@ mod win_scene {
         ));
     }
 
-    #[test]
-    fn cold_grow_enters_transaction_wait_stages_painted_frames_and_launches_atomically_when_ready()
-    {
-        use crate::render::compositor::validation::SafeEdgeBands;
+    fn two_window_wait_with_first_frame() -> (HybridCompositor, MotionTimeline, u64) {
         let area = Rect::new(0, 0, 2880, 1800);
         let display = super::tests::test_display("primary", true, area, 168, 120);
         let origin = Instant::now();
@@ -5809,7 +5806,7 @@ mod win_scene {
                 window: w1,
                 monitor_id: 0,
                 dominant_bg_bgra: None,
-                edge_bands: None::<SafeEdgeBands>,
+                edge_bands: None,
                 interior_edge_density: 1.0,
                 content_hash: 11,
                 frame_ns: Some(t1),
@@ -5829,6 +5826,39 @@ mod win_scene {
         );
         assert!(!comp.try_launch_pending(&mut timeline, t1));
 
+        (comp, timeline, t0)
+    }
+
+    #[test]
+    fn removing_required_window_launches_staged_sibling_once() {
+        let (mut comp, mut timeline, t0) = two_window_wait_with_first_frame();
+        let launch = t0 + 40_000_000;
+        assert!(!comp.try_launch_pending(&mut timeline, launch));
+        comp.remove_source(WindowId(2), |_| panic!("sibling stage must stay visible"));
+        assert!(!comp.stages[0].nodes.contains_key(&WindowId(2)));
+        assert!(comp.try_launch_pending(&mut timeline, launch));
+        assert!(!comp.has_pending_launch());
+        assert!(!timeline.is_deferred());
+        assert!(!comp.try_launch_pending(&mut timeline, launch + 1));
+        let node = &comp.stages[0].nodes[&WindowId(1)];
+        assert!(node.has_validated_gpu_surface);
+        assert!(matches!(
+            node.sm.state(),
+            WindowCompositorState::Compositing { started_ns, .. } if started_ns == launch
+        ));
+        comp.cancel_and_hide();
+    }
+
+    #[test]
+    fn cold_grow_enters_transaction_wait_stages_painted_frames_and_launches_atomically_when_ready()
+    {
+        use crate::render::compositor::validation::SafeEdgeBands;
+        let (mut comp, mut timeline, t0) = two_window_wait_with_first_frame();
+        let gen_id = timeline.generation();
+        let (w1, w2) = (WindowId(1), WindowId(2));
+        let from1 = comp.stages[0].nodes[&w1].start_pose.rect;
+        let from2 = comp.stages[0].nodes[&w2].start_pose.rect;
+        let to2 = comp.stages[0].nodes[&w2].end_pose.rect;
         // Tile 2 delivers FrameReady (ValidatedFrame): still staged until atomic launch!
         let t2 = t0 + 55_000_000;
         let f2 = make_frame(
@@ -5967,6 +5997,57 @@ mod win_scene {
         let _ = comp.after_placement(&mut timeline, &hwnds, &[], |_, _, _, base| base);
         assert!(comp.has_pending_launch());
         (comp, timeline, t0)
+    }
+
+    #[test]
+    fn wrong_monitor_and_stale_scale_frames_recycle_without_installing_a_surface() {
+        let (mut comp, mut timeline, t0) = cold_growth_fixture(TransitionKind::ReflowOrSwap);
+        let generation = timeline.generation();
+        let window = WindowId(1);
+        let now = t0 + 30_000_000;
+        for (monitor_id, frame_monitor, dpi) in [(1, 1, 168), (0, 1, 168), (0, 0, 96)] {
+            let mut frame = make_frame(&comp.dev.gpu, generation, window, 128, 64);
+            frame.monitor_id = frame_monitor;
+            frame.capture_scale.dpi_x = dpi;
+            let texture = frame.texture.clone();
+            let recycled = comp.on_capture_event(
+                CaptureEvent::FrameReady {
+                    generation,
+                    window,
+                    monitor_id,
+                    dominant_bg_bgra: None,
+                    edge_bands: None,
+                    interior_edge_density: 1.0,
+                    content_hash: 42,
+                    frame_ns: Some(now),
+                    capture_startup_us: None,
+                    saw_transient: false,
+                    exposed_cells: Some(0),
+                    readback_slot: None,
+                    frame_seq: 1,
+                    frame_token: 1,
+                    newest_received_seq: 1,
+                    client_paint_ms: None,
+                    reason: HandoffReason::ValidatedFrame,
+                },
+                Some(frame),
+                now,
+            );
+            assert_eq!(recycled, Some(texture));
+            assert_eq!(comp.pool_stats().uploads, 0);
+            assert!(!comp.try_launch_pending(&mut timeline, now));
+            let node = &comp.stages[0].nodes[&window];
+            assert!(!node.has_validated_gpu_surface);
+            assert_eq!(node.authoritative, AuthoritativeContent::SourceSnapshot);
+            assert!(
+                comp.pending_launch
+                    .as_ref()
+                    .unwrap()
+                    .staged_surfaces
+                    .is_empty()
+            );
+        }
+        comp.cancel_and_hide();
     }
 
     #[test]

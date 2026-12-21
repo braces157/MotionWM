@@ -9,6 +9,7 @@ mod profiles;
 mod workspace;
 use profiles::{LayoutPreset, MonitorOptions};
 pub use workspace::AutoLayout;
+use workspace::LayoutSource;
 
 use crate::layout::dwindle::{
     DEFAULT_SPLIT_RATIO_BPS, DwindleTree, InsertionSide, MAX_SPLIT_RATIO_BPS, MIN_SPLIT_RATIO_BPS,
@@ -157,10 +158,8 @@ struct AuthoritativeWorkspace {
     stacks: Vec<Vec<WindowId>>,
     #[serde(skip)]
     preselect: Option<Direction>,
-    #[serde(default)]
-    manual_layout: bool,
-    #[serde(default)]
-    automatic_layout: bool,
+    #[serde(flatten)]
+    layout_source: LayoutSource,
     equal_tiles: Vec<EqualTile>,
     dwindle: DwindleTree,
     floating: Vec<WindowId>,
@@ -178,8 +177,7 @@ impl Default for AuthoritativeWorkspace {
             main_ratio_bps: DEFAULT_SPLIT_RATIO_BPS,
             stacks: Vec::new(),
             preselect: None,
-            manual_layout: false,
-            automatic_layout: false,
+            layout_source: LayoutSource::Default,
             equal_tiles: Vec::new(),
             dwindle: DwindleTree::new(InsertionSide::Second),
             floating: Vec::new(),

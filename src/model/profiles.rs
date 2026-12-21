@@ -126,11 +126,10 @@ impl WorkspaceModel {
                 let mode = mon.default_mode_for(i);
                 let ws = &mut mon.workspaces[i];
                 ws.scrolling_columns = mon.options.columns(i);
-                if !ws.manual_layout
-                    && (mon.options.profile(i).and_then(|p| p.mode).is_some()
-                        || old_options.profile(i).and_then(|p| p.mode).is_some())
+                if mon.options.profile(i).and_then(|p| p.mode).is_some()
+                    || old_options.profile(i).and_then(|p| p.mode).is_some()
                 {
-                    ws.mode = mode;
+                    ws.apply_default(mode);
                 }
             }
         }
@@ -274,9 +273,7 @@ impl WorkspaceModel {
             let mode = monitor.default_mode_for(slot);
             let ws = &mut monitor.workspaces[slot];
             ws.scrolling_columns = monitor.options.columns(slot);
-            if !ws.manual_layout {
-                ws.mode = mode;
-            }
+            ws.apply_default(mode);
         }
         self.focused_monitor = dest;
         Ok(())

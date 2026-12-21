@@ -339,10 +339,8 @@ impl Session {
                     return false;
                 }
                 ws.ensure_focus();
-                if !ws.manual_layout
-                    && let Some(mode) = mon.options.profile(i).and_then(|p| p.mode)
-                {
-                    ws.mode = mode;
+                if let Some(mode) = mon.options.profile(i).and_then(|p| p.mode) {
+                    ws.apply_default(mode);
                 }
                 if i < mon.workspaces.len() {
                     mon.workspaces[i] = ws;

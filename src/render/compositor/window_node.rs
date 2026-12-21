@@ -702,15 +702,16 @@ mod win_node {
             apply_clip_radii(&self.clip, radius_px)
         }
 
-        pub fn set_backdrop_color(&mut self, gpu: &D3d11Context, bgra: [u8; 4]) -> Result<()> {
+        pub fn set_backdrop_color(&mut self, gpu: &D3d11Context, bgra: [u8; 4]) -> Result<bool> {
             if self.backdrop_bgra != bgra {
                 fill_1x1_surface(gpu, &self.backdrop_surface, bgra)?;
                 self.backdrop_bgra = bgra;
+                return Ok(true);
             }
-            Ok(())
+            Ok(false)
         }
 
-        pub fn set_edge_bands(&mut self, gpu: &D3d11Context, bands: SafeEdgeBands) -> Result<()> {
+        pub fn set_edge_bands(&mut self, gpu: &D3d11Context, bands: SafeEdgeBands) -> Result<bool> {
             if self.current_edge_bands != Some(bands) {
                 fill_band_surface(
                     gpu,
@@ -734,8 +735,9 @@ mod win_node {
                     &bands.reflow_colors,
                 )?;
                 self.current_edge_bands = Some(bands);
+                return Ok(true);
             }
-            Ok(())
+            Ok(false)
         }
 
         pub fn set_border_color(&mut self, gpu: &D3d11Context, bgra: [u8; 4]) -> Result<()> {

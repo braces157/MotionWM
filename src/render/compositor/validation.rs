@@ -2330,7 +2330,14 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
         static BYTECODE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
         BYTECODE
             .get_or_init(|| {
+                struct LibraryGuard(windows::Win32::Foundation::HMODULE);
+                impl Drop for LibraryGuard {
+                    fn drop(&mut self) {
+                        let _ = unsafe { windows::Win32::Foundation::FreeLibrary(self.0) };
+                    }
+                }
                 let module = unsafe { LoadLibraryW(w!("d3dcompiler_47.dll")) }.ok()?;
+                let _lib = LibraryGuard(module);
                 let proc = unsafe { GetProcAddress(module, PCSTR(c"D3DCompile".as_ptr().cast())) }?;
                 let d3d_compile: D3dCompileFn = unsafe { std::mem::transmute(proc) };
                 let src = HLSL_GRID_SHADER.as_bytes();
@@ -2351,8 +2358,8 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
                         &mut errs,
                     )
                 };
-                if hr.is_err() {
-                    if let Some(blob) = errs {
+                let bytes = if hr.is_err() {
+                    if let Some(blob) = errs.take() {
                         let ptr = unsafe { blob.GetBufferPointer() } as *const u8;
                         let len = unsafe { blob.GetBufferSize() };
                         let msg = String::from_utf8_lossy(unsafe {
@@ -2360,15 +2367,22 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
                         });
                         eprintln!("MotionWM compute shader compile failed: {msg}");
                     }
-                    return None;
-                }
-                let blob = code?;
-                let ptr = unsafe { blob.GetBufferPointer() } as *const u8;
-                let len = unsafe { blob.GetBufferSize() };
-                if ptr.is_null() || len == 0 {
-                    return None;
-                }
-                Some(unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec())
+                    None
+                } else if let Some(blob) = code.take() {
+                    let ptr = unsafe { blob.GetBufferPointer() } as *const u8;
+                    let len = unsafe { blob.GetBufferSize() };
+                    if ptr.is_null() || len == 0 {
+                        None
+                    } else {
+                        Some(unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec())
+                    }
+                } else {
+                    None
+                };
+                // Drop COM blobs owned by d3dcompiler_47.dll before `_lib` unloads it.
+                drop(code);
+                drop(errs);
+                bytes
             })
             .as_deref()
     }

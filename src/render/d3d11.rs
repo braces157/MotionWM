@@ -155,6 +155,33 @@ impl D3d11Context {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Submits pending D3D11 immediate-context commands and processes deferred
+    /// destruction of released GPU textures/shared WGC surfaces.
+    pub fn flush(&self) {
+        let _guard = self.lock_context();
+        unsafe {
+            self.immediate_context().Flush();
+        }
+    }
+
+    /// Flushes deferred D3D11 destructions and releases idle GPU driver
+    /// scratch/staging memory back to the OS.
+    pub fn trim_gpu_memory(&self) {
+        use windows::Win32::Graphics::Dxgi::IDXGIDevice3;
+        use windows::core::Interface;
+
+        let _guard = self.lock_context();
+        unsafe {
+            self.immediate_context().ClearState();
+            self.immediate_context().Flush();
+        }
+        if let Ok(dxgi3) = self.dxgi_device.cast::<IDXGIDevice3>() {
+            unsafe {
+                dxgi3.Trim();
+            }
+        }
+    }
+
     /// Checks whether the GPU adapter was reset or removed (display sleep / TDR).
     pub fn check_device_healthy(&self) -> Result<(), D3d11Error> {
         match unsafe { self.device.GetDeviceRemovedReason() } {

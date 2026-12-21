@@ -144,6 +144,7 @@ mod hover_tests {
 #[cfg(windows)]
 pub mod live {
     use std::collections::HashMap;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -159,7 +160,7 @@ pub mod live {
     use crate::config::MotionConfig;
     use crate::controller::{Controller, ExternalWindowEvent};
     use crate::displays::{DisplayInfo, inspect_displays};
-    use crate::input::{InputAction, broadcast_wincast_toggle, cursor_position};
+    use crate::input::{InputAction, cursor_position};
     use crate::ipc::{
         DEFAULT_INSTANCE_MUTEX, DEFAULT_IPC_PIPE, IpcRequest, IpcResponse, SingleInstanceGuard,
         serve_one_request,
@@ -609,7 +610,11 @@ pub mod live {
     }
 
     #[derive(Default)]
-    struct PendingHides(HashMap<isize, (WindowId, u64)>);
+    struct PendingHides {
+        deadlines: HashMap<isize, (WindowId, u64)>,
+        batch: Vec<SystemEvent>,
+        seen: std::collections::HashSet<(isize, bool)>,
+    }
 
     impl PendingHides {
         fn next_event(
@@ -618,7 +623,22 @@ pub mod live {
             managed: &HashMap<isize, ManagedMeta>,
             now_ms: u64,
         ) -> Option<SystemEvent> {
-            for event in events.try_iter() {
+            if self.batch.is_empty() {
+                self.batch.extend(events.try_iter());
+                // Keep the last of each change in its original position. Coalesce
+                // before deferring hides so even a deferred hide is a barrier.
+                self.batch.reverse();
+                self.seen.clear();
+                self.batch.retain(|event| match *event {
+                    SystemEvent::LocationChanged { hwnd } => self.seen.insert((hwnd, false)),
+                    SystemEvent::WindowTitleChanged { hwnd } => self.seen.insert((hwnd, true)),
+                    _ => {
+                        self.seen.clear();
+                        true
+                    }
+                });
+            }
+            while let Some(event) = self.batch.pop() {
                 let hwnd = match event {
                     SystemEvent::WindowHidden { hwnd } => hwnd,
                     // A destroy callback can run while the HWND is still valid.
@@ -633,11 +653,11 @@ pub mod live {
                     _ => return Some(event),
                 };
                 if let Some(meta) = managed.get(&hwnd) {
-                    self.0
+                    self.deadlines
                         .insert(hwnd, (meta.window_id, now_ms + HIDE_GRACE_MS));
                 }
             }
-            self.0
+            self.deadlines
                 .extract_if(|_, (_, deadline)| now_ms >= *deadline)
                 .find_map(|(hwnd, (id, _))| {
                     managed
@@ -648,7 +668,7 @@ pub mod live {
         }
 
         fn wait_ms(&self, now_ms: u64, idle_wait: u32) -> u32 {
-            self.0
+            self.deadlines
                 .values()
                 .map(|(_, deadline)| deadline.saturating_sub(now_ms))
                 .min()
@@ -657,7 +677,7 @@ pub mod live {
         }
     }
 
-    /// Runs the full opt-in live Windows desktop session wiring items 1–6:
+    /// Runs the full opt-in live Windows desktop session wiring items 1ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã¢â‚¬Å“6:
     /// - EnumWindows + SetWinEventHook live window tracking & RuleEngine filtering
     /// - WH_KEYBOARD_LL global hotkey & bare-Win Wincast routing
     /// - Per-monitor animated preview overlays + compositor clock pacing + 350 ms watchdog
@@ -828,7 +848,7 @@ pub mod live {
         apply_all_decorations(&mut controller, &by_hwnd, initial_highlighted, &config);
 
         // Start GlazeWM-compatible WebSocket server for YASB / Caelestia / Zebar / custom bars.
-        let initial_snap = build_bar_snapshot(controller.model(), &by_hwnd);
+        let initial_snap = build_bar_snapshot(controller.model(), &by_hwnd, &hwnd_by_win);
         let bar_ws = if config.bar_compat.enabled {
             let ws_wake = Arc::clone(&wake_fn);
             match CompatWsServer::start_with_wake(
@@ -854,14 +874,18 @@ pub mod live {
             None
         };
 
-        let mut bars_started = false;
+        let mut bars_child = None;
         if let Some(ws) = &bar_ws {
             ws.set_appearance(&config.appearance);
-            bars_started = start_bars(&config, ws);
-            if bars_started && config.appearance.stack_tabs {
+            ensure_bars(&mut bars_child, controller.model(), &config, Some(ws));
+            if tabs_available(&config, bar_ws.as_ref()) {
                 controller.model_mut().configure_profiles(&config, true);
                 reapply_visible_bounds(&mut controller, &by_hwnd, initial_highlighted, &config);
-                ws.update_snapshot(build_bar_snapshot(controller.model(), &by_hwnd));
+                ws.update_snapshot(build_bar_snapshot(
+                    controller.model(),
+                    &by_hwnd,
+                    &hwnd_by_win,
+                ));
                 ws.publish_event("workspace_updated", json!({}));
             }
         }
@@ -911,6 +935,8 @@ pub mod live {
         let mut last_seen_input_tick: u32 = last_input_tick_ms();
         let mut last_passed_key_seq: u64 = crate::win32::hooks::passed_app_key_seq();
         let mut last_idle_cursor = cursor_position();
+        let mut last_title_foreground = None;
+        let mut wincast_message = None;
         let mut pending_hides = PendingHides::default();
         let mut pending_decorations = PendingDecorations::default();
         let mut due_decorations: Vec<WindowId> = Vec::new();
@@ -1028,6 +1054,7 @@ pub mod live {
                         &by_hwnd,
                         &config,
                         bar_ws.as_ref(),
+                        &mut bars_child,
                         ManagerCommand::FocusWindow {
                             window: meta.window_id,
                         },
@@ -1111,6 +1138,7 @@ pub mod live {
                                     &by_hwnd,
                                     &config,
                                     bar_ws.as_ref(),
+                                    &mut bars_child,
                                     ManagerCommand::SwitchWorkspace {
                                         monitor: Some(mon_idx),
                                         workspace: ws,
@@ -1132,7 +1160,12 @@ pub mod live {
                                 launcher_focus =
                                     LauncherFocus::begin(&controller, meta, &config, pid, now_ms);
                             }
-                            if broadcast_wincast_toggle(&config.input.bare_win_message).is_err() {
+                            if broadcast_wincast_toggle(
+                                &config.input.bare_win_message,
+                                &mut wincast_message,
+                            )
+                            .is_err()
+                            {
                                 launcher_focus = None;
                             }
                         }
@@ -1160,6 +1193,7 @@ pub mod live {
                                 &by_hwnd,
                                 &config,
                                 bar_ws.as_ref(),
+                                &mut bars_child,
                                 cmd,
                                 command_start_ns(cmd, now_ns, origin),
                                 &mut pending_focus,
@@ -1221,6 +1255,7 @@ pub mod live {
                         in_resize,
                         last_binding_mode.1.clone(),
                         &by_hwnd,
+                        &hwnd_by_win,
                     );
                     let modes = snap.binding_modes_json();
                     ws.update_snapshot(snap);
@@ -1240,7 +1275,7 @@ pub mod live {
                     CompatCommand::SendToWorkspace { ref name }
                     | CompatCommand::FocusWorkspace { ref name }
                     | CompatCommand::MoveToWorkspace { ref name } => {
-                        let snap = build_bar_snapshot(model, &by_hwnd);
+                        let snap = build_bar_snapshot(model, &by_hwnd, &hwnd_by_win);
                         let Some((mon, workspace)) = config
                             .workspaces
                             .iter()
@@ -1340,6 +1375,7 @@ pub mod live {
                     &by_hwnd,
                     &config,
                     bar_ws.as_ref(),
+                    &mut bars_child,
                     command,
                     command_start_ns(command, now_ns, origin),
                     &mut pending_focus,
@@ -1365,6 +1401,7 @@ pub mod live {
                     &rules,
                     &config,
                     bar_ws.as_ref(),
+                    &mut bars_child,
                     &mut next_win_id,
                     &mut by_hwnd,
                     &mut hwnd_by_win,
@@ -1399,7 +1436,7 @@ pub mod live {
                         if let Some(mut model) = reconciled {
                             model.configure_profiles(
                                 &config,
-                                bars_started && config.appearance.stack_tabs,
+                                tabs_available(&config, bar_ws.as_ref()),
                             );
                             renderer.cancel_and_hide();
                             pacer.set_active(false);
@@ -1426,10 +1463,17 @@ pub mod live {
                             let focused = controller.model().focused_window();
                             apply_all_decorations(&mut controller, &by_hwnd, focused, &config);
                             last_foreground = controller.backend().foreground_hwnd();
+                            ensure_bars(
+                                &mut bars_child,
+                                controller.model(),
+                                &config,
+                                bar_ws.as_ref(),
+                            );
                             if !placement_pending && let Some(ws) = bar_ws.as_ref() {
                                 ws.update_snapshot(build_bar_snapshot(
                                     controller.model(),
                                     &by_hwnd,
+                                    &hwnd_by_win,
                                 ));
                                 ws.publish_event("monitor_updated", json!({}));
                             }
@@ -1489,6 +1533,7 @@ pub mod live {
                         &mut hwnd_by_win,
                         &config,
                         bar_ws.as_ref(),
+                        &mut bars_child,
                         now_ns,
                         &mut pending_focus,
                         &mut pending_decorations,
@@ -1529,15 +1574,12 @@ pub mod live {
                 && let Some(ws) = &bar_ws
             {
                 ws.set_appearance(&config.appearance);
-                if !bars_started {
-                    bars_started = start_bars(&config, ws);
-                }
             }
             let mut placement_error = None;
             if layout_changed {
                 let mut next = controller.model().clone();
                 apply_layout_defaults(&mut next, Some(&previous.layout), &config);
-                next.configure_profiles(&config, bars_started && config.appearance.stack_tabs);
+                next.configure_profiles(&config, tabs_available(&config, bar_ws.as_ref()));
                 let placement = controller.install_desktop(next, config.motion, now_ns, false);
                 placement_pending = placement.is_err();
                 if let Err(err) = placement {
@@ -1561,12 +1603,18 @@ pub mod live {
             if (ipc_outcome.reloaded || previous_paused != controller.model().is_paused())
                 && let Some(ws) = &bar_ws
             {
-                ws.update_snapshot(build_bar_snapshot(controller.model(), &by_hwnd));
+                ensure_bars(&mut bars_child, controller.model(), &config, Some(ws));
+                ws.update_snapshot(build_bar_snapshot(
+                    controller.model(),
+                    &by_hwnd,
+                    &hwnd_by_win,
+                ));
                 ws.publish_event("workspace_updated", json!({}));
             }
 
             // 4b. Share the throttled hit test for hover decoration and opt-in pointer focus.
-            if take_mouse_moved() {
+            let mouse_moved = take_mouse_moved();
+            if mouse_moved {
                 hover_dirty = true;
             }
             let pointer_enabled =
@@ -1621,6 +1669,7 @@ pub mod live {
                             &by_hwnd,
                             &config,
                             bar_ws.as_ref(),
+                            &mut bars_child,
                             ManagerCommand::FocusWindow { window },
                             now_ns,
                             &mut pending_focus,
@@ -1745,6 +1794,7 @@ pub mod live {
                             &by_hwnd,
                             &config,
                             bar_ws.as_ref(),
+                            &mut bars_child,
                             ManagerCommand::FloatRefusing {
                                 window,
                                 actual: observed,
@@ -1765,7 +1815,11 @@ pub mod live {
                     )
                 }) && let Some(ws) = bar_ws.as_ref()
                 {
-                    ws.update_snapshot(build_bar_snapshot(controller.model(), &by_hwnd));
+                    ws.update_snapshot(build_bar_snapshot(
+                        controller.model(),
+                        &by_hwnd,
+                        &hwnd_by_win,
+                    ));
                     ws.publish_event("workspace_updated", json!({}));
                 }
                 if !controller.has_active_previews() && renderer.has_post_slide_hold() {
@@ -1816,13 +1870,17 @@ pub mod live {
                     if let Some(fg_hwnd) = foreground
                         && let Some(wid) = by_hwnd.get(&fg_hwnd).map(|meta| meta.window_id)
                     {
-                        let title_refreshed = refresh_window_title(
-                            fg_hwnd,
-                            &controller,
-                            &mut renderer,
-                            &mut by_hwnd,
-                            bar_ws.as_ref(),
-                        );
+                        let title_refreshed = (!mouse_moved
+                            || user_acted_in_app
+                            || foreground != last_title_foreground)
+                            && refresh_window_title(
+                                fg_hwnd,
+                                &controller,
+                                &mut renderer,
+                                &mut by_hwnd,
+                                bar_ws.as_ref(),
+                                &hwnd_by_win,
+                            );
                         if title_refreshed
                             && by_hwnd.get(&fg_hwnd).is_some_and(|meta| {
                                 matches!(rules.evaluate(&meta.identity()), WindowRuleAction::Ignore)
@@ -1838,6 +1896,7 @@ pub mod live {
                                 &mut hwnd_by_win,
                                 &config,
                                 bar_ws.as_ref(),
+                                &mut bars_child,
                                 now_ns,
                                 &mut pending_focus,
                                 &mut pending_decorations,
@@ -1848,6 +1907,7 @@ pub mod live {
                             renderer.invalidate_user_content(wid);
                         }
                     }
+                    last_title_foreground = foreground;
                     last_idle_cursor = cur_pos;
                     if let ActiveRenderer::Hybrid { compositor, .. } = &mut renderer {
                         compositor.expire_departures();
@@ -1860,6 +1920,12 @@ pub mod live {
                             );
                         }
                     }
+                    ensure_bars(
+                        &mut bars_child,
+                        controller.model(),
+                        &config,
+                        bar_ws.as_ref(),
+                    );
                 }
             }
 
@@ -1922,6 +1988,10 @@ pub mod live {
         renderer.clear_capture();
         renderer.cancel_and_hide();
         drop(bar_ws);
+        if let Some(mut child) = bars_child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         let saved = Session::capture(
             controller.model(),
             &display_keys(&last_displays),
@@ -2024,7 +2094,7 @@ pub mod live {
         renderer: &mut ActiveRenderer,
         now_ns: u64,
     ) {
-        if renderer.is_visible() {
+        if !renderer.can_warm_cache() {
             return;
         }
         let mut placements = Vec::with_capacity(16);
@@ -2077,6 +2147,7 @@ pub mod live {
         by_hwnd: &HashMap<isize, ManagedMeta>,
         config: &MotionConfig,
         bar_ws: Option<&CompatWsServer>,
+        bars_child: &mut Option<std::process::Child>,
         command: ManagerCommand,
         now_ns: u64,
         pending_focus: &mut Option<PendingFocus>,
@@ -2268,8 +2339,15 @@ pub mod live {
             transition.focused_window_after,
             config.appearance.hover_highlight,
         );
+        let mut decorated = [None; 8];
+        let mut decorated_len = 0usize;
         let mut schedule_decorate = |id: WindowId, controller: &mut Controller<Win32Backend>| {
+            if decorated[..decorated_len].contains(&Some(id)) {
+                return;
+            }
             if let Some(meta) = hwnd_by_win.get(&id).and_then(|hwnd| by_hwnd.get(hwnd)) {
+                decorated[decorated_len] = Some(id);
+                decorated_len += 1;
                 decorate(controller, meta, highlighted, config);
                 pending_decorations.schedule(id, now_ms);
             }
@@ -2316,8 +2394,9 @@ pub mod live {
             schedule_decorate(window, controller);
         }
 
+        ensure_bars(bars_child, controller.model(), config, bar_ws);
         if let Some(ws) = bar_ws {
-            let snap = build_bar_snapshot(controller.model(), by_hwnd);
+            let snap = build_bar_snapshot(controller.model(), by_hwnd, hwnd_by_win);
             let event_name = match command {
                 ManagerCommand::DropTile { .. }
                     if transition.before.iter().any(|p| {
@@ -2430,6 +2509,7 @@ pub mod live {
         renderer: &mut ActiveRenderer,
         by_hwnd: &mut HashMap<isize, ManagedMeta>,
         bar_ws: Option<&CompatWsServer>,
+        hwnd_by_win: &HashMap<WindowId, isize>,
     ) -> bool {
         let Some(meta) = by_hwnd.get_mut(&hwnd) else {
             return false;
@@ -2447,7 +2527,7 @@ pub mod live {
         meta.bar_meta.title = new_title;
         renderer.invalidate_user_content(wid);
         if let Some(ws) = bar_ws {
-            ws.update_snapshot(build_bar_snapshot(controller.model(), by_hwnd));
+            ws.update_snapshot(build_bar_snapshot(controller.model(), by_hwnd, hwnd_by_win));
             let event = if controller.model().focused_window() == Some(wid) {
                 "focus_changed"
             } else {
@@ -2469,6 +2549,7 @@ pub mod live {
         hwnd_by_win: &mut HashMap<WindowId, isize>,
         config: &MotionConfig,
         bar_ws: Option<&CompatWsServer>,
+        bars_child: &mut Option<std::process::Child>,
         now_ns: u64,
         pending_focus: &mut Option<PendingFocus>,
         pending_decorations: &mut PendingDecorations,
@@ -2498,6 +2579,7 @@ pub mod live {
             by_hwnd,
             config,
             bar_ws,
+            bars_child,
             ManagerCommand::CloseWindow { window: Some(id) },
             now_ns,
             pending_focus,
@@ -2519,6 +2601,7 @@ pub mod live {
         rules: &RuleEngine,
         config: &MotionConfig,
         bar_ws: Option<&CompatWsServer>,
+        bars_child: &mut Option<std::process::Child>,
         next_win_id: &mut u32,
         by_hwnd: &mut HashMap<isize, ManagedMeta>,
         hwnd_by_win: &mut HashMap<WindowId, isize>,
@@ -2553,6 +2636,7 @@ pub mod live {
                     hwnd_by_win,
                     config,
                     bar_ws,
+                    bars_child,
                     now_ns,
                     pending_focus,
                     pending_decorations,
@@ -2580,6 +2664,7 @@ pub mod live {
                             by_hwnd,
                             config,
                             bar_ws,
+                            bars_child,
                             ManagerCommand::FocusWindow {
                                 window: meta.window_id,
                             },
@@ -2665,7 +2750,11 @@ pub mod live {
                             reapply_visible_bounds(controller, by_hwnd, highlighted, config);
                             sync_visible_windows(controller.model(), renderer);
                             if let Some(ws) = bar_ws {
-                                ws.update_snapshot(build_bar_snapshot(controller.model(), by_hwnd));
+                                ws.update_snapshot(build_bar_snapshot(
+                                    controller.model(),
+                                    by_hwnd,
+                                    hwnd_by_win,
+                                ));
                             }
                         }
                     } else {
@@ -2695,6 +2784,7 @@ pub mod live {
                             by_hwnd,
                             config,
                             bar_ws,
+                            bars_child,
                             command,
                             now_ns,
                             pending_focus,
@@ -2712,7 +2802,7 @@ pub mod live {
                 }
             }
             SystemEvent::WindowTitleChanged { hwnd } => {
-                if refresh_window_title(hwnd, controller, renderer, by_hwnd, bar_ws)
+                if refresh_window_title(hwnd, controller, renderer, by_hwnd, bar_ws, hwnd_by_win)
                     && by_hwnd.get(&hwnd).is_some_and(|meta| {
                         matches!(rules.evaluate(&meta.identity()), WindowRuleAction::Ignore)
                     })
@@ -2727,6 +2817,7 @@ pub mod live {
                         hwnd_by_win,
                         config,
                         bar_ws,
+                        bars_child,
                         now_ns,
                         pending_focus,
                         pending_decorations,
@@ -2750,6 +2841,7 @@ pub mod live {
                         by_hwnd,
                         config,
                         bar_ws,
+                        bars_child,
                         ManagerCommand::MinimizeWindow {
                             window: meta.window_id,
                         },
@@ -2833,6 +2925,7 @@ pub mod live {
                         by_hwnd,
                         config,
                         bar_ws,
+                        bars_child,
                         command,
                         now_ns,
                         pending_focus,
@@ -2887,6 +2980,7 @@ pub mod live {
                             by_hwnd,
                             config,
                             bar_ws,
+                            bars_child,
                             ManagerCommand::SetNativeFullscreen {
                                 window: win_id,
                                 active: is_fs,
@@ -3064,22 +3158,71 @@ pub mod live {
             .expect("active workspace")
     }
 
-    fn start_bars(config: &MotionConfig, server: &CompatWsServer) -> bool {
-        let endpoint = server.local_addr();
-        use std::os::windows::process::CommandExt;
-        if !endpoint.ip().is_loopback()
-            || endpoint.port() == 0
-            || !(config.appearance.stack_tabs || config.appearance.border_width > 0)
-        {
-            return false;
-        }
-        let Ok(exe) = std::env::current_exe() else {
-            return false;
+    fn broadcast_wincast_toggle(
+        name: &str,
+        cache: &mut Option<(String, u32)>,
+    ) -> Result<(), String> {
+        use windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW;
+        use windows::core::HSTRING;
+        let msg = match cache {
+            Some((key, id)) if key == name => *id,
+            _ => {
+                let id = unsafe { RegisterWindowMessageW(&HSTRING::from(name)) };
+                if id == 0 {
+                    return Err(format!("RegisterWindowMessageW('{name}') failed"));
+                }
+                *cache = Some((name.to_owned(), id));
+                id
+            }
         };
-        let ui = exe.with_file_name("MotionWMSettings.exe");
-        if !ui.is_file() {
-            return false;
+        let hwnd = crate::input::wincast_receiver()?;
+        unsafe { PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0)) }.map_err(|e| e.to_string())
+    }
+
+    fn model_needs_bars(model: &WorkspaceModel, config: &MotionConfig) -> bool {
+        config.appearance.border_width > 0
+            || (config.appearance.stack_tabs && model.has_any_stack())
+    }
+
+    fn bars_executable(server: &CompatWsServer) -> Option<PathBuf> {
+        let endpoint = server.local_addr();
+        if !endpoint.ip().is_loopback() || endpoint.port() == 0 {
+            return None;
         }
+        let ui = std::env::current_exe()
+            .ok()?
+            .with_file_name("MotionWMSettings.exe");
+        ui.is_file().then_some(ui)
+    }
+
+    // The layout needs to reserve tab space on the very first stack command.
+    fn tabs_available(config: &MotionConfig, server: Option<&CompatWsServer>) -> bool {
+        config.appearance.stack_tabs && server.and_then(bars_executable).is_some()
+    }
+
+    fn ensure_bars(
+        child: &mut Option<std::process::Child>,
+        model: &WorkspaceModel,
+        config: &MotionConfig,
+        server: Option<&CompatWsServer>,
+    ) {
+        if let Some(process) = child {
+            if matches!(process.try_wait(), Ok(None)) {
+                return;
+            }
+            *child = None;
+        }
+        if let Some(server) = server
+            && model_needs_bars(model, config)
+        {
+            *child = start_bars(server);
+        }
+    }
+
+    fn start_bars(server: &CompatWsServer) -> Option<std::process::Child> {
+        use std::os::windows::process::CommandExt;
+        let ui = bars_executable(server)?;
+        let endpoint = server.local_addr();
         let mut cmd = std::process::Command::new(ui);
         cmd.env("MOTIONWM_BAR_PID", std::process::id().to_string())
             .env("MOTIONWM_BAR_TOKEN", server.session_token())
@@ -3087,7 +3230,7 @@ pub mod live {
             .arg("--endpoint")
             .arg(endpoint.to_string())
             .creation_flags(0x08000000);
-        cmd.spawn().is_ok()
+        cmd.spawn().ok()
     }
 
     fn apply_layout_defaults(
@@ -3272,9 +3415,10 @@ pub mod live {
     fn build_bar_snapshot(
         model: &WorkspaceModel,
         by_hwnd: &HashMap<isize, ManagedMeta>,
+        hwnd_by_win: &HashMap<WindowId, isize>,
     ) -> BarStateSnapshot {
         let ((resize, _), name) = KeyboardHookGuard::mode_snapshot();
-        bar_snapshot_for_mode(model, resize, name, by_hwnd)
+        bar_snapshot_for_mode(model, resize, name, by_hwnd, hwnd_by_win)
     }
 
     fn bar_snapshot_for_mode(
@@ -3282,11 +3426,12 @@ pub mod live {
         in_resize_mode: bool,
         name: Option<String>,
         by_hwnd: &HashMap<isize, ManagedMeta>,
+        hwnd_by_win: &HashMap<WindowId, isize>,
     ) -> BarStateSnapshot {
         let mut snapshot = BarStateSnapshot::from_model(model, in_resize_mode, &|win_id| {
-            by_hwnd
-                .values()
-                .find(|m| m.window_id == win_id)
+            hwnd_by_win
+                .get(&win_id)
+                .and_then(|h| by_hwnd.get(h))
                 .map(|m| m.bar_meta.clone())
         });
         snapshot.custom_mode = name;
@@ -3363,42 +3508,59 @@ pub mod live {
         }
     }
 
+    struct EmergencyWatchdog {
+        shutdown: OwnedHandle,
+        thread: Option<thread::JoinHandle<()>>,
+    }
+
+    impl Drop for EmergencyWatchdog {
+        fn drop(&mut self) {
+            use windows::Win32::{Foundation::HANDLE, System::Threading::SetEvent};
+            let _ = unsafe { SetEvent(HANDLE(self.shutdown.as_raw_handle())) };
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
     /// Independent OS thread that uncloaks every hidden window if `Local\MotionWM_EmergencyStop_V1`
     /// is signaled, even if the main Win32 loop is hung.
     fn spawn_emergency_stop_watchdog(
         journal: RecoveryJournal,
         shutdown_flag: Arc<AtomicBool>,
-    ) -> Option<thread::JoinHandle<()>> {
-        use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
-        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
-        use windows::core::PCWSTR;
+    ) -> Option<EmergencyWatchdog> {
+        use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForMultipleObjects};
+        use windows::core::HSTRING;
 
-        let wide: Vec<u16> = EMERGENCY_STOP_EVENT_NAME
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let event = unsafe { CreateEventW(None, true, false, PCWSTR(wide.as_ptr())) }.ok()?;
-        let raw_event = event.0 as usize;
-
-        thread::Builder::new()
+        let stop = unsafe {
+            OwnedHandle::from_raw_handle(
+                CreateEventW(None, true, false, &HSTRING::from(EMERGENCY_STOP_EVENT_NAME))
+                    .ok()?
+                    .0,
+            )
+        };
+        let shutdown =
+            unsafe { OwnedHandle::from_raw_handle(CreateEventW(None, true, false, None).ok()?.0) };
+        // The guard keeps shutdown alive until the worker has joined.
+        let raw_shutdown = shutdown.as_raw_handle() as usize;
+        let thread = thread::Builder::new()
             .name("motionwm-emergency-recovery".to_owned())
             .spawn(move || {
-                let handle = windows::Win32::Foundation::HANDLE(raw_event as *mut _);
-                while !shutdown_flag.load(Ordering::Acquire) {
-                    let wait = unsafe { WaitForSingleObject(handle, 250) };
-                    if wait == WAIT_OBJECT_0 {
-                        shutdown_flag.store(true, Ordering::Release);
-                        // Allow normal teardown to finish first. A blocked UI
-                        // leaves the recovery records and shell tags for a retry.
-                        thread::sleep(Duration::from_millis(350));
-                        let mut backend = Win32Backend::for_watchdog();
-                        let _ = journal.restore_snapshot(&mut backend);
-                        break;
-                    }
+                let events = [HANDLE(stop.as_raw_handle()), HANDLE(raw_shutdown as *mut _)];
+                if unsafe { WaitForMultipleObjects(&events, false, INFINITE) } == WAIT_OBJECT_0 {
+                    shutdown_flag.store(true, Ordering::Release);
+                    // Give normal teardown time to restore the windows first.
+                    thread::sleep(Duration::from_millis(350));
+                    let mut backend = Win32Backend::for_watchdog();
+                    let _ = journal.restore_snapshot(&mut backend);
                 }
-                let _ = unsafe { CloseHandle(handle) };
             })
-            .ok()
+            .ok()?;
+        Some(EmergencyWatchdog {
+            shutdown,
+            thread: Some(thread),
+        })
     }
 
     #[cfg(test)]
@@ -3656,6 +3818,69 @@ pub mod live {
                     class_name: String::new(),
                     title: String::new(),
                 },
+            }
+        }
+
+        #[test]
+        fn bars_follow_stack_demand_across_workspaces() {
+            use crate::layout::{Direction, MonitorSpec};
+            let area = Rect::new(0, 0, 1200, 800);
+            let mut m = WorkspaceModel::new(
+                vec![MonitorSpec {
+                    id: "primary".into(),
+                    monitor_rect: area,
+                    work_rect: area,
+                    dpi: 96,
+                    inner_gap_logical_px: 10,
+                    outer_gap_logical_px: 8,
+                    initial_workspace: 1,
+                }],
+                0,
+            )
+            .unwrap();
+            let mut config = MotionConfig::default();
+            config.appearance.border_width = 0;
+            config.appearance.stack_tabs = true;
+            for id in 1..=2 {
+                m.open_window(WindowId(id), None, None, None, None).unwrap();
+            }
+            assert!(!model_needs_bars(&m, &config));
+            m.stack(Direction::Left).unwrap();
+            assert!(model_needs_bars(&m, &config));
+            m.switch_workspace(None, 2).unwrap();
+            assert!(model_needs_bars(&m, &config));
+            config.appearance.stack_tabs = false;
+            assert!(!model_needs_bars(&m, &config));
+            m.switch_workspace(None, 1).unwrap();
+            m.unstack().unwrap();
+            assert!(!m.has_any_stack());
+            config.appearance.border_width = 2;
+            assert!(model_needs_bars(&m, &config));
+        }
+
+        #[test]
+        fn change_bursts_preserve_last_occurrences_and_event_boundaries() {
+            use SystemEvent::*;
+            let (tx, rx) = mpsc::channel();
+            let mut pending = PendingHides::default();
+            let managed = HashMap::new();
+            let loc = LocationChanged { hwnd: 1 };
+            let other = LocationChanged { hwnd: 2 };
+            let title = WindowTitleChanged { hwnd: 1 };
+            for barrier in [
+                WindowShown { hwnd: 1 },
+                WindowDestroyed { hwnd: 1 },
+                ForegroundChanged { hwnd: 1 },
+                MoveSizeStart { hwnd: 1 },
+                MoveSizeEnd { hwnd: 1 },
+            ] {
+                for event in [loc, title, other, title, loc, barrier, loc, loc, title] {
+                    tx.send(event).unwrap();
+                }
+                for event in [other, title, loc, barrier, loc, title] {
+                    assert_eq!(pending.next_event(&rx, &managed, 0), Some(event));
+                }
+                assert_eq!(pending.next_event(&rx, &managed, 0), None);
             }
         }
 

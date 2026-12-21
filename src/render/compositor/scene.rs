@@ -803,7 +803,7 @@ mod win_scene {
             dev: &SharedCompositorDevice,
         ) -> Result<Self> {
             let area = display.work_rect;
-            let surface = DisposableSurface::create(area, true).map_err(|_| E_FAIL)?;
+            let surface = DisposableSurface::create_dcomp(area).map_err(|_| E_FAIL)?;
             let dest_hwnd = HWND(surface.raw_handle() as *mut _);
             let target = unsafe { dev.dcomp.CreateTargetForHwnd(dest_hwnd, true)? };
             let root_visual = unsafe { dev.dcomp.CreateVisual()? };
@@ -968,6 +968,8 @@ mod win_scene {
         last_warm_attempt: HashMap<(WindowId, i32, i32, SnapshotScale), Instant>,
         warm_after_shrink_ns: Option<u64>,
         warm_after_content_change_ns: Option<u64>,
+        last_idle_trim: Instant,
+        idle_gpu_trim_due: Option<Instant>,
         retired_handoffs: Vec<(u64, WindowId, u32)>,
     }
 
@@ -981,10 +983,12 @@ mod win_scene {
             let stages = MonitorStage::build_all(displays, &dev)?;
             let _ = unsafe { dev.dcomp.Commit() };
 
+            let mut pool = GpuTexturePool::new(config.pool);
+            pool.set_cache_enabled(config.gpu_surface_cache);
             Ok(Self {
                 dev,
                 stages,
-                pool: GpuTexturePool::new(config.pool),
+                pool,
                 diag: DiagnosticsRecorder::new(config.diagnostics),
                 config,
                 origin,
@@ -1002,6 +1006,8 @@ mod win_scene {
                 last_warm_attempt: HashMap::with_capacity(16),
                 warm_after_shrink_ns: None,
                 warm_after_content_change_ns: None,
+                last_idle_trim: Instant::now(),
+                idle_gpu_trim_due: Some(Instant::now() + Duration::from_secs(8)),
                 retired_handoffs: Vec::with_capacity(8),
             })
         }
@@ -1042,8 +1048,8 @@ mod win_scene {
             }
             self.pending_exits.clear();
             let rounded_changed = self.config.rounded_corners != config.rounded_corners;
+            self.pool.set_cache_enabled(config.gpu_surface_cache);
             if !config.gpu_surface_cache {
-                self.pool.clear();
                 self.warm_after_content_change_ns = None;
             } else {
                 self.pool.reconfigure(config.pool);
@@ -1113,6 +1119,21 @@ mod win_scene {
 
         pub(crate) fn expire_departures(&mut self) {
             let now = Instant::now();
+            if !self.is_visible() {
+                if now.saturating_duration_since(self.last_idle_trim) >= Duration::from_secs(5) {
+                    self.last_idle_trim = now;
+                    if self.pool.trim_idle() > 0 {
+                        let _ = unsafe { self.dev.dcomp.Commit() };
+                        self.dev.gpu.flush();
+                    }
+                }
+                if self.idle_gpu_trim_due.is_some_and(|at| now >= at) {
+                    self.idle_gpu_trim_due = None;
+                    self.pool.trim_idle();
+                    let _ = unsafe { self.dev.dcomp.Commit() };
+                    self.dev.gpu.trim_gpu_memory();
+                }
+            }
             for stage in &mut self.stages {
                 if stage
                     .departure
@@ -1374,7 +1395,12 @@ mod win_scene {
                 );
 
                 if !affected {
-                    if workspace_area.is_none() || !stage.is_workspace_slide {
+                    if (workspace_area.is_none() || !stage.is_workspace_slide)
+                        && (stage.visible
+                            || stage.has_active_nodes()
+                            || stage.departure.is_some()
+                            || !stage.pending_reveal_handoffs.is_empty())
+                    {
                         stage.hide_and_idle_all();
                     }
                     continue;
@@ -3431,6 +3457,29 @@ mod win_scene {
                 .is_some_and(|at| now_ns >= at)
         }
 
+        pub(crate) fn can_warm_cache(&self) -> bool {
+            self.config.gpu_surface_cache && !self.is_visible()
+        }
+
+        fn warm_cache_recent(
+            &self,
+            window: WindowId,
+            rect: Rect,
+            scale: SnapshotScale,
+            now: Instant,
+        ) -> bool {
+            self.last_warm_attempt
+                .get(&(window, rect.width, rect.height, scale))
+                .is_some_and(|t| now.saturating_duration_since(*t) < Duration::from_secs(3))
+                || self.pool.has_fresh_snapshot(
+                    window,
+                    rect.width,
+                    rect.height,
+                    scale,
+                    WARM_CACHE_REFRESH_AGE,
+                )
+        }
+
         /// Builds low-priority background `cache_only` capture targets for currently resting
         /// visible windows that lack a fresh GPU snapshot at their current size and DPI.
         /// Ensures moving a resting window away and back (e.g. primary -> portrait -> primary)
@@ -3475,20 +3524,7 @@ mod win_scene {
                     continue;
                 };
                 let warm_key = (window, ext.width, ext.height, stage.scale);
-                if self
-                    .last_warm_attempt
-                    .get(&warm_key)
-                    .is_some_and(|t| now.saturating_duration_since(*t) < Duration::from_secs(3))
-                {
-                    continue;
-                }
-                if self.pool.has_fresh_snapshot(
-                    window,
-                    ext.width,
-                    ext.height,
-                    stage.scale,
-                    WARM_CACHE_REFRESH_AGE,
-                ) {
+                if self.warm_cache_recent(window, ext, stage.scale, now) {
                     continue;
                 }
                 let Some(pid) = Win32Backend::current_pid(hwnd) else {
@@ -3526,10 +3562,22 @@ mod win_scene {
         }
 
         /// Processes an asynchronous event from [`HybridCaptureManager`].
+        /// Returns the captured D3D11 texture for recycling if this frame was its
+        /// sole remaining owner.
         pub fn on_capture_event(
             &mut self,
             event: CaptureEvent,
             captured: Option<ValidatedGpuFrame>,
+            now_ns: u64,
+        ) -> Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D> {
+            self.on_capture_event_inner(event, captured.as_ref(), now_ns);
+            captured.and_then(ValidatedGpuFrame::into_unique_texture)
+        }
+
+        fn on_capture_event_inner(
+            &mut self,
+            event: CaptureEvent,
+            captured: Option<&ValidatedGpuFrame>,
             now_ns: u64,
         ) {
             let event_monitor_id = match event {
@@ -3684,12 +3732,10 @@ mod win_scene {
                     {
                         node.last_content_hash = Some(content_hash);
                         if let Some(bg) = dominant_bg_bgra {
-                            let _ = node.set_backdrop_color(&self.dev.gpu, bg);
-                            dirty = true;
+                            dirty |= matches!(node.set_backdrop_color(&self.dev.gpu, bg), Ok(true));
                         }
                         if let Some(bands) = edge_bands {
-                            let _ = node.set_edge_bands(&self.dev.gpu, bands);
-                            dirty = true;
+                            dirty |= matches!(node.set_edge_bands(&self.dev.gpu, bands), Ok(true));
                         }
                         if let Some(pending) = self
                             .pending_launch
@@ -3893,30 +3939,43 @@ mod win_scene {
                         dominant_bg_bgra,
                         interior_edge_density,
                     );
+                    if !self
+                        .pool
+                        .can_admit_cache_only(window, frame.width, frame.height, scale)
+                    {
+                        return;
+                    }
                     let raw_bounds = Win32Backend::raw_window_rect(hwnd).unwrap_or(ext);
                     let min_gen = self.pool.min_generation(window);
-                    let _ = self.pool.upload_validated(
-                        &self.dev.gpu,
-                        &self.dev.dcomp,
-                        window,
-                        hwnd,
-                        pid,
-                        monitor_id,
-                        scale,
-                        raw_bounds,
-                        ext,
-                        &frame.texture,
-                        frame.width,
-                        frame.height,
-                        frame.frame_qpc_100ns,
-                        min_gen,
-                        dominant_bg_bgra,
-                        edge_bands,
-                        Some(interior_edge_density),
-                        Some(frame.dark_band_mask),
-                        content_hash,
-                        title_hash,
-                    );
+                    if self
+                        .pool
+                        .upload_validated(
+                            &self.dev.gpu,
+                            &self.dev.dcomp,
+                            window,
+                            hwnd,
+                            pid,
+                            monitor_id,
+                            scale,
+                            raw_bounds,
+                            ext,
+                            &frame.texture,
+                            frame.width,
+                            frame.height,
+                            frame.frame_qpc_100ns,
+                            min_gen,
+                            dominant_bg_bgra,
+                            edge_bands,
+                            Some(interior_edge_density),
+                            Some(frame.dark_band_mask),
+                            content_hash,
+                            title_hash,
+                        )
+                        .is_ok()
+                    {
+                        let _ = unsafe { self.dev.dcomp.Commit() };
+                        self.idle_gpu_trim_due = Some(Instant::now() + Duration::from_secs(5));
+                    }
                     self.diag.update_resources(self.pool.stats().total_bytes, 0);
                 }
                 CaptureEvent::FrameReady {
@@ -3991,7 +4050,7 @@ mod win_scene {
                     let evictions_before = self.pool.stats().evictions;
                     if reason == HandoffReason::ValidatedFrame
                         && self.config.gpu_surface_cache
-                        && let Some(ref frame) = captured
+                        && let Some(frame) = captured
                         && frame.generation == generation
                         && frame.monitor_id == monitor_id
                         && let Some(stage_idx) = target_stage_idx
@@ -4058,7 +4117,7 @@ mod win_scene {
                         }
                     } else if reason == HandoffReason::StaticQuiescence
                         && self.config.gpu_surface_cache
-                        && let Some(ref frame) = captured
+                        && let Some(frame) = captured
                         && frame.generation == generation
                         && frame.monitor_id == monitor_id
                         && frame.frame_seq == frame_seq
@@ -4119,12 +4178,12 @@ mod win_scene {
                         }
                         if !is_bounds_fallback && !keep_preview {
                             if let Some(bg) = dominant_bg_bgra {
-                                let _ = node.set_backdrop_color(&self.dev.gpu, bg);
-                                dirty = true;
+                                dirty |=
+                                    matches!(node.set_backdrop_color(&self.dev.gpu, bg), Ok(true));
                             }
                             if let Some(bands) = edge_bands {
-                                let _ = node.set_edge_bands(&self.dev.gpu, bands);
-                                dirty = true;
+                                dirty |=
+                                    matches!(node.set_edge_bands(&self.dev.gpu, bands), Ok(true));
                             }
                         }
 
@@ -4713,6 +4772,9 @@ mod win_scene {
             if committed_cleanup {
                 let _ = unsafe { self.dev.dcomp.Commit() };
                 self.retired_handoffs.extend(revealed);
+                if !self.is_visible() {
+                    self.idle_gpu_trim_due = Some(Instant::now() + Duration::from_secs(8));
+                }
             }
         }
 
@@ -5144,6 +5206,7 @@ mod win_scene {
                 frame_seq: 1,
                 frame_token: 1,
                 texture: tex.unwrap(),
+                owner: std::sync::Arc::new(()),
                 width: w,
                 height: h,
                 frame_qpc_100ns: 1,
@@ -5539,6 +5602,7 @@ mod win_scene {
             frame_seq: 1,
             frame_token: 1,
             texture: tex.unwrap(),
+            owner: std::sync::Arc::new(()),
             width: w,
             height: h,
             frame_qpc_100ns: 1,
@@ -6073,6 +6137,7 @@ mod win_scene {
                 frame_seq: 1,
                 frame_token: 1,
                 texture: tex.unwrap(),
+                owner: std::sync::Arc::new(()),
                 width,
                 height,
                 frame_qpc_100ns: 1000,

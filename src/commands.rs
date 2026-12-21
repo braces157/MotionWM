@@ -246,7 +246,7 @@ impl CommandDispatcher {
                 model.focus_window(window)?;
             }
             ManagerCommand::FocusDirection { direction } => {
-                model.focus_direction(direction)?;
+                model.focus_direction_from(direction, Some(&before))?;
             }
             ManagerCommand::MoveToSlot { slot } => {
                 if model.dragging_window().is_some() {

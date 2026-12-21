@@ -155,7 +155,7 @@ impl MotionSection {
         gpu_memory_budget_mb: 160,
         max_cached_surfaces: 20,
         max_variants_per_window: 6,
-        capture_retention_ms: 45_000,
+        capture_retention_ms: 3_000,
         adaptive_repaint_protection: true,
         diagnostics: false,
         // Hyprland reference preset measured from the supplied clip and kept

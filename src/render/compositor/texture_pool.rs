@@ -388,15 +388,19 @@ impl<T> TexturePoolCore<T> {
 
     /// Removes all cached GPU textures belonging to a closed or minimized window.
     pub fn remove_window(&mut self, window: WindowId) -> usize {
+        self.take_variants(window).len()
+    }
+
+    fn take_variants(&mut self, window: WindowId) -> Vec<WindowSlot<T>> {
         let Some(removed) = self.windows.remove(&window) else {
-            return 0;
+            return Vec::new();
         };
         let count = removed.variants.len();
-        for slot in removed.variants {
+        for slot in &removed.variants {
             self.total_bytes = self.total_bytes.saturating_sub(slot.meta.byte_size);
         }
         self.total_entries = self.total_entries.saturating_sub(count);
-        count
+        removed.variants
     }
 
     /// Purges expired entries older than `config.ttl` that are not currently displayed.
@@ -871,10 +875,20 @@ mod win {
         }
     }
 
+    const MAX_FREE_SURFACES: usize = 2;
+    const MAX_FREE_BYTES: usize = 32 * 1024 * 1024;
+
+    struct FreeSurface {
+        key: (u32, u32, DXGI_FORMAT),
+        bytes: usize,
+        surface: Rc<IDCompositionSurface>,
+    }
+
     /// Windows D3D11 + DirectComposition GPU texture manager.
     pub struct GpuTexturePool {
         core: TexturePoolCore<GpuSnapshotHandle>,
-        free_surfaces: Vec<((u32, u32, DXGI_FORMAT), Rc<IDCompositionSurface>)>,
+        cache_enabled: bool,
+        free_surfaces: Vec<FreeSurface>,
     }
 
     impl Default for GpuTexturePool {
@@ -887,8 +901,65 @@ mod win {
         pub fn new(config: TexturePoolConfig) -> Self {
             Self {
                 core: TexturePoolCore::new(config),
-                free_surfaces: Vec::with_capacity(8),
+                cache_enabled: true,
+                free_surfaces: Vec::with_capacity(MAX_FREE_SURFACES),
             }
+        }
+
+        pub(crate) fn set_cache_enabled(&mut self, enabled: bool) {
+            self.cache_enabled = enabled;
+            if !enabled {
+                self.clear();
+            }
+        }
+
+        pub fn can_admit_cache_only(
+            &self,
+            window: WindowId,
+            width: u32,
+            height: u32,
+            scale: SnapshotScale,
+        ) -> bool {
+            if !self.cache_enabled
+                || width == 0
+                || height == 0
+                || scale.dpi_x == 0
+                || self.core.config.max_surfaces == 0
+                || self.core.config.max_variants_per_window == 0
+            {
+                return false;
+            }
+            if self.core.windows.get(&window).is_some_and(|entry| {
+                entry.variants.iter().any(|slot| {
+                    slot.meta.matches_exact_surface(width, height, scale)
+                        && slot.payload.is_exclusively_owned()
+                })
+            }) {
+                return true;
+            }
+            let bpp = if scale.hdr_white_level.is_some() {
+                8
+            } else {
+                4
+            };
+            let Some(bytes) = (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|pixels| pixels.checked_mul(bpp))
+            else {
+                return false;
+            };
+            let mut locked_bytes = 0usize;
+            let mut locked_surfaces = 0usize;
+            for entry in self.core.windows.values() {
+                for slot in &entry.variants {
+                    if !slot.payload.is_exclusively_owned() {
+                        locked_bytes = locked_bytes.saturating_add(slot.meta.byte_size);
+                        locked_surfaces += 1;
+                    }
+                }
+            }
+            locked_bytes.saturating_add(bytes) <= self.core.config.max_bytes
+                && locked_surfaces < self.core.config.max_surfaces
         }
 
         pub fn reconfigure(&mut self, config: TexturePoolConfig) {
@@ -970,12 +1041,49 @@ mod win {
         }
 
         pub fn remove_window(&mut self, window: WindowId) -> usize {
-            self.core.remove_window(window)
+            let variants = self.core.take_variants(window);
+            let count = variants.len();
+            let mut remaining =
+                MAX_FREE_BYTES - self.free_surfaces.iter().map(|s| s.bytes).sum::<usize>();
+            for slot in variants {
+                if self.free_surfaces.len() >= MAX_FREE_SURFACES {
+                    break;
+                }
+                let meta = slot.meta;
+                if !self.cache_enabled
+                    || !slot.payload.is_exclusively_owned()
+                    || meta.byte_size > remaining
+                {
+                    continue;
+                }
+                let format = if meta.scale.hdr_white_level.is_some() {
+                    DXGI_FORMAT_R16G16B16A16_FLOAT
+                } else {
+                    DXGI_FORMAT_B8G8R8A8_UNORM
+                };
+                remaining -= meta.byte_size;
+                self.free_surfaces.push(FreeSurface {
+                    key: (meta.content_width, meta.content_height, format),
+                    bytes: meta.byte_size,
+                    surface: slot.payload.surface,
+                });
+            }
+            count
         }
 
         pub fn expire(&mut self) -> usize {
             self.core
                 .expire(Instant::now(), GpuSnapshotHandle::is_exclusively_owned)
+        }
+
+        /// Reclaims expired snapshots and releases idle recycled DComp surfaces.
+        pub fn trim_idle(&mut self) -> usize {
+            let freed_free = self.free_surfaces.len();
+            self.free_surfaces.clear();
+            freed_free
+                + self
+                    .core
+                    .expire(Instant::now(), GpuSnapshotHandle::is_exclusively_owned)
         }
 
         pub fn lookup(
@@ -1080,10 +1188,10 @@ mod win {
             {
                 return Err(E_FAIL.into());
             }
-            let surface = if let Some(idx) = self.free_surfaces.iter().position(|(key, s)| {
-                *key == (copy_w, copy_h, desc.Format) && Rc::strong_count(s) == 1
+            let surface = if let Some(idx) = self.free_surfaces.iter().position(|s| {
+                s.key == (copy_w, copy_h, desc.Format) && Rc::strong_count(&s.surface) == 1
             }) {
-                self.free_surfaces.swap_remove(idx).1
+                self.free_surfaces.swap_remove(idx).surface
             } else {
                 Rc::new(unsafe {
                     dcomp.CreateSurface(
@@ -1124,6 +1232,11 @@ mod win {
             content_hash: u64,
             title_hash: u64,
         ) -> Result<Rc<IDCompositionSurface>> {
+            if generation < self.core.min_generation(window) {
+                self.core.stats.rejected_stale_gen =
+                    self.core.stats.rejected_stale_gen.saturating_add(1);
+                return Err(E_FAIL.into());
+            }
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             unsafe { src_texture.GetDesc(&mut desc) };
             let copy_w = valid_w.min(desc.Width);
@@ -1195,10 +1308,10 @@ mod win {
             }
 
             // Try to recycle an unused surface of identical dimensions and format before calling CreateSurface.
-            let surface = if let Some(idx) = self.free_surfaces.iter().position(|(key, s)| {
-                *key == (copy_w, copy_h, desc.Format) && Rc::strong_count(s) == 1
+            let surface = if let Some(idx) = self.free_surfaces.iter().position(|s| {
+                s.key == (copy_w, copy_h, desc.Format) && Rc::strong_count(&s.surface) == 1
             }) {
-                self.free_surfaces.swap_remove(idx).1
+                self.free_surfaces.swap_remove(idx).surface
             } else {
                 Rc::new(unsafe {
                     dcomp.CreateSurface(
@@ -1238,26 +1351,13 @@ mod win {
                 content_epoch: current_epoch,
                 last_used: now,
             };
-            let min_gen = self.core.min_generation(window);
+            // Active transitions still need the uploaded pixels if cache admission fails.
             let result = Rc::clone(&surface);
-            let inserted = self.core.insert_validated(
+            self.core.insert_validated(
                 meta,
                 GpuSnapshotHandle { surface },
                 GpuSnapshotHandle::is_exclusively_owned,
             );
-            if !inserted {
-                if generation < min_gen {
-                    if self.free_surfaces.len() < 8 {
-                        self.free_surfaces
-                            .push(((copy_w, copy_h, desc.Format), result));
-                    }
-                    return Err(E_FAIL.into());
-                }
-                // Budget or pinned-cap prevented cache admission; return the freshly uploaded
-                // surface as an uncached transient handle so the active transition can still
-                // display its pixels without breaching cache limits.
-                return Ok(result);
-            }
             Ok(result)
         }
     }
@@ -1296,6 +1396,7 @@ mod win {
                 Some(&src_box),
             );
             surface.EndDraw()?;
+            gpu.immediate_context().Flush();
         }
         Ok(())
     }
@@ -1834,8 +1935,11 @@ mod tests {
     }
 
     #[cfg(windows)]
-    #[test]
-    fn reused_surface_replaces_stale_density_on_measured_zero_but_preserves_unmeasured() {
+    fn upload_fixture() -> (
+        crate::render::d3d11::D3d11Context,
+        windows::Win32::Graphics::DirectComposition::IDCompositionDesktopDevice,
+        windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+    ) {
         use windows::Win32::Graphics::Direct3D11::{D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT};
         use windows::Win32::Graphics::DirectComposition::{
             DCompositionCreateDevice2, IDCompositionDesktopDevice,
@@ -1868,6 +1972,81 @@ mod tests {
         let mut tex = None;
         unsafe { gpu.device().CreateTexture2D(&desc, None, Some(&mut tex)) }.expect("tex");
         let tex = tex.unwrap();
+        (gpu, dcomp, tex)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cache_only_admission_checks_format_dimensions_and_enabled_state() {
+        let mut pool = GpuTexturePool::new(TexturePoolConfig {
+            max_bytes: 1024 * 1024,
+            ..Default::default()
+        });
+        let window = WindowId(1);
+        let hdr = SnapshotScale {
+            hdr_white_level: std::num::NonZeroU32::new(2500),
+            ..sdr(96)
+        };
+        assert!(pool.can_admit_cache_only(window, 512, 512, sdr(96)));
+        assert!(pool.can_admit_cache_only(window, 512, 256, hdr));
+        assert!(!pool.can_admit_cache_only(window, 512, 512, hdr));
+        assert!(!pool.can_admit_cache_only(window, u32::MAX, u32::MAX, hdr));
+        assert!(!pool.can_admit_cache_only(window, 0, 512, sdr(96)));
+        assert!(!pool.can_admit_cache_only(window, 512, 0, sdr(96)));
+        pool.set_cache_enabled(false);
+        assert!(!pool.can_admit_cache_only(window, 64, 64, sdr(96)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stale_upload_leaves_free_surface_untouched_until_expire() {
+        let (gpu, dcomp, tex) = upload_fixture();
+        let rect = Rect::new(0, 0, 64, 64);
+        let mut pool = GpuTexturePool::default();
+        let window = WindowId(1);
+        let upload = |pool: &mut GpuTexturePool| {
+            pool.upload_validated(
+                &gpu,
+                &dcomp,
+                window,
+                1,
+                100,
+                0,
+                sdr(96),
+                rect,
+                rect,
+                &tex,
+                64,
+                64,
+                100,
+                1,
+                None,
+                None,
+                None,
+                None,
+                0,
+                0,
+            )
+        };
+        let first = upload(&mut pool).unwrap();
+        let weak = Rc::downgrade(&first);
+        drop(first);
+        assert_eq!(pool.remove_window(window), 1);
+        assert_eq!(weak.strong_count(), 1);
+        pool.advance_generation(window, 2);
+        assert!(upload(&mut pool).is_err());
+        assert_eq!(pool.stats().rejected_stale_gen, 1);
+        assert_eq!(weak.strong_count(), 1);
+        pool.expire();
+        assert_eq!(weak.strong_count(), 1);
+        pool.trim_idle();
+        assert_eq!(weak.strong_count(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reused_surface_replaces_stale_density_on_measured_zero_but_preserves_unmeasured() {
+        let (gpu, dcomp, tex) = upload_fixture();
         let rect = Rect::new(0, 0, 64, 64);
 
         let mut pool = GpuTexturePool::new(TexturePoolConfig::default());

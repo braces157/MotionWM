@@ -384,14 +384,28 @@ pub struct DisposableSurface {
 impl DisposableSurface {
     /// Creates a hidden, nonactivating, click-through tool window ignored by GlazeWM.
     pub fn create(rect: Rect, click_through: bool) -> Result<Self, LabError> {
+        Self::create_inner(rect, click_through, false)
+    }
+
+    /// Creates a DirectComposition host window with `WS_EX_NOREDIRECTIONBITMAP`
+    /// so DWM does not allocate an unused full-monitor GDI redirection bitmap.
+    pub fn create_dcomp(rect: Rect) -> Result<Self, LabError> {
+        Self::create_inner(rect, true, true)
+    }
+
+    fn create_inner(
+        rect: Rect,
+        click_through: bool,
+        no_redirection: bool,
+    ) -> Result<Self, LabError> {
         use std::sync::Once;
         use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
         use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH};
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
         use windows::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, RegisterClassExW, WINDOW_EX_STYLE, WNDCLASSEXW,
-            WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-            WS_POPUP,
+            WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+            WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
         };
         use windows::core::PCWSTR;
 
@@ -428,6 +442,9 @@ impl DisposableSurface {
 
         let mut ex_style: WINDOW_EX_STYLE =
             WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED;
+        if no_redirection {
+            ex_style |= WS_EX_NOREDIRECTIONBITMAP;
+        }
         if click_through {
             ex_style |= WS_EX_TRANSPARENT;
         }

@@ -68,16 +68,35 @@ namespace MotionWM.Desktop
         readonly JavaScriptSerializer json = new JavaScriptSerializer();
         readonly Dictionary<IntPtr, Overlay> tabs = new Dictionary<IntPtr, Overlay>();
         readonly Dictionary<IntPtr, Overlay> frames = new Dictionary<IntPtr, Overlay>();
+        readonly HashSet<IntPtr> usedTabs = new HashSet<IntPtr>();
+        readonly HashSet<IntPtr> usedFrames = new HashSet<IntPtr>();
+        readonly System.Windows.Forms.Timer idleExit = new System.Windows.Forms.Timer { Interval = 5000 };
         readonly SemaphoreSlim writer = new SemaphoreSlim(1);
         ClientWebSocket socket;
         Theme theme;
-        bool paused, requested, dirty;
+        bool paused, requested, dirty, hasAnyStack;
 
         internal Bars(string config, string endpoint)
         {
             path = config;
             address = endpoint;
+            idleExit.Tick += delegate {
+                idleExit.Stop();
+                if (Idle && !requested) Application.ExitThread();
+            };
             Application.Idle += Start;
+        }
+
+        bool Idle
+        {
+            get { return socket != null && socket.State == WebSocketState.Open && theme != null &&
+                         theme.borderWidth <= 0 && !hasAnyStack && tabs.Count == 0 && frames.Count == 0; }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) idleExit.Dispose();
+            base.Dispose(disposing);
         }
 
         internal static Uri Endpoint(string config, string address = null)
@@ -143,7 +162,11 @@ namespace MotionWM.Desktop
                             {
                                 if (!msg.success) throw new InvalidDataException("Unsupported bar query.");
                                 if (msg.clientMessage == "query paused") paused = (bool)msg.data;
-                                if (msg.clientMessage == "query appearance") theme = json.ConvertToType<Theme>(msg.data);
+                                if (msg.clientMessage == "query appearance")
+                                {
+                                    theme = json.ConvertToType<Theme>(msg.data);
+                                    if (theme.borderWidth > 0) idleExit.Stop();
+                                }
                                 if (msg.clientMessage == "query monitors")
                                 {
                                     Draw(json.ConvertToType<Snapshot>(msg.data));
@@ -162,9 +185,12 @@ namespace MotionWM.Desktop
                     finally
                     {
                         if (!offline.IsRunning) offline.Restart();
+                        idleExit.Stop();
                         socket = null;
-                        RemoveUnused(tabs, new HashSet<IntPtr>());
-                        RemoveUnused(frames, new HashSet<IntPtr>());
+                        usedTabs.Clear();
+                        usedFrames.Clear();
+                        RemoveUnused(tabs, usedTabs);
+                        RemoveUnused(frames, usedFrames);
                     }
                 }
                 await Task.Delay(550);
@@ -223,8 +249,18 @@ namespace MotionWM.Desktop
 
         void Draw(Snapshot snapshot)
         {
-            var usedTabs = new HashSet<IntPtr>();
-            var usedFrames = new HashSet<IntPtr>();
+            usedTabs.Clear();
+            usedFrames.Clear();
+            hasAnyStack = false;
+            if (theme != null && theme.stackTabs)
+            {
+                foreach (var monitor in snapshot.monitors)
+                foreach (var ws in monitor.children)
+                foreach (var w in ws.children)
+                {
+                    if (w.stack != null && w.stack.Length > 1) { hasAnyStack = true; break; }
+                }
+            }
             if (!paused && (theme.stackTabs || theme.borderWidth > 0))
             {
                 foreach (var monitor in snapshot.monitors)
@@ -260,6 +296,8 @@ namespace MotionWM.Desktop
             }
             RemoveUnused(tabs, usedTabs);
             RemoveUnused(frames, usedFrames);
+            if (Idle) idleExit.Start();
+            else idleExit.Stop();
         }
 
         sealed class Overlay : Form
@@ -313,8 +351,24 @@ namespace MotionWM.Desktop
                 base.WndProc(ref m);
             }
 
+            bool SameItems(Window[] members)
+            {
+                if (items == members) return true;
+                if (items == null || members == null || items.Length != members.Length) return false;
+                for (int i = 0; i < items.Length; ++i)
+                {
+                    var a = items[i];
+                    var b = members[i];
+                    if (a.id != b.id || a.title != b.title || a.hasFocus != b.hasFocus ||
+                        a.isStackActive != b.isStackActive || a.processName != b.processName) return false;
+                }
+                return true;
+            }
+
             internal void Place(IntPtr h, Rectangle bounds, Color color, int border, Window[] members)
             {
+                if (Visible && Bounds == bounds && accent == color && borderWidth == border && SameItems(members))
+                    return;
                 bool reshape = Size != bounds.Size || border != borderWidth;
                 if (Bounds != bounds) Bounds = bounds;
                 accent = color;

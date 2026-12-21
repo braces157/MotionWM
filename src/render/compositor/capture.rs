@@ -153,6 +153,7 @@ pub struct ValidatedGpuFrame {
     pub frame_seq: u64,
     pub frame_token: u64,
     pub texture: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+    pub(crate) owner: Arc<()>,
     pub width: u32,
     pub height: u32,
     pub frame_qpc_100ns: i64,
@@ -161,6 +162,18 @@ pub struct ValidatedGpuFrame {
     pub interior_edge_density: f32,
     pub dark_band_mask: (u16, u16),
     pub content_hash: u64,
+}
+
+#[cfg(windows)]
+impl ValidatedGpuFrame {
+    /// Returns the underlying D3D11 texture for recycling only when no other
+    /// cloned `ValidatedGpuFrame` (e.g. a paired Provisional + Ready event)
+    /// still references it.
+    pub fn into_unique_texture(
+        self,
+    ) -> Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D> {
+        (Arc::strong_count(&self.owner) == 1).then_some(self.texture)
+    }
 }
 
 #[cfg(windows)]
@@ -512,8 +525,8 @@ pub struct CapturePoolConfig {
 impl Default for CapturePoolConfig {
     fn default() -> Self {
         Self {
-            max_warm_sessions: 8,
-            warm_retention_ms: 45_000,
+            max_warm_sessions: 2,
+            warm_retention_ms: 3_000,
         }
     }
 }
@@ -546,6 +559,8 @@ struct CaptureShared {
     profiler: Mutex<AppRepaintProfiler>,
     #[cfg(windows)]
     validated_frames: Mutex<Vec<ValidatedGpuFrame>>,
+    #[cfg(windows)]
+    recycled_textures: Mutex<std::collections::VecDeque<win_worker::RecycledTexture>>,
 }
 
 /// Off-UI-thread adaptive WGC capture & GPU validation engine.
@@ -575,6 +590,7 @@ impl HybridCaptureManager {
             shutdown: AtomicBool::new(false),
             active_sessions: AtomicUsize::new(0),
             profiler: Mutex::new(AppRepaintProfiler::default()),
+            recycled_textures: Mutex::default(),
             validated_frames: Mutex::new(Vec::with_capacity(8)),
         });
         let worker_shared = Arc::clone(&shared);
@@ -611,6 +627,12 @@ impl HybridCaptureManager {
             shared,
             worker: None,
         }
+    }
+
+    /// Return an exclusively owned, unused snapshot from this manager's shared device.
+    #[cfg(windows)]
+    pub fn recycle_texture(&self, tex: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D) {
+        self.shared.recycle_texture(tex);
     }
 
     pub fn active_session_count(&self) -> usize {
@@ -964,14 +986,76 @@ mod win_worker {
         }
     }
 
+    const POOL_BYTE_LIMIT: u64 = 64 * 1024 * 1024;
+    const POOL_COUNT_LIMIT: usize = 2;
+
+    // Each queue has its own budget. Reject oversized entries before evicting useful ones.
+    fn make_room<T>(
+        queue: &mut VecDeque<T>,
+        limit: usize,
+        bytes: u64,
+        size: impl Fn(&T) -> u64,
+    ) -> bool {
+        if limit == 0 || bytes > POOL_BYTE_LIMIT {
+            return false;
+        }
+        while queue.len() >= limit.min(POOL_COUNT_LIMIT)
+            || queue.iter().map(&size).sum::<u64>() > POOL_BYTE_LIMIT - bytes
+        {
+            queue.pop_front();
+        }
+        true
+    }
+
+    pub(super) struct RecycledTexture {
+        texture: ID3D11Texture2D,
+        desc: D3D11_TEXTURE2D_DESC,
+        bytes: u64,
+    }
+
+    impl CaptureShared {
+        pub(super) fn recycle_texture(&self, texture: ID3D11Texture2D) {
+            use windows::Win32::Graphics::Dxgi::Common::{
+                DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+            };
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { texture.GetDesc(&mut desc) };
+            let bpp = match desc.Format {
+                DXGI_FORMAT_B8G8R8A8_UNORM => 4,
+                DXGI_FORMAT_R16G16B16A16_FLOAT => 8,
+                _ => return,
+            };
+            if desc.MipLevels != 1
+                || desc.ArraySize != 1
+                || desc.SampleDesc.Count != 1
+                || desc.Usage != D3D11_USAGE_DEFAULT
+            {
+                return;
+            }
+            let bytes = u64::from(desc.Width) * u64::from(desc.Height) * bpp;
+            let mut queue = self
+                .recycled_textures
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            // Check under the same lock used to drain the queue on entry to idle.
+            if self.active_sessions.load(Ordering::Acquire) != 0
+                && make_room(&mut queue, POOL_COUNT_LIMIT, bytes, |item| item.bytes)
+            {
+                queue.push_back(RecycledTexture {
+                    texture,
+                    desc,
+                    bytes,
+                });
+            }
+        }
+    }
+
     struct CaptureContext {
         d3d11: D3d11Context,
         shared_with_compositor: bool,
         winrt_device: IDirect3DDevice,
         interop: IGraphicsCaptureItemInterop,
         validator: GpuGridValidator,
-        /// Small recycle pool of GPU-default snapshot textures to avoid per-frame allocations.
-        tex_pool: Vec<(u32, u32, ID3D11Texture2D)>,
     }
 
     impl CaptureContext {
@@ -994,13 +1078,13 @@ mod win_worker {
                 winrt_device,
                 interop,
                 validator,
-                tex_pool: Vec::with_capacity(8),
             })
         }
 
         #[allow(clippy::too_many_arguments)]
         fn copy_validated_snapshot(
             &mut self,
+            shared: &CaptureShared,
             generation: u64,
             window: WindowId,
             monitor_id: u32,
@@ -1020,12 +1104,22 @@ mod win_worker {
             }
             let mut source_desc = D3D11_TEXTURE2D_DESC::default();
             unsafe { src_texture.GetDesc(&mut source_desc) };
-            let dst = if let Some(idx) = self
-                .tex_pool
-                .iter()
-                .position(|(w, h, _)| *w == width && *h == height)
-            {
-                self.tex_pool.swap_remove(idx).2
+            let recycled = {
+                let mut queue = shared
+                    .recycled_textures
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                queue
+                    .iter()
+                    .position(|item| {
+                        item.desc.Width == width
+                            && item.desc.Height == height
+                            && item.desc.Format == source_desc.Format
+                    })
+                    .and_then(|idx| queue.remove(idx))
+            };
+            let dst = if let Some(item) = recycled {
+                item.texture
             } else {
                 let desc = D3D11_TEXTURE2D_DESC {
                     Width: width,
@@ -1082,6 +1176,7 @@ mod win_worker {
                 frame_seq,
                 frame_token: 0,
                 texture: dst,
+                owner: Arc::new(()),
                 width,
                 height,
                 frame_qpc_100ns,
@@ -1369,22 +1464,18 @@ mod win_worker {
             if size.Width <= 0 || size.Height <= 0 {
                 return None;
             }
-            let w = target
-                .target_width
-                .max(size.Width)
-                .max(self.pool_size.Width);
-            let h = target
-                .target_height
-                .max(size.Height)
-                .max(self.pool_size.Height);
+            let needed_w = target.target_width.max(size.Width);
+            let needed_h = target.target_height.max(size.Height);
             let next_format = target.pixel_format();
-            if w != self.pool_size.Width
-                || h != self.pool_size.Height
+            if needed_w > self.pool_size.Width
+                || needed_h > self.pool_size.Height
                 || next_format != self.pool_format
+                || i64::from(self.pool_size.Width) * i64::from(self.pool_size.Height)
+                    > i64::from(needed_w) * i64::from(needed_h) * 2
             {
                 let next_size = SizeInt32 {
-                    Width: w,
-                    Height: h,
+                    Width: needed_w,
+                    Height: needed_h,
                 };
                 self.pool
                     .Recreate(&ctx.winrt_device, next_format, 2, next_size)
@@ -1530,6 +1621,7 @@ mod win_worker {
             grid_buf: &mut ResizeGridResult,
             monitoring: bool,
             confirmed_via_quiescence: bool,
+            needs_snapshot_copy: bool,
         ) -> PollResult {
             // 1. Drain newly arrived WGC frames into our bounded 1-slot coalesced buffer
             //    (`self.pending_frame`) with monotonic sequence IDs. Invalidating frames
@@ -1664,6 +1756,7 @@ mod win_worker {
                                         true,
                                         monitoring,
                                         confirmed_via_quiescence,
+                                        needs_snapshot_copy,
                                     );
                                     // Immediately kick off the newer pending frame so it is
                                     // NEVER dropped by returning Provisional/Rejected/Revoked!
@@ -1682,6 +1775,7 @@ mod win_worker {
                                         false,
                                         monitoring,
                                         confirmed_via_quiescence,
+                                        needs_snapshot_copy,
                                     );
                                     if !matches!(res, PollResult::Pending) {
                                         return res;
@@ -1723,6 +1817,7 @@ mod win_worker {
                                         provisional_only,
                                         monitoring,
                                         confirmed_via_quiescence,
+                                        needs_snapshot_copy,
                                     );
                                 }
                             }
@@ -1867,6 +1962,7 @@ mod win_worker {
             provisional_only: bool,
             monitoring: bool,
             confirmed_via_quiescence: bool,
+            needs_snapshot_copy: bool,
         ) -> PollResult {
             let (width, height) = target.validation_span();
             let analysis = analyze_resize_grid(
@@ -1946,7 +2042,9 @@ mod win_worker {
                         && horizontal_transfer
                         && reason == RejectReason::DarkBlankFill
                         && analysis.painted_oled_preview()
+                        && needs_snapshot_copy
                         && let Some(frame) = ctx.copy_validated_snapshot(
+                            shared,
                             target.generation,
                             target.window,
                             target.monitor_id,
@@ -2048,29 +2146,32 @@ mod win_worker {
                         emitted_preview,
                         painted_margin_since,
                     ) || (browser_preview && !emitted_preview);
-                    let captured =
-                        if exact_size && (target.pair == PairCapture::None || needs_preview) {
-                            ctx.copy_validated_snapshot(
-                                target.generation,
-                                target.window,
-                                target.monitor_id,
-                                inflight.frame_seq,
-                                &inflight.texture,
-                                inflight.valid_w,
-                                inflight.valid_h,
-                                inflight.frame_qpc,
-                                SnapshotScale {
-                                    dpi_x: target.target_dpi,
-                                    hdr_white_level: target.hdr_white_level,
-                                },
-                                analysis.dominant_interior_bgra,
-                                analysis.interior_edge_density,
-                                (analysis.dark_cols, analysis.dark_rows),
-                                analysis.content_hash,
-                            )
-                        } else {
-                            None
-                        };
+                    let captured = if needs_snapshot_copy
+                        && exact_size
+                        && (target.pair == PairCapture::None || needs_preview)
+                    {
+                        ctx.copy_validated_snapshot(
+                            shared,
+                            target.generation,
+                            target.window,
+                            target.monitor_id,
+                            inflight.frame_seq,
+                            &inflight.texture,
+                            inflight.valid_w,
+                            inflight.valid_h,
+                            inflight.frame_qpc,
+                            SnapshotScale {
+                                dpi_x: target.target_dpi,
+                                hdr_white_level: target.hdr_white_level,
+                            },
+                            analysis.dominant_interior_bgra,
+                            analysis.interior_edge_density,
+                            (analysis.dark_cols, analysis.dark_rows),
+                            analysis.content_hash,
+                        )
+                    } else {
+                        None
+                    };
                     match &mut self.pending_quiescence {
                         Some(q) if q.exposed_hash == analysis.exposed_hash => {
                             q.painted_margin_since = painted_margin_since;
@@ -2128,29 +2229,32 @@ mod win_worker {
                 FrameVerdict::Valid => {
                     self.pending_quiescence = None;
                     let cached_preview = matches!(target.pair, PairCapture::Cached { .. });
-                    let captured =
-                        if exact_size && !(cached_preview && provisional_only && !monitoring) {
-                            ctx.copy_validated_snapshot(
-                                target.generation,
-                                target.window,
-                                target.monitor_id,
-                                inflight.frame_seq,
-                                &inflight.texture,
-                                inflight.valid_w,
-                                inflight.valid_h,
-                                inflight.frame_qpc,
-                                SnapshotScale {
-                                    dpi_x: target.target_dpi,
-                                    hdr_white_level: target.hdr_white_level,
-                                },
-                                analysis.dominant_interior_bgra,
-                                analysis.interior_edge_density,
-                                (analysis.dark_cols, analysis.dark_rows),
-                                analysis.content_hash,
-                            )
-                        } else {
-                            None
-                        };
+                    let captured = if needs_snapshot_copy
+                        && exact_size
+                        && !(cached_preview && provisional_only && !monitoring)
+                    {
+                        ctx.copy_validated_snapshot(
+                            shared,
+                            target.generation,
+                            target.window,
+                            target.monitor_id,
+                            inflight.frame_seq,
+                            &inflight.texture,
+                            inflight.valid_w,
+                            inflight.valid_h,
+                            inflight.frame_qpc,
+                            SnapshotScale {
+                                dpi_x: target.target_dpi,
+                                hdr_white_level: target.hdr_white_level,
+                            },
+                            analysis.dominant_interior_bgra,
+                            analysis.interior_edge_density,
+                            (analysis.dark_cols, analysis.dark_rows),
+                            analysis.content_hash,
+                        )
+                    } else {
+                        None
+                    };
 
                     // While monitoring a ready/post-handoff window, a valid frame does not
                     // revoke readiness; emit a fresh Provisional texture update if available.
@@ -2431,6 +2535,10 @@ mod win_worker {
         fn has_in_flight_readback(&self) -> bool {
             matches!(self, Self::Wgc(session) if session.in_flight.is_some())
         }
+
+        fn has_frame_arrived_callback(&self) -> bool {
+            matches!(self, Self::Wgc(session) if session.frame_arrived_token.is_some())
+        }
     }
 
     #[derive(Copy, Clone, Debug)]
@@ -2453,11 +2561,50 @@ mod win_worker {
         },
     }
 
+    impl EntryPhase {
+        fn after_handoff(self, now: Instant) -> Self {
+            let (confirmed_via_quiescence, refresh_cache_on_valid) = match self {
+                Self::PostHandoffWatch { .. } => return self,
+                Self::MonitoringUntilHandoff {
+                    confirmed_via_quiescence,
+                    ..
+                } => (confirmed_via_quiescence, false),
+                // A timeout can leave the settled destination uncached.
+                Self::Validating => (false, true),
+            };
+            Self::PostHandoffWatch {
+                until: now + Duration::from_millis(POST_HANDOFF_WATCH_MS),
+                confirmed_via_quiescence,
+                refresh_cache_on_valid,
+            }
+        }
+
+        fn needs_snapshot_copy(self) -> bool {
+            !matches!(
+                self,
+                Self::PostHandoffWatch {
+                    refresh_cache_on_valid: false,
+                    ..
+                }
+            )
+        }
+    }
+
     struct ActiveEntry {
         target: CaptureTarget,
         started_at: Instant,
         phase: EntryPhase,
         tracker: Tracker,
+    }
+
+    fn frame_pool_bytes(size: SizeInt32, format: DirectXPixelFormat) -> u64 {
+        let bpp = if format == DirectXPixelFormat::R16G16B16A16Float {
+            8
+        } else {
+            4
+        };
+        // WGC allocates two buffers at the pool size, even for smaller content.
+        size.Width as u64 * size.Height as u64 * bpp * 2
     }
 
     struct WarmPool {
@@ -2469,18 +2616,23 @@ mod win_worker {
         fn new(config: CapturePoolConfig) -> Self {
             Self {
                 config,
-                sessions: VecDeque::with_capacity(config.max_warm_sessions),
+                sessions: VecDeque::with_capacity(POOL_COUNT_LIMIT),
             }
         }
 
         fn set_config(&mut self, config: CapturePoolConfig) {
             self.config = config;
-            while self.sessions.len() > self.config.max_warm_sessions {
+            while self.sessions.len() > self.config.max_warm_sessions.min(POOL_COUNT_LIMIT) {
                 self.sessions.pop_front();
             }
             if self.config.warm_retention_ms == 0 {
                 self.sessions.clear();
             }
+        }
+
+        fn park_until(&self, now: Instant) -> Option<Instant> {
+            (self.config.warm_retention_ms > 0 && self.config.max_warm_sessions > 0)
+                .then(|| now + Duration::from_millis(self.config.warm_retention_ms))
         }
 
         fn park(
@@ -2493,20 +2645,43 @@ mod win_worker {
                 session.release_in_flight(v);
             }
             session.pending_frame = None;
+            session.pending_confirmation = None;
+            session.pending_quiescence = None;
             session.listening.store(false, Ordering::Release);
-            if self.config.warm_retention_ms == 0 || self.config.max_warm_sessions == 0 {
+            if target.cache_only {
                 return;
             }
+            let now = Instant::now();
+            let Some(expiry) = self.park_until(now) else {
+                return;
+            };
             self.sessions
                 .retain(|(_, entry)| entry.target.window != target.window);
-            while self.sessions.len() >= self.config.max_warm_sessions {
-                self.sessions.pop_front();
+            let bytes = frame_pool_bytes(session.pool_size, session.pool_format);
+            if bytes > POOL_BYTE_LIMIT {
+                // Allow a single oversized session (e.g. 4K HDR) so it still gets
+                // warm reuse instead of cold-opening every transition, while
+                // evicting all other parked sessions to keep memory bounded.
+                if self.config.max_warm_sessions == 0 {
+                    return;
+                }
+                self.sessions.clear();
+            } else if !make_room(
+                &mut self.sessions,
+                self.config.max_warm_sessions,
+                bytes,
+                |(_, entry)| match &entry.tracker {
+                    Tracker::Wgc(s) => frame_pool_bytes(s.pool_size, s.pool_format),
+                    Tracker::Fallback { .. } => 0,
+                },
+            ) {
+                return;
             }
             self.sessions.push_back((
-                Instant::now() + Duration::from_millis(self.config.warm_retention_ms),
+                expiry,
                 ActiveEntry {
                     target,
-                    started_at: Instant::now(),
+                    started_at: now,
                     phase: EntryPhase::Validating,
                     tracker: Tracker::Wgc(Box::new(session)),
                 },
@@ -2521,10 +2696,13 @@ mod win_worker {
             self.sessions.front().map(|(t, _)| *t)
         }
 
-        fn expire(&mut self, now: Instant) {
+        fn expire(&mut self, now: Instant) -> bool {
+            let mut expired = false;
             while self.next_expiry().is_some_and(|t| t <= now) {
                 self.sessions.pop_front();
+                expired = true;
             }
+            expired
         }
 
         fn take(
@@ -2589,9 +2767,17 @@ mod win_worker {
     ) where
         F: FnMut(CaptureEvent),
     {
+        if shared.shutdown.load(Ordering::Acquire) {
+            return;
+        }
         let _ro = RoInitGuard::init();
         let backend = Win32Backend::new();
-        let mut capture_ctx = CaptureContext::new(shared_gpu);
+        let mut capture_ctx_attempted = shared_gpu.is_some();
+        let mut capture_ctx = if capture_ctx_attempted {
+            CaptureContext::new(shared_gpu)
+        } else {
+            None
+        };
         let init_cfg = shared
             .state
             .lock()
@@ -2601,6 +2787,7 @@ mod win_worker {
         let mut active_batch_seq = 0u64;
         let mut next_cache_seq = 1u64;
         let mut next_frame_token = 1u64;
+        let mut prev_session_count = 0usize;
         let mut active: Vec<ActiveEntry> = Vec::new();
         let mut warm = WarmPool::new(init_cfg);
         let mut grid_buf = ResizeGridResult::default();
@@ -2625,10 +2812,28 @@ mod win_worker {
             };
 
         loop {
-            warm.expire(Instant::now());
+            let expired_warm = warm.expire(Instant::now());
+            let session_count = active.len() + warm.len();
             shared
                 .active_sessions
-                .store(active.len() + warm.len(), Ordering::Relaxed);
+                .store(session_count, Ordering::Release);
+            let mut cleared_recycled = false;
+            if session_count == 0 {
+                let mut recycled = shared
+                    .recycled_textures
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if !recycled.is_empty() {
+                    recycled.clear();
+                    cleared_recycled = true;
+                }
+            }
+            if (expired_warm || cleared_recycled || session_count < prev_session_count)
+                && let Some(ctx) = capture_ctx.as_ref()
+            {
+                ctx.d3d11.flush();
+            }
+            prev_session_count = session_count;
 
             let (next_batch, committed_handoffs) = {
                 let mut guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -2637,11 +2842,12 @@ mod win_worker {
                     && guard.handoff_committed.is_empty()
                     && !shared.shutdown.load(Ordering::Acquire)
                 {
-                    let idle_wait = Duration::from_millis(100);
-                    let timeout = warm.next_expiry().map_or(idle_wait, |exp| {
-                        exp.saturating_duration_since(Instant::now()).min(idle_wait)
-                    });
-                    let _ = shared.wake.wait_timeout(guard, timeout);
+                    if let Some(expiry) = warm.next_expiry() {
+                        let timeout = expiry.saturating_duration_since(Instant::now());
+                        drop(shared.wake.wait_timeout(guard, timeout));
+                    } else {
+                        drop(shared.wake.wait(guard));
+                    }
                     continue;
                 }
                 if shared.shutdown.load(Ordering::Acquire) {
@@ -2676,37 +2882,16 @@ mod win_worker {
                         && e.target.monitor_id == mon_id
                         && !matches!(e.phase, EntryPhase::PostHandoffWatch { .. })
                 }) {
-                    let keep_post_watch = warm.config.warm_retention_ms > 0
-                        && matches!(active[idx].tracker, Tracker::Wgc(_))
-                        && {
-                            let is_multi = shared
-                                .profiler
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .is_multi_stage_app(active[idx].target.pid);
-                            should_monitor_until_handoff(&active[idx].target, is_multi)
-                        };
+                    let keep_post_watch = matches!(active[idx].tracker, Tracker::Wgc(_)) && {
+                        let is_multi = shared
+                            .profiler
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .is_multi_stage_app(active[idx].target.pid);
+                        should_monitor_until_handoff(&active[idx].target, is_multi)
+                    };
                     if keep_post_watch {
-                        let (confirmed_via_quiescence, refresh_cache_on_valid) =
-                            match active[idx].phase {
-                                EntryPhase::MonitoringUntilHandoff {
-                                    confirmed_via_quiescence,
-                                    ..
-                                } => (confirmed_via_quiescence, false),
-                                // Retired while still `Validating` (e.g. BoundedTimeout): capture
-                                // the first settled valid frame passively into the GPU cache!
-                                EntryPhase::Validating => (false, true),
-                                EntryPhase::PostHandoffWatch {
-                                    confirmed_via_quiescence,
-                                    refresh_cache_on_valid,
-                                    ..
-                                } => (confirmed_via_quiescence, refresh_cache_on_valid),
-                            };
-                        active[idx].phase = EntryPhase::PostHandoffWatch {
-                            until: Instant::now() + Duration::from_millis(POST_HANDOFF_WATCH_MS),
-                            confirmed_via_quiescence,
-                            refresh_cache_on_valid,
-                        };
+                        active[idx].phase = active[idx].phase.after_handoff(Instant::now());
                     } else {
                         let done = active.swap_remove(idx);
                         if let Tracker::Wgc(s) = done.tracker {
@@ -2745,41 +2930,10 @@ mod win_worker {
                 } else if finish_active {
                     let mut retained_post_watch = Vec::new();
                     for mut leftover in std::mem::take(&mut active) {
-                        let keep_post_watch = warm.config.warm_retention_ms > 0
-                            && !leftover.target.cache_only
+                        if !leftover.target.cache_only
                             && matches!(leftover.tracker, Tracker::Wgc(_))
-                            && matches!(
-                                leftover.phase,
-                                EntryPhase::MonitoringUntilHandoff { .. }
-                                    | EntryPhase::PostHandoffWatch { .. }
-                                    | EntryPhase::Validating
-                            );
-                        if keep_post_watch {
-                            match leftover.phase {
-                                EntryPhase::MonitoringUntilHandoff {
-                                    confirmed_via_quiescence,
-                                    ..
-                                } => {
-                                    leftover.phase = EntryPhase::PostHandoffWatch {
-                                        until: Instant::now()
-                                            + Duration::from_millis(POST_HANDOFF_WATCH_MS),
-                                        confirmed_via_quiescence,
-                                        refresh_cache_on_valid: false,
-                                    };
-                                }
-                                EntryPhase::Validating => {
-                                    // Transition ended via BoundedTimeout without caching the
-                                    // settled destination: keep the warm WGC session alive
-                                    // briefly so the first settled valid frame populates the cache!
-                                    leftover.phase = EntryPhase::PostHandoffWatch {
-                                        until: Instant::now()
-                                            + Duration::from_millis(POST_HANDOFF_WATCH_MS),
-                                        confirmed_via_quiescence: false,
-                                        refresh_cache_on_valid: true,
-                                    };
-                                }
-                                EntryPhase::PostHandoffWatch { .. } => {}
-                            }
+                        {
+                            leftover.phase = leftover.phase.after_handoff(Instant::now());
                             retained_post_watch.push(leftover);
                         } else if let Tracker::Wgc(s) = leftover.tracker {
                             warm.park(
@@ -2842,6 +2996,10 @@ mod win_worker {
                                 .lock()
                                 .unwrap_or_else(|p| p.into_inner())
                                 .set_client_engine_hint(target.pid, target.engine_hint);
+                        }
+                        if !capture_ctx_attempted {
+                            capture_ctx = CaptureContext::new(None);
+                            capture_ctx_attempted = true;
                         }
                         let tracker = capture_ctx
                             .as_mut()
@@ -2912,6 +3070,10 @@ mod win_worker {
                             entry.target.window == target.window && entry.target.hwnd != target.hwnd
                         }) {
                             continue;
+                        }
+                        if !capture_ctx_attempted {
+                            capture_ctx = CaptureContext::new(None);
+                            capture_ctx_attempted = true;
                         }
                         if let Some(session) = capture_ctx.as_mut().and_then(|ctx| {
                             warm.take(&mut active, &target)
@@ -3054,12 +3216,7 @@ mod win_worker {
                             {
                                 // Keep the WGC session briefly in passive PostHandoffWatch so
                                 // late failures teach the profiler and settled frames still cache.
-                                active[i].phase = EntryPhase::PostHandoffWatch {
-                                    until: Instant::now()
-                                        + Duration::from_millis(POST_HANDOFF_WATCH_MS),
-                                    confirmed_via_quiescence: false,
-                                    refresh_cache_on_valid: true,
-                                };
+                                active[i].phase = phase.after_handoff(Instant::now());
                                 i += 1;
                                 continue;
                             }
@@ -3101,6 +3258,7 @@ mod win_worker {
                             &mut grid_buf,
                             monitoring,
                             confirmed_via_quiescence,
+                            phase.needs_snapshot_copy(),
                         ),
                         None => PollResult::Pending,
                     },
@@ -3446,8 +3604,10 @@ mod win_worker {
                             };
                             i += 1;
                         } else {
-                            let done = active.swap_remove(i);
-                            if let Tracker::Wgc(s) = done.tracker {
+                            let mut done = active.swap_remove(i);
+                            if target.cache_only {
+                                release_entry(&mut done, &mut capture_ctx);
+                            } else if let Tracker::Wgc(s) = done.tracker {
                                 warm.park(
                                     target,
                                     *s,
@@ -3466,23 +3626,39 @@ mod win_worker {
                 continue;
             }
             if !active.is_empty() && !shared.shutdown.load(Ordering::Acquire) {
-                let wait_ms = if active
+                let has_inflight = active
                     .iter()
-                    .any(|entry| entry.tracker.has_in_flight_readback())
-                {
-                    1
+                    .any(|entry| entry.tracker.has_in_flight_readback());
+                let wait_dur = if has_inflight {
+                    Duration::from_millis(1)
+                } else if active.iter().all(|entry| {
+                    matches!(entry.phase, EntryPhase::PostHandoffWatch { .. })
+                        && entry.tracker.has_frame_arrived_callback()
+                }) {
+                    let now = Instant::now();
+                    let earliest = active
+                        .iter()
+                        .filter_map(|entry| match entry.phase {
+                            EntryPhase::PostHandoffWatch { until, .. } => Some(until),
+                            _ => None,
+                        })
+                        .chain(warm.next_expiry())
+                        .min();
+                    earliest.map_or(Duration::from_millis(PROBE_ACTIVE_WAIT_MS), |until| {
+                        until.saturating_duration_since(now)
+                    })
                 } else {
-                    PROBE_ACTIVE_WAIT_MS
+                    Duration::from_millis(PROBE_ACTIVE_WAIT_MS)
                 };
-                let guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
-                if guard.batch_seq == active_batch_seq
-                    && guard.handoff_committed.is_empty()
-                    && !shared.shutdown.load(Ordering::Acquire)
-                    && !shared.frame_signal.swap(false, Ordering::AcqRel)
-                {
-                    let _ = shared
-                        .wake
-                        .wait_timeout(guard, Duration::from_millis(wait_ms));
+                if !wait_dur.is_zero() {
+                    let guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+                    if guard.batch_seq == active_batch_seq
+                        && guard.handoff_committed.is_empty()
+                        && !shared.shutdown.load(Ordering::Acquire)
+                        && !shared.frame_signal.swap(false, Ordering::AcqRel)
+                    {
+                        let _ = shared.wake.wait_timeout(guard, wait_dur);
+                    }
                 }
             }
         }
@@ -3493,6 +3669,63 @@ mod win_worker {
         active.clear();
         shared.active_sessions.store(0, Ordering::Relaxed);
     }
+
+    #[cfg(test)]
+    mod pool_tests {
+        use super::*;
+
+        #[test]
+        fn warm_pool_limits_two_buffers_and_evicts_oldest_first() {
+            let size = SizeInt32 {
+                Width: 2048,
+                Height: 1024,
+            };
+            let sdr = frame_pool_bytes(size, DirectXPixelFormat::B8G8R8A8UIntNormalized);
+            let hdr = frame_pool_bytes(size, DirectXPixelFormat::R16G16B16A16Float);
+            assert_eq!(sdr, 16 * 1024 * 1024);
+            assert_eq!(hdr, 2 * sdr);
+            let mut queue = VecDeque::from([sdr, hdr]);
+            assert!(make_room(&mut queue, 8, hdr, |n| *n));
+            assert_eq!(queue, [hdr]);
+            assert!(make_room(&mut queue, 8, hdr + 1, |n| *n));
+            assert!(queue.is_empty());
+            queue.extend([sdr, sdr]);
+            assert!(!make_room(&mut queue, 8, POOL_BYTE_LIMIT + 1, |n| *n));
+            assert_eq!(queue.len(), 2);
+            assert!(make_room(&mut queue, 8, sdr, |n| *n));
+            assert_eq!(queue.len(), 1);
+        }
+
+        #[test]
+        fn zero_retention_preserves_post_handoff_watch_and_copy_policy() {
+            let warm = WarmPool::new(CapturePoolConfig {
+                warm_retention_ms: 0,
+                ..Default::default()
+            });
+            let now = Instant::now();
+            let watching = EntryPhase::MonitoringUntilHandoff {
+                last_content_hash: 1,
+                confirmed_via_quiescence: true,
+            };
+            assert!(watching.needs_snapshot_copy());
+            let passive = watching.after_handoff(now);
+            assert!(!passive.needs_snapshot_copy());
+            assert!(
+                matches!(passive.after_handoff(now + Duration::from_millis(25)),
+                EntryPhase::PostHandoffWatch { until, confirmed_via_quiescence: true, .. }
+                if until == now + Duration::from_millis(350))
+            );
+            let timeout = EntryPhase::Validating.after_handoff(now);
+            assert!(timeout.needs_snapshot_copy());
+            assert!(matches!(timeout, EntryPhase::PostHandoffWatch { until, .. }
+                if until == now + Duration::from_millis(350)));
+            assert!(warm.park_until(now + Duration::from_millis(350)).is_none());
+            assert_eq!(
+                WarmPool::new(CapturePoolConfig::default()).park_until(now),
+                Some(now + Duration::from_secs(3))
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3501,6 +3734,17 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn capture_retention_defaults_match() {
+        let config = CapturePoolConfig::default();
+        assert_eq!(config.max_warm_sessions, 2);
+        assert_eq!(config.warm_retention_ms, 3_000);
+        assert_eq!(
+            crate::config::MotionSection::default().capture_retention_ms,
+            config.warm_retention_ms
+        );
+    }
 
     #[test]
     fn stale_inflight_readback_is_invalidated_by_newer_narrow_or_unsettled_frame() {
@@ -3952,6 +4196,7 @@ mod tests {
                 frame_seq: 5,
                 frame_token: 101,
                 texture: make_tex(100),
+                owner: Arc::new(()),
                 width: 100,
                 height: 64,
                 frame_qpc_100ns: 1000,
@@ -3971,6 +4216,7 @@ mod tests {
                 frame_seq: 5,
                 frame_token: 102,
                 texture: make_tex(200),
+                owner: Arc::new(()),
                 width: 200,
                 height: 64,
                 frame_qpc_100ns: 2000,
@@ -4009,6 +4255,7 @@ mod tests {
             shutdown: AtomicBool::new(false),
             active_sessions: AtomicUsize::new(0),
             profiler: Mutex::new(AppRepaintProfiler::default()),
+            recycled_textures: Mutex::default(),
             validated_frames: Mutex::new(Vec::new()),
         });
 

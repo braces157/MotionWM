@@ -103,20 +103,7 @@ impl HybridCompositor {
 
             let mut previous_departure = stage.departure.take();
             let stage_had_active = stage.has_active_nodes();
-            stage.is_workspace_slide = workspace_area.is_some();
-            stage.active_generation = generation;
-            stage.static_fallback = false;
-            if stage.is_workspace_slide {
-                timeline.set_slide_refresh(stage.refresh_hz);
-            }
-
-            // Clear tile container child order so we re-attach active tiles in exact z-order
-            // (focused window last = on top). Existing WindowNodes stay alive & warm!
-            let _ = unsafe { stage.tiles_layer.RemoveAllVisuals() };
-            for node in stage.nodes.values_mut() {
-                node.attached_to_scene = false;
-            }
-            stage.nodes.retain(|_, node| !is_dead_popout_node(node));
+            stage.begin_transition(timeline, workspace_area.is_some());
 
             let dest_hwnd = HWND(stage.surface.raw_handle() as *mut _);
             let corner_radius =
@@ -125,6 +112,12 @@ impl HybridCompositor {
             let now_instant = Instant::now();
 
             for &target in targets {
+                let border_bgra = if focused_window == Some(target.window) {
+                    self.config.focused_border_bgra
+                } else {
+                    self.config.unfocused_border_bgra
+                };
+
                 if !stage.is_workspace_slide && is_popout_target(&target) {
                     let Some(index) = self.pending_exits.iter().position(|exit| {
                         exit.matches(&target, stage.monitor_id, stage.scale, now_instant)
@@ -132,67 +125,19 @@ impl HybridCompositor {
                         continue;
                     };
                     let exit = self.pending_exits.remove(index);
-                    let border_bgra = if focused_window == Some(target.window) {
-                        self.config.focused_border_bgra
-                    } else {
-                        self.config.unfocused_border_bgra
-                    };
-                    let mut node = match WindowNode::new(
-                        target.window,
-                        &self.dev.gpu,
-                        &self.dev.dcomp,
-                        corner_radius,
-                        border_bgra,
-                    ) {
-                        Ok(node) => node,
-                        Err(_) => continue,
-                    };
-                    node.hwnd = 0;
-                    node.pid = 0;
-                    node.shape = TileTransitionShape::PopOut;
-                    node.local_path = None;
-                    node.source_dpi = exit.scale.dpi_x;
-                    node.engine_hint = ClientEngineHint::Unknown;
-                    node.was_uncloaked = true;
-                    node.category = TransitionCategory::SmallAdjustment;
-                    let start_pose = exit.start_pose.unwrap_or(target.start);
-                    let end_pose = if exit.start_pose.is_some() {
-                        Pose::exit_popout(start_pose.rect)
-                    } else {
-                        target.end
-                    };
-                    let source_frame = start_pose.rect;
-                    if node
-                        .configure_layers(
-                            &self.dev.gpu,
-                            &self.dev.dcomp,
-                            AuthoritativeContent::SourceSnapshot,
-                            Some(exit.source),
-                            exit.source_content_size,
-                            exit.scale.dpi_x,
-                            stage.scale.dpi_x,
-                            true,
-                            None,
-                            None,
-                            None,
+                    let content_size = exit.source_content_size;
+                    if stage
+                        .attach_retained_exit(
+                            &self.dev,
+                            target,
+                            exit,
+                            corner_radius,
                             border_bgra,
-                            false,
-                            stage.area,
-                            start_pose,
-                            end_pose,
-                            source_frame,
+                            now_ns,
                         )
-                        .is_err()
+                        .is_ok()
                     {
-                        continue;
-                    }
-                    node.sm
-                        .apply(NodeEvent::BeginPrepare { generation, now_ns });
-                    if unsafe { stage.tiles_layer.AddVisual(&node.group, false, None) }.is_ok() {
-                        node.attached_to_scene = true;
                         attached_count += 1;
-                        let content_size = exit.source_content_size;
-                        stage.nodes.insert(target.window, node);
                         self.diag.begin_transition(
                             generation,
                             target.window,
@@ -248,12 +193,6 @@ impl HybridCompositor {
                     .unwrap_or(target.start.rect);
 
                 self.pool.advance_generation(target.window, generation);
-
-                let border_bgra = if focused_window == Some(target.window) {
-                    self.config.focused_border_bgra
-                } else {
-                    self.config.unfocused_border_bgra
-                };
 
                 // Reuse persistent WindowNode or allocate once.
                 let node = match stage.nodes.entry(target.window) {
@@ -1001,25 +940,7 @@ impl HybridCompositor {
                 );
             }
 
-            if let Some(fw) = focused_window
-                && let Some(node) = stage.nodes.get(&fw)
-                && node.attached_to_scene
-            {
-                let _ = unsafe { stage.tiles_layer.RemoveVisual(&node.group) };
-                let _ = unsafe { stage.tiles_layer.AddVisual(&node.group, false, None) };
-            }
-
-            // Idle any nodes on this stage that are no longer part of this transition.
-            for node in stage.nodes.values_mut() {
-                if !node.attached_to_scene && node.sm.is_active() {
-                    node.reset_to_idle();
-                    node.sm.apply(NodeEvent::Recover {
-                        reason: RecoveryReason::EmergencyStop,
-                    });
-                    node.sm.apply(NodeEvent::RecoveryComplete);
-                }
-            }
-
+            stage.finish_attachment(focused_window);
             if attached_count > 0 {
                 any_prepared = true;
             } else {
@@ -1031,66 +952,6 @@ impl HybridCompositor {
             return false;
         }
 
-        // Single atomic device-wide commit for initial poses across ALL monitors!
-        if unsafe { self.dev.dcomp.Commit() }.is_err() {
-            self.diag.record_device_error();
-            self.cancel_and_hide();
-            return false;
-        }
-
-        // The hidden stage's last commit has wallpaper but no tiles.
-        // Even cache hits need the new tree latched before ShowWindow.
-        let workspace_needs_latch = kind == TransitionKind::WorkspaceSwitch
-            && self.stages.iter().any(|s| {
-                s.is_workspace_slide
-                    && s.active_generation == generation
-                    && s.nodes
-                        .values()
-                        .any(|n| n.attached_to_scene && n.shape.exposes_new_pixels())
-            });
-        if (matches!(
-            kind,
-            TransitionKind::ReflowOrSwap
-                | TransitionKind::MonitorTransfer
-                | TransitionKind::MoveAndFollow
-        ) && !divider
-            && self
-                .stages
-                .iter()
-                .any(|s| !s.visible && s.nodes.values().any(|n| n.attached_to_scene)))
-            || workspace_needs_latch
-        {
-            if unsafe { self.dev.dcomp.WaitForCommitCompletion() }.is_err() {
-                self.diag.record_device_error();
-                self.cancel_and_hide();
-                return false;
-            }
-            any_needs_snapshot_sync = false;
-        }
-
-        // Show all affected overlay surfaces (below Caelestia Shell) BEFORE SetWindowPos.
-        for stage in &mut self.stages {
-            if stage.active_generation == generation && stage.has_active_nodes() {
-                stage.show_below_caelestia();
-                for node in stage.nodes.values() {
-                    if node.sm.is_active() {
-                        self.diag
-                            .mark_first_visible(generation, node.window, now_ns);
-                    }
-                }
-            }
-        }
-
-        // Other cold thumbnails still have to latch before SetWindowPos.
-        if any_needs_snapshot_sync && workspace_area.is_none() {
-            let _ = unsafe { self.dev.dcomp.WaitForCommitCompletion() };
-        }
-
-        // For workspace slides, commit GPU slide/fade animations immediately now.
-        if let Some(area) = workspace_area {
-            self.commit_workspace_slide_animations(timeline, area);
-        }
-
-        true
+        self.commit_prepared_stages(timeline, now_ns, workspace_area, any_needs_snapshot_sync)
     }
 }

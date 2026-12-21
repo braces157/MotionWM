@@ -189,6 +189,107 @@ impl MonitorStage {
         .ok()
     }
 
+    pub(super) fn begin_transition(
+        &mut self,
+        timeline: &mut MotionTimeline,
+        is_workspace_slide: bool,
+    ) {
+        self.is_workspace_slide = is_workspace_slide;
+        self.active_generation = timeline.generation();
+        self.static_fallback = false;
+        if self.is_workspace_slide {
+            timeline.set_slide_refresh(self.refresh_hz);
+        }
+
+        // Clear tile container child order so we re-attach active tiles in exact z-order
+        // (focused window last = on top). Existing WindowNodes stay alive & warm!
+        let _ = unsafe { self.tiles_layer.RemoveAllVisuals() };
+        for node in self.nodes.values_mut() {
+            node.attached_to_scene = false;
+        }
+        self.nodes.retain(|_, node| !is_dead_popout_node(node));
+    }
+
+    pub(super) fn attach_retained_exit(
+        &mut self,
+        dev: &SharedCompositorDevice,
+        target: TrackTarget,
+        exit: PendingExit,
+        corner_radius: f32,
+        border_bgra: [u8; 4],
+        now_ns: u64,
+    ) -> Result<()> {
+        let generation = self.active_generation;
+        let mut node = WindowNode::new(
+            target.window,
+            &dev.gpu,
+            &dev.dcomp,
+            corner_radius,
+            border_bgra,
+        )?;
+        node.hwnd = 0;
+        node.pid = 0;
+        node.shape = TileTransitionShape::PopOut;
+        node.local_path = None;
+        node.source_dpi = exit.scale.dpi_x;
+        node.engine_hint = ClientEngineHint::Unknown;
+        node.was_uncloaked = true;
+        node.category = TransitionCategory::SmallAdjustment;
+        let start_pose = exit.start_pose.unwrap_or(target.start);
+        let end_pose = if exit.start_pose.is_some() {
+            Pose::exit_popout(start_pose.rect)
+        } else {
+            target.end
+        };
+        let source_frame = start_pose.rect;
+        node.configure_layers(
+            &dev.gpu,
+            &dev.dcomp,
+            AuthoritativeContent::SourceSnapshot,
+            Some(exit.source),
+            exit.source_content_size,
+            exit.scale.dpi_x,
+            self.scale.dpi_x,
+            true,
+            None,
+            None,
+            None,
+            border_bgra,
+            false,
+            self.area,
+            start_pose,
+            end_pose,
+            source_frame,
+        )?;
+        node.sm
+            .apply(NodeEvent::BeginPrepare { generation, now_ns });
+        unsafe { self.tiles_layer.AddVisual(&node.group, false, None)? };
+        node.attached_to_scene = true;
+        self.nodes.insert(target.window, node);
+        Ok(())
+    }
+
+    pub(super) fn finish_attachment(&mut self, focused_window: Option<WindowId>) {
+        if let Some(fw) = focused_window
+            && let Some(node) = self.nodes.get(&fw)
+            && node.attached_to_scene
+        {
+            let _ = unsafe { self.tiles_layer.RemoveVisual(&node.group) };
+            let _ = unsafe { self.tiles_layer.AddVisual(&node.group, false, None) };
+        }
+
+        // Idle any nodes on this stage that are no longer part of this transition.
+        for node in self.nodes.values_mut() {
+            if !node.attached_to_scene && node.sm.is_active() {
+                node.reset_to_idle();
+                node.sm.apply(NodeEvent::Recover {
+                    reason: RecoveryReason::EmergencyStop,
+                });
+                node.sm.apply(NodeEvent::RecoveryComplete);
+            }
+        }
+    }
+
     pub(super) fn has_active_nodes(&self) -> bool {
         self.nodes.values().any(|n| n.sm.is_active())
     }
@@ -267,5 +368,80 @@ impl Drop for MonitorStage {
     fn drop(&mut self) {
         self.hide_and_idle_all();
         let _ = unsafe { self._target.SetRoot(None) };
+    }
+}
+
+impl HybridCompositor {
+    pub(super) fn commit_prepared_stages(
+        &mut self,
+        timeline: &mut MotionTimeline,
+        now_ns: u64,
+        workspace_area: Option<Rect>,
+        mut any_needs_snapshot_sync: bool,
+    ) -> bool {
+        let generation = timeline.generation();
+        let kind = self.last_transition_kind;
+        let divider = self.last_transition_was_divider;
+        // Single atomic device-wide commit for initial poses across ALL monitors!
+        if unsafe { self.dev.dcomp.Commit() }.is_err() {
+            self.diag.record_device_error();
+            self.cancel_and_hide();
+            return false;
+        }
+
+        // The hidden stage's last commit has wallpaper but no tiles.
+        // Even cache hits need the new tree latched before ShowWindow.
+        let workspace_needs_latch = kind == TransitionKind::WorkspaceSwitch
+            && self.stages.iter().any(|s| {
+                s.is_workspace_slide
+                    && s.active_generation == generation
+                    && s.nodes
+                        .values()
+                        .any(|n| n.attached_to_scene && n.shape.exposes_new_pixels())
+            });
+        if (matches!(
+            kind,
+            TransitionKind::ReflowOrSwap
+                | TransitionKind::MonitorTransfer
+                | TransitionKind::MoveAndFollow
+        ) && !divider
+            && self
+                .stages
+                .iter()
+                .any(|s| !s.visible && s.nodes.values().any(|n| n.attached_to_scene)))
+            || workspace_needs_latch
+        {
+            if unsafe { self.dev.dcomp.WaitForCommitCompletion() }.is_err() {
+                self.diag.record_device_error();
+                self.cancel_and_hide();
+                return false;
+            }
+            any_needs_snapshot_sync = false;
+        }
+
+        // Show all affected overlay surfaces (below Caelestia Shell) BEFORE SetWindowPos.
+        for stage in &mut self.stages {
+            if stage.active_generation == generation && stage.has_active_nodes() {
+                stage.show_below_caelestia();
+                for node in stage.nodes.values() {
+                    if node.sm.is_active() {
+                        self.diag
+                            .mark_first_visible(generation, node.window, now_ns);
+                    }
+                }
+            }
+        }
+
+        // Other cold thumbnails still have to latch before SetWindowPos.
+        if any_needs_snapshot_sync && workspace_area.is_none() {
+            let _ = unsafe { self.dev.dcomp.WaitForCommitCompletion() };
+        }
+
+        // For workspace slides, commit GPU slide/fade animations immediately now.
+        if let Some(area) = workspace_area {
+            self.commit_workspace_slide_animations(timeline, area);
+        }
+
+        true
     }
 }

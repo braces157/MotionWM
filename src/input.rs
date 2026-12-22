@@ -141,7 +141,8 @@ enum KeyState {
     Passed,
     Consumed,
     Resize,
-    PreviousArrow,
+    WorkspaceDigit,
+    PreviousGesture,
 }
 
 /// Remember which side owned each key down until its matching release.
@@ -261,13 +262,18 @@ impl HotkeyRouter {
         if ev.vk == vk::LWIN {
             if ev.is_key_down {
                 if !self.win_down() {
-                    // Swallowed arrows have no OS key state to reconcile. A
+                    // Swallowed keys have no OS key state to reconcile. A
                     // fresh Win gesture may reuse one after a missed release,
                     // but a delayed key-up still belongs to MotionWM.
                     for arrow in [vk::LEFT, vk::RIGHT, vk::UP, vk::DOWN] {
                         let state = &mut self.keys[usize::from(arrow)];
                         if matches!(state, KeyState::Consumed | KeyState::Resize) {
-                            *state = KeyState::PreviousArrow;
+                            *state = KeyState::PreviousGesture;
+                        }
+                    }
+                    for state in &mut self.keys[usize::from(vk::KEY_0)..=usize::from(vk::KEY_9)] {
+                        if *state == KeyState::WorkspaceDigit {
+                            *state = KeyState::PreviousGesture;
                         }
                     }
                     self.win = if self.keys.iter().all(|&key| key == KeyState::Up) {
@@ -285,6 +291,8 @@ impl HotkeyRouter {
                 },
                 WinGesture::MaskPending => KeyDecision {
                     action: InputAction::PassThrough,
+                    // The chord mask failed. Queue the retry and release as a
+                    // single ordered batch, passing the real up on failure.
                     mask: StartMask::Release,
                 },
                 _ => pass,
@@ -301,9 +309,10 @@ impl HotkeyRouter {
         if !ev.is_key_down {
             self.keys[index] = KeyState::Up;
             return match state {
-                KeyState::Consumed | KeyState::Resize | KeyState::PreviousArrow => {
-                    KeyDecision::plain(InputAction::Consume)
-                }
+                KeyState::Consumed
+                | KeyState::Resize
+                | KeyState::WorkspaceDigit
+                | KeyState::PreviousGesture => KeyDecision::plain(InputAction::Consume),
                 _ => pass,
             };
         }
@@ -332,10 +341,15 @@ impl HotkeyRouter {
                     },
                 );
             }
-            KeyState::PreviousArrow if !self.win_down() => {
+            KeyState::WorkspaceDigit => return KeyDecision::plain(InputAction::Consume),
+            KeyState::PreviousGesture
+                if !self.win_down()
+                    || (vk_to_local_workspace(ev.vk).is_some()
+                        && !self.is_workspace_digit(ev.vk)) =>
+            {
                 return KeyDecision::plain(InputAction::Consume);
             }
-            KeyState::Up | KeyState::PreviousArrow => {}
+            KeyState::Up | KeyState::PreviousGesture => {}
         }
 
         let action = self.binding(ev.vk);
@@ -350,6 +364,11 @@ impl HotkeyRouter {
         self.keys[index] = match action {
             InputAction::PassThrough => KeyState::Passed,
             InputAction::Command(ManagerCommand::Resize { .. }) => KeyState::Resize,
+            InputAction::Command(ManagerCommand::SwitchWorkspace { .. })
+                if self.win_down() && self.is_workspace_digit(ev.vk) =>
+            {
+                KeyState::WorkspaceDigit
+            }
             _ => KeyState::Consumed,
         };
         if action != InputAction::PassThrough && self.win == WinGesture::Used {
@@ -704,6 +723,44 @@ mod tests {
             assert_eq!(send(key, true, 700).action, InputAction::Consume);
             assert_eq!(send(key, false, 720).action, InputAction::Consume);
         }
+    }
+
+    #[test]
+    fn a_new_win_press_can_reuse_a_workspace_digit_after_a_missed_release() {
+        let mut router = HotkeyRouter::default();
+        let mut key = |vk, is_key_down| router.on_key(KeyEvent { vk, is_key_down });
+        let switch = InputAction::Command(ManagerCommand::SwitchWorkspace {
+            monitor: None,
+            workspace: 2,
+        });
+        key(vk::LWIN, true);
+        assert_eq!(key(vk::KEY_2, true), switch);
+        assert_eq!(key(vk::KEY_2, true), InputAction::Consume);
+        key(vk::LWIN, false);
+        // No 2-up arrived. Holding the digit alone must not switch again.
+        assert_eq!(key(vk::KEY_2, true), InputAction::Consume);
+        key(vk::LWIN, true);
+        assert_eq!(key(vk::KEY_2, true), switch);
+        assert_eq!(key(vk::KEY_2, false), InputAction::Consume);
+        key(vk::LWIN, false);
+        assert_eq!(key(vk::KEY_2, true), InputAction::PassThrough);
+    }
+
+    #[test]
+    fn a_held_workspace_digit_cannot_move_a_window_on_the_next_win_shift_chord() {
+        let mut router = HotkeyRouter::default();
+        let mut key = |vk, is_key_down| router.on_key(KeyEvent { vk, is_key_down });
+        key(vk::LWIN, true);
+        key(vk::KEY_1, true);
+        key(vk::LWIN, false);
+        key(vk::LWIN, true);
+        key(vk::LSHIFT, true);
+        assert_eq!(key(vk::KEY_1, true), InputAction::Consume);
+        assert_eq!(key(vk::KEY_1, false), InputAction::Consume);
+        assert!(matches!(
+            key(vk::KEY_1, true),
+            InputAction::Command(ManagerCommand::MoveAndFollow { .. })
+        ));
     }
 
     #[test]

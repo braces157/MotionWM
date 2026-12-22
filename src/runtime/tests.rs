@@ -246,10 +246,10 @@ mod live {
         accept("# two", b, &mut desktop);
         let old = first.try_recv().unwrap();
         assert!(!old.ok && old.message.contains("Superseded"));
-        desktop.settle_reload(10, |_| Some(a));
+        desktop.settle_reload(10, |_| Some(a), || Ok(()));
         assert!(second.try_recv().is_err());
-        desktop.settle_reload(20, |_| Some(b));
-        desktop.settle_reload(30, |_| Some(b));
+        desktop.settle_reload(20, |_| Some(b), || Ok(()));
+        desktop.settle_reload(30, |_| Some(b), || Ok(()));
         assert!(second.try_recv().unwrap().ok);
         for replies in [first, second] {
             assert!(matches!(
@@ -258,6 +258,19 @@ mod live {
             ));
         }
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn checked_reload_cannot_succeed_if_keyboard_exits_during_placement() {
+        let (reply, rx) = mpsc::channel();
+        let mut desktop = DesktopState::default();
+        let target = Rect::new(0, 0, 600, 600);
+        desktop.defer_reload(reply, 0, vec![(FP, target)]);
+        desktop.settle_reload(10, |_| Some(target), || Err("keyboard worker exited"));
+        let response = rx.try_recv().unwrap();
+        assert!(!response.ok);
+        assert!(response.message.contains("keyboard"));
+        assert!(desktop.pending_reload.is_none());
     }
 
     #[test]
@@ -526,10 +539,14 @@ mod live {
     }
 
     #[test]
-    fn queued_arrow_commands_start_at_dispatch_even_in_the_same_loop() {
+    fn queued_arrows_and_workspace_switches_start_at_dispatch_even_in_the_same_loop() {
         let origin = Instant::now() - Duration::from_millis(43);
         let direction = crate::layout::Direction::Right;
         for command in [
+            ManagerCommand::SwitchWorkspace {
+                monitor: None,
+                workspace: 2,
+            },
             ManagerCommand::MoveDirection { direction },
             ManagerCommand::SwapDirection { direction },
             ManagerCommand::FocusDirection { direction },

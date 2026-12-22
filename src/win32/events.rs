@@ -23,20 +23,9 @@ pub enum SystemEvent {
 
 static EVENT_TX: Mutex<Option<Sender<SystemEvent>>> = Mutex::new(None);
 static MOUSE_MOVED: AtomicBool = AtomicBool::new(false);
-static RAW_LWIN_DOWN: AtomicBool = AtomicBool::new(false);
 
 pub fn take_mouse_moved() -> bool {
     MOUSE_MOVED.swap(false, Ordering::AcqRel)
-}
-
-/// Raw input preserves the physical Left Win state when another global hook
-/// swallows the legacy Win key message before our keyboard hook sees it.
-pub fn raw_left_win_down() -> bool {
-    RAW_LWIN_DOWN.load(Ordering::Acquire)
-}
-
-pub fn clear_raw_left_win_down() {
-    RAW_LWIN_DOWN.store(false, Ordering::Release);
 }
 
 /// RAII guard for Win32 `SetWinEventHook` subscriptions (`WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS`).
@@ -142,6 +131,15 @@ pub struct SystemEventWindow {
 #[cfg(windows)]
 impl SystemEventWindow {
     pub fn create() -> Result<Self, String> {
+        Self::create_window(false)
+    }
+
+    /// Keep keyboard packets on the hook thread even while placement blocks the UI.
+    pub(super) fn keyboard_sink() -> Result<Self, String> {
+        Self::create_window(true)
+    }
+
+    fn create_window(keyboard: bool) -> Result<Self, String> {
         use std::sync::Once;
         use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -150,10 +148,10 @@ impl SystemEventWindow {
             RIDEV_INPUTSINK, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE, RegisterRawInputDevices,
         };
         use windows::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, DefWindowProcW, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
-            PBT_APMSUSPEND, RegisterClassExW, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_INPUT,
-            WM_POWERBROADCAST, WM_SETTINGCHANGE, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-            WS_POPUP,
+            CreateWindowExW, DefWindowProcW, HWND_MESSAGE, PBT_APMRESUMEAUTOMATIC,
+            PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, RegisterClassExW, WM_DISPLAYCHANGE,
+            WM_DPICHANGED, WM_INPUT, WM_POWERBROADCAST, WM_SETTINGCHANGE, WNDCLASSEXW,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
         };
         use windows::core::PCWSTR;
 
@@ -193,19 +191,19 @@ impl SystemEventWindow {
                         }
                     } else if raw.header.dwType == RIM_TYPEKEYBOARD.0 {
                         use windows::Win32::UI::WindowsAndMessaging::{
-                            WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+                            GetMessageTime, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
                         };
                         let keyboard = unsafe { raw.data.keyboard };
-                        if keyboard.VKey == 0x5B {
-                            match keyboard.Message {
-                                WM_KEYDOWN | WM_SYSKEYDOWN => {
-                                    RAW_LWIN_DOWN.store(true, Ordering::Release)
-                                }
-                                WM_KEYUP | WM_SYSKEYUP => {
-                                    RAW_LWIN_DOWN.store(false, Ordering::Release)
-                                }
-                                _ => {}
-                            }
+                        if keyboard.VKey == crate::input::vk::LWIN
+                            && matches!(
+                                keyboard.Message,
+                                WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP
+                            )
+                        {
+                            super::hooks::raw_left_win(
+                                matches!(keyboard.Message, WM_KEYDOWN | WM_SYSKEYDOWN),
+                                unsafe { GetMessageTime() } as u32,
+                            );
                         }
                     }
                 }
@@ -256,7 +254,7 @@ impl SystemEventWindow {
                 0,
                 0,
                 0,
-                None,
+                keyboard.then_some(HWND_MESSAGE),
                 None,
                 Some(hinstance),
                 None,
@@ -273,11 +271,13 @@ impl SystemEventWindow {
             }];
             unsafe { RegisterRawInputDevices(&rid, std::mem::size_of::<RAWINPUTDEVICE>() as u32) }
         };
-        if let Err(err) = register(0x02) {
-            eprintln!("warning: raw mouse input registration failed: {err}");
-        }
-        if let Err(err) = register(0x06) {
-            eprintln!("warning: raw keyboard input registration failed: {err}");
+        let (usage, device) = if keyboard {
+            (0x06, "keyboard")
+        } else {
+            (0x02, "mouse")
+        };
+        if let Err(err) = register(usage) {
+            eprintln!("warning: raw {device} input registration failed: {err}");
         }
 
         Ok(Self {

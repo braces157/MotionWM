@@ -227,6 +227,7 @@ pub mod live {
     }
 
     struct Activity {
+        workspace_keys_applied: u64,
         last_wm_tick: u64,
         last_input: u32,
         last_key_seq: u64,

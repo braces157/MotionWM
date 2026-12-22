@@ -54,8 +54,9 @@ pub fn run_live_session(config_path: Option<PathBuf>) -> Result<(), String> {
     // Install Win32 system window, WinEvent hooks, and low-level keyboard hook.
     let _sys_window = SystemEventWindow::create()?;
     let _win_events = WinEventWatcher::install(sys_tx)?;
-    let kb_hook = KeyboardHookGuard::install(config.input.resize_step_percent, input_tx)?;
-    kb_hook.install_bindings(&config, bindings);
+    let mut router = crate::input::HotkeyRouter::new(config.input.resize_step_percent);
+    router.install_bindings(&config, bindings);
+    let kb_hook = KeyboardHookGuard::start(router, input_tx)?;
 
     // Prepare per-monitor click-through renderer and compositor clock pacer.
     let origin = Instant::now();
@@ -126,6 +127,7 @@ pub fn run_live_session(config_path: Option<PathBuf>) -> Result<(), String> {
         },
         last_settle_poll: Instant::now(),
         activity: Activity {
+            workspace_keys_applied: 0,
             last_wm_tick: unsafe { GetTickCount64() },
             last_input: last_input_tick_ms(),
             last_key_seq: crate::win32::hooks::passed_app_key_seq(),
@@ -156,13 +158,22 @@ pub fn run_live_session(config_path: Option<PathBuf>) -> Result<(), String> {
         ipc: ipc_rx,
         ticks: tick_rx,
     };
-    session.run(&inbox, &kb_hook);
+    let result = session.run(&inbox, &kb_hook);
+    session.shutdown_flag.store(true, Ordering::Release);
+    if let Err(err) = &result
+        && let Some(pending) = session.desktop.pending_reload.take()
+    {
+        let _ = pending.reply.send(IpcResponse::err(err.clone()));
+    }
+    // Stop accepting shortcuts now, but restore the desktop before joining.
+    kb_hook.request_stop();
     session.shutdown(&session_path);
-    Ok(())
+    drop(kb_hook);
+    result
 }
 
 impl LiveSession {
-    fn run(&mut self, inbox: &Inbox, kb_hook: &KeyboardHookGuard) {
+    fn run(&mut self, inbox: &Inbox, kb_hook: &KeyboardHookGuard) -> Result<(), String> {
         let startup_ms = self.origin.elapsed().as_millis() as u64;
         for &id in self.windows.hwnd_by_win.keys() {
             self.focus.decorations.schedule(id, startup_ms);
@@ -175,6 +186,7 @@ impl LiveSession {
         );
 
         while !self.shutdown_flag.load(Ordering::Acquire) {
+            kb_hook.check_running()?;
             pump_win32_messages();
             let now_ns = self.origin.elapsed().as_nanos() as u64;
 
@@ -187,7 +199,7 @@ impl LiveSession {
                 self.process_ipc(&inbox.ipc, keyboard_reload || bar_reload, kb_hook, now_ns);
             let mouse_moved = self.pointer(foreground, now_ns);
             self.render(&inbox.ticks);
-            self.settle(foreground, mouse_moved, now_ns);
+            self.settle(foreground, mouse_moved, now_ns, kb_hook);
             // Keyboard, window events and compositor ticks wake us immediately.
             if self.shutdown_flag.load(Ordering::Acquire) {
                 break;
@@ -195,6 +207,7 @@ impl LiveSession {
 
             self.wait_for_input(reset_previews);
         }
+        Ok(())
     }
 
     fn wait_for_input(&mut self, reset_previews: bool) {
@@ -548,7 +561,13 @@ impl LiveSession {
         }
     }
 
-    fn settle(&mut self, foreground: Option<isize>, mouse_moved: bool, now_ns: u64) {
+    fn settle(
+        &mut self,
+        foreground: Option<isize>,
+        mouse_moved: bool,
+        now_ns: u64,
+        kb_hook: &KeyboardHookGuard,
+    ) {
         let now_ms = now_ns / 1_000_000;
         // Reassert Electron borders after the overlay retires. The first
         // decoration still happens immediately when focus changes.
@@ -576,13 +595,17 @@ impl LiveSession {
         if self.last_settle_poll.elapsed() >= Duration::from_millis(settle_interval_ms) {
             self.last_settle_poll = Instant::now();
             let settled = self.controller.poll_settle_checks(now_ms);
-            self.desktop.settle_reload(now_ms, |fp| {
-                let backend = self.controller.backend();
-                if !backend.is_window_valid(fp) {
-                    return None;
-                }
-                backend.extended_frame_bounds(fp.hwnd)
-            });
+            self.desktop.settle_reload(
+                now_ms,
+                |fp| {
+                    let backend = self.controller.backend();
+                    if !backend.is_window_valid(fp) {
+                        return None;
+                    }
+                    backend.extended_frame_bounds(fp.hwnd)
+                },
+                || kb_hook.check_running(),
+            );
             for action in &settled {
                 if let crate::controller::SettleAction::RefusedSize { window, observed } = *action {
                     self.execute_and_animate(

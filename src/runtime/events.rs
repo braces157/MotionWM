@@ -522,7 +522,8 @@ pub(super) fn batch_moves<I: Iterator>(
 pub(super) fn command_start_ns(command: ManagerCommand, loop_ns: u64, origin: Instant) -> u64 {
     if matches!(
         command,
-        ManagerCommand::Resize { .. }
+        ManagerCommand::SwitchWorkspace { .. }
+            | ManagerCommand::Resize { .. }
             | ManagerCommand::MoveDirection { .. }
             | ManagerCommand::MoveToSlot { .. }
             | ManagerCommand::SwapDirection { .. }
@@ -623,6 +624,16 @@ impl LiveSession {
                             .execute_and_animate(cmd, command_start_ns(cmd, now_ns, self.origin))
                         {
                             break;
+                        }
+                        if single
+                            && let ManagerCommand::SwitchWorkspace { monitor, workspace } = cmd
+                            && !self.controller.model().is_paused()
+                            && self.controller.model().active_workspace(
+                                monitor
+                                    .unwrap_or_else(|| self.controller.model().focused_monitor()),
+                            ) == Some(workspace)
+                        {
+                            self.activity.workspace_keys_applied += 1;
                         }
                         if self.config.layout.mouse_follows_focus
                             && !mouse_pressed()

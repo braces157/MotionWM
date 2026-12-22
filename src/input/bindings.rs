@@ -205,6 +205,19 @@ impl Bindings {
 }
 
 impl HotkeyRouter {
+    /// Only recover default, unmodified Win+digit.
+    /// A custom binding can launch a program or close a window.
+    pub(crate) fn is_workspace_digit(&self, key: u16) -> bool {
+        matches!(key, vk::KEY_0..=vk::KEY_9)
+            && self.custom_mode.is_none()
+            && !self.bindings.entries.contains_key(&(None, 1, key))
+            && self
+                .keys
+                .iter()
+                .enumerate()
+                .all(|(key, &state)| state != KeyState::Passed || !vk::is_modifier(key as u16))
+    }
+
     pub fn configure(&mut self, cfg: &MotionConfig) -> Result<(), String> {
         self.install_bindings(cfg, Bindings::compile(cfg)?);
         Ok(())
@@ -267,7 +280,7 @@ impl HotkeyRouter {
         // Never dispatch a newly matching launch or mode change on that path.
         let first_press = matches!(
             self.keys[usize::from(key)],
-            KeyState::Up | KeyState::PreviousArrow
+            KeyState::Up | KeyState::PreviousGesture
         );
         match &binding.action {
             Action::Send(action) => {

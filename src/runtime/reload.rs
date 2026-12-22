@@ -529,13 +529,15 @@ impl LiveSession {
             IpcRequest::Status => IpcResponse {
                 ok: true,
                 message: format!(
-                    "running (paused={}, gen={}, displays={}, managed={}, hidden={}, layout={}, {})",
+                    "running (paused={}, gen={}, displays={}, managed={}, hidden={}, layout={}, workspace_keys_queued={}, workspace_keys_applied={}, {})",
                     self.controller.model().is_paused(),
                     self.controller.model().generation(),
                     self.controller.model().monitor_count(),
                     self.windows.by_hwnd.len(),
                     self.controller.recovery().hidden_count(),
                     active_layout(self.controller.model()).as_str(),
+                    KeyboardHookGuard::workspace_keys_queued(),
+                    self.activity.workspace_keys_applied,
                     self.renderer.status_detail()
                 ),
                 paused: Some(self.controller.model().is_paused()),

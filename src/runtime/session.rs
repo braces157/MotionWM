@@ -54,8 +54,9 @@ pub fn run_live_session(config_path: Option<PathBuf>) -> Result<(), String> {
     // Install Win32 system window, WinEvent hooks, and low-level keyboard hook.
     let _sys_window = SystemEventWindow::create()?;
     let _win_events = WinEventWatcher::install(sys_tx)?;
-    let kb_hook = KeyboardHookGuard::install(config.input.resize_step_percent, input_tx)?;
-    kb_hook.install_bindings(&config, bindings);
+    let mut router = crate::input::HotkeyRouter::new(config.input.resize_step_percent);
+    router.install_bindings(&config, bindings);
+    let kb_hook = KeyboardHookGuard::start(router, input_tx)?;
 
     // Prepare per-monitor click-through renderer and compositor clock pacer.
     let origin = Instant::now();
@@ -126,6 +127,7 @@ pub fn run_live_session(config_path: Option<PathBuf>) -> Result<(), String> {
         },
         last_settle_poll: Instant::now(),
         activity: Activity {
+            workspace_keys_applied: 0,
             last_wm_tick: unsafe { GetTickCount64() },
             last_input: last_input_tick_ms(),
             last_key_seq: crate::win32::hooks::passed_app_key_seq(),
@@ -157,6 +159,7 @@ pub fn run_live_session(config_path: Option<PathBuf>) -> Result<(), String> {
         ticks: tick_rx,
     };
     session.run(&inbox, &kb_hook);
+    drop(kb_hook);
     session.shutdown(&session_path);
     Ok(())
 }

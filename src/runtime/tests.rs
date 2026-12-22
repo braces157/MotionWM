@@ -526,10 +526,14 @@ mod live {
     }
 
     #[test]
-    fn queued_arrow_commands_start_at_dispatch_even_in_the_same_loop() {
+    fn queued_arrows_and_workspace_switches_start_at_dispatch_even_in_the_same_loop() {
         let origin = Instant::now() - Duration::from_millis(43);
         let direction = crate::layout::Direction::Right;
         for command in [
+            ManagerCommand::SwitchWorkspace {
+                monitor: None,
+                workspace: 2,
+            },
             ManagerCommand::MoveDirection { direction },
             ManagerCommand::SwapDirection { direction },
             ManagerCommand::FocusDirection { direction },

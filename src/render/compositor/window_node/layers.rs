@@ -237,13 +237,13 @@ impl WindowNode {
         self.reshape_cut_ns = None;
         self.last_composed_ns = None;
         self.has_validated_gpu_surface = false;
-        self.authoritative = authoritative_content;
+        self.authoritative = AuthoritativeContent::None;
         self.validated_ready_at_ns = None;
         self.validated_reason = None;
         self.source_content_size = source_content_size;
         self.source_backing_dpi = source_backing_dpi;
         self.target_dpi = target_dpi;
-        self.source_covers_end = plan.source_covers_end;
+        self.source_covers_end = plan.source_covers_end && plan.attach_source_layer();
 
         if let Some(bg) = backdrop_bgra {
             self.set_backdrop_color(gpu, bg)?;
@@ -337,8 +337,8 @@ impl WindowNode {
             unsafe {
                 self.live_slot.AddVisual(&live.visual, false, None)?;
             }
-            self.authoritative = plan.content;
         }
+        self.authoritative = plan.content;
         self.live = live_visual;
 
         // Layer 5: Animated native-thickness focused/unfocused border overlay

@@ -513,7 +513,7 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
         }
     }
 
-    fn apply_batch(&mut self, batch: super::WorkerCommandState) {
+    pub(super) fn apply_batch(&mut self, batch: super::WorkerCommandState) {
         self.warm.set_config(batch.config);
         if batch.invalidate {
             for entry in &mut self.active {
@@ -543,10 +543,11 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
             self.active.retain(|e| e.target.window != w);
             self.warm.remove_window(w);
         }
-        let has_live_validation = self.active.iter().any(|entry| {
-            !entry.target.cache_only && !matches!(entry.phase, EntryPhase::PostHandoffWatch { .. })
-        });
-        if !batch.targets.is_empty() || batch.invalidate {
+        let replace = !batch.targets.is_empty()
+            || batch.invalidate
+            || batch.replace_all
+            || !batch.replace_monitors.is_empty();
+        if replace {
             self.replace_targets(
                 batch.targets,
                 batch.submitted_100ns,
@@ -556,7 +557,11 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
                     &[]
                 },
             );
-        } else if !has_live_validation && !batch.warm_targets.is_empty() {
+        }
+        let has_live_validation = self.active.iter().any(|entry| {
+            !entry.target.cache_only && !matches!(entry.phase, EntryPhase::PostHandoffWatch { .. })
+        });
+        if !batch.invalidate && !has_live_validation && !batch.warm_targets.is_empty() {
             self.warm_targets(batch.warm_targets);
         }
         self.shared

@@ -430,6 +430,29 @@ fn local_named_pipe_ipc_roundtrip_status_and_stop() {
     assert_eq!(received, IpcRequest::Status);
 }
 
+#[cfg(windows)]
+#[test]
+fn local_named_pipe_ipc_truncates_oversized_response_within_limit() {
+    let pipe = format!(r"\\.\pipe\motionwm-test-oversized-{}", std::process::id());
+    let server_pipe = pipe.clone();
+    let oversized = format!("reload rejected: {}", "資料".repeat(250_000));
+    assert!(oversized.len() > 1024 * 1024);
+
+    let server = std::thread::spawn(move || {
+        serve_one_request(&server_pipe, |_| IpcResponse::err(oversized))
+    });
+
+    let resp = request_when_ready(&pipe, &IpcRequest::Reload);
+    assert!(!resp.ok);
+    assert!(resp.message.starts_with("reload rejected: "));
+    assert!(
+        resp.message
+            .ends_with("... [truncated to fit 1 MiB IPC limit]")
+    );
+    assert!(serde_json::to_vec(&resp).unwrap().len() <= 1024 * 1024);
+    assert_eq!(server.join().unwrap().unwrap(), IpcRequest::Reload);
+}
+
 fn down(vk: u16) -> KeyEvent {
     KeyEvent {
         vk,

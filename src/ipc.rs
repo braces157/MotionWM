@@ -61,6 +61,78 @@ impl IpcResponse {
             hidden_windows: None,
         }
     }
+
+    /// Serializes this response within `max_bytes`, truncating `message` on a UTF-8
+    /// boundary if needed so `ok`, status fields, and the leading diagnostic still arrive.
+    #[cfg(any(windows, test))]
+    fn serialize_bounded(&self, max_bytes: usize) -> Result<Vec<u8>, IpcError> {
+        let bytes = serde_json::to_vec(self).map_err(|e| IpcError::Codec(e.to_string()))?;
+        if bytes.len() <= max_bytes {
+            return Ok(bytes);
+        }
+        let mut candidate = Self {
+            ok: self.ok,
+            message: TRUNCATED_RESPONSE_SUFFIX.to_owned(),
+            paused: self.paused,
+            generation: self.generation,
+            managed_windows: self.managed_windows,
+            hidden_windows: self.hidden_windows,
+        };
+        let suffix_bytes =
+            serde_json::to_vec(&candidate).map_err(|e| IpcError::Codec(e.to_string()))?;
+        if suffix_bytes.len() > max_bytes {
+            candidate.message.clear();
+            let empty_bytes =
+                serde_json::to_vec(&candidate).map_err(|e| IpcError::Codec(e.to_string()))?;
+            if empty_bytes.len() > max_bytes {
+                return Err(IpcError::Io("pipe message exceeds 1 MiB".into()));
+            }
+            return Ok(empty_bytes);
+        }
+
+        let budget = max_bytes - suffix_bytes.len();
+        let mut used = 0usize;
+        let mut end = 0usize;
+        for (idx, ch) in self.message.char_indices() {
+            let step = json_char_len(ch);
+            if used + step > budget {
+                break;
+            }
+            used += step;
+            end = idx + ch.len_utf8();
+        }
+        loop {
+            candidate.message.clear();
+            candidate.message.push_str(&self.message[..end]);
+            candidate.message.push_str(TRUNCATED_RESPONSE_SUFFIX);
+            let encoded =
+                serde_json::to_vec(&candidate).map_err(|e| IpcError::Codec(e.to_string()))?;
+            if encoded.len() <= max_bytes {
+                return Ok(encoded);
+            }
+            if end == 0 {
+                return Ok(suffix_bytes);
+            }
+            end -= 1;
+            while end > 0 && !self.message.is_char_boundary(end) {
+                end -= 1;
+            }
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
+#[cfg(any(windows, test))]
+const TRUNCATED_RESPONSE_SUFFIX: &str = "... [truncated to fit 1 MiB IPC limit]";
+
+#[cfg(any(windows, test))]
+fn json_char_len(ch: char) -> usize {
+    match ch {
+        '"' | '\\' | '\x08' | '\x0c' | '\n' | '\r' | '\t' => 2,
+        c if (c as u32) < 0x20 => 6,
+        c => c.len_utf8(),
+    }
 }
 
 #[derive(Clone, Eq, PartialEq, Debug)]
@@ -121,8 +193,6 @@ impl Drop for SingleInstanceGuard {
 
 #[cfg(windows)]
 const PIPE_BUFFER_SIZE: usize = 8192;
-#[cfg(windows)]
-const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 
 #[cfg(windows)]
 struct Pipe(windows::Win32::Foundation::HANDLE);
@@ -163,15 +233,24 @@ impl Pipe {
     }
 
     fn write_message(&self, message: &impl Serialize) -> Result<(), IpcError> {
-        use windows::Win32::Storage::FileSystem::WriteFile;
-
         let bytes = serde_json::to_vec(message).map_err(|e| IpcError::Codec(e.to_string()))?;
         if bytes.len() > MAX_MESSAGE_BYTES {
             return Err(IpcError::Io("pipe message exceeds 1 MiB".into()));
         }
+        self.write_bytes(&bytes)
+    }
+
+    fn write_response(&self, response: &IpcResponse) -> Result<(), IpcError> {
+        let bytes = response.serialize_bounded(MAX_MESSAGE_BYTES)?;
+        self.write_bytes(&bytes)
+    }
+
+    fn write_bytes(&self, bytes: &[u8]) -> Result<(), IpcError> {
+        use windows::Win32::Storage::FileSystem::WriteFile;
+
         // Each WriteFile is a separate message on a message-mode pipe.
         let mut written = 0;
-        unsafe { WriteFile(self.0, Some(&bytes), Some(&mut written), None) }
+        unsafe { WriteFile(self.0, Some(bytes), Some(&mut written), None) }
             .map_err(|e| IpcError::Io(e.to_string()))?;
         if written as usize != bytes.len() {
             return Err(IpcError::Io("incomplete pipe write".into()));
@@ -257,8 +336,48 @@ where
     }
 
     let req = pipe.read_message()?;
-    pipe.write_message(&handler(&req))?;
+    pipe.write_response(&handler(&req))?;
     let _ = unsafe { FlushFileBuffers(pipe.0) };
     let _ = unsafe { DisconnectNamedPipe(pipe.0) };
     Ok(req)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serialize_bounded_preserves_outcome_metadata_and_utf8_when_truncating() {
+        let small = IpcResponse::ok("short reply");
+        let raw = small.serialize_bounded(512).unwrap();
+        assert_eq!(serde_json::from_slice::<IpcResponse>(&raw).unwrap(), small);
+
+        let oversized_ok = IpcResponse {
+            ok: true,
+            message: format!("hwnd=1 rule={}", "資料\"\\\x01".repeat(200)),
+            paused: Some(false),
+            generation: Some(99),
+            managed_windows: Some(5),
+            hidden_windows: Some(2),
+        };
+        let limit = 256;
+        let encoded = oversized_ok.serialize_bounded(limit).unwrap();
+        assert!(encoded.len() <= limit);
+        let decoded: IpcResponse = serde_json::from_slice(&encoded).unwrap();
+        assert!(decoded.ok);
+        assert_eq!(decoded.paused, Some(false));
+        assert_eq!(decoded.generation, Some(99));
+        assert_eq!(decoded.managed_windows, Some(5));
+        assert_eq!(decoded.hidden_windows, Some(2));
+        assert!(decoded.message.starts_with("hwnd=1 rule="));
+        assert!(decoded.message.ends_with(TRUNCATED_RESPONSE_SUFFIX));
+
+        let oversized_err = IpcResponse::err(format!("reload rejected: {}", "é".repeat(500)));
+        let err_bytes = oversized_err.serialize_bounded(limit).unwrap();
+        assert!(err_bytes.len() <= limit);
+        let decoded_err: IpcResponse = serde_json::from_slice(&err_bytes).unwrap();
+        assert!(!decoded_err.ok);
+        assert!(decoded_err.message.starts_with("reload rejected: "));
+        assert!(decoded_err.message.ends_with(TRUNCATED_RESPONSE_SUFFIX));
+    }
 }

@@ -2558,3 +2558,13 @@ fn interrupted_close_popout_starts_from_visible_mid_slide_pose() {
     assert_eq!(node.end_pose, Pose::exit_popout(mid_slide.rect));
     comp.cancel_and_hide();
 }
+
+#[test]
+fn parse_hex_bgra_rejects_non_ascii_and_signed_inputs_without_panicking() {
+    let fallback = [1, 2, 3, 255];
+    assert_eq!(parse_hex_bgra("#ceb8f8", fallback), [0xf8, 0xb8, 0xce, 255]);
+    assert_eq!(parse_hex_bgra("#aé123", fallback), fallback);
+    assert_eq!(parse_hex_bgra("#+1abcd", fallback), fallback);
+    assert_eq!(parse_hex_bgra("ceb8f8", fallback), fallback);
+    assert_eq!(parse_hex_bgra("#12345", fallback), fallback);
+}

@@ -1,6 +1,11 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
+#[cfg(windows)]
+use std::{
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    sync::Arc,
+};
 
 use crate::commands::ManagerCommand;
 use crate::input::{HotkeyRouter, KeyDecision, KeyEvent, KeyboardInput, StartMask, vk};
@@ -93,7 +98,9 @@ impl LeftWin {
         // the previous tap must neither revive it nor cancel the next tap.
         if self.last_hook.is_some_and(|(t, held)| {
             let delta = time.wrapping_sub(t) as i32;
-            delta < 0 || (delta == 0 && held != down)
+            // With tied timestamps, an up after this press's raw down
+            // completes the pair. An unmatched up can belong to the last tap.
+            delta < 0 || (delta == 0 && held != down && (down || !self.raw_down))
         }) {
             return;
         }
@@ -115,6 +122,11 @@ pub(super) fn raw_left_win(down: bool, time: u32) {
 }
 
 impl HookState {
+    // A rapid second press can precede our queued replacement release.
+    fn suppress_replacement(&self, ev: KeyEvent) -> bool {
+        ev.vk == vk::LWIN && !ev.is_key_down && self.router.win_down()
+    }
+
     fn route_physical(
         &mut self,
         ev: KeyEvent,
@@ -173,6 +185,9 @@ impl HookState {
 fn route_key(ev: KeyEvent, time: u32, injected: bool, tag: usize) -> bool {
     use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_NULL};
+    if injected && tag != RELEASE_TAG {
+        return false;
+    }
     let Ok(mut guard) = KEYBOARD_STATE.lock() else {
         return false;
     };
@@ -180,14 +195,7 @@ fn route_key(ev: KeyEvent, time: u32, injected: bool, tag: usize) -> bool {
         return false;
     };
     if injected {
-        if tag == MASK_TAG && ev.vk == MASK_KEY && ev.is_key_down {
-            state.router.mask_delivered();
-        }
-        // A rapid second press may precede our own queued replacement release.
-        return tag == RELEASE_TAG
-            && ev.vk == vk::LWIN
-            && !ev.is_key_down
-            && state.router.win_down();
+        return state.suppress_replacement(ev);
     }
     let ui_thread = state.ui_thread;
     let old_mode = state.router.custom_mode_id();
@@ -206,20 +214,86 @@ fn route_key(ev: KeyEvent, time: u32, injected: bool, tag: usize) -> bool {
         }
         wake = true;
     }
-    // SendInput can reenter this callback to acknowledge the tagged mask.
+    // SendInput can reenter this callback. Record successful insertion
+    // immediately, since the injected callback may arrive in a later gesture.
+    let gesture = state.win.last_hook;
     drop(guard);
     let sent = send_start_mask(decision.mask);
+    if sent
+        && decision.mask == StartMask::Chord
+        && let Ok(mut guard) = KEYBOARD_STATE.lock()
+        && let Some(state) = guard.as_mut()
+        && state.win.last_hook == gesture
+    {
+        state.router.mask_delivered();
+    }
     if wake {
         let _ = unsafe { PostThreadMessageW(ui_thread, WM_NULL, WPARAM(0), LPARAM(0)) };
     }
     decision.consume(sent)
 }
 
+#[cfg(windows)]
+struct KeyboardStop(OwnedHandle);
+
+#[cfg(windows)]
+impl KeyboardStop {
+    fn new() -> Result<Self, String> {
+        use windows::Win32::System::Threading::CreateEventW;
+        let handle = unsafe { CreateEventW(None, true, false, None) }
+            .map_err(|e| format!("keyboard stop event: {e}"))?;
+        Ok(Self(unsafe { OwnedHandle::from_raw_handle(handle.0) }))
+    }
+
+    fn signal(&self) -> windows::core::Result<()> {
+        use windows::Win32::{Foundation::HANDLE, System::Threading::SetEvent};
+        unsafe { SetEvent(HANDLE(self.0.as_raw_handle())) }
+    }
+
+    fn pump(&self) -> Result<(), String> {
+        use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::INFINITE;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
+            PeekMessageW, QS_ALLINPUT, WM_QUIT,
+        };
+        let handles = [HANDLE(self.0.as_raw_handle())];
+        let mut msg = MSG::default();
+        loop {
+            // Stop has priority over a busy message queue. A failed wait also
+            // ends the worker so the session can restore the desktop.
+            let result = unsafe {
+                MsgWaitForMultipleObjectsEx(
+                    Some(&handles),
+                    INFINITE,
+                    QS_ALLINPUT,
+                    MWMO_INPUTAVAILABLE,
+                )
+            };
+            if result == WAIT_OBJECT_0 {
+                return Ok(());
+            }
+            if result.0 != WAIT_OBJECT_0.0 + 1 {
+                return Err(format!(
+                    "keyboard wait failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            if unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                if msg.message == WM_QUIT {
+                    return Err("keyboard worker received an unexpected quit message".into());
+                }
+                unsafe { DispatchMessageW(&msg) };
+            }
+        }
+    }
+}
+
 /// RAII guard for a live Win32 `WH_KEYBOARD_LL` global keyboard hook routing through `HotkeyRouter`.
 /// ONLY installed inside an explicit `motionwm session --opt-in` run.
 #[cfg(windows)]
 pub struct KeyboardHookGuard {
-    thread_id: u32,
+    stop: Arc<KeyboardStop>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -232,6 +306,8 @@ impl KeyboardHookGuard {
     pub(crate) fn start(router: HotkeyRouter, tx: Sender<KeyboardInput>) -> Result<Self, String> {
         use windows::Win32::System::Threading::GetCurrentThreadId;
         let ui_thread = unsafe { GetCurrentThreadId() };
+        let stop = Arc::new(KeyboardStop::new()?);
+        let worker_stop = Arc::clone(&stop);
         let (ready, started) = std::sync::mpsc::sync_channel(1);
         let worker = std::thread::Builder::new()
             .name("motionwm-keyboard".into())
@@ -243,14 +319,14 @@ impl KeyboardHookGuard {
                     win: LeftWin::default(),
                     workspace_keys_queued: 0,
                 };
-                if let Err(err) = Self::run(state, &ready) {
+                if let Err(err) = Self::run(state, &ready, &worker_stop) {
                     let _ = ready.send(Err(err));
                 }
             })
             .map_err(|err| format!("keyboard thread: {err}"))?;
         match started.recv() {
-            Ok(Ok(thread_id)) => Ok(Self {
-                thread_id,
+            Ok(Ok(())) => Ok(Self {
+                stop,
                 worker: Some(worker),
             }),
             err => {
@@ -265,14 +341,13 @@ impl KeyboardHookGuard {
 
     fn run(
         state: HookState,
-        ready: &std::sync::mpsc::SyncSender<Result<u32, String>>,
+        ready: &std::sync::mpsc::SyncSender<Result<(), String>>,
+        stop: &KeyboardStop,
     ) -> Result<(), String> {
         use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
-        use windows::Win32::System::Threading::GetCurrentThreadId;
         use windows::Win32::UI::WindowsAndMessaging::{
-            CallNextHookEx, DispatchMessageW, GetMessageW, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG,
-            SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP,
-            WM_SYSKEYDOWN, WM_SYSKEYUP,
+            CallNextHookEx, KBDLLHOOKSTRUCT, LLKHF_INJECTED, SetWindowsHookExW,
+            UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
         };
 
         unsafe extern "system" fn ll_keyboard_proc(
@@ -301,22 +376,23 @@ impl KeyboardHookGuard {
             unsafe { CallNextHookEx(None, code, wparam, lparam) }
         }
 
-        // Create the worker's queue before publishing its ID. Window placement,
-        // focus changes and compositor work stay entirely on the session thread.
+        // The worker owns both the hook and the raw input message queue.
         let _sink = super::events::SystemEventWindow::keyboard_sink()?;
         let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0) }
             .map_err(|e| format!("SetWindowsHookExW(WH_KEYBOARD_LL) failed: {e}"))?;
 
         *KEYBOARD_STATE.lock().expect("keyboard state lock") = Some(state);
-        if ready.send(Ok(unsafe { GetCurrentThreadId() })).is_ok() {
-            let mut msg = MSG::default();
-            while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
-                unsafe { DispatchMessageW(&msg) };
-            }
-        }
-        let _ = unsafe { UnhookWindowsHookEx(hook) };
+        let outcome = if ready.send(Ok(())).is_ok() {
+            stop.pump()
+        } else {
+            Ok(())
+        };
         if let Ok(mut guard) = KEYBOARD_STATE.lock() {
             *guard = None;
+        }
+        let _ = unsafe { UnhookWindowsHookEx(hook) };
+        if let Err(err) = outcome {
+            eprintln!("{err}");
         }
         Ok(())
     }
@@ -350,20 +426,43 @@ impl KeyboardHookGuard {
         )
     }
 
-    pub fn configure(&self, cfg: &crate::config::MotionConfig) {
-        let bindings = crate::input::Bindings::compile(cfg).expect("validated bindings");
-        self.install_bindings(cfg, bindings);
+    fn with_running_router(&self, f: impl FnOnce(&mut HotkeyRouter)) -> Result<(), &'static str> {
+        let mut guard = KEYBOARD_STATE.lock().map_err(|_| Self::UNAVAILABLE)?;
+        let state = guard.as_mut().ok_or(Self::UNAVAILABLE)?;
+        if self
+            .worker
+            .as_ref()
+            .is_none_or(|worker| worker.is_finished())
+        {
+            return Err(Self::UNAVAILABLE);
+        }
+        f(&mut state.router);
+        Ok(())
+    }
+
+    pub(crate) fn check_running(&self) -> Result<(), &'static str> {
+        self.with_running_router(|_| {})
+    }
+
+    const UNAVAILABLE: &'static str =
+        "Keyboard worker unavailable. Restart MotionWM to apply shortcuts.";
+
+    pub fn configure(&self, cfg: &crate::config::MotionConfig) -> Result<(), String> {
+        let bindings = crate::input::Bindings::compile(cfg)?;
+        self.install_bindings(cfg, bindings).map_err(String::from)
     }
 
     pub(crate) fn install_bindings(
         &self,
         cfg: &crate::config::MotionConfig,
         bindings: crate::input::Bindings,
-    ) {
-        if let Ok(mut guard) = KEYBOARD_STATE.lock()
-            && let Some(state) = guard.as_mut()
-        {
-            state.router.install_bindings(cfg, bindings);
+    ) -> Result<(), &'static str> {
+        self.with_running_router(|router| router.install_bindings(cfg, bindings))
+    }
+
+    pub(crate) fn request_stop(&self) {
+        if let Err(err) = self.stop.signal() {
+            eprintln!("Could not signal keyboard shutdown: {err}");
         }
     }
 }
@@ -371,13 +470,9 @@ impl KeyboardHookGuard {
 #[cfg(windows)]
 impl Drop for KeyboardHookGuard {
     fn drop(&mut self) {
-        use windows::Win32::Foundation::{LPARAM, WPARAM};
-        use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
-        if let Some(worker) = self.worker.take() {
-            if !worker.is_finished() {
-                let _ =
-                    unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
-            }
+        if let Some(worker) = self.worker.take()
+            && (worker.is_finished() || self.stop.signal().is_ok())
+        {
             let _ = worker.join();
         }
     }
@@ -413,6 +508,77 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn keyboard_stop_wakes_the_worker_without_a_quit_message() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        use windows::Win32::UI::WindowsAndMessaging::{MSG, PM_NOREMOVE, PeekMessageW};
+        let stop = Arc::new(KeyboardStop::new().unwrap());
+        let worker_stop = Arc::clone(&stop);
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _ = unsafe { PeekMessageW(&mut MSG::default(), None, 0, 0, PM_NOREMOVE) };
+            tx.send("ready").unwrap();
+            worker_stop.pump().unwrap();
+            tx.send("stopped").unwrap();
+        });
+        let timeout = Duration::from_secs(3);
+        assert_eq!(rx.recv_timeout(timeout).unwrap(), "ready");
+        stop.signal().unwrap();
+        assert_eq!(rx.recv_timeout(timeout).unwrap(), "stopped");
+        worker.join().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unexpected_keyboard_quit_is_not_a_requested_stop() {
+        use windows::Win32::UI::WindowsAndMessaging::PostQuitMessage;
+        let worker = std::thread::spawn(|| {
+            let stop = KeyboardStop::new().unwrap();
+            unsafe { PostQuitMessage(0) };
+            stop.pump()
+        });
+        assert!(worker.join().unwrap().unwrap_err().contains("quit"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn missing_keyboard_router_rejects_binding_installation() {
+        let guard = KeyboardHookGuard {
+            stop: Arc::new(KeyboardStop::new().unwrap()),
+            worker: Some(std::thread::spawn(|| {})),
+        };
+        assert!(guard.check_running().is_err());
+        assert!(
+            guard
+                .configure(&crate::config::MotionConfig::default())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn failed_chord_mask_retries_in_order_without_releasing_the_next_win_press() {
+        let mut state = hook();
+        state.route_physical(down(vk::LWIN), 100, |_| false);
+        let (first, _) = state.route_physical(down(vk::KEY_1), 110, |_| false);
+        assert_eq!(first.mask, StartMask::Chord);
+        // The first SendInput failed. Only swallow Win-up on a complete retry.
+        state.route_physical(up(vk::KEY_1), 120, |_| false);
+        let (release, _) = state.route_physical(up(vk::LWIN), 130, |_| false);
+        assert_eq!(release.mask, StartMask::Release);
+        assert!(!release.consume(false));
+        assert!(release.consume(true));
+        assert!(!state.suppress_replacement(up(vk::LWIN)));
+        state.route_physical(down(vk::LWIN), 140, |_| false);
+        assert!(state.suppress_replacement(up(vk::LWIN)));
+        let (_, input) = state.route_physical(down(vk::KEY_2), 150, |_| false);
+        assert!(matches!(
+            input.unwrap().single_command(),
+            Some(ManagerCommand::SwitchWorkspace { workspace: 2, .. })
+        ));
+    }
+
     #[test]
     fn rapid_separate_win_taps_ignore_previous_raw_release() {
         let mut state = hook();
@@ -431,10 +597,8 @@ mod tests {
                     workspace: 1 + (i % 3) as u8,
                 })
             );
-            // The silent key can still be queued when the user releases Win.
-            if i % 2 == 0 {
-                state.router.mask_delivered();
-            }
+            // SendInput accepted the pair, but no injected callback is needed.
+            state.router.mask_delivered();
             let (a, b) = if i % 2 == 0 {
                 (key, vk::LWIN)
             } else {
@@ -458,6 +622,32 @@ mod tests {
         state.win.raw(true, 100);
         let (decision, _) = state.route_physical(down(vk::KEY_Q), 115, |_| false);
         assert_eq!(decision.action, InputAction::PassThrough);
+    }
+
+    #[test]
+    fn same_tick_raw_up_after_raw_down_cancels_win_even_if_hook_up_is_missing() {
+        let mut state = hook();
+        state.route_physical(down(vk::LWIN), 100, |_| false);
+        state.win.raw(true, 100);
+        state.win.raw(false, 100);
+        let (decision, input) = state.route_physical(down(vk::KEY_Q), 300, |_| false);
+        assert_eq!(decision.action, InputAction::PassThrough);
+        assert!(input.is_none());
+    }
+
+    #[test]
+    fn previous_raw_up_tied_with_new_hook_down_does_not_cancel_the_new_tap() {
+        let mut state = hook();
+        state.route_physical(down(vk::LWIN), 90, |_| false);
+        state.win.raw(true, 90);
+        state.route_physical(up(vk::LWIN), 100, |_| false);
+        state.route_physical(down(vk::LWIN), 100, |_| false);
+        state.win.raw(false, 100);
+        let (decision, _) = state.route_physical(down(vk::KEY_2), 110, |_| false);
+        assert!(matches!(
+            decision.action,
+            InputAction::Command(ManagerCommand::SwitchWorkspace { workspace: 2, .. })
+        ));
     }
 
     #[test]

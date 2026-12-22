@@ -291,9 +291,9 @@ impl HotkeyRouter {
                 },
                 WinGesture::MaskPending => KeyDecision {
                     action: InputAction::PassThrough,
-                    // Retry only the silent key. A synthetic Win-up can arrive
-                    // after the user's next physical Win-down.
-                    mask: StartMask::Chord,
+                    // The chord mask failed. Queue the retry and release as a
+                    // single ordered batch, passing the real up on failure.
+                    mask: StartMask::Release,
                 },
                 _ => pass,
             };

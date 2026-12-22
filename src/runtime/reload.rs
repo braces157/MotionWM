@@ -156,6 +156,14 @@ pub(super) fn reload_response(error: Option<crate::controller::ControllerError>)
     }
 }
 
+// Placement may finish several frames after binding installation.
+fn confirm_reload(response: IpcResponse, keyboard: Result<(), &'static str>) -> IpcResponse {
+    match keyboard {
+        Err(err) => IpcResponse::err(err),
+        Ok(()) => response,
+    }
+}
+
 pub(super) fn reload_config(
     path: Option<&Path>,
     request: &IpcRequest,
@@ -223,11 +231,12 @@ impl DesktopState {
         &mut self,
         now_ms: u64,
         frame: impl FnMut(HandleFingerprint) -> Option<Rect>,
+        keyboard: impl FnOnce() -> Result<(), &'static str>,
     ) {
         if let Some(pending) = &self.pending_reload
             && let Some(result) = pending.result(now_ms, frame)
         {
-            let _ = pending.reply.send(result);
+            let _ = pending.reply.send(confirm_reload(result, keyboard()));
             self.pending_reload = None;
         }
     }
@@ -460,7 +469,10 @@ impl LiveSession {
                 self.desktop
                     .defer_reload(reply, now_ms, self.controller.pending_bounds());
             } else {
-                let _ = reply.send(reload_response(placement_error));
+                let _ = reply.send(confirm_reload(
+                    reload_response(placement_error),
+                    kb_hook.check_running(),
+                ));
             }
         }
         if (ipc_outcome.reloaded || previous_paused != self.controller.model().is_paused())
@@ -556,7 +568,9 @@ impl LiveSession {
                         "bar access or listener changed. Restart MotionWM to apply this file.",
                     ),
                     Ok(new) => {
-                        kb_hook.install_bindings(&new.config, new.bindings);
+                        if let Err(err) = kb_hook.install_bindings(&new.config, new.bindings) {
+                            return IpcResponse::err(err);
+                        }
                         self.controller.set_motion(new.config.motion);
                         self.config = new.config;
                         self.rules = new.rules;

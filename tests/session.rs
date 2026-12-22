@@ -575,10 +575,10 @@ fn reserved_chords_mask_once_consume_repeat_and_preserve_release_order() {
                 if delivered {
                     StartMask::None
                 } else {
-                    StartMask::Chord
+                    StartMask::Release
                 }
             );
-            assert!(!release.consume(true));
+            assert_eq!(release.consume(true), !delivered);
             assert!(!release.consume(false));
             if win_first {
                 assert_eq!(router.route(down(vk::KEY_M)).action, InputAction::Consume);

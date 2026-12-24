@@ -96,16 +96,23 @@ impl HybridCompositor {
         }
 
         // The timeline moves the stages of its own command. Another display can still show
-        // an earlier one, and that one ends when its own tiles have landed.
+        // an earlier one, and that one ends when its own tiles have landed, even if this
+        // command is over sooner.
         let over = !matches!(status, FrameStatus::Active { .. });
         let generation = timeline.generation();
+        let moves = |stage: &MonitorStage| {
+            let mut ends = stage.nodes.values().filter_map(WindowNode::motion_end_ns);
+            ends.any(|end| now_ns < end)
+        };
         dirty |= self.end_motions(now_ns, |stage| {
             let ours = match workspace_area {
                 Some(area) => stage.is_workspace_slide && stage.area == area,
                 None => !stage.is_workspace_slide,
             };
             match ours {
-                true if over => Ends::Now,
+                true if over && (stage.active_generation == generation || !moves(stage)) => {
+                    Ends::Now
+                }
                 true if stage.active_generation != generation => Ends::AfterLanding(0),
                 _ => Ends::AfterLanding(STRAY_NS),
             }

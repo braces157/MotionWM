@@ -277,6 +277,7 @@ fn rapid_reversal_never_bypasses_mixed_dpi_stability_and_keeps_fast_native_path(
         category: TransitionCategory::SmallAdjustment,
         engine_hint: ClientEngineHint::NativeFast,
         shows_layout: false,
+        layout_is_old: false,
     };
     assert!(!should_monitor_until_handoff(&target, false));
     target.engine_hint = ClientEngineHint::ChromiumElectron;
@@ -314,6 +315,7 @@ fn resting_reshape_recaptures_only_the_final_size_in_the_same_content_epoch() {
         category: TransitionCategory::LayoutReshape,
         engine_hint: ClientEngineHint::ChromiumElectron,
         shows_layout: false,
+        layout_is_old: false,
     };
     let now = 700_000_000;
     let idle = target.resting_after_reshape(now).unwrap();
@@ -353,6 +355,7 @@ fn monitor_deadline_honors_paired_reveal_tail_with_bounded_fallback() {
         category: TransitionCategory::LayoutReshape,
         engine_hint: ClientEngineHint::ChromiumElectron,
         shows_layout: false,
+        layout_is_old: false,
     };
     assert_eq!(target.effective_monitor_deadline_ns(), 790_000_000);
     target.monitor_deadline_ns = 1_240_000_000;
@@ -472,6 +475,7 @@ fn mixed_dpi_target() -> CaptureTarget {
         category: TransitionCategory::SmallAdjustment,
         engine_hint: ClientEngineHint::NativeFast,
         shows_layout: false,
+        layout_is_old: false,
     };
 
     target.target_dpi = 192;
@@ -1208,6 +1212,16 @@ fn a_layout_from_the_last_visit_is_done_at_once_and_replaced_only_once() {
     };
     assert_eq!(reason, HandoffReason::ValidatedFrame);
     assert!(frame.captured.is_none(), "nothing new to show");
+    // The user has typed since that visit. A few words can differ, so the tile and the
+    // next motion get the app's own picture.
+    resize.target.layout_is_old = true;
+    resize.paint = PaintState::following(PageTracker::new(Vec::new(), laid_out(2729, 2729)));
+    let page = laid_out(2729, 2729);
+    let PollResult::Ready { frame, .. } = resize.frame(90, dark_page(2, page)) else {
+        panic!("the layout is still the same")
+    };
+    assert!(frame.captured.is_some() && !frame.is_shown);
+    resize.target.layout_is_old = false;
     // If the old page comes back, the app was not done.
     resize.phase = worker::EntryPhase::MonitoringUntilHandoff {
         last_content_hash: 2,
@@ -1225,6 +1239,45 @@ fn a_layout_from_the_last_visit_is_done_at_once_and_replaced_only_once() {
         resize.frame(120, dark_page(5, laid_out(2729, 2729)))
     ));
     assert_eq!(resize.done_ms(121), Some(168), "after the second step");
+}
+
+/// The page alone does not show a hole, because a flat part of it looks the same.
+#[cfg(windows)]
+#[test]
+fn a_known_layout_with_an_empty_part_is_not_done() {
+    use crate::render::compositor::validation::PageTracker;
+    use confirm::{PaintState, PollResult};
+    let mut resize = Resize::new(1354, 2729);
+    let known = laid_out(2729, 1354);
+    resize.paint = PaintState::following(PageTracker::new(Vec::new(), known.clone()));
+    let mut empty = dark_page(1, known.clone());
+    empty.analysis.exposed_opaque_ratio = 0.0;
+    empty.analysis.worst_band_opaque_ratio = 0.0;
+    assert!(matches!(
+        resize.frame(60, empty),
+        PollResult::Rejected(RejectReason::UnpaintedAlpha)
+    ));
+    let painted = resize.frame(90, dark_page(2, known));
+    assert!(matches!(painted, PollResult::Ready { .. }));
+}
+
+/// The tile shows the frame before the last one, so it still needs the last one.
+#[cfg(windows)]
+#[test]
+fn a_page_that_moves_until_the_time_is_up_is_shown_as_it_is_then() {
+    use confirm::PollResult;
+    let mut resize = Resize::new(1354, 2729);
+    let _ = resize.frame(30, dark_page(1, laid_out(2729, 1354)));
+    for (ms, hash, width) in [(60, 2, 2000), (100, 3, 2200), (140, 4, 2400)] {
+        let shown = resize.frame(ms, dark_page(hash, laid_out(2729, width)));
+        assert!(matches!(shown, PollResult::Provisional(_)), "at {ms} ms");
+    }
+    let last = resize.frame(181, dark_page(5, laid_out(2729, 2729)));
+    let PollResult::Ready { frame, .. } = last else {
+        panic!("nobody waits longer than 120 ms")
+    };
+    assert_eq!(frame.content_hash, 5);
+    assert!(frame.captured.is_some() && !frame.is_shown);
 }
 
 #[cfg(windows)]

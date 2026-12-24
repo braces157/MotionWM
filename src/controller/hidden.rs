@@ -29,6 +29,8 @@ struct HiddenTile {
     fp: HandleFingerprint,
     /// Where it goes back to. `None` once it is there.
     raised: Option<RaisedWindow>,
+    /// An earlier request for another size may still reach it, so its size proves nothing.
+    unsettled: bool,
 }
 
 /// The windows one command hid, from the top of the window order to the bottom.
@@ -177,6 +179,7 @@ impl<B: PlatformBackend> Controller<B> {
             .hidden_work
             .take(|id| stale.iter().any(|&(window, _)| window == id));
         let known: Vec<_> = again.iter().filter_map(|t| t.raised.clone()).collect();
+        let unsettled: Vec<_> = again.iter().filter(|t| t.unsettled).map(|t| t.fp).collect();
         self.lower_tiles(&mut again);
         let handles: Vec<_> = stale.iter().map(|&(_, fp)| fp).collect();
         let mut tiles = Vec::new();
@@ -188,6 +191,8 @@ impl<B: PlatformBackend> Controller<B> {
                 tiles.push(HiddenTile {
                     window,
                     fp: raised.fp,
+                    unsettled: self.hidden_work.unsettled.contains(&window)
+                        || unsettled.contains(&raised.fp),
                     raised: Some(raised),
                 });
             }
@@ -320,14 +325,16 @@ impl<B: PlatformBackend> Controller<B> {
     /// Returns the windows that got their new size.
     fn resize_hidden(&mut self, batch: &mut HiddenBatch) -> Vec<WindowId> {
         let mut resized = Vec::new();
-        for tile in &batch.tiles {
+        for tile in &mut batch.tiles {
             let Some(rect) = self.hidden_place(tile) else {
                 continue;
             };
-            self.hidden_work.asked.insert(tile.window, rect);
-            if self.backend.extended_frame_bounds(tile.fp.hwnd) == Some(rect)
-                || self.backend.set_bounds(tile.fp, rect).is_ok()
-            {
+            let fits =
+                !tile.unsettled && self.backend.extended_frame_bounds(tile.fp.hwnd) == Some(rect);
+            // If Windows declines, the next command that hides something tries again.
+            if fits || self.backend.set_bounds(tile.fp, rect).is_ok() {
+                tile.unsettled = false;
+                self.hidden_work.asked.insert(tile.window, rect);
                 resized.push(tile.window);
             }
         }

@@ -196,6 +196,7 @@ pub enum StillSource {
     DwmFrozen(FrozenBands),
 }
 
+#[cfg(windows)]
 /// A picture of the app at the tile's new size.
 pub struct SizedFrame {
     pub surface: Rc<IDCompositionSurface>,

@@ -120,6 +120,8 @@ pub struct PendingGridTicket {
 }
 
 /// An 8-bit picture keeps such a window as it is. Its rounded corners may be transparent.
+/// This looks at samples, about 30 pixels apart in a maximized window. A smaller highlight
+/// can slip through and is as bright as white until the motion is over.
 fn fits_sdr(cells: &[TileCell; GRID_CELLS]) -> bool {
     let at_edge = |i: usize| i == 0 || i == GRID_DIM - 1;
     let is_corner = |i: usize| at_edge(i % GRID_DIM) && at_edge(i / GRID_DIM);

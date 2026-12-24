@@ -289,6 +289,12 @@ impl WorkspaceModel {
             .get(&id)
             .ok_or(LayoutError::WindowNotFound(id))?;
         let ws_idx = (managed.workspace - 1) as usize;
+        let returns_to_tile = WindowMode::Minimized {
+            previous_was_floating: false,
+        };
+        if managed.mode == returns_to_tile {
+            self.leave_fullscreen(managed.monitor, ws_idx)?;
+        }
         let usable = self.monitors[managed.monitor].usable_rect;
         let gap = self.monitors[managed.monitor].inner_gap_px;
         let ws = &mut self.monitors[managed.monitor].workspaces[ws_idx];

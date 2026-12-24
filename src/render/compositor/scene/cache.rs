@@ -151,6 +151,7 @@ impl HybridCompositor {
                 category: TransitionCategory::SmallAdjustment,
                 engine_hint: query_client_engine_hint(hwnd),
                 shows_layout: false,
+                layout_is_old: false,
             });
         }
         self.edge_fills.read_screen(unread);

@@ -488,12 +488,13 @@ impl MotionTimeline {
         self.phase != Phase::Idle
     }
 
-    pub(crate) fn defer_launch(&mut self) {
+    /// Holds the motion until its first image is there, at the latest until `launch_by_ns`.
+    pub(crate) fn defer_launch(&mut self, launch_by_ns: u64) {
         if self.is_active() {
-            // Keep a fixed watchdog bound while the first image is pending. Launch
-            // replaces it with the end of the actual animation.
+            // Keep a fixed watchdog bound meanwhile. Launch replaces it with the end of the
+            // actual animation.
             self.phase = Phase::Deferred {
-                deadline_ns: self.started_ns.saturating_add(self.duration_ns),
+                deadline_ns: launch_by_ns.saturating_add(self.duration_ns),
             };
         }
     }
@@ -649,7 +650,11 @@ impl MotionTimeline {
     }
 
     pub(crate) fn is_before_deadline(&self, now_ns: u64) -> bool {
-        self.is_active() && now_ns.saturating_sub(self.started_ns) < self.duration_ns
+        match self.phase {
+            Phase::Idle => false,
+            Phase::Deferred { deadline_ns } => now_ns < deadline_ns,
+            Phase::Running => now_ns.saturating_sub(self.started_ns) < self.duration_ns,
+        }
     }
 
     // A single progress curve keeps adjacent tiles on the same strip. Convert the

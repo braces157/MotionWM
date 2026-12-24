@@ -91,6 +91,8 @@ pub struct CaptureTarget {
     pub engine_hint: ClientEngineHint,
     /// The tile shows the app's last layout of this size.
     pub shows_layout: bool,
+    /// The user has worked in the app since, so some of its text may be out of date.
+    pub layout_is_old: bool,
 }
 
 impl CaptureTarget {
@@ -137,6 +139,7 @@ impl CaptureTarget {
             adaptive_protection: false,
             category: TransitionCategory::SmallAdjustment,
             shows_layout: false,
+            layout_is_old: false,
             ..self
         })
     }

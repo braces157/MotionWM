@@ -577,7 +577,7 @@ fn deferred_cancel_and_last_source_removal_reject_stale_launches() {
     let mut frame = Vec::with_capacity(2);
     for cancel in [true, false] {
         timeline.start_timed(1, 0, TransitionKind::ReflowOrSwap, &targets, 200);
-        timeline.defer_launch();
+        timeline.defer_launch(0);
         timeline.remove_source(WindowId(1));
         assert!(timeline.is_deferred());
         assert_eq!(timeline.scheduled_end_ms(), Some(200));
@@ -601,7 +601,7 @@ fn deferred_cancel_and_last_source_removal_reject_stale_launches() {
     }
 
     timeline.start_timed(2, 0, TransitionKind::ReflowOrSwap, &targets, 200);
-    timeline.defer_launch();
+    timeline.defer_launch(0);
     timeline.start_timed(3, 10_000_000, TransitionKind::ReflowOrSwap, &targets, 100);
     timeline.launch_deferred(50_000_000);
     assert_eq!(timeline.scheduled_end_ms(), Some(110));
@@ -641,7 +641,7 @@ fn deferred_launch_holds_at_start_until_launched_and_rebases_deadline() {
         }],
     );
     assert!(!timeline.is_deferred());
-    timeline.defer_launch();
+    timeline.defer_launch(0);
     assert!(timeline.is_deferred());
 
     let mut frame = Vec::with_capacity(2);
@@ -722,7 +722,7 @@ fn deferred_reflow_preserves_the_full_visible_curve() {
             native_scale: true,
         };
         timeline.start_or_retarget(1, 0, TransitionKind::ReflowOrSwap, &[target]);
-        timeline.defer_launch();
+        timeline.defer_launch(0);
         assert_eq!(timeline.scheduled_end_ms(), Some(260));
         let launch = wait_ms * 1_000_000;
         timeline.launch_deferred(launch);
@@ -760,7 +760,7 @@ fn reflow_keeps_the_outer_corner_fixed_through_reversal() {
                 native_scale: true,
             };
             timeline.start_or_retarget(1, 0, TransitionKind::ReflowOrSwap, &[target]);
-            timeline.defer_launch();
+            timeline.defer_launch(0);
             let mut frames = Vec::new();
             timeline.evaluate_frame(90_000_000, &mut frames);
             assert_eq!(frames[0].pose, start);

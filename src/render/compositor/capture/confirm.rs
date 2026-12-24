@@ -727,6 +727,11 @@ mod state {
             let exact_size = sample.exact_size;
             let analysis = sample.analysis;
             let page = self.judge(target, &sample);
+            let (baseline_edges, is_transparent) = {
+                let prof = shared.profiler();
+                let st = prof.stats(target.pid);
+                (st.baseline_edge_density, st.is_transparent)
+            };
             match page {
                 Some(state @ (PageState::Unfinished | PageState::Unchanged)) => {
                     let unfinished = state == PageState::Unfinished || target.shows_layout;
@@ -762,16 +767,21 @@ mod state {
                         return PollResult::Pending;
                     }
                 }
+                // The page alone does not tell a flat part from one that is still empty.
                 Some(PageState::Known)
-                    if !monitoring && !provisional_only && !target.is_reversed_growth =>
+                    if !monitoring
+                        && !provisional_only
+                        && !target.is_reversed_growth
+                        && !analysis.has_hole(is_transparent) =>
                 {
                     self.reflowed = true;
                     self.shown_page.clone_from(&sample.page);
                     self.candidate = Candidate::None;
-                    let captured = if target.shows_layout { None } else { copy() };
+                    let is_shown = target.shows_layout && !target.layout_is_old;
+                    let captured = if is_shown { None } else { copy() };
                     let mut frame = sample.frame(captured);
                     frame.client_paint_ms = check.paint_ms(sample.qpc);
-                    frame.is_shown = target.shows_layout;
+                    frame.is_shown = is_shown;
                     let evidence = self.evidence();
                     return check.ready(frame, evidence, HandoffReason::ValidatedFrame);
                 }
@@ -780,12 +790,6 @@ mod state {
             let laid_out = page.is_some();
             self.laid_out |= laid_out;
             self.reflowed |= laid_out;
-
-            let (baseline_edges, is_transparent) = {
-                let prof = shared.profiler();
-                let st = prof.stats(target.pid);
-                (st.baseline_edge_density, st.is_transparent)
-            };
 
             let show = self.wants_to_show(target, &sample, is_transparent);
             let painted = exact_size && (laid_out || analysis.shows_app_layout(is_transparent));
@@ -875,14 +879,16 @@ mod state {
                             frame.captured = q.frame.captured.take();
                         }
                     }
-                    let preview = show.then(|| self.preview(&frame)).flatten();
+                    let preview = show.then(|| frame.clone());
                     self.candidate = Candidate::Quiescent(Quiescence {
                         first_qpc_100ns,
                         exposed_hash: analysis.exposed_hash,
                         painted: painted && (self.reflowed || !target.first_frame_may_be_cut_off()),
                         frame,
                     });
-                    preview.unwrap_or(PollResult::Rejected(reason))
+                    preview
+                        .and_then(|frame| self.preview(frame))
+                        .unwrap_or(PollResult::Rejected(reason))
                 }
                 FrameVerdict::Valid => {
                     if matches!(self.candidate, Candidate::Quiescent(_)) {
@@ -906,12 +912,13 @@ mod state {
             }
         }
 
-        /// Shares the frame's immutable texture with the tile.
-        fn preview(&mut self, frame: &Frame) -> Option<PollResult> {
+        /// Shares the frame's immutable texture with the tile. Return the result, because
+        /// from now on the tile counts as showing this frame.
+        fn preview(&mut self, frame: Frame) -> Option<PollResult> {
             frame.captured.as_ref()?;
             self.shown_hash = Some(frame.content_hash);
             self.shown_page = frame.page.clone();
-            Some(PollResult::Provisional(frame.clone()))
+            Some(PollResult::Provisional(frame))
         }
 
         pub fn valid(
@@ -943,7 +950,7 @@ mod state {
                     }
                 }
                 return show
-                    .then(|| self.preview(&frame))
+                    .then(|| self.preview(frame))
                     .flatten()
                     .unwrap_or(PollResult::Pending);
             }
@@ -960,7 +967,7 @@ mod state {
                 return check.ready(frame, evidence, HandoffReason::ValidatedFrame);
             }
             let now = clock().unwrap_or(sample.qpc);
-            let preview = show.then(|| self.preview(&frame)).flatten();
+            let preview = show.then(|| frame.clone());
             if let Candidate::Confirming(c) = &mut self.candidate {
                 c.evidence.content_changed |= evidence.content_changed;
                 c.evidence.saw_reflow_delta |= evidence.saw_reflow_delta;
@@ -971,8 +978,8 @@ mod state {
             } else {
                 self.candidate = start(frame);
             }
-            if let Some(preview) = preview {
-                return preview;
+            if let Some(shown) = preview.and_then(|frame| self.preview(frame)) {
+                return shown;
             }
             PollResult::Rejected(if base.needs_reversal_guard {
                 RejectReason::AwaitingReversalGuard

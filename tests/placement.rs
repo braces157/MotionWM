@@ -1100,6 +1100,35 @@ fn what_the_taskbar_did_during_a_pause_counts_afterwards() {
 }
 
 #[test]
+fn a_tile_restored_during_a_pause_is_not_hidden_behind_a_fullscreen_app() {
+    let mut ctrl = controller();
+    ctrl.execute_command(switch(2), 0).unwrap();
+    for id in 1..=2 {
+        open(&mut ctrl, id, 1, 100_000_000);
+    }
+    let minimize = ManagerCommand::MinimizeWindow {
+        window: WindowId(1),
+    };
+    ctrl.execute_command(minimize, 500_000_000).unwrap();
+    ctrl.backend_mut().windows.get_mut(&1).unwrap().minimized = true;
+    ctrl.execute_command(ManagerCommand::ToggleFullscreen, 1_000_000_000)
+        .unwrap();
+    ctrl.execute_command(ManagerCommand::TogglePause, 1_500_000_000)
+        .unwrap();
+    ctrl.backend_mut().windows.get_mut(&1).unwrap().minimized = false;
+    ctrl.execute_command(ManagerCommand::TogglePause, 2_000_000_000)
+        .unwrap();
+    let mut tiles = Vec::new();
+    ctrl.model().collect_visible_placements(&mut tiles);
+    assert_eq!(tiles.len(), 2, "both apps share the display");
+    for tile in tiles {
+        let native = &ctrl.backend().windows[&(tile.window.0 as isize)];
+        assert_eq!(native.bounds, tile.rect);
+        assert!(!native.shell_cloaked);
+    }
+}
+
+#[test]
 fn a_hidden_window_that_leaves_its_workspace_does_not_stay_hidden() {
     for close in [true, false] {
         let mut ctrl = controller();
@@ -2245,6 +2274,35 @@ fn a_window_left_behind_paints_its_new_size_on_top_while_it_is_hidden() {
     let survivor = &ctrl.backend().windows[&1];
     assert!(!survivor.shell_cloaked);
     assert_eq!(survivor.set_bounds_calls, calls);
+}
+
+#[test]
+fn a_hidden_resize_that_windows_declined_is_tried_again() {
+    let mut ctrl = move_out_of_split();
+    ctrl.backend_mut().reject_bounds = true;
+    assert!(ctrl.poll_hidden_tiles(1260).resized.is_empty());
+    ctrl.poll_hidden_tiles(3000);
+    ctrl.backend_mut().reject_bounds = false;
+    ctrl.poll_settle_checks(3000);
+    ctrl.execute_command(switch(3), 4_000_000_000).unwrap();
+    assert_eq!(ctrl.poll_hidden_tiles(5000).resized, [WindowId(1)]);
+    assert_eq!(ctrl.backend().windows[&1].bounds.width, 2729);
+}
+
+#[test]
+fn a_late_resize_does_not_reach_a_window_that_is_hidden_again() {
+    let mut ctrl = move_out_of_split();
+    ctrl.poll_hidden_tiles(1260);
+    ctrl.poll_hidden_tiles(3000);
+    ctrl.execute_command(follow(2, 2), 4_000_000_000).unwrap();
+    // The app has not answered to its new half yet, so it still looks right.
+    ctrl.backend_mut().windows.get_mut(&1).unwrap().bounds.width = 2729;
+    ctrl.execute_command(follow(2, 4), 4_050_000_000).unwrap();
+    let calls = ctrl.backend().windows[&1].set_bounds_calls;
+    ctrl.poll_hidden_tiles(5000);
+    let survivor = &ctrl.backend().windows[&1];
+    assert!(survivor.shell_cloaked);
+    assert_eq!(survivor.set_bounds_calls, calls + 1, "the last word counts");
 }
 
 #[test]

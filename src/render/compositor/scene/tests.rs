@@ -2770,8 +2770,15 @@ fn a_workspace_that_slides_in_stays_on_its_display() {
     let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd) };
 }
 
-#[test]
-fn every_display_ends_its_own_motion() {
+/// Moves one tile on each of two displays, with a command of its own for each display.
+fn two_displays_move(
+    durations_ms: [u64; 2],
+) -> (
+    HybridCompositor,
+    MotionTimeline,
+    [windows::Win32::Foundation::HWND; 2],
+    [u64; 2],
+) {
     let areas = [20_000, 20_640].map(|x| Rect::new(x, 20_000, 640, 360));
     let displays = [
         test_display("one", true, areas[0], 96, 60),
@@ -2780,11 +2787,6 @@ fn every_display_ends_its_own_motion() {
     let origin = Instant::now();
     let mut comp = HybridCompositor::new(&displays, origin, Default::default()).unwrap();
     let mut timeline = MotionTimeline::with_capacity(1);
-    timeline.set_motion(crate::config::MotionSection {
-        compositor_slides: true,
-        reflow_or_swap_ms: 180,
-        ..Default::default()
-    });
     let kind = TransitionKind::ReflowOrSwap;
     let windows = areas.map(|area| far_window(Rect::new(area.x, area.y, 200, 200)));
     let handles: HashMap<_, _> = (1..)
@@ -2800,8 +2802,13 @@ fn every_display_ends_its_own_motion() {
             end: start.shifted(300, 0),
             native_scale: false,
         };
-        let now = origin.elapsed().as_nanos() as u64;
         timeline.cancel();
+        timeline.set_motion(crate::config::MotionSection {
+            compositor_slides: true,
+            reflow_or_swap_ms: durations_ms[i],
+            ..Default::default()
+        });
+        let now = origin.elapsed().as_nanos() as u64;
         timeline.start_or_retarget(i as u64 + 1, now, kind, &[target]);
         assert!(comp.prepare_transition(
             &mut timeline,
@@ -2815,13 +2822,34 @@ fn every_display_ends_its_own_motion() {
         ));
         comp.after_placement(&mut timeline, &handles, &[], |_, _, _, b| b);
     }
-    let end_of = |comp: &HybridCompositor, i: usize| {
+    let ends = [0, 1].map(|i| {
         let mut nodes = comp.stages[i].nodes.values();
         nodes.find_map(WindowNode::motion_end_ns).unwrap()
-    };
-    let (first, second) = (end_of(&comp, 0), end_of(&comp, 1));
-    assert!(first < second);
+    });
     assert!(comp.stages[0].visible && comp.stages[1].visible);
+    (comp, timeline, windows, ends)
+}
+
+#[test]
+fn a_short_motion_does_not_end_a_longer_one_on_another_display() {
+    let (mut comp, mut timeline, windows, [first, second]) = two_displays_move([2_000, 60]);
+    assert!(second < first);
+    let ends = |comp: &HybridCompositor| [0, 1].map(|i| comp.stages[i].has_post_slide_hold());
+    for now in [second, first - 1] {
+        comp.present_frame(&mut timeline, now, None);
+        assert!(!ends(&comp)[0], "its tile still moves");
+    }
+    comp.present_frame(&mut timeline, first, None);
+    assert!(ends(&comp)[0]);
+    for hwnd in windows {
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd) };
+    }
+}
+
+#[test]
+fn every_display_ends_its_own_motion() {
+    let (mut comp, mut timeline, windows, [first, second]) = two_displays_move([180; 2]);
+    assert!(first < second);
     assert!(comp.runs_elsewhere(2) && !comp.stages[0].runs(2));
 
     // Landed tiles may still wait for their app.

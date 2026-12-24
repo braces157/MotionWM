@@ -258,7 +258,7 @@ impl HybridCompositor {
             }
         }
         if let Placement::Deferred { deadline_ns } = placement {
-            timeline.defer_launch();
+            timeline.defer_launch(deadline_ns);
             self.pending_launch = Some(PendingLaunch {
                 generation: timeline.generation(),
                 deadline_ns,

@@ -9,7 +9,7 @@
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::layout::WindowId;
 use crate::render::compositor::state::{HandoffReason, RecoveryReason};
@@ -107,13 +107,19 @@ pub struct DiagnosticsSummary {
     pub active_capture_sessions: usize,
 }
 
+struct Log {
+    file: File,
+    path: PathBuf,
+    size: u64,
+}
+
 /// Bounded ring-buffer diagnostics recorder for the hybrid compositor.
 pub struct DiagnosticsRecorder {
     enabled: bool,
     capacity: usize,
     records: VecDeque<TransitionRecord>,
     summary: DiagnosticsSummary,
-    log: Option<File>,
+    log: Option<Log>,
     /// What happened between a command and its first moving frame, and when.
     steps: Vec<(&'static str, u64)>,
 }
@@ -152,13 +158,25 @@ impl DiagnosticsRecorder {
         self.log = path
             .parent()
             .and_then(|dir| std::fs::create_dir_all(dir).ok())
-            .and_then(|()| options.open(path).ok());
+            .and_then(|()| options.open(path).ok())
+            .map(|file| Log {
+                size: file.metadata().map_or(0, |m| m.len()),
+                file,
+                path: path.to_owned(),
+            });
     }
 
     pub fn say(&mut self, line: std::fmt::Arguments) {
         eprintln!("{line}");
-        if let Some(log) = &mut self.log {
-            let _ = writeln!(log, "{line}");
+        let Some(log) = &mut self.log else {
+            return;
+        };
+        let line = format!("{line}\n");
+        let _ = log.file.write_all(line.as_bytes());
+        log.size += line.len() as u64;
+        if log.size > LOG_LIMIT {
+            let path = std::mem::take(&mut log.path);
+            self.log_to(&path);
         }
     }
 
@@ -780,6 +798,27 @@ mod tests {
         assert_eq!(s.cache_hits, 1);
         assert_eq!(s.rejected_frames, 1);
         assert_eq!(s.validated_handoffs, 1);
+    }
+
+    #[test]
+    fn a_log_that_grows_too_large_starts_over() {
+        let name = format!("motionwm-log-{}.log", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_file(&path);
+        let mut diag = DiagnosticsRecorder::new(true);
+        diag.log_to(&path);
+        let size = || path.metadata().unwrap().len();
+        let line = "x".repeat(LOG_LIMIT as usize / 4);
+        for _ in 0..3 {
+            diag.say(format_args!("{line}"));
+        }
+        assert!(size() > LOG_LIMIT / 2);
+        diag.say(format_args!("{line}"));
+        diag.say(format_args!("the next motion"));
+        let log = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(log, "the next motion\n");
+        drop(diag);
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

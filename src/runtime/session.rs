@@ -324,20 +324,20 @@ fn prefer_interactive_priority() {
     }
 }
 
-pub(super) fn mouse_pressed() -> bool {
-    mouse_buttons().0
-}
+/// Set by a press until [`LiveSession::user_takes_over`] has seen it. Windows reports one
+/// only to the first caller that asks.
+static WAS_PRESSED: AtomicBool = AtomicBool::new(false);
 
-/// Whether a button is down, and whether one was pressed since the last call. A tap on a
-/// touchpad can be over within a frame.
-fn mouse_buttons() -> (bool, bool) {
+/// Whether a button is down. Also remembers a press since the last call, because a tap on
+/// a touchpad can be over within a frame.
+pub(super) fn mouse_pressed() -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
     // GetAsyncKeyState reports physical buttons even when Windows swaps them.
     let states = [VK_LBUTTON, VK_RBUTTON].map(|b| unsafe { GetAsyncKeyState(b.0.into()) });
-    (
-        states.iter().any(|&s| s < 0),
-        states.iter().any(|&s| s & 1 != 0),
-    )
+    if states.iter().any(|&s| s & 1 != 0) {
+        WAS_PRESSED.store(true, Ordering::Relaxed);
+    }
+    states.iter().any(|&s| s < 0)
 }
 
 fn pump_win32_messages() {
@@ -699,7 +699,8 @@ impl LiveSession {
     /// overlay must not lie above a window that somebody works in. Runs all the time
     /// while it is there, because a click can be over before the motion is.
     fn user_takes_over(&mut self) -> bool {
-        let (down, pressed) = mouse_buttons();
+        let down = mouse_pressed();
+        let pressed = WAS_PRESSED.swap(false, Ordering::Relaxed);
         let was_down = std::mem::replace(&mut self.activity.mouse_was_down, down);
         self.activity.took_over |= pressed
             || (down && !was_down)
@@ -841,6 +842,7 @@ impl LiveSession {
         }
         self.activity.took_over = false;
         self.activity.mouse_was_down = mouse_pressed();
+        WAS_PRESSED.store(false, Ordering::Relaxed);
         self.activity.keys_before_command = crate::win32::hooks::passed_app_key_seq();
         let prev_hovered = self.focus.hover.clear();
         let intent = MotionIntent::new(command, self.controller.model());

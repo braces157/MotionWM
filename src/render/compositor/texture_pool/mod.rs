@@ -576,7 +576,8 @@ impl<T> TexturePoolCore<T> {
         Ok((&slot.meta, &slot.payload))
     }
 
-    /// The window was just seen to look like its newest picture of this size.
+    /// The window was just seen to look like its newest picture of this size. One from
+    /// before the user worked in the app stays old, because a few words can differ.
     pub fn confirm(
         &mut self,
         window: WindowId,
@@ -598,9 +599,8 @@ impl<T> TexturePoolCore<T> {
                     && slot.meta.matches_size_and_scale(width, height, scale)
             })
             .max_by_key(|slot| slot.meta.captured_at);
-        if let Some(slot) = newest {
+        if let Some(slot) = newest.filter(|slot| slot.meta.content_epoch >= epoch) {
             slot.meta.captured_at = now;
-            slot.meta.content_epoch = epoch;
         }
     }
 

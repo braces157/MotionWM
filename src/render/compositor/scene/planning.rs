@@ -179,6 +179,7 @@ impl StageLaunch {
             category: node.category,
             engine_hint: node.engine_hint,
             shows_layout: node.is_showing_cached_destination(),
+            layout_is_old: node.shows_old_layout,
         }
     }
 }

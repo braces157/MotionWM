@@ -230,6 +230,14 @@ impl FrameAnalysis {
             && !gutter
     }
 
+    /// Whether a part of the new area is still empty in an app that has no transparent ones.
+    pub(in crate::render::compositor) fn has_hole(&self, is_transparent_app: bool) -> bool {
+        self.exposed_cells > 0
+            && !is_transparent_app
+            && self.unexposed_opaque_ratio >= 0.90
+            && (self.exposed_opaque_ratio < 0.75 || self.worst_band_opaque_ratio < 0.75)
+    }
+
     /// Whether the app has drawn something everywhere in the new area.
     pub(in crate::render::compositor) fn is_opaque(&self, is_transparent_app: bool) -> bool {
         is_transparent_app
@@ -501,10 +509,7 @@ pub fn evaluate_frame_analysis(
     //    Check both aggregate opacity and localized per-band opacity (`worst_band_opaque_ratio`),
     //    while respecting known transparent surfaces (either flagged or observed translucent in
     //    the pre-resize unexposed region).
-    let effectively_transparent = is_transparent_app || analysis.unexposed_opaque_ratio < 0.90;
-    if !effectively_transparent
-        && (analysis.exposed_opaque_ratio < 0.75 || analysis.worst_band_opaque_ratio < 0.75)
-    {
+    if analysis.has_hole(is_transparent_app) {
         return FrameVerdict::Rejected(RejectReason::UnpaintedAlpha);
     }
 

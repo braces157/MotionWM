@@ -258,8 +258,6 @@ impl Win32Backend {
         };
         use windows::core::BOOL;
 
-        /// Enough to still find one after a few windows have closed.
-        const REMEMBERED: usize = 8;
         struct Order<'a> {
             windows: &'a [HandleFingerprint],
             others: Vec<isize>,
@@ -270,10 +268,9 @@ impl Win32Backend {
             let order = unsafe { &mut *(order.0 as *mut Order<'_>) };
             let id = hwnd.0 as isize;
             if let Some(&fp) = order.windows.iter().find(|fp| fp.hwnd == id) {
-                let above = order.others.iter().rev().take(REMEMBERED).copied();
                 order.found.push(RaisedWindow {
                     fp,
-                    above: above.collect(),
+                    above: order.others.iter().rev().copied().collect(),
                 });
             } else if unsafe { IsWindowVisible(hwnd) }.as_bool() {
                 if !Win32Backend::is_topmost(id) {

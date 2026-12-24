@@ -857,11 +857,25 @@ fn an_old_layout_needs_the_same_size_scale_and_title() {
     );
     assert!(!pool.has_fresh_snapshot(WindowId(1), 2729, 858, sdr(168), age, later));
 
-    // Until the window is seen to look like it.
-    let second = Duration::from_secs(1);
+    // The same layout can hold other words, so seeing it again changes nothing.
+    pool.confirm(WindowId(1), (2729, 858), sdr(168), 0xAAA1, later);
+    assert!(!pool.has_fresh_snapshot(WindowId(1), 2729, 858, sdr(168), age, later));
+}
+
+#[test]
+fn a_current_picture_stays_fresh_while_the_window_looks_like_it() {
+    let mut pool: TexturePoolCore<Rc<&'static str>> = TexturePoolCore::default();
+    let t0 = Instant::now();
+    let mut m = mk_meta(1, 2729, 858, 168, 1, TextureValidity::Valid, t0, 10);
+    m.title_hash = 0xAAA1;
+    assert!(pool.insert_validated(m, Rc::new("chat"), |p| Rc::strong_count(p) == 1));
+    let (later, second) = (t0 + Duration::from_secs(400), Duration::from_secs(1));
+    let fresh = |pool: &TexturePoolCore<Rc<&'static str>>| {
+        pool.has_fresh_snapshot(WindowId(1), 2729, 858, sdr(168), second, later)
+    };
     pool.confirm(WindowId(1), (2729, 900), sdr(168), 0xAAA1, later);
     pool.confirm(WindowId(1), (2729, 858), sdr(168), 0xBBB2, later);
-    assert!(!pool.has_fresh_snapshot(WindowId(1), 2729, 858, sdr(168), second, later));
+    assert!(!fresh(&pool));
     pool.confirm(WindowId(1), (2729, 858), sdr(168), 0xAAA1, later);
-    assert!(pool.has_fresh_snapshot(WindowId(1), 2729, 858, sdr(168), second, later));
+    assert!(fresh(&pool));
 }

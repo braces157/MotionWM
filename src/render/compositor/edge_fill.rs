@@ -791,6 +791,8 @@ mod active {
             self.corners.retain(|&(w, _), _| w != window);
             self.corner_tries.retain(|&(w, _), _| w != window);
             self.dark.remove(&window);
+            self.sent.retain(|s| s.from.window != window);
+            self.landed.retain(|w| w.window != window);
         }
 
         pub fn bars(&self, window: WindowId) -> Option<EdgeBars> {
@@ -1000,6 +1002,10 @@ mod active {
                 return;
             }
             for (wanted, fill, frame) in batch {
+                // Nobody would ever forget what is learned about a closed window.
+                if Win32Backend::current_pid(wanted.hwnd).is_none() {
+                    continue;
+                }
                 if let Some(frame) = frame {
                     let place = (wanted.window, wanted.dpi);
                     self.corners.insert(place, frame);

@@ -240,6 +240,19 @@ mod tests {
     }
 
     #[test]
+    fn a_hidden_window_finds_its_place_even_if_a_whole_app_has_closed_above_it() {
+        let pile = Pile::new(12);
+        let hidden = [pile.hide(10)];
+        let mut backend = Win32Backend::new();
+        let raised = backend.raise_hidden(&hidden);
+        for &hwnd in &pile.0[2..10] {
+            unsafe { DestroyWindow(hwnd) }.unwrap();
+        }
+        backend.lower_hidden(&raised);
+        assert_eq!(pile.order(), [0, 1, 10, 11]);
+    }
+
+    #[test]
     fn only_plain_hidden_windows_are_raised() {
         let mut pile = Pile::new(4);
         let visible = HandleFingerprint {

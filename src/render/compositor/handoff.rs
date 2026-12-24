@@ -8,6 +8,7 @@ use crate::layout::Rect;
 use crate::render::compositor::state::{HandoffReason, WaitReason};
 
 const NS_PER_MS: u64 = 1_000_000;
+const MAX_EXTENSION_NS: u64 = 120 * NS_PER_MS;
 pub const HANDOFF_BOUNDS_TOLERANCE_PX: u32 = 2;
 pub const COLD_ENTER_MIN_HOLD_NS: u64 = 16 * NS_PER_MS;
 pub const ENTER_PROBE_DELAY_NS: u64 = 16 * NS_PER_MS;
@@ -153,6 +154,8 @@ pub struct HandoffPlan {
     pub present_grace_ns: u64,
     pub wait_reason: Option<WaitReason>,
     pub is_reversed_growth: bool,
+    /// How much longer late dissolves may keep the overlay, in total.
+    pub extension_ns: u64,
 }
 
 impl HandoffPlan {
@@ -179,14 +182,14 @@ impl HandoffPlan {
             TileTransitionShape::ConstantSize
             | TileTransitionShape::PopIn
             | TileTransitionShape::PopOut
-            | TileTransitionShape::MonitorLeave
-            | TileTransitionShape::Shrink => Self {
+            | TileTransitionShape::MonitorLeave => Self {
                 probe_not_before_ns: 0,
                 slide_end_ns,
                 hard_deadline_ns: slide_end_ns,
                 present_grace_ns: 0,
                 wait_reason: None,
                 is_reversed_growth: false,
+                extension_ns: MAX_EXTENSION_NS,
             },
             TileTransitionShape::Grow {
                 is_divider: true, ..
@@ -199,9 +202,10 @@ impl HandoffPlan {
                     present_grace_ns,
                     wait_reason: Some(WaitReason::DividerRepaint),
                     is_reversed_growth: false,
+                    extension_ns: MAX_EXTENSION_NS,
                 }
             }
-            TileTransitionShape::Grow { .. } => {
+            TileTransitionShape::Grow { .. } | TileTransitionShape::Shrink => {
                 if is_reversed_growth {
                     let extra = adaptive_extra_ns.clamp(220 * NS_PER_MS, REVERSAL_MAX_EXTRA_NS);
                     Self {
@@ -211,6 +215,7 @@ impl HandoffPlan {
                         present_grace_ns: present_grace_ns.max(16 * NS_PER_MS),
                         wait_reason: Some(WaitReason::ReversalStability),
                         is_reversed_growth: true,
+                        extension_ns: MAX_EXTENSION_NS,
                     }
                 } else {
                     let base = if is_monitor_transfer || large_reflow {
@@ -232,6 +237,7 @@ impl HandoffPlan {
                         present_grace_ns,
                         wait_reason: Some(WaitReason::ExposedRegionPaint),
                         is_reversed_growth: false,
+                        extension_ns: MAX_EXTENSION_NS,
                     }
                 }
             }
@@ -246,6 +252,7 @@ impl HandoffPlan {
                     present_grace_ns,
                     wait_reason: Some(WaitReason::ExposedRegionPaint),
                     is_reversed_growth,
+                    extension_ns: MAX_EXTENSION_NS,
                 }
             }
             TileTransitionShape::MonitorEnter { cached_dest } => {
@@ -266,6 +273,7 @@ impl HandoffPlan {
                     present_grace_ns: present_grace_ns.max(16 * NS_PER_MS),
                     wait_reason: Some(WaitReason::DpiTransferSettle),
                     is_reversed_growth,
+                    extension_ns: MAX_EXTENSION_NS,
                 }
             }
         }

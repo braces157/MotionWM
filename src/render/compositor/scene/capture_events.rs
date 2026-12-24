@@ -1,11 +1,53 @@
 use super::presentation::{RevealSource, queue_native_reveal};
 use super::*;
+use crate::render::compositor::diagnostics::RejectReason;
 
 struct CaptureNode<'a> {
     node: &'a mut WindowNode,
     reveals: &'a mut Vec<(u64, WindowId)>,
     was_pending_reveal: bool,
     scale: SnapshotScale,
+}
+
+/// Puts the page's background behind the edges of the app's new picture, for a tile that
+/// is still larger than it. The next motion starts from a `confirmed` picture, so its
+/// edges are read again, which takes a moment.
+fn learn_and_fill(
+    dev: &SharedCompositorDevice,
+    fills: &mut EdgeFills,
+    node: &WindowNode,
+    frame: &ValidatedGpuFrame,
+    confirmed: bool,
+) {
+    let size = (frame.width as i32, frame.height as i32);
+    let title = query_window_title_hash(node.hwnd);
+    let larger = node.start_pose.rect.width > size.0 || node.start_pose.rect.height > size.1;
+    let known = larger
+        && fills
+            .find(&dev.gpu, &dev.dcomp, node.window, title, size, (true, true))
+            .is_some_and(|fill| node.fill_gaps(&dev.dcomp, size, &fill).is_ok());
+    if confirmed || (larger && !known) {
+        let from = captured_edges(node.window, node.hwnd, title, size, node.target_dpi);
+        fills.send(&dev.gpu, &frame.texture, from);
+    }
+}
+
+fn captured_edges(
+    window: WindowId,
+    hwnd: isize,
+    title: u64,
+    (width, height): (i32, i32),
+    dpi: u32,
+) -> Wanted {
+    Wanted {
+        window,
+        hwnd,
+        title,
+        frame: Rect::new(0, 0, width, height),
+        dpi,
+        axes: (true, true),
+        bars: true,
+    }
 }
 
 impl MonitorStage {
@@ -17,8 +59,10 @@ impl MonitorStage {
         revoke: bool,
     ) -> Option<CaptureNode<'_>> {
         let node = self.nodes.get_mut(&window)?;
-        let was_pending_reveal =
-            revoke && self.pending_reveal_handoffs.contains(&(generation, window));
+        // A stage that already fades out over the native windows stays on course.
+        let was_pending_reveal = revoke
+            && self.dissolve_until_ns.is_none()
+            && self.pending_reveal_handoffs.contains(&(generation, window));
         let eligible = node.sm.is_active() || (self.visible && was_pending_reveal);
         if !accepts_capture(
             (self.monitor_id, self.active_generation),
@@ -106,6 +150,18 @@ impl HybridCompositor {
                 monitor_id,
                 reason,
             } => {
+                if let Some(stage) = self.stages.get_mut(monitor_id as usize)
+                    && stage.active_generation == generation
+                    && let Some(node) = stage.nodes.get_mut(&window)
+                {
+                    // Other reasons say nothing about the page.
+                    match reason {
+                        RejectReason::OldPage => node.page_is_old = true,
+                        RejectReason::AwaitingStabilityDwell
+                        | RejectReason::AwaitingReversalGuard => node.page_is_old = false,
+                        _ => {}
+                    }
+                }
                 self.diag
                     .record_rejection_on_monitor(generation, window, Some(monitor_id), reason);
             }
@@ -127,13 +183,8 @@ impl HybridCompositor {
                     .mark_provisional_frame(generation, window, monitor_id, now_ns, frame_seq);
                 if target.as_ref().is_some_and(|target| {
                     let n = &target.node;
-                    keep_arrival_preview(
-                        self.last_transition_kind,
-                        n.local_path,
-                        n.shape,
-                        n.engine_hint,
-                        n.authoritative,
-                    )
+                    !n.shows_old_layout
+                        && keep_arrival_preview(n.local_path, n.engine_hint, n.authoritative)
                 }) {
                     self.diag.record_validation_detail(
                         generation,
@@ -154,18 +205,16 @@ impl HybridCompositor {
                 // Unconfirmed textures can fill a cold preview but never enter the cache.
                 let wants_provisional_surface = target.as_ref().is_some_and(|target| {
                     let n = &target.node;
-                    if n.shape == TileTransitionShape::Shrink && n.is_showing_cached_destination() {
-                        return false;
-                    }
                     let needs_dest = n.shape.exposes_new_pixels()
+                        || n.shape == TileTransitionShape::Shrink
                         || n.plan.is_some_and(|p| p.wait_reason.is_some());
-                    if !needs_dest {
-                        return false;
-                    }
-                    // Replace cold SourceSnapshot immediately (even while sliding!) or
-                    // refresh live destination once already displaying Validated/Cached.
-                    (!n.has_validated_gpu_surface && n.staged_shrink.is_none())
-                        || n.last_content_hash != Some(content_hash)
+                    // Show the app as soon as it has painted, even while the
+                    // tile moves, and follow it from then on.
+                    needs_dest
+                        // A confirmed tile at rest is about to show the window itself.
+                        && !(n.validated_reason.is_some() && n.rests(now_ns))
+                        && (!n.has_validated_gpu_surface
+                            || n.last_content_hash != Some(content_hash))
                 });
                 let mut uploaded_surface = None;
                 let mut prov_tex_size = (0i32, 0i32);
@@ -201,7 +250,11 @@ impl HybridCompositor {
                 );
                 let mut dirty = false;
                 if let Some(CaptureNode { node, .. }) = target {
-                    node.last_content_hash = Some(content_hash);
+                    node.page_is_old = false;
+                    if uploaded_surface.is_some() {
+                        node.last_content_hash = Some(content_hash);
+                        Self::note_paint(&mut self.paint_ns, node, now_ns);
+                    }
                     if let Some(bg) = dominant_bg_bgra {
                         dirty |= matches!(node.set_backdrop_color(&self.dev.gpu, bg), Ok(true));
                     }
@@ -214,7 +267,6 @@ impl HybridCompositor {
                         .filter(|p| p.generation == generation)
                     {
                         if let Some(surf) = uploaded_surface
-                            && pending.accepts(prov_tex_size, node.end_pose.rect)
                             && let Some(entry) = pending.entries.get_mut(&(monitor_id, window))
                             && (entry.waiting()
                                 || (matches!(entry.content, LaunchContent::Staged(_))
@@ -223,34 +275,38 @@ impl HybridCompositor {
                             entry.content = LaunchContent::Staged((surf, prov_tex_size));
                         }
                     } else if let Some(ref surf) = uploaded_surface
-                        && (node.shape.exposes_new_pixels()
-                            || node.plan.is_some_and(|p| p.wait_reason.is_some()))
-                    {
-                        let in_wait = matches!(
-                            node.sm.state(),
-                            WindowCompositorState::WaitingForNativeFrame { .. }
-                        );
-                        if plan_atomic_destination_replacement(node.shape, in_wait).is_none() {
-                            node.staged_shrink = Some((surf.clone(), prov_tex_size));
-                        } else if node
-                            .present_validated_gpu_surface(surf.clone(), prov_tex_size)
-                            .is_ok()
-                        {
-                            self.diag.mark_dest_replaced(
-                                generation,
-                                window,
-                                monitor_id,
+                        && node
+                            .show_frame(
+                                &self.dev.dcomp,
+                                SizedFrame {
+                                    surface: surf.clone(),
+                                    size: prov_tex_size,
+                                    earlier: None,
+                                },
+                                false,
+                                self.origin,
                                 now_ns,
-                                prov_tex_size,
-                            );
-                            self.diag.set_authoritative_layer(
-                                generation,
-                                window,
-                                monitor_id,
-                                node.authoritative.as_str(),
-                            );
-                            dirty = true;
+                            )
+                            .is_ok()
+                    {
+                        node.keep_until_blended(generation);
+                        if let Some(frame) = captured {
+                            learn_and_fill(&self.dev, &mut self.edge_fills, node, frame, false);
                         }
+                        self.diag.mark_dest_replaced(
+                            generation,
+                            window,
+                            monitor_id,
+                            now_ns,
+                            prov_tex_size,
+                        );
+                        self.diag.set_authoritative_layer(
+                            generation,
+                            window,
+                            monitor_id,
+                            node.authoritative.as_str(),
+                        );
+                        dirty = true;
                     }
                 }
                 if dirty {
@@ -278,7 +334,11 @@ impl HybridCompositor {
                     // staged surfaces so launch never installs a revoked texture.
                     node.validated_ready_at_ns = None;
                     node.validated_reason = None;
-                    node.staged_shrink = None;
+                    node.page_is_old = reason != RejectReason::AwaitingStabilityDwell;
+                    if node.unfollow_window() {
+                        let _ = unsafe { self.dev.dcomp.Commit() };
+                    }
+                    node.drop_waiting_frame();
                     if let Some(pending) = self
                         .pending_launch
                         .as_mut()
@@ -374,10 +434,13 @@ impl HybridCompositor {
                     dominant_bg_bgra,
                     interior_edge_density,
                 );
-                if !self
-                    .pool
-                    .can_admit_cache_only(window, frame.width, frame.height, scale)
-                {
+                if !self.pool.can_admit_cache_only(
+                    window,
+                    frame.width,
+                    frame.height,
+                    scale,
+                    frame.bytes_per_pixel(),
+                ) {
                     return;
                 }
                 let raw_bounds = Win32Backend::raw_window_rect(hwnd).unwrap_or(ext);
@@ -408,6 +471,9 @@ impl HybridCompositor {
                     )
                     .is_ok()
                 {
+                    let size = (frame.width as i32, frame.height as i32);
+                    let from = captured_edges(window, hwnd, title_hash, size, dpi_x);
+                    self.edge_fills.send(&self.dev.gpu, &frame.texture, from);
                     let _ = unsafe { self.dev.dcomp.Commit() };
                     self.idle_gpu_trim_due = Some(Instant::now() + Duration::from_secs(5));
                 }
@@ -427,9 +493,10 @@ impl HybridCompositor {
                 exposed_cells,
                 readback_slot,
                 frame_seq,
-                frame_token: _,
+                frame_token,
                 newest_received_seq,
                 client_paint_ms,
+                is_shown,
                 reason,
             } => {
                 let is_bounds_fallback = reason == HandoffReason::BoundsFallback;
@@ -565,19 +632,37 @@ impl HybridCompositor {
                     upload_ok,
                 );
 
+                if is_shown
+                    && frame_token == 0
+                    && let Some(target) = target.as_ref()
+                    && target.node.is_showing_cached_destination()
+                {
+                    // The app looks like its stored picture, so the next motion can start
+                    // from that.
+                    let n = &target.node;
+                    let size = (n.end_pose.rect.width, n.end_pose.rect.height);
+                    let title = query_window_title_hash(n.hwnd);
+                    self.pool.confirm(window, size, target.scale, title);
+                }
+
                 let mut dirty = false;
                 let backend = Win32Backend::new();
 
                 if let Some(CaptureNode { node, reveals, .. }) = target {
-                    let keep_preview = keep_arrival_preview(
-                        self.last_transition_kind,
-                        node.local_path,
-                        node.shape,
-                        node.engine_hint,
-                        node.authoritative,
-                    );
+                    node.page_is_old = false;
+                    let keep_preview = !node.shows_old_layout
+                        && keep_arrival_preview(
+                            node.local_path,
+                            node.engine_hint,
+                            node.authoritative,
+                        );
+                    // The same picture again would only make the end wait for a dissolve.
+                    let shown = node.has_validated_gpu_surface
+                        && !node.has_waiting_frame()
+                        && (is_shown || node.last_content_hash == Some(content_hash));
                     if !is_bounds_fallback {
                         self.pending_hidden_paint.remove(&window);
+                        Self::note_paint(&mut self.paint_ns, node, now_ns);
                         node.last_content_hash = Some(content_hash);
                     }
                     if !is_bounds_fallback && !keep_preview {
@@ -598,17 +683,27 @@ impl HybridCompositor {
                         .as_mut()
                         .filter(|p| p.generation == generation)
                     {
-                        let accepts = pending.accepts(uploaded_tex_size, node.end_pose.rect);
                         let entry = pending.entries.entry((monitor_id, window)).or_default();
                         if let Some(surf) = uploaded_surface {
                             if node.shape == TileTransitionShape::Shrink {
-                                node.staged_shrink = Some((surf, uploaded_tex_size));
-                            } else if accepts {
+                                // It waits until the tile is small enough.
+                                let frame = SizedFrame {
+                                    surface: surf,
+                                    size: uploaded_tex_size,
+                                    earlier: None,
+                                };
+                                let _ = node.show_frame(
+                                    &self.dev.dcomp,
+                                    frame,
+                                    true,
+                                    self.origin,
+                                    now_ns,
+                                );
+                            } else {
                                 entry.content = LaunchContent::Staged((surf, uploaded_tex_size));
                             }
                         }
                         if entry.waiting()
-                            && pending.mode == LaunchMode::Normal
                             && (keep_preview || node.shape == TileTransitionShape::Shrink)
                         {
                             entry.content = LaunchContent::Preview;
@@ -621,20 +716,38 @@ impl HybridCompositor {
                             WindowCompositorState::WaitingForNativeFrame { .. }
                         );
 
-                        if let Some(ref surf) = uploaded_surface
-                            && node.plan.is_some_and(|p| p.wait_reason.is_some())
-                            && plan_atomic_destination_replacement(node.shape, in_wait).is_none()
-                        {
-                            node.staged_shrink = Some((surf.clone(), uploaded_tex_size));
+                        // Once the tile has landed, the overlay fades to the window right
+                        // away. Another picture before that would only delay it.
+                        let fades_to_window = node.has_landed(now_ns) && !is_bounds_fallback;
+                        if fades_to_window {
+                            node.drop_waiting_frame();
+                            node.last_content_hash = Some(content_hash);
                         }
+
                         if let Some(ref surf) = uploaded_surface
+                            && !shown
+                            && !fades_to_window
                             && (node.shape.exposes_new_pixels()
+                                || node.shape == TileTransitionShape::Shrink
                                 || node.plan.is_some_and(|p| p.wait_reason.is_some()))
-                            && plan_atomic_destination_replacement(node.shape, in_wait).is_some()
                             && node
-                                .present_validated_gpu_surface(surf.clone(), uploaded_tex_size)
+                                .show_frame(
+                                    &self.dev.dcomp,
+                                    SizedFrame {
+                                        surface: surf.clone(),
+                                        size: uploaded_tex_size,
+                                        earlier: None,
+                                    },
+                                    true,
+                                    self.origin,
+                                    now_ns,
+                                )
                                 .is_ok()
                         {
+                            node.keep_until_blended(generation);
+                            if let Some(frame) = captured {
+                                learn_and_fill(&self.dev, &mut self.edge_fills, node, frame, true);
+                            }
                             self.diag.mark_dest_replaced(
                                 generation,
                                 window,
@@ -654,6 +767,7 @@ impl HybridCompositor {
                         let release_at = node.plan.map_or(now_ns, |p| {
                             p.release_time_with_visual_commit(now_ns, frame_ns, 0)
                         });
+                        let release_at = release_at.max(node.blend_until_ns.unwrap_or(0));
                         node.validated_ready_at_ns = Some(release_at);
                         node.validated_reason = Some(reason);
 
@@ -714,7 +828,7 @@ impl HybridCompositor {
                 if dirty {
                     let _ = unsafe { self.dev.dcomp.Commit() };
                 }
-                self.retire_idle_stages();
+                self.retire_idle_stages(now_ns);
                 self.diag.update_resources(self.pool.stats().total_bytes, 0);
             }
         }

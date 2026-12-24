@@ -6,6 +6,10 @@ Use Left Win for MotionWM. Right Win remains available to Windows. Workspaces ar
 
 With Chrome and T3 on workspace 1, focus T3 and press **Win + Alt + 2**. Chrome fills workspace 1 and keeps focus. Press **Win + 2** to visit T3, then **Win + Backspace** to go back. Each monitor remembers its own previous workspace. **Win + Shift + 2** still moves and follows.
 
+## Use the whole display
+
+**Alt + Shift + F** lets the focused app fill the display, and puts it back into its own tile. Its place and size in the layout stay reserved. A window that opens or moves there with the focus ends the fullscreen, so you see both. A dialog that opens stays above the app instead. A window you send there in the background waits behind it.
+
 ## Share one tile
 
 Press **Win + Alt + Left** to join the focused window to its left neighbor. The focused window stays on top. Use **Win + Alt + [** and **Win + Alt + ]** to cycle, or **Win + Alt + U** to separate the current member. Only one member owns the tile. Its weight and split position stay the same when you cycle. Moving a member to another workspace, floating it, minimizing it or closing it promotes the next member.
@@ -60,7 +64,7 @@ Use the TOML editor for multiline strings, quoted table names and quoted or dott
 
 Under `[appearance]`, a `border_width` of 0 keeps Windows borders. Values from 1 to 12 draw a custom frame in logical pixels. Custom frames and tabs use the installed helper and require the bar server on a numeric loopback address. The helper reconnects after a quick restart. A standalone engine build can add it by running `./desktop/build-settings.ps1` after building the release binary.
 
-`focused_opacity` and `unfocused_opacity` accept percentages from 10 through 100. Apps that already own a layered surface or disable redirection keep their own opacity. `hide_title_bars` applies to standard resizable captioned tiles. Apps drawing their own title bars can look different. These settings default to opaque windows with normal titles. Use `mouse_follows_focus = true` under `[layout]` to move the pointer after keyboard navigation.
+`focused_opacity` and `unfocused_opacity` accept percentages from 10 through 100. A window keeps its opacity while it moves, and fades between the two values when the focus changes with a motion. Apps that control the opacity of their own window keep it. `hide_title_bars` applies to standard resizable captioned tiles. Apps drawing their own title bars can look different. These settings default to opaque windows with normal titles. Use `mouse_follows_focus = true` under `[layout]` to move the pointer after keyboard navigation.
 
 MotionWM queries minimum sizes with a bounded wait. Equal columns, scrolling and rows redistribute space when a minimum can be met. Manual resizing respects known minimums. If an eligible app still exceeds the assigned size after correction, MotionWM can float that window at its actual size. A slow or inaccessible app may provide no usable minimum.
 

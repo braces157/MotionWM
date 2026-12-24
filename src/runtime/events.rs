@@ -206,6 +206,7 @@ impl LiveSession {
                         &self.windows.hwnd_by_win,
                         &mut self.renderer,
                         now_ns,
+                        Occasion::Idle,
                     );
                 }
             }
@@ -346,6 +347,19 @@ pub(super) fn monitor_for_point(model: &WorkspaceModel, x: i32, y: i32) -> Optio
 }
 
 impl LiveSession {
+    /// Windows that opened during a pause.
+    pub(super) fn manage_new_windows(&mut self, now_ns: u64) {
+        let mut found = self.controller.backend().enumerate_manageable_windows();
+        // The front window comes last and gets the focus.
+        found.reverse();
+        for window in found {
+            let hwnd = window.fingerprint.hwnd;
+            if !self.windows.by_hwnd.contains_key(&hwnd) {
+                self.window_shown(hwnd, false, now_ns);
+            }
+        }
+    }
+
     fn window_shown(&mut self, hwnd: isize, uncloaked: bool, now_ns: u64) {
         if let Some(meta) = self.windows.by_hwnd.get(&hwnd) {
             if self
@@ -368,6 +382,7 @@ impl LiveSession {
                     &self.windows.hwnd_by_win,
                     &mut self.renderer,
                     now_ns,
+                    Occasion::Idle,
                 );
             }
             return;

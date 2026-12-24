@@ -10,20 +10,22 @@ use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use crate::{
     model::HandleFingerprint,
     render::{
-        compositor::validation::{FrameAnalysis, GpuGridValidator, PendingGridTicket},
+        compositor::validation::{
+            EarlierPage, FrameAnalysis, GpuGridValidator, PageMap, PageTracker, PendingGridTicket,
+        },
         d3d11::D3d11Context,
         win_capture::{FrameGuard, frame_qpc_to_origin_ns, qpc_100ns},
     },
     win32::{PlatformBackend, Win32Backend},
 };
 #[cfg(windows)]
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 #[cfg(windows)]
 use windows::{
     Foundation::TypedEventHandler,
@@ -35,8 +37,11 @@ use windows::{
     Win32::{
         Foundation::HWND,
         Graphics::{
-            Direct3D11::{D3D11_BOX, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Texture2D},
-            Dxgi::Common::DXGI_SAMPLE_DESC,
+            Direct3D11::{
+                D3D11_BIND_RENDER_TARGET, D3D11_BOX, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+                ID3D11Texture2D,
+            },
+            Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
         },
         System::WinRT::{
             Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess},
@@ -57,21 +62,6 @@ use crate::render::compositor::validation::{
 const PROBE_ACTIVE_WAIT_MS: u64 = 3;
 const POST_HANDOFF_WATCH_MS: u64 = 350;
 pub use crate::render::win_capture::SETTLE_TOLERANCE_PX;
-
-/// Preview eligibility for a tile whose neighbors share the stage.
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub enum PairCapture {
-    None,
-    Cold,
-    Transfer {
-        source_span: (i32, i32),
-    },
-    Cached {
-        edge_density_bits: u32,
-        dark_cols: u16,
-        dark_rows: u16,
-    },
-}
 
 /// Capture/validation request submitted for one window during a transition.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -97,9 +87,12 @@ pub struct CaptureTarget {
     pub monitor_id: u32,
     pub hdr_white_level: Option<NonZeroU32>,
     pub cache_only: bool,
-    pub pair: PairCapture,
     pub category: TransitionCategory,
     pub engine_hint: ClientEngineHint,
+    /// The tile shows the app's last layout of this size.
+    pub shows_layout: bool,
+    /// The user has worked in the app since, so some of its text may be out of date.
+    pub layout_is_old: bool,
 }
 
 impl CaptureTarget {
@@ -118,32 +111,11 @@ impl CaptureTarget {
         }
     }
 
-    // Scope the horizontal margin preview to a local split expanding
-    // across a row. Only the SuspectFlat path consults this predicate.
-    fn local_horizontal_growth(&self) -> bool {
-        self.pair == PairCapture::None
-            && self.category == TransitionCategory::SplitToFull
-            && !self.is_reversed_growth
-            && !self.was_uncloaked_resize
-            && self.source_dpi != 0
-            && self.source_dpi == self.target_dpi
-            && self.old_width < self.target_width
-            && self.old_height == self.target_height
-    }
-
-    fn validation_span(&self) -> (i32, i32) {
-        match self.pair {
-            PairCapture::Transfer { source_span } => source_span,
-            _ => (self.old_width, self.old_height),
-        }
-    }
-
     // A resting snapshot needs its own validation. The resize probe keeps
     // comparing a dark margin to the old seam even after the page has settled.
     fn resting_after_reshape(self, now_ns: u64) -> Option<Self> {
         if self.cache_only
             || self.source_dpi != self.target_dpi
-            || self.pair != PairCapture::None
             || !matches!(
                 self.category,
                 TransitionCategory::LayoutReshape | TransitionCategory::RapidReversal
@@ -166,12 +138,43 @@ impl CaptureTarget {
             previous_content_hash: None,
             adaptive_protection: false,
             category: TransitionCategory::SmallAdjustment,
+            shows_layout: false,
+            layout_is_old: false,
             ..self
         })
     }
 
     fn is_shrink(&self) -> bool {
         self.target_width <= self.old_width && self.target_height <= self.old_height
+    }
+
+    /// Chromium first submits its old page at the new size, then draws new
+    /// caption buttons over it, and only then lays the page out again.
+    fn first_frame_may_be_cut_off(&self) -> bool {
+        self.is_shrink()
+            && !self.dpi_changed()
+            && self.engine_hint == ClientEngineHint::ChromiumElectron
+    }
+
+    /// Whether to tell the app's new layout from its old page by comparing pages. The
+    /// sizes can be the same if the app has not painted since an earlier resize.
+    fn follows_page(&self) -> bool {
+        self.compares_pages() && !self.dpi_changed()
+    }
+
+    /// Whether to look for the layout that the app had at this size before. A page of
+    /// another scale cannot be compared, but this one can.
+    fn compares_pages(&self) -> bool {
+        self.engine_hint == ClientEngineHint::ChromiumElectron && !self.cache_only
+    }
+
+    fn resizes(&self) -> bool {
+        (self.old_width, self.old_height) != (self.target_width, self.target_height)
+    }
+
+    fn changes_less_than(&self, px: i32) -> bool {
+        (self.target_width - self.old_width).abs() < px
+            && (self.target_height - self.old_height).abs() < px
     }
 
     fn effective_monitor_deadline_ns(&self) -> u64 {
@@ -203,6 +206,12 @@ pub struct ValidatedGpuFrame {
 
 #[cfg(windows)]
 impl ValidatedGpuFrame {
+    pub(crate) fn bytes_per_pixel(&self) -> usize {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { self.texture.GetDesc(&mut desc) };
+        crate::render::compositor::texture_pool::bytes_per_pixel(desc.Format).unwrap_or(8)
+    }
+
     /// Returns the underlying D3D11 texture for recycling only when no other
     /// cloned `ValidatedGpuFrame` (e.g. a paired Provisional + Ready event)
     /// still references it.
@@ -270,6 +279,8 @@ pub enum CaptureEvent {
         frame_token: u64,
         newest_received_seq: u64,
         client_paint_ms: Option<f64>,
+        /// Its picture is for later motions. The tile already looks like this.
+        is_shown: bool,
         reason: HandoffReason,
     },
     CacheSnapshotReady {
@@ -308,22 +319,6 @@ pub(crate) fn should_monitor_until_handoff(target: &CaptureTarget, is_multi_stag
                 | TransitionCategory::MonitorDpiTransfer
                 | TransitionCategory::RapidReversal
         )
-}
-
-// Only checked on the latest, drained frame. The normal static-page
-// timeout remains in effect for any margin without continuous coverage.
-#[cfg(any(windows, test))]
-fn margin_settled(since: Option<i64>, now: i64) -> bool {
-    since.is_some_and(|start| start > 0 && now.saturating_sub(start) >= 90 * 10_000)
-}
-
-#[cfg(any(windows, test))]
-fn cold_pair_needs_preview(
-    pair: PairCapture,
-    emitted_preview: bool,
-    painted_margin_since: Option<i64>,
-) -> bool {
-    pair == PairCapture::Cold && !emitted_preview && painted_margin_since.is_some()
 }
 
 /// Returns `true` if a WGC frame's content dimensions represent an unsettled/invalidating
@@ -398,6 +393,66 @@ struct CaptureShared {
     validated_frames: Mutex<Vec<ValidatedGpuFrame>>,
     #[cfg(windows)]
     recycled_textures: Mutex<VecDeque<RecycledTexture>>,
+    #[cfg(windows)]
+    pages: Mutex<PageMemory>,
+}
+
+/// The pages of windows as they last looked at each size.
+#[cfg(windows)]
+#[derive(Default)]
+struct PageMemory(HashMap<WindowId, VecDeque<KnownPage>>);
+
+#[cfg(windows)]
+struct KnownPage {
+    hwnd: isize,
+    size: (i32, i32),
+    page: PageMap,
+    seen: Instant,
+}
+
+#[cfg(windows)]
+impl PageMemory {
+    /// As many sizes as the texture pool can hold for one window.
+    const SIZES: usize = 8;
+    /// A command key brings new pictures right before the resize.
+    const CURRENT: Duration = Duration::from_millis(1_000);
+
+    fn remember(&mut self, target: &CaptureTarget, page: PageMap) {
+        let known = self.0.entry(target.window).or_default();
+        let size = (target.target_width, target.target_height);
+        known.retain(|k| k.hwnd == target.hwnd && !(k.size == size && k.page.dpi() == page.dpi()));
+        known.truncate(Self::SIZES - 1);
+        known.push_front(KnownPage {
+            hwnd: target.hwnd,
+            size,
+            page,
+            seen: Instant::now(),
+        });
+    }
+
+    fn tracker(&self, target: &CaptureTarget) -> PageTracker {
+        let next = (target.target_width, target.target_height);
+        let old = (target.old_width, target.old_height);
+        let mut before = Vec::new();
+        let mut known = None;
+        if target.compares_pages() {
+            let pages = self.0.get(&target.window).into_iter().flatten();
+            let ours = |k: &&KnownPage| k.hwnd == target.hwnd && k.page.dpi() == target.target_dpi;
+            for (age, k) in pages.filter(ours).enumerate() {
+                if k.size == next {
+                    known = Some(k.page.clone());
+                } else if !target.dpi_changed() && (k.size == old || age < 2) {
+                    // The newest one is what the app painted last.
+                    before.push(EarlierPage {
+                        size: k.size,
+                        page: k.page.clone(),
+                        is_current: k.size == old && k.seen.elapsed() < Self::CURRENT,
+                    });
+                }
+            }
+        }
+        PageTracker::new(before, known)
+    }
 }
 
 impl CaptureShared {
@@ -419,6 +474,11 @@ impl CaptureShared {
 
     fn profiler(&self) -> std::sync::MutexGuard<'_, AppRepaintProfiler> {
         self.profiler.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    #[cfg(windows)]
+    fn pages(&self) -> std::sync::MutexGuard<'_, PageMemory> {
+        self.pages.lock().unwrap_or_else(|p| p.into_inner())
     }
 }
 
@@ -614,6 +674,14 @@ impl HybridCaptureManager {
         self.submit(Vec::new(), true);
     }
 
+    /// Forgets a closed window. A hidden one keeps its pages, as it can return before it
+    /// has painted.
+    #[cfg(windows)]
+    pub fn forget_window(&self, window: WindowId) {
+        self.evict_windows(&[window]);
+        self.shared.pages().0.remove(&window);
+    }
+
     /// Evicts WGC sessions and queued textures for closed, minimized, or hidden windows.
     pub fn evict_windows(&self, windows: &[WindowId]) {
         if windows.is_empty() {
@@ -699,6 +767,8 @@ pub(crate) use confirm::{
     compute_confirmation_requirements,
 };
 #[cfg(windows)]
+mod sdr;
+#[cfg(windows)]
 mod worker;
 
 #[cfg(windows)]
@@ -735,9 +805,7 @@ struct RecycledTexture {
 #[cfg(windows)]
 impl CaptureShared {
     fn recycle_texture(&self, texture: ID3D11Texture2D) {
-        use windows::Win32::Graphics::Dxgi::Common::{
-            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
-        };
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT;
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { texture.GetDesc(&mut desc) };
         let bpp = match desc.Format {
@@ -777,6 +845,8 @@ struct CaptureContext {
     winrt_device: IDirect3DDevice,
     interop: IGraphicsCaptureItemInterop,
     validator: GpuGridValidator,
+    /// Built with the first HDR capture. An error keeps the half floats.
+    sdr: Option<windows::core::Result<sdr::SdrPass>>,
 }
 
 #[cfg(windows)]
@@ -799,6 +869,7 @@ impl CaptureContext {
             winrt_device,
             interop,
             validator,
+            sdr: None,
         })
     }
 
@@ -808,6 +879,7 @@ impl CaptureContext {
         target: &CaptureTarget,
         inflight: &InFlightReadback,
         analysis: &FrameAnalysis,
+        fits_sdr: bool,
     ) -> Option<ValidatedGpuFrame> {
         let (width, height) = (inflight.valid_w, inflight.valid_h);
         let src_texture = &inflight.texture;
@@ -816,6 +888,26 @@ impl CaptureContext {
         }
         let mut source_desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { src_texture.GetDesc(&mut source_desc) };
+        let to_sdr = target
+            .hdr_white_level
+            .filter(|_| fits_sdr)
+            .and_then(|white| {
+                let pass = self
+                    .sdr
+                    .get_or_insert_with(|| sdr::SdrPass::new(&self.d3d11));
+                Some((pass.as_ref().ok()?, white))
+            });
+        let format = if to_sdr.is_some() {
+            DXGI_FORMAT_B8G8R8A8_UNORM
+        } else {
+            source_desc.Format
+        };
+        // Only 8-bit pictures are ever drawn.
+        let bind_flags = if format == DXGI_FORMAT_B8G8R8A8_UNORM {
+            D3D11_BIND_RENDER_TARGET.0 as u32
+        } else {
+            0
+        };
         let recycled = {
             let mut queue = shared
                 .recycled_textures
@@ -826,7 +918,8 @@ impl CaptureContext {
                 .position(|item| {
                     item.desc.Width == width
                         && item.desc.Height == height
-                        && item.desc.Format == source_desc.Format
+                        && item.desc.Format == format
+                        && item.desc.BindFlags == bind_flags
                 })
                 .and_then(|idx| queue.remove(idx))
         };
@@ -838,13 +931,13 @@ impl CaptureContext {
                 Height: height,
                 MipLevels: 1,
                 ArraySize: 1,
-                Format: source_desc.Format,
+                Format: format,
                 SampleDesc: DXGI_SAMPLE_DESC {
                     Count: 1,
                     Quality: 0,
                 },
                 Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: 0,
+                BindFlags: bind_flags,
                 CPUAccessFlags: 0,
                 MiscFlags: 0,
             };
@@ -866,7 +959,10 @@ impl CaptureContext {
             bottom: height,
             back: 1,
         };
-        {
+        if let Some((pass, white)) = to_sdr {
+            pass.draw(&self.d3d11, src_texture, &dst, (width, height), white)
+                .ok()?;
+        } else {
             let _guard = self.d3d11.lock_context();
             unsafe {
                 self.d3d11.immediate_context().CopySubresourceRegion(
@@ -1026,7 +1122,7 @@ impl WgcSession {
             sequencer: FrameSequencer::default(),
             in_flight: None,
             pending_frame: None,
-            paint: confirm::PaintState::default(),
+            paint: confirm::PaintState::following(shared.pages().tracker(target)),
             pool,
             session,
             frame_arrived_token,
@@ -1063,6 +1159,7 @@ impl WgcSession {
         ctx: &mut CaptureContext,
         target: &CaptureTarget,
         submitted: Option<i64>,
+        shared: &CaptureShared,
     ) -> Option<Self> {
         self.release_in_flight(&mut ctx.validator);
         self.pending_frame = None;
@@ -1095,7 +1192,7 @@ impl WgcSession {
         }
         self.submitted_100ns = if target.cache_only { None } else { submitted };
         self.opened_qpc_100ns = submitted.or_else(qpc_100ns);
-        self.paint = confirm::PaintState::default();
+        self.paint = confirm::PaintState::following(shared.pages().tracker(target));
         self.last_seen_frame_qpc_100ns = None;
         self.last_invalidation_qpc_100ns = None;
         self.startup_us = Some(0); // warm reuse!
@@ -1166,16 +1263,18 @@ impl WgcSession {
             return Err((seq, RejectReason::DimensionsUnsettled));
         }
 
-        let (width, height) = target.validation_span();
+        let (width, height) = (target.old_width, target.old_height);
         let old_w = width.max(0) as u32;
         let old_h = height.max(0) as u32;
-        if let Some(ticket) = ctx.validator.dispatch_for_resize_with_white_level(
+        // Idle captures of Chromium windows remember their page for the next resize.
+        let page_dpi =
+            (target.engine_hint == ClientEngineHint::ChromiumElectron).then_some(target.target_dpi);
+        if let Some(ticket) = ctx.validator.dispatch_frame(
             &texture,
-            old_w,
-            old_h,
-            valid_w,
-            valid_h,
+            (old_w, old_h),
+            (valid_w, valid_h),
             target.hdr_white_level.map_or(1000, NonZeroU32::get),
+            page_dpi,
         ) {
             self.sequencer.mark_submitted(seq);
             let qpc = frame_qpc.or_else(qpc_100ns).unwrap_or(0);

@@ -5,6 +5,8 @@ use std::process::ExitCode;
 
 use motionwm::config::MotionConfig;
 use motionwm::displays::{GapConfig, format_display_report, inspect_displays};
+#[cfg(windows)]
+use motionwm::ipc::{DEFAULT_INSTANCE_MUTEX, IpcError, SingleInstanceGuard};
 use motionwm::ipc::{DEFAULT_IPC_PIPE, IpcRequest, send_request};
 use motionwm::layout::{ReplayFixture, Visibility, run_replay};
 use motionwm::recovery::{RecoveryJournal, signal_emergency_stop};
@@ -52,7 +54,18 @@ fn main() -> ExitCode {
         },
         Some("pause") => cmd_ipc(IpcRequest::TogglePause),
         Some("stop") => cmd_stop(),
-        Some("recover") => cmd_recover(),
+        Some("recover") => match &args[1..] {
+            [] => cmd_recover(false),
+            [flag] if flag == "--unless-running" => cmd_recover(true),
+            _ => {
+                eprintln!("usage: motionwm recover [--unless-running]");
+                ExitCode::FAILURE
+            }
+        },
+        Some("--version" | "-V") => {
+            println!("motionwm {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
         Some("--help" | "-h" | "help") | None => {
             print_usage();
             ExitCode::SUCCESS
@@ -82,7 +95,7 @@ fn print_usage() {
         "  motionwm status | reload | pause | stop        Control a running MotionWM session over local IPC"
     );
     println!(
-        "  motionwm recover                               Idempotently uncloak windows in recovery journal"
+        "  motionwm recover [--unless-running]            Idempotently uncloak windows in recovery journal"
     );
 }
 
@@ -327,7 +340,28 @@ fn cmd_stop() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn cmd_recover() -> ExitCode {
+/// Shows the windows that a session has left hidden. This also helps while a session hangs,
+/// so only `unless_running` leaves the windows of a running one alone.
+fn cmd_recover(unless_running: bool) -> ExitCode {
+    // No session can start and hide windows until this is done.
+    #[cfg(windows)]
+    let _guard = if unless_running {
+        match SingleInstanceGuard::acquire(DEFAULT_INSTANCE_MUTEX) {
+            Ok(guard) => Some(guard),
+            Err(IpcError::AlreadyRunning) => {
+                println!("A MotionWM session is running. Its windows stay as they are.");
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(not(windows))]
+    let _ = unless_running;
     let path = RecoveryJournal::default_journal_path();
     let journal = RecoveryJournal::with_file(path.clone());
     #[cfg(windows)]

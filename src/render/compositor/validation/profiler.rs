@@ -12,6 +12,9 @@ pub enum ClientEngineHint {
     NativeFast,
     /// Chromium / Electron / CEF (`Chrome_WidgetWin_*`) multi-stage compositor client.
     ChromiumElectron,
+    /// Windows Terminal. It repaints fast, but its dark background can look
+    /// like a blank frame.
+    Terminal,
 }
 
 impl ClientEngineHint {
@@ -22,6 +25,8 @@ impl ClientEngineHint {
             || class_name.eq_ignore_ascii_case("Chrome_RenderWidgetHostHWND")
         {
             Self::ChromiumElectron
+        } else if class_name == "CASCADIA_HOSTING_WINDOW_CLASS" {
+            Self::Terminal
         } else if !class_name.is_empty() {
             Self::NativeFast
         } else {
@@ -371,7 +376,8 @@ impl AppRepaintProfiler {
                 } else {
                     380.0
                 };
-                learned.clamp(350.0, 500.0) as i64
+                let known = st.samples >= 2;
+                learned.clamp(if known { 220.0 } else { 350.0 }, 500.0) as i64
             }
         } else if was_uncloaked_resize && !saw_reflow_delta && multi_stage {
             let restore_cat = self.category_stats(pid, TransitionCategory::WorkspaceRestore);
@@ -424,6 +430,19 @@ impl AppRepaintProfiler {
                 520 * 10_000
             }
             _ => self.flat_pane_quiescence_100ns(pid),
+        }
+    }
+
+    /// How long a window of `pid` may look unchanged before that is taken for its new
+    /// layout. The tile looks the same meanwhile, so a slow app gets plenty of time.
+    pub fn unpainted_limit_ms(&self, pid: u32) -> i64 {
+        let st = self.stats(pid);
+        if st.samples == 0 {
+            600
+        } else if st.max_observed_ms <= 120.0 {
+            250
+        } else {
+            (st.max_observed_ms * 1.5).clamp(600.0, 850.0) as i64
         }
     }
 

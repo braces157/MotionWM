@@ -49,6 +49,7 @@ TileCell SampleRect(
     uint minR = 255, minG = 255, minB = 255;
     uint maxR = 0, maxG = 0, maxB = 0;
     uint minLuma = 255, maxLuma = 0;
+    uint beyondSdr = 0;
 
     uint prevRowR[6];
     uint prevRowG[6];
@@ -66,7 +67,9 @@ TileCell SampleRect(
 
             float4 c = SrcTex.Load(int3(px, py, 0));
             if (ScRgbScale > 0.0) {
-                float3 linearRgb = saturate(c.rgb * ScRgbScale);
+                float3 relative = c.rgb * ScRgbScale;
+                if (any(relative > 1.02) || any(relative < -0.01)) beyondSdr++;
+                float3 linearRgb = saturate(relative);
                 c.rgb = linearRgb <= 0.0031308 ? 12.92 * linearRgb
                     : 1.055 * pow(linearRgb, 1.0 / 2.4) - 0.055;
             }
@@ -119,7 +122,8 @@ TileCell SampleRect(
     res.w0 = (opaqueCount & 0xFFFF) | ((nonBlackCount & 0xFFFF) << 16);
     res.w1 = (edgeCount & 0xFFFF) | ((spread & 0xFFFF) << 16);
     res.w2 = (avgB & 0xFF) | ((avgG & 0xFF) << 8) | ((avgR & 0xFF) << 16) | ((avgA & 0xFF) << 24);
-    res.w3 = (minLuma & 0xFF) | ((maxLuma & 0xFF) << 8) | ((chroma & 0xFF) << 16);
+    res.w3 = (minLuma & 0xFF) | ((maxLuma & 0xFF) << 8) | ((chroma & 0xFF) << 16)
+        | (beyondSdr << 24);
     return res;
 }
 
@@ -260,6 +264,40 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
 }
 "#;
 
+/// Writes `PageMap` cells. See the `page` module.
+const HLSL_PAGE_SHADER: &str = r#"
+Texture2D<float4> SrcTex : register(t0);
+RWStructuredBuffer<uint> OutCells : register(u0);
+
+cbuffer Params : register(b0) {
+    uint Cell;
+    uint Cols;
+    uint Rows;
+    float ScRgbScale;
+};
+
+[numthreads(8, 8, 1)]
+void CSMain(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x >= Cols || tid.y >= Rows) return;
+    uint sum = 0, lo = 255, hi = 0;
+    [unroll]
+    for (uint i = 0; i < 16; ++i) {
+        uint2 at = tid.xy * Cell + (uint2(i % 4, i / 4) * 2 + 1) * Cell / 8;
+        float3 c = SrcTex.Load(int3(at, 0)).rgb;
+        if (ScRgbScale > 0.0) {
+            float3 l = saturate(c * ScRgbScale);
+            c = l <= 0.0031308 ? 12.92 * l : 1.055 * pow(l, 1.0 / 2.4) - 0.055;
+        }
+        uint3 v = (uint3)round(saturate(c) * 255.0);
+        uint luma = (v.r * 77 + v.g * 150 + v.b * 29) >> 8;
+        sum += luma;
+        lo = min(lo, luma);
+        hi = max(hi, luma);
+    }
+    OutCells[tid.y * Cols + tid.x] = (sum / 16) | (lo << 8) | (hi << 16);
+}
+"#;
+
 type D3dCompileFn = unsafe extern "system" fn(
     p_src_data: *const c_void,
     src_data_size: usize,
@@ -277,61 +315,74 @@ type D3dCompileFn = unsafe extern "system" fn(
 pub(super) fn compile_grid_cs_bytecode() -> Option<&'static [u8]> {
     static BYTECODE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
     BYTECODE
-        .get_or_init(|| {
-            struct LibraryGuard(windows::Win32::Foundation::HMODULE);
-            impl Drop for LibraryGuard {
-                fn drop(&mut self) {
-                    let _ = unsafe { windows::Win32::Foundation::FreeLibrary(self.0) };
-                }
-            }
-            let module = unsafe { LoadLibraryW(w!("d3dcompiler_47.dll")) }.ok()?;
-            let _lib = LibraryGuard(module);
-            let proc = unsafe { GetProcAddress(module, PCSTR(c"D3DCompile".as_ptr().cast())) }?;
-            let d3d_compile: D3dCompileFn = unsafe { std::mem::transmute(proc) };
-            let src = HLSL_GRID_SHADER.as_bytes();
-            let mut code: Option<ID3DBlob> = None;
-            let mut errs: Option<ID3DBlob> = None;
-            let hr = unsafe {
-                d3d_compile(
-                    src.as_ptr().cast(),
-                    src.len(),
-                    PCSTR(c"motionwm_grid_cs.hlsl".as_ptr().cast()),
-                    std::ptr::null(),
-                    std::ptr::null_mut(),
-                    PCSTR(c"CSMain".as_ptr().cast()),
-                    PCSTR(c"cs_5_0".as_ptr().cast()),
-                    1 << 15, // D3DCOMPILE_OPTIMIZATION_LEVEL3
-                    0,
-                    &mut code,
-                    &mut errs,
-                )
-            };
-            let bytes = if hr.is_err() {
-                if let Some(blob) = errs.take() {
-                    let ptr = unsafe { blob.GetBufferPointer() } as *const u8;
-                    let len = unsafe { blob.GetBufferSize() };
-                    let msg =
-                        String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(ptr, len) });
-                    eprintln!("MotionWM compute shader compile failed: {msg}");
-                }
-                None
-            } else if let Some(blob) = code.take() {
-                let ptr = unsafe { blob.GetBufferPointer() } as *const u8;
-                let len = unsafe { blob.GetBufferSize() };
-                if ptr.is_null() || len == 0 {
-                    None
-                } else {
-                    Some(unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec())
-                }
-            } else {
-                None
-            };
-            // Drop COM blobs owned by d3dcompiler_47.dll before `_lib` unloads it.
-            drop(code);
-            drop(errs);
-            bytes
-        })
+        .get_or_init(|| compile_shader(HLSL_GRID_SHADER, c"CSMain", c"cs_5_0"))
         .as_deref()
+}
+
+pub(super) fn compile_page_cs_bytecode() -> Option<&'static [u8]> {
+    static BYTECODE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    BYTECODE
+        .get_or_init(|| compile_shader(HLSL_PAGE_SHADER, c"CSMain", c"cs_5_0"))
+        .as_deref()
+}
+
+/// Compiles one entry point of `source` for a shader model such as `ps_5_0`.
+pub(in crate::render::compositor) fn compile_shader(
+    source: &str,
+    entry: &std::ffi::CStr,
+    model: &std::ffi::CStr,
+) -> Option<Vec<u8>> {
+    struct LibraryGuard(windows::Win32::Foundation::HMODULE);
+    impl Drop for LibraryGuard {
+        fn drop(&mut self) {
+            let _ = unsafe { windows::Win32::Foundation::FreeLibrary(self.0) };
+        }
+    }
+    let module = unsafe { LoadLibraryW(w!("d3dcompiler_47.dll")) }.ok()?;
+    let _lib = LibraryGuard(module);
+    let proc = unsafe { GetProcAddress(module, PCSTR(c"D3DCompile".as_ptr().cast())) }?;
+    let d3d_compile: D3dCompileFn = unsafe { std::mem::transmute(proc) };
+    let src = source.as_bytes();
+    let mut code: Option<ID3DBlob> = None;
+    let mut errs: Option<ID3DBlob> = None;
+    let hr = unsafe {
+        d3d_compile(
+            src.as_ptr().cast(),
+            src.len(),
+            PCSTR(c"motionwm.hlsl".as_ptr().cast()),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            PCSTR(entry.as_ptr().cast()),
+            PCSTR(model.as_ptr().cast()),
+            1 << 15, // D3DCOMPILE_OPTIMIZATION_LEVEL3
+            0,
+            &mut code,
+            &mut errs,
+        )
+    };
+    let bytes = if hr.is_err() {
+        if let Some(blob) = errs.take() {
+            let ptr = unsafe { blob.GetBufferPointer() } as *const u8;
+            let len = unsafe { blob.GetBufferSize() };
+            let msg = String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(ptr, len) });
+            eprintln!("MotionWM shader compile failed: {msg}");
+        }
+        None
+    } else if let Some(blob) = code.take() {
+        let ptr = unsafe { blob.GetBufferPointer() } as *const u8;
+        let len = unsafe { blob.GetBufferSize() };
+        if ptr.is_null() || len == 0 {
+            None
+        } else {
+            Some(unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec())
+        }
+    } else {
+        None
+    };
+    // Drop COM blobs owned by d3dcompiler_47.dll before `_lib` unloads it.
+    drop(code);
+    drop(errs);
+    bytes
 }
 
 pub(super) fn scrgb_to_bgra(rgba: [u16; 4], scale: f32) -> [u8; 4] {

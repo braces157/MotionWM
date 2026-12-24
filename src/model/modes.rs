@@ -11,6 +11,21 @@ impl WindowMode {
         };
         *rect = float_destination(from, to, *rect, *rect);
     }
+
+    pub(super) fn centered_float(usable: Rect) -> Self {
+        let width = (usable.width * 2 / 3).max(320).min(usable.width);
+        let height = (usable.height * 2 / 3).max(240).min(usable.height);
+        Self::Floating {
+            rect: Rect::new(
+                usable.x + (usable.width - width) / 2,
+                usable.y + (usable.height - height) / 2,
+                width,
+                height,
+            ),
+            centered: true,
+            topmost: true,
+        }
+    }
 }
 
 impl WorkspaceModel {
@@ -80,6 +95,9 @@ impl WorkspaceModel {
             .get(&id)
             .ok_or(LayoutError::WindowNotFound(id))?;
         let ws_idx = (managed.workspace - 1) as usize;
+        if matches!(managed.mode, WindowMode::Floating { .. }) {
+            self.leave_fullscreen(managed.monitor, ws_idx)?;
+        }
         let usable = self.monitors[managed.monitor].usable_rect;
         let gap = self.monitors[managed.monitor].inner_gap_px;
         let ws = &mut self.monitors[managed.monitor].workspaces[ws_idx];
@@ -87,21 +105,9 @@ impl WorkspaceModel {
         let new_mode = match managed.mode {
             WindowMode::Tiling => {
                 ws.remove_tiled(id);
-                let float_w = (usable.width * 2 / 3).max(320).min(usable.width);
-                let float_h = (usable.height * 2 / 3).max(240).min(usable.height);
-                let rect = Rect::new(
-                    usable.x + (usable.width - float_w) / 2,
-                    usable.y + (usable.height - float_h) / 2,
-                    float_w,
-                    float_h,
-                );
                 ws.floating.push(id);
                 ws.focused_window = Some(id);
-                WindowMode::Floating {
-                    rect,
-                    centered: true,
-                    topmost: true,
-                }
+                WindowMode::centered_float(usable)
             }
             WindowMode::Floating { .. } => {
                 ws.floating.retain(|&w| w != id);
@@ -124,6 +130,12 @@ impl WorkspaceModel {
             .get(&id)
             .ok_or(LayoutError::WindowNotFound(id))?;
         let ws_idx = (managed.workspace - 1) as usize;
+        if matches!(
+            managed.mode,
+            WindowMode::Floating { .. } | WindowMode::Tiling
+        ) {
+            self.leave_fullscreen(managed.monitor, ws_idx)?;
+        }
         let usable = self.monitors[managed.monitor].usable_rect;
         let gap = self.monitors[managed.monitor].inner_gap_px;
         let ws = &mut self.monitors[managed.monitor].workspaces[ws_idx];
@@ -132,37 +144,30 @@ impl WorkspaceModel {
             WindowMode::Fullscreen {
                 previous_was_floating,
             } => {
-                ws.fullscreen = None;
+                ws.forget_fullscreen(id);
                 if previous_was_floating {
                     ws.floating.push(id);
-                    let float_w = (usable.width * 2 / 3).max(320).min(usable.width);
-                    let float_h = (usable.height * 2 / 3).max(240).min(usable.height);
-                    WindowMode::Floating {
-                        rect: Rect::new(
-                            usable.x + (usable.width - float_w) / 2,
-                            usable.y + (usable.height - float_h) / 2,
-                            float_w,
-                            float_h,
-                        ),
-                        centered: true,
-                        topmost: true,
-                    }
+                    WindowMode::centered_float(usable)
                 } else {
-                    ws.insert_tiled(id, usable, gap)?;
+                    // Sessions saved by older versions do not keep the tile.
+                    if !ws.owns_slot(id) {
+                        ws.insert_tiled(id, usable, gap)?;
+                    }
                     WindowMode::Tiling
                 }
             }
             WindowMode::Floating { .. } => {
                 ws.floating.retain(|&w| w != id);
                 ws.fullscreen = Some(id);
+                ws.above_fullscreen.clear();
                 ws.focused_window = Some(id);
                 WindowMode::Fullscreen {
                     previous_was_floating: true,
                 }
             }
             WindowMode::Tiling => {
-                ws.remove_tiled(id);
                 ws.fullscreen = Some(id);
+                ws.above_fullscreen.clear();
                 ws.focused_window = Some(id);
                 WindowMode::Fullscreen {
                     previous_was_floating: false,
@@ -175,6 +180,29 @@ impl WorkspaceModel {
             entry.mode = new_mode;
         }
         Ok(())
+    }
+
+    /// Puts the app that fills this workspace back into its tile.
+    pub(super) fn leave_fullscreen(
+        &mut self,
+        monitor: usize,
+        ws_idx: usize,
+    ) -> Result<(), ModelError> {
+        let mon = &mut self.monitors[monitor];
+        let ws = &mut mon.workspaces[ws_idx];
+        let Some(full) = ws.fullscreen else {
+            return Ok(());
+        };
+        let focused = ws.focused_window;
+        let seen = (self.focused_monitor, mon.active_workspace);
+        ws.focused_window = Some(full);
+        mon.active_workspace = ws_idx;
+        self.focused_monitor = monitor;
+        let result = self.toggle_fullscreen();
+        self.focused_monitor = seen.0;
+        self.monitors[monitor].active_workspace = seen.1;
+        self.monitors[monitor].workspaces[ws_idx].focused_window = focused.or(Some(full));
+        result
     }
 
     pub fn set_native_fullscreen(
@@ -242,12 +270,31 @@ impl WorkspaceModel {
         self.toggle_minimized_window(id)
     }
 
+    /// Follows what the user did in the taskbar.
+    pub(crate) fn set_minimized(
+        &mut self,
+        id: WindowId,
+        minimized: bool,
+    ) -> Result<(), ModelError> {
+        let mode = self.window(id).map(|w| w.mode);
+        if minimized == matches!(mode, Some(WindowMode::Minimized { .. })) {
+            return Ok(());
+        }
+        self.toggle_minimized_window(id)
+    }
+
     pub(super) fn toggle_minimized_window(&mut self, id: WindowId) -> Result<(), ModelError> {
         let managed = *self
             .windows
             .get(&id)
             .ok_or(LayoutError::WindowNotFound(id))?;
         let ws_idx = (managed.workspace - 1) as usize;
+        let returns_to_tile = WindowMode::Minimized {
+            previous_was_floating: false,
+        };
+        if managed.mode == returns_to_tile {
+            self.leave_fullscreen(managed.monitor, ws_idx)?;
+        }
         let usable = self.monitors[managed.monitor].usable_rect;
         let gap = self.monitors[managed.monitor].inner_gap_px;
         let ws = &mut self.monitors[managed.monitor].workspaces[ws_idx];
@@ -257,7 +304,7 @@ impl WorkspaceModel {
                 previous_was_floating,
             } => {
                 if previous_was_floating {
-                    ws.floating.push(id);
+                    ws.push_float(id, true);
                     ws.focused_window = Some(id);
                     WindowMode::Floating {
                         rect: usable,
@@ -271,6 +318,7 @@ impl WorkspaceModel {
             }
             WindowMode::Floating { .. } => {
                 ws.floating.retain(|&w| w != id);
+                ws.forget_fullscreen(id);
                 ws.ensure_focus();
                 WindowMode::Minimized {
                     previous_was_floating: true,
@@ -286,7 +334,8 @@ impl WorkspaceModel {
             WindowMode::Fullscreen {
                 previous_was_floating,
             } => {
-                ws.fullscreen = None;
+                ws.remove_tiled(id);
+                ws.forget_fullscreen(id);
                 ws.ensure_focus();
                 WindowMode::Minimized {
                     previous_was_floating,

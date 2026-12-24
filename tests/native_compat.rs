@@ -211,3 +211,26 @@ fn minimum_tracking_uses_foreign_app_answer_and_times_out_on_a_stall() {
     assert_eq!(slow, None);
     assert!(elapsed < Duration::from_millis(400), "{elapsed:?}");
 }
+
+#[test]
+fn a_window_without_a_redirection_surface_can_be_see_through_too() {
+    // Browsers and Electron apps are built like this.
+    let win = Hidden::new(w!("STATIC"), WS_EX_NOREDIRECTIONBITMAP);
+    let fp = win.fingerprint();
+    let mut backend = Win32Backend::new();
+    assert_eq!(Win32Backend::opacity(fp.hwnd), 255);
+    assert_eq!(Win32Backend::planned_opacity(fp.hwnd, 60), 153);
+    backend.apply_style(fp, false, 60, None);
+    assert_eq!(Win32Backend::opacity(fp.hwnd), 153);
+    assert_eq!(Win32Backend::planned_opacity(fp.hwnd, 80), 204);
+    backend.restore_style(fp);
+    assert_eq!(Win32Backend::opacity(fp.hwnd), 255);
+
+    // An app that controls its own opacity keeps it.
+    let own = Hidden::new(w!("STATIC"), WS_EX_LAYERED);
+    unsafe { SetLayeredWindowAttributes(own.0, COLORREF(0), 177, LWA_ALPHA) }.unwrap();
+    assert_eq!(
+        Win32Backend::planned_opacity(own.fingerprint().hwnd, 60),
+        177
+    );
+}

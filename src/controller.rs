@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::fmt;
 
+mod hidden;
 mod policy;
+mod visibility;
 pub(crate) use policy::{FocusPolicy, MotionIntent};
 
 use crate::commands::{CommandDispatcher, ManagerCommand};
@@ -144,6 +146,9 @@ impl PreviewMotion {
     }
 }
 
+/// The last frame of a motion can come this late.
+const LAST_FRAME_MS: u64 = 100;
+
 /// Coordinates previews, single final window placement, generation reconciliation,
 /// bounded single-retry settle verification, and independent crash/stop recovery.
 pub struct Controller<B: PlatformBackend> {
@@ -155,6 +160,8 @@ pub struct Controller<B: PlatformBackend> {
     recovery: RecoveryJournal,
     settle_queue: HashMap<WindowId, SettleTarget>,
     hidden_resized_windows: Vec<WindowId>,
+    hidden_work: hidden::HiddenWork,
+    misplaced: visibility::Misplaced,
     drag_start: Option<Rect>,
     last_command_generation: u64,
 }
@@ -170,6 +177,8 @@ impl<B: PlatformBackend> Controller<B> {
             recovery,
             settle_queue: HashMap::new(),
             hidden_resized_windows: Vec::new(),
+            hidden_work: hidden::HiddenWork::default(),
+            misplaced: visibility::Misplaced::default(),
             drag_start: None,
             last_command_generation: 0,
         }
@@ -237,9 +246,13 @@ impl<B: PlatformBackend> Controller<B> {
     }
 
     pub fn has_pending_settle(&self) -> bool {
-        !self.settle_queue.is_empty()
+        (!self.settle_queue.is_empty() || self.misplaced.is_urgent())
             && !self.model.is_paused()
             && self.model.dragging_window().is_none()
+    }
+
+    pub fn has_hidden_work(&self) -> bool {
+        !self.hidden_work.is_empty()
     }
 
     /// Extends active preview watchdog deadlines whenever a deferred timeline
@@ -429,6 +442,7 @@ impl<B: PlatformBackend> Controller<B> {
             self.model.collect_visible_placements(&mut transition.after);
         }
         self.last_command_generation = transition.generation;
+        self.show_hidden_tiles(&transition);
         if self.model.dragging_window().is_none() {
             self.drag_start = None;
         }
@@ -451,26 +465,25 @@ impl<B: PlatformBackend> Controller<B> {
         if let Some(closed) = closing
             && self.model.window(closed.id).is_none()
         {
+            self.retire_hidden_tile(closed.id);
+            self.misplaced.remove(closed.id);
             self.settle_queue.remove(&closed.id);
             self.remove_source(closed.id);
             if let Some(fp) = closed.handle
                 && self.recovery.contains(fp)
-                && (!self.backend.is_window_valid(fp)
-                    || self.backend.set_cloaked(fp, false).is_ok())
             {
-                self.recovery.record_visible(fp);
+                self.release(closed.id, fp, now_ns / 1_000_000);
             }
         }
         if let ManagerCommand::MinimizeWindow { window } = command
             && let Some(fp) = self.model.window(window).and_then(|w| w.handle)
         {
+            self.retire_hidden_tile(window);
+            self.misplaced.remove(window);
             self.settle_queue.remove(&window);
             self.remove_source(window);
-            if self.recovery.contains(fp)
-                && self.backend.is_window_valid(fp)
-                && self.backend.set_cloaked(fp, false).is_ok()
-            {
-                self.recovery.record_visible(fp);
+            if self.recovery.contains(fp) && self.backend.is_window_valid(fp) {
+                self.release(window, fp, now_ns / 1_000_000);
             }
         }
         if let ManagerCommand::SetNativeFullscreen { window, active } = command {
@@ -490,6 +503,9 @@ impl<B: PlatformBackend> Controller<B> {
         }
         if transition.reflow_suppressed_by_drag || self.model.is_paused() {
             return Ok(transition);
+        }
+        if matches!(command, ManagerCommand::TogglePause) {
+            return self.catch_up(now_ns);
         }
 
         let now_ms = now_ns / 1_000_000;
@@ -538,6 +554,7 @@ impl<B: PlatformBackend> Controller<B> {
                 .zip(&transition.after)
                 .all(|(a, b)| a.rect == b.rect && a.monitor == b.monitor)
             && !transition.visibility_changes.is_empty();
+        let mut home = None;
         let mut tracks = if switching_member {
             self.cancel_previews();
             Vec::new()
@@ -586,8 +603,34 @@ impl<B: PlatformBackend> Controller<B> {
             }
             tracks
         } else {
-            reflow_tracks(&transition, kind, closing.map(|w| w.id))
+            let mut tracks = reflow_tracks(&transition, kind, closing.map(|w| w.id));
+            if matches!(command, ManagerCommand::ToggleFullscreen) {
+                stay_below_fullscreen(&mut tracks, &transition);
+            }
+            if kind == TransitionKind::MoveAndFollow && self.previews[0].timeline.moves_workspaces()
+            {
+                home = self.move_workspaces(&mut tracks, &transition);
+            }
+            tracks
         };
+        if duration_ms != 0
+            && kind != TransitionKind::MonitorTransfer
+            && scroll.is_none()
+            && self.previews[0].timeline.moves_workspaces()
+            && let Some(monitor) = slide
+                .map(|(monitor, _)| monitor)
+                .or_else(|| self.only_monitor(&tracks))
+            && self.keep_passing_windows(&mut tracks, monitor, slide.is_some(), now_ns)
+        {
+            home = Some(monitor);
+        }
+        if slide.is_none() && home.is_none() && !tracks.is_empty() {
+            if kind == TransitionKind::MonitorTransfer {
+                let displays = self.displays_of(&tracks, &transition);
+                self.keep_leaving_windows(&mut tracks, &displays, now_ns);
+            }
+            self.keep_moving_elsewhere(&mut tracks, now_ns);
+        }
         tracks.retain(|track| {
             !self
                 .model
@@ -597,18 +640,26 @@ impl<B: PlatformBackend> Controller<B> {
         });
         if !tracks.is_empty() {
             self.current = slide.map_or(0, |(monitor, _)| monitor + 1);
-            if self.current == 0 {
-                for slide in &mut self.previews[1..] {
-                    slide.cancel();
+            // Each display finishes its own motion.
+            match slide {
+                Some((monitor, _)) => self.take_from_shared_preview(monitor, now_ns),
+                None => {
+                    let displays = self.displays_of(&tracks, &transition);
+                    for (monitor, slide) in self.previews[1..].iter_mut().enumerate() {
+                        if displays.contains(&monitor) {
+                            slide.cancel();
+                        }
+                    }
                 }
-            } else {
-                self.previews[0].cancel();
             }
             let preview = &mut self.previews[self.current];
             let source_ids: Vec<_> = tracks.iter().map(|t| u64::from(t.window.0)).collect();
             preview
                 .timeline
                 .start_timed(transition.generation, now_ns, kind, &tracks, duration_ms);
+            if let Some(area) = home.and_then(|m| Some(self.model.monitor_spec(m)?.work_rect)) {
+                preview.timeline.set_home(area);
+            }
             let _ = preview
                 .lifecycle
                 .start_or_retarget(now_ms, duration_ms, &source_ids);
@@ -639,17 +690,59 @@ impl<B: PlatformBackend> Controller<B> {
             }
         }
         placement?;
+        self.queue_hidden_tiles(&transition, now_ms, duration_ms);
         Ok(transition)
+    }
+
+    /// Puts every window where it belongs after a pause. The user may have moved some,
+    /// and others may have closed.
+    pub(crate) fn catch_up(&mut self, now_ns: u64) -> Result<ModelTransition, ControllerError> {
+        let mut model = self.model.clone();
+        let windows: Vec<_> = model.all_windows().copied().collect();
+        for (win, fp) in windows.iter().filter_map(|w| Some((w, w.handle?))) {
+            let was = matches!(win.mode, WindowMode::Minimized { .. });
+            if self.backend.is_window_valid(fp) && was != self.backend.is_window_minimized(fp.hwnd)
+            {
+                let _ = model.set_minimized(win.id, !was);
+            }
+        }
+        self.place_desktop(model, now_ns, false)
+    }
+
+    /// Shows a window that leaves the workspaces. It must not stay hidden, so a failure is
+    /// not the end.
+    fn release(&mut self, window: WindowId, fp: HandleFingerprint, now_ms: u64) {
+        if !self.backend.is_window_valid(fp) || self.backend.set_cloaked(fp, false).is_ok() {
+            self.recovery.record_visible(fp);
+        } else {
+            self.misplaced.note(window, fp, now_ms);
+        }
+    }
+
+    /// Whether a window that the manager has hidden still is. Something else can show it.
+    fn is_hidden_natively(&self, fp: HandleFingerprint) -> bool {
+        self.recovery.contains(fp)
+            && (self.backend.is_window_hidden(fp.hwnd) || !self.backend.is_uncloaked(fp.hwnd))
     }
 
     #[cfg(any(windows, test))]
     pub(crate) fn install_desktop(
         &mut self,
-        mut model: WorkspaceModel,
+        model: WorkspaceModel,
         motion: MotionSection,
         now_ns: u64,
         restore_focus: bool,
     ) -> Result<(), ControllerError> {
+        self.set_motion(motion);
+        self.place_desktop(model, now_ns, restore_focus).map(|_| ())
+    }
+
+    fn place_desktop(
+        &mut self,
+        mut model: WorkspaceModel,
+        now_ns: u64,
+        restore_focus: bool,
+    ) -> Result<ModelTransition, ControllerError> {
         let mut after = Vec::new();
         let minima: Vec<_> = model
             .all_windows()
@@ -666,8 +759,9 @@ impl<B: PlatformBackend> Controller<B> {
                 continue;
             }
             let visible = after.iter().any(|p| p.window == win.id);
-            let hidden = win.handle.is_some_and(|fp| self.recovery.contains(fp));
-            if visible == hidden {
+            let hidden = win.handle.is_some_and(|fp| self.is_hidden_natively(fp));
+            let journaled = win.handle.is_some_and(|fp| self.recovery.contains(fp));
+            if visible == hidden || visible && journaled {
                 changes.push(crate::layout::VisibilityChange {
                     window: win.id,
                     before: if hidden {
@@ -697,15 +791,18 @@ impl<B: PlatformBackend> Controller<B> {
         };
         self.cancel_previews();
         self.settle_queue.clear();
+        self.misplaced.clear();
+        self.drop_hidden_work();
         if model.dragging_window().is_none()
             || model.dragging_window() != self.model.dragging_window()
         {
             self.drag_start = None;
         }
         self.current = 0;
+        let motion = self.previews[0].timeline.motion();
         self.previews = Self::previews_for(&model);
-        self.model = model;
         self.set_motion(motion);
+        self.model = model;
         self.last_command_generation = transition.generation;
         self.apply_placement(
             &transition,
@@ -722,7 +819,7 @@ impl<B: PlatformBackend> Controller<B> {
                 target.transferred = true;
             }
         }
-        Ok(())
+        Ok(transition)
     }
 
     fn apply_placement(
@@ -806,7 +903,10 @@ impl<B: PlatformBackend> Controller<B> {
                 match self.backend.set_cloaked(fp, false) {
                     Ok(()) => released.push(fp),
                     Err(err) => {
-                        placement_error.get_or_insert(err);
+                        self.misplaced.note(change.window, fp, now_ms);
+                        if !matches!(err, PlatformError::NoAnswer(_)) {
+                            placement_error.get_or_insert(err);
+                        }
                     }
                 }
             }
@@ -830,12 +930,18 @@ impl<B: PlatformBackend> Controller<B> {
 
         for (window, fp) in outgoing {
             if let Err(err) = self.backend.set_cloaked(fp, true) {
-                if added.contains(&fp) {
-                    released.push(fp);
+                self.misplaced.note(window, fp, now_ms);
+                // A slow app disappears once it answers, so its record has to stay.
+                if !matches!(err, PlatformError::NoAnswer(_)) {
+                    if added.contains(&fp) {
+                        released.push(fp);
+                    }
+                    placement_error.get_or_insert(err);
                 }
-                placement_error.get_or_insert(err);
             }
-            self.settle_queue.remove(&window);
+            if self.settle_queue.remove(&window).is_some() {
+                self.hidden_work.unsettled.push(window);
+            }
         }
         self.recovery.record_visible_batch(&released);
 
@@ -887,6 +993,7 @@ impl<B: PlatformBackend> Controller<B> {
                             | TransitionKind::ReflowOrSwap
                     )
                     && !self.settle_queue.contains_key(&after_p.window)
+                    && !self.hidden_work.overrides(after_p.window, after_p.rect)
                     && self.backend.extended_frame_bounds(fp.hwnd) == Some(after_p.rect)
                 {
                     continue;
@@ -1004,6 +1111,193 @@ impl<B: PlatformBackend> Controller<B> {
                 });
             }
         }
+    }
+
+    /// Moves both workspaces when an app takes the user along to another one: the old
+    /// one slides out, the new one slides in while its windows make room, and the app
+    /// goes straight to its new place on top. Returns the display.
+    fn move_workspaces(
+        &self,
+        tracks: &mut Vec<TrackTarget>,
+        transition: &ModelTransition,
+    ) -> Option<usize> {
+        let monitor = transition.focused_monitor_after;
+        let area = self.model.monitor_spec(monitor)?.work_rect;
+        let on = |tiles: &[TilePlacement]| {
+            tiles
+                .iter()
+                .find(|p| p.monitor == monitor)
+                .map(|p| p.workspace)
+        };
+        let (from, to) = (on(&transition.before)?, on(&transition.after)?);
+        if self.previews[0].timeline.fades_workspaces() {
+            add_leavers(tracks, transition);
+            return Some(monitor);
+        }
+        let offset = (i32::from(to) - i32::from(from)).signum() * area.width;
+        // A hidden window still has the size it had when it was last seen.
+        let resting = |tile: &TilePlacement| {
+            let fp = self.model.window(tile.window)?.handle?;
+            let frame = self.backend.extended_frame_bounds(fp.hwnd)?;
+            let fits = frame.width <= area.width && frame.height <= area.height;
+            (fits && frame.overlaps(area)).then_some(frame)
+        };
+        slide_workspaces(tracks, transition, monitor, offset, resting);
+        Some(monitor)
+    }
+
+    fn only_monitor(&self, tracks: &[TrackTarget]) -> Option<usize> {
+        // A window that closes has left the model already.
+        let mut monitors = tracks
+            .iter()
+            .filter_map(|t| self.model.window(t.window).map(|w| w.monitor));
+        let first = monitors.next()?;
+        monitors.all(|m| m == first).then_some(first)
+    }
+
+    /// The displays that a motion takes place on.
+    fn displays_of(&self, tracks: &[TrackTarget], transition: &ModelTransition) -> Vec<usize> {
+        let mut displays: Vec<_> = tracks
+            .iter()
+            .flat_map(|t| {
+                let before = transition.before.iter().find(|p| p.window == t.window);
+                let after = self.model.window(t.window).map(|w| w.monitor);
+                [before.map(|p| p.monitor), after]
+            })
+            .flatten()
+            .collect();
+        displays.sort_unstable();
+        displays.dedup();
+        displays
+    }
+
+    /// Windows that are still moving on another display go on to where they were going.
+    fn keep_moving_elsewhere(&self, tracks: &mut Vec<TrackTarget>, now_ns: u64) {
+        let mut resting = Vec::new();
+        self.model.collect_visible_placements(&mut resting);
+        let others: Vec<_> = self.previews[0]
+            .timeline
+            .unfinished(now_ns)
+            .filter(|(window, _, end)| {
+                !tracks.iter().any(|t| t.window == *window)
+                    && resting
+                        .iter()
+                        .any(|p| p.window == *window && p.rect == end.rect)
+            })
+            .map(|(window, start, end)| TrackTarget {
+                window,
+                start,
+                end,
+                native_scale: start.rect.width != end.rect.width
+                    || start.rect.height != end.rect.height,
+            })
+            .collect();
+        tracks.splice(0..0, others);
+    }
+
+    /// The windows of a workspace that slides out of one of these displays go on, unless
+    /// their way leads over another display.
+    fn keep_leaving_windows(&self, tracks: &mut Vec<TrackTarget>, displays: &[usize], now_ns: u64) {
+        let area = |monitor: usize| self.model.monitor_spec(monitor).map(|m| m.work_rect);
+        let mut leaving = Vec::new();
+        for &monitor in displays {
+            let elsewhere = |rect: Rect| {
+                (0..self.model.monitor_count())
+                    .filter(|&m| m != monitor)
+                    .any(|m| area(m).is_some_and(|a| a.overlaps(rect)))
+            };
+            for (window, start, end) in self.previews[monitor + 1].timeline.unfinished(now_ns) {
+                if area(monitor).is_some_and(|a| a.overlaps(start.rect) && !a.overlaps(end.rect))
+                    && !elsewhere(start.rect)
+                    && !elsewhere(end.rect)
+                    && !tracks.iter().any(|t| t.window == window)
+                {
+                    leaving.push(TrackTarget {
+                        window,
+                        start,
+                        end,
+                        native_scale: false,
+                    });
+                }
+            }
+        }
+        tracks.splice(0..0, leaving);
+    }
+
+    /// A workspace starts to slide. Its windows have no part in another motion any more,
+    /// and those on other displays go on.
+    fn take_from_shared_preview(&mut self, monitor: usize, now_ns: u64) {
+        let here: Vec<_> = self.previews[0]
+            .timeline
+            .unfinished(now_ns)
+            .map(|(window, ..)| window)
+            .filter(|&id| self.model.window(id).is_some_and(|w| w.monitor == monitor))
+            .collect();
+        let shared = &mut self.previews[0];
+        for window in here {
+            shared.timeline.remove_source(window);
+            shared.lifecycle.on_source_disappeared(u64::from(window.0));
+        }
+        // One that has just ended still has to tell its tiles, with the next frame.
+        let end_ms = shared.timeline.scheduled_end_ms();
+        if end_ms.is_none_or(|end| now_ns / 1_000_000 > end + LAST_FRAME_MS) {
+            shared.cancel();
+        }
+    }
+
+    /// Starts every window from where it is on screen, also if another kind of motion
+    /// brought it there. A window that was on its way out of the display and has no part
+    /// in the new motion leaves below the others instead of vanishing. Returns whether a
+    /// window starts outside its own tile.
+    fn keep_passing_windows(
+        &self,
+        tracks: &mut Vec<TrackTarget>,
+        monitor: usize,
+        sliding: bool,
+        now_ns: u64,
+    ) -> bool {
+        let Some(area) = self.model.monitor_spec(monitor).map(|m| m.work_rect) else {
+            return false;
+        };
+        let mut passing = Vec::new();
+        let mut taken_over = false;
+        for (slot, preview) in [(0, &self.previews[0]), (1, &self.previews[monitor + 1])] {
+            // A slide that continues another slide has already taken its windows over.
+            if sliding && slot == 1 {
+                continue;
+            }
+            for (window, pose, end) in preview.timeline.unfinished(now_ns) {
+                if self
+                    .model
+                    .window(window)
+                    .is_none_or(|w| w.monitor != monitor)
+                {
+                    continue;
+                }
+                if let Some(track) = tracks.iter_mut().find(|t| t.window == window) {
+                    if track.end.alpha == 255 && pose.alpha == 255 {
+                        track.start = pose;
+                        taken_over |= slot == 1;
+                    }
+                } else if pose.rect.overlaps(area)
+                    && !end.rect.overlaps(area)
+                    && !passing.iter().any(|t: &TrackTarget| t.window == window)
+                {
+                    passing.push(TrackTarget {
+                        window,
+                        start: pose,
+                        end,
+                        native_scale: false,
+                    });
+                }
+            }
+        }
+        if tracks.is_empty() {
+            return false;
+        }
+        taken_over |= !passing.is_empty();
+        tracks.splice(0..0, passing);
+        taken_over
     }
 
     /// Reconciles asynchronous OS/window events against the latest generation.
@@ -1195,10 +1489,11 @@ impl<B: PlatformBackend> Controller<B> {
     /// Runs bounded settle verification after placement/transfer settles.
     /// Allows at most ONE correction per unchanged target (never causes a redraw loop).
     pub fn poll_settle_checks(&mut self, now_ms: u64) -> Vec<SettleAction> {
-        if self.settle_queue.is_empty()
-            || self.model.is_paused()
-            || self.model.dragging_window().is_some()
-        {
+        if self.model.is_paused() || self.model.dragging_window().is_some() {
+            return Vec::new();
+        }
+        self.poll_misplaced(now_ms);
+        if self.settle_queue.is_empty() {
             return Vec::new();
         }
 
@@ -1265,7 +1560,10 @@ impl<B: PlatformBackend> Controller<B> {
                 }
             }
             let target = entry.target_rect;
-            if Self::bounds_match(target, observed) {
+            // One or two pixels are worth one try. An app that insists on them keeps
+            // them. After a change of display, Windows may still correct the size.
+            let settled = entry.corrected_once || (entry.transferred && !entry.rechecked_transfer);
+            if target == observed || (settled && Self::bounds_match(target, observed)) {
                 if entry.transferred && !entry.corrected_once && !entry.rechecked_transfer {
                     entry.rechecked_transfer = true;
                     entry.due_ms = now_ms.saturating_add(TRANSFER_RECHECK_DELAY_MS);
@@ -1339,6 +1637,8 @@ impl<B: PlatformBackend> Controller<B> {
     pub fn recover_windows(&mut self) -> RecoveryReport {
         self.cancel_previews();
         self.settle_queue.clear();
+        self.misplaced.clear();
+        self.drop_hidden_work();
         self.recovery.restore_all(&mut self.backend)
     }
 }
@@ -1445,6 +1745,24 @@ fn is_position_swap(t: &ModelTransition) -> bool {
     moving >= 2
 }
 
+/// The other windows stay where they are until the one that fills the display covers them.
+fn stay_below_fullscreen(tracks: &mut Vec<TrackTarget>, transition: &ModelTransition) {
+    let covered: Vec<_> = transition
+        .before
+        .iter()
+        .filter(|tile| !transition.after.iter().any(|t| t.window == tile.window))
+        .map(|tile| TrackTarget {
+            window: tile.window,
+            start: Pose::opaque(tile.rect),
+            end: Pose::opaque(tile.rect),
+            native_scale: false,
+        })
+        .collect();
+    if !tracks.is_empty() {
+        tracks.splice(0..0, covered);
+    }
+}
+
 fn reflow_tracks(
     transition: &ModelTransition,
     kind: TransitionKind,
@@ -1512,6 +1830,68 @@ fn reflow_tracks(
     tracks
 }
 
+/// Both workspaces move by `offset`, like in a switch without an app. `resting` tells
+/// where a window of the new workspace was before it had to make room.
+fn slide_workspaces(
+    tracks: &mut Vec<TrackTarget>,
+    transition: &ModelTransition,
+    monitor: usize,
+    offset: i32,
+    resting: impl Fn(&TilePlacement) -> Option<Rect>,
+) {
+    let here = |p: &&TilePlacement| p.monitor == monitor;
+    let has = |tiles: &[TilePlacement], id| tiles.iter().any(|p| p.window == id);
+    for tile in transition.after.iter().filter(here) {
+        if !has(&transition.before, tile.window)
+            && let Some(track) = tracks.iter_mut().find(|t| t.window == tile.window)
+        {
+            let rect = resting(tile).unwrap_or(tile.rect);
+            track.start = Pose::opaque(rect).shifted(offset, 0);
+            track.native_scale = false;
+        }
+    }
+    let leavers: Vec<_> = transition
+        .before
+        .iter()
+        .filter(here)
+        .filter(|p| !has(&transition.after, p.window))
+        .map(|p| TrackTarget {
+            window: p.window,
+            start: Pose::opaque(p.rect),
+            end: Pose::opaque(p.rect).shifted(-offset, 0),
+            native_scale: false,
+        })
+        .collect();
+    if !tracks.is_empty() {
+        tracks.splice(0..0, leavers);
+    }
+}
+
+/// The windows an app leaves behind when it moves to another workspace fade out
+/// in place, below everything that moves.
+fn add_leavers(tracks: &mut Vec<TrackTarget>, transition: &ModelTransition) {
+    let moves_on = |monitor| {
+        let stays = |p: &TilePlacement| tracks.iter().any(|t| t.window == p.window);
+        transition
+            .after
+            .iter()
+            .any(|p| p.monitor == monitor && stays(p))
+    };
+    let leavers: Vec<_> = transition
+        .before
+        .iter()
+        .filter(|b| !transition.after.iter().any(|a| a.window == b.window))
+        .filter(|b| moves_on(b.monitor))
+        .map(|b| TrackTarget {
+            window: b.window,
+            start: Pose::opaque(b.rect),
+            end: Pose::new(b.rect, 0),
+            native_scale: false,
+        })
+        .collect();
+    tracks.splice(0..0, leavers);
+}
+
 fn classify_transition(command: ManagerCommand, transition: &ModelTransition) -> TransitionKind {
     match command {
         ManagerCommand::DropTile { .. } if transition.before == transition.after => {
@@ -1541,5 +1921,48 @@ fn classify_transition(command: ManagerCommand, transition: &ModelTransition) ->
             TransitionKind::SmallAdjustment
         }
         _ => TransitionKind::ReflowOrSwap,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_left_on_the_old_workspace_fade_out_below_the_one_that_moves() {
+        let tile = |id, monitor, workspace, rect| TilePlacement {
+            window: WindowId(id),
+            monitor,
+            workspace,
+            rect,
+        };
+        let (left, right) = (Rect::new(0, 0, 500, 800), Rect::new(500, 0, 500, 800));
+        let full = Rect::new(0, 0, 1000, 800);
+        let other = Rect::new(1000, 0, 700, 800);
+        let transition = ModelTransition {
+            generation: 2,
+            timestamp_ns: 0,
+            focused_monitor_before: 0,
+            focused_monitor_after: 0,
+            focused_window_before: Some(WindowId(2)),
+            focused_window_after: Some(WindowId(2)),
+            before: vec![
+                tile(1, 0, 1, left),
+                tile(2, 0, 1, right),
+                tile(3, 1, 1, other),
+            ],
+            after: vec![tile(2, 0, 2, full), tile(3, 1, 1, other)],
+            visibility_changes: Vec::new(),
+            reflow_suppressed_by_drag: false,
+        };
+        let mut tracks = reflow_tracks(&transition, TransitionKind::MoveAndFollow, None);
+        assert_eq!(tracks.len(), 1);
+        add_leavers(&mut tracks, &transition);
+        let ids: Vec<_> = tracks.iter().map(|t| t.window).collect();
+        assert_eq!(ids, [WindowId(1), WindowId(2)]);
+        assert_eq!(
+            (tracks[0].start, tracks[0].end),
+            (Pose::opaque(left), Pose::new(left, 0))
+        );
     }
 }

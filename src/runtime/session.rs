@@ -131,6 +131,12 @@ pub fn run_live_session(config_path: Option<PathBuf>) -> Result<(), String> {
             last_wm_tick: unsafe { GetTickCount64() },
             last_input: last_input_tick_ms(),
             last_key_seq: crate::win32::hooks::passed_app_key_seq(),
+            command_key_seq: crate::win32::hooks::command_key_seq(),
+            keys_before_command: crate::win32::hooks::passed_app_key_seq(),
+            took_over: false,
+            mouse_was_down: false,
+            looks_left: 0,
+            looked_at: Instant::now(),
             cursor: cursor_position(),
             title_foreground: None,
         },
@@ -183,6 +189,7 @@ impl LiveSession {
             &self.windows.hwnd_by_win,
             &mut self.renderer,
             self.origin.elapsed().as_nanos() as u64,
+            Occasion::Idle,
         );
 
         while !self.shutdown_flag.load(Ordering::Acquire) {
@@ -200,6 +207,7 @@ impl LiveSession {
             let mouse_moved = self.pointer(foreground, now_ns);
             self.render(&inbox.ticks);
             self.settle(foreground, mouse_moved, now_ns, kb_hook);
+            self.look_ahead(foreground, mouse_moved, now_ns);
             // Keyboard, window events and compositor ticks wake us immediately.
             if self.shutdown_flag.load(Ordering::Acquire) {
                 break;
@@ -211,10 +219,15 @@ impl LiveSession {
     }
 
     fn wait_for_input(&mut self, reset_previews: bool) {
-        let wait_ms = if self.controller.has_pending_settle() || self.renderer.has_post_slide_hold()
+        let wait_ms = if self.controller.has_pending_settle()
+            || self.controller.has_hidden_work()
+            || self.renderer.has_post_slide_hold()
         {
             12
-        } else if self.renderer.is_visible() || self.focus.pending.is_some() {
+        } else if self.renderer.is_visible()
+            || self.renderer.is_leaving()
+            || self.focus.pending.is_some()
+        {
             25
         } else {
             250
@@ -244,7 +257,7 @@ impl LiveSession {
             wait_ms
         };
         let wait_ms = self.pending_hides.wait_ms(now_wait_ms, wait_ms);
-        let wait_ms = if self.controller.model().is_paused() || self.renderer.is_visible() {
+        let wait_ms = if self.controller.model().is_paused() {
             wait_ms
         } else {
             self.focus.decorations.wait_ms(now_wait_ms, wait_ms)
@@ -311,12 +324,20 @@ fn prefer_interactive_priority() {
     }
 }
 
+/// Set by a press until [`LiveSession::user_takes_over`] has seen it. Windows reports one
+/// only to the first caller that asks.
+static WAS_PRESSED: AtomicBool = AtomicBool::new(false);
+
+/// Whether a button is down. Also remembers a press since the last call, because a tap on
+/// a touchpad can be over within a frame.
 pub(super) fn mouse_pressed() -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
     // GetAsyncKeyState reports physical buttons even when Windows swaps them.
-    unsafe {
-        GetAsyncKeyState(VK_LBUTTON.0.into()) < 0 || GetAsyncKeyState(VK_RBUTTON.0.into()) < 0
+    let states = [VK_LBUTTON, VK_RBUTTON].map(|b| unsafe { GetAsyncKeyState(b.0.into()) });
+    if states.iter().any(|&s| s & 1 != 0) {
+        WAS_PRESSED.store(true, Ordering::Relaxed);
     }
+    states.iter().any(|&s| s < 0)
 }
 
 fn pump_win32_messages() {
@@ -447,6 +468,13 @@ fn discover_windows(
     (windows, routed)
 }
 
+/// How often the pictures are taken again while a command key stays down.
+const LOOK_AGAIN: Duration = Duration::from_millis(500);
+const MOST_LOOKS: u32 = 6;
+
+/// Windows rounds the two times differently.
+const KEY_TICK_SPREAD_MS: u32 = 16;
+
 /// Detects genuine in-app keyboard or click input while idle without letting
 /// consumed MotionWM hotkeys trigger delayed cache invalidations:
 /// - Pass-through app keystrokes (`passed_app_key_seq`) ALWAYS invalidate even
@@ -455,17 +483,22 @@ fn discover_windows(
 /// - Consumed WM hotkeys do not increment `passed_app_key_seq`, and their
 ///   `GetLastInputInfo()` ticks are absorbed during suppression so they never
 ///   fire a delayed invalidation 350 ms later.
+/// - No key of a command outdates it by its time alone, not even Win or Shift.
 pub(super) fn poll_idle_user_input(
     last_seen_input_tick: &mut u32,
     last_passed_key_seq: &mut u64,
     inp_tick: u32,
+    last_key_tick: u32,
     passed_key_seq: u64,
     outside_wm_suppression: bool,
     cursor_unchanged_or_pressed: bool,
 ) -> bool {
     let app_key_pressed = passed_key_seq != *last_passed_key_seq;
     *last_passed_key_seq = passed_key_seq;
-    let tick_changed = inp_tick != *last_seen_input_tick;
+    // Keys that reach an app have their own counter. Without this, holding Win for a
+    // command would count as work in the app, and outdate its picture right before use.
+    let by_key = inp_tick.abs_diff(last_key_tick) <= KEY_TICK_SPREAD_MS;
+    let tick_changed = inp_tick != *last_seen_input_tick && !by_key;
     *last_seen_input_tick = inp_tick;
     app_key_pressed || (tick_changed && outside_wm_suppression && cursor_unchanged_or_pressed)
 }
@@ -482,6 +515,7 @@ pub(super) fn warm_visible_cache(
     hwnd_by_win: &HashMap<WindowId, isize>,
     renderer: &mut ActiveRenderer,
     now_ns: u64,
+    occasion: Occasion,
 ) {
     if !renderer.can_warm_cache() {
         return;
@@ -502,7 +536,7 @@ pub(super) fn warm_visible_cache(
                 .map(|&hwnd| (p.window, hwnd, p.rect))
         })
         .collect();
-    renderer.warm_visible_windows(&visible, now_ns);
+    renderer.warm_visible_windows(&visible, now_ns, occasion);
 }
 
 impl LiveSession {
@@ -516,6 +550,7 @@ impl LiveSession {
             &self.windows.hwnd_by_win,
             &mut self.renderer,
             self.origin.elapsed().as_nanos() as u64,
+            Occasion::Idle,
         );
     }
 
@@ -547,11 +582,10 @@ impl LiveSession {
             self.controller.for_each_preview(|area, timeline| {
                 self.renderer.present_frame(timeline, frame_ns, area);
             });
+            self.user_takes_over();
             if !self.controller.has_active_previews() && self.renderer.has_post_slide_hold() {
-                if mouse_pressed() {
-                    self.renderer.cancel_and_hide();
-                    self.renderer.clear_capture();
-                } else {
+                let leaves = self.user_takes_over() && self.renderer.fade_out(frame_ns);
+                if !leaves {
                     self.renderer.tick_post_slide_hold(frame_ns);
                 }
             }
@@ -569,9 +603,12 @@ impl LiveSession {
         kb_hook: &KeyboardHookGuard,
     ) {
         let now_ms = now_ns / 1_000_000;
-        // Reassert Electron borders after the overlay retires. The first
-        // decoration still happens immediately when focus changes.
-        if !self.controller.model().is_paused() && !self.renderer.is_visible() {
+        self.renderer
+            .empty_hidden_stages(self.origin.elapsed().as_nanos() as u64);
+        // Reassert Electron borders, also below the overlay: its end must not show a
+        // border that changes a moment later. The first decoration still happens
+        // immediately when focus changes.
+        if !self.controller.model().is_paused() {
             self.focus.decorations.drain_due(
                 self.origin.elapsed().as_millis() as u64,
                 &mut self.focus.due,
@@ -586,15 +623,20 @@ impl LiveSession {
                 }
             }
         }
-        let settle_interval_ms =
-            if self.controller.has_pending_settle() || self.renderer.has_post_slide_hold() {
-                12
-            } else {
-                25
-            };
+        let settle_interval_ms = if self.controller.has_pending_settle()
+            || self.controller.has_hidden_work()
+            || self.renderer.has_post_slide_hold()
+        {
+            12
+        } else {
+            25
+        };
         if self.last_settle_poll.elapsed() >= Duration::from_millis(settle_interval_ms) {
             self.last_settle_poll = Instant::now();
             let settled = self.controller.poll_settle_checks(now_ms);
+            let hidden = self.controller.poll_hidden_tiles(now_ms);
+            self.renderer.mark_hidden_resize(&hidden.resized);
+            self.renderer.mark_pending_hidden_paint(&hidden.unpainted);
             self.desktop.settle_reload(
                 now_ms,
                 |fp| {
@@ -629,12 +671,10 @@ impl LiveSession {
                 ws.publish_event("workspace_updated", json!({}));
             }
             if !self.controller.has_active_previews() && self.renderer.has_post_slide_hold() {
-                if mouse_pressed() {
-                    self.renderer.cancel_and_hide();
-                    self.renderer.clear_capture();
-                } else {
-                    self.renderer
-                        .tick_post_slide_hold(self.origin.elapsed().as_nanos() as u64);
+                let now_ns = self.origin.elapsed().as_nanos() as u64;
+                let leaves = self.user_takes_over() && self.renderer.fade_out(now_ns);
+                if !leaves {
+                    self.renderer.tick_post_slide_hold(now_ns);
                 }
                 if !self.renderer.is_visible() {
                     self.finish_capture();
@@ -655,7 +695,74 @@ impl LiveSession {
         }
     }
 
+    /// Whether the user has clicked or typed in an app since the last command. The
+    /// overlay must not lie above a window that somebody works in. Runs all the time
+    /// while it is there, because a click can be over before the motion is.
+    fn user_takes_over(&mut self) -> bool {
+        let down = mouse_pressed();
+        let pressed = WAS_PRESSED.swap(false, Ordering::Relaxed);
+        let was_down = std::mem::replace(&mut self.activity.mouse_was_down, down);
+        self.activity.took_over |= pressed
+            || (down && !was_down)
+            || crate::win32::hooks::passed_app_key_seq() != self.activity.keys_before_command;
+        self.activity.took_over
+    }
+
+    /// A command key went down, so the next key may start a motion. It starts sooner from
+    /// pictures that are ready by then.
+    fn look_ahead(&mut self, foreground: Option<isize>, mouse_moved: bool, now_ns: u64) {
+        let seq = crate::win32::hooks::command_key_seq();
+        let pressed = std::mem::replace(&mut self.activity.command_key_seq, seq) != seq;
+        // Somebody who thinks about the second key still gets a fresh picture.
+        let again = self.activity.looks_left > 0
+            && self.activity.looked_at.elapsed() >= LOOK_AGAIN
+            && crate::win32::hooks::is_command_key_down();
+        if pressed {
+            self.activity.looks_left = MOST_LOOKS;
+        }
+        if !(pressed || again)
+            || self.controller.model().is_paused()
+            || self.controller.has_active_previews()
+            || !self.renderer.can_warm_cache()
+        {
+            return;
+        }
+        self.activity.looks_left -= 1;
+        self.activity.looked_at = Instant::now();
+        // Whatever was typed until now belongs into the pictures.
+        self.note_user_input(foreground, mouse_moved, now_ns);
+        warm_visible_cache(
+            self.controller.model(),
+            &self.windows.hwnd_by_win,
+            &mut self.renderer,
+            now_ns,
+            Occasion::CommandAhead,
+        );
+    }
+
     fn poll_idle(&mut self, foreground: Option<isize>, mouse_moved: bool, now_ns: u64) {
+        self.note_user_input(foreground, mouse_moved, now_ns);
+        if let ActiveRenderer::Hybrid { compositor, .. } = &mut self.renderer {
+            compositor.expire_departures();
+            if compositor.cache_warm_due(now_ns) {
+                warm_visible_cache(
+                    self.controller.model(),
+                    &self.windows.hwnd_by_win,
+                    &mut self.renderer,
+                    now_ns,
+                    Occasion::Idle,
+                );
+            }
+        }
+        ensure_bars(
+            &mut self.bars.child,
+            self.controller.model(),
+            &self.config,
+            self.bars.server.as_ref(),
+        );
+    }
+
+    fn note_user_input(&mut self, foreground: Option<isize>, mouse_moved: bool, now_ns: u64) {
         // Detect in-app tab/document/scroll changes while idle so cached destination
         // textures from earlier tabs/scroll positions never flash on the next resize.
         let now_tick = unsafe { GetTickCount64() };
@@ -667,6 +774,7 @@ impl LiveSession {
             &mut self.activity.last_input,
             &mut self.activity.last_key_seq,
             inp_tick,
+            crate::win32::hooks::command_key_time_ms(),
             passed_key_seq,
             outside_wm_suppression,
             cur_pos == self.activity.cursor || mouse_pressed(),
@@ -696,61 +804,7 @@ impl LiveSession {
         }
         self.activity.title_foreground = foreground;
         self.activity.cursor = cur_pos;
-        if let ActiveRenderer::Hybrid { compositor, .. } = &mut self.renderer {
-            compositor.expire_departures();
-            if compositor.cache_warm_due(now_ns) {
-                warm_visible_cache(
-                    self.controller.model(),
-                    &self.windows.hwnd_by_win,
-                    &mut self.renderer,
-                    now_ns,
-                );
-            }
-        }
-        ensure_bars(
-            &mut self.bars.child,
-            self.controller.model(),
-            &self.config,
-            self.bars.server.as_ref(),
-        );
     }
-}
-
-// Terminal's dark background can be indistinguishable from a blank WGC
-// frame. Let DWM place a terminal-only reshape without capturing the panes.
-pub(super) fn native_terminal_reshape(
-    command: ManagerCommand,
-    kind: TransitionKind,
-    targets: &[TrackTarget],
-    windows: &WindowRegistry,
-) -> bool {
-    kind == TransitionKind::ReflowOrSwap
-        && targets.iter().any(|t| {
-            let (a, b) = (t.start.rect, t.end.rect);
-            (a.width.abs_diff(b.width) > 2 || a.height.abs_diff(b.height) > 2)
-                && (matches!(
-                    command,
-                    ManagerCommand::Stack(_)
-                        | ManagerCommand::Layout(_)
-                        | ManagerCommand::LoadLayout
-                        | ManagerCommand::CycleLayout { .. }
-                        | ManagerCommand::SetLayoutMode { .. }
-                        | ManagerCommand::Unstack
-                        | ManagerCommand::SendToWorkspace { .. }
-                        | ManagerCommand::RouteWindow { .. }
-                ) || (a.width < b.width && a.height > b.height)
-                    || (a.width > b.width && a.height < b.height))
-        })
-        && targets
-            .iter()
-            .filter(|t| !(t.start.alpha > t.end.alpha && t.end.alpha == 0))
-            .all(|t| {
-                windows.get(t.window).is_some_and(|m| {
-                    m.bar_meta
-                        .process_name
-                        .eq_ignore_ascii_case("WindowsTerminal")
-                })
-            })
 }
 
 impl LiveSession {
@@ -786,6 +840,10 @@ impl LiveSession {
             }
             return true;
         }
+        self.activity.took_over = false;
+        self.activity.mouse_was_down = mouse_pressed();
+        WAS_PRESSED.store(false, Ordering::Relaxed);
+        self.activity.keys_before_command = crate::win32::hooks::passed_app_key_seq();
         let prev_hovered = self.focus.hover.clear();
         let intent = MotionIntent::new(command, self.controller.model());
         let workspace_area = intent.workspace_area(self.controller.model());
@@ -805,13 +863,6 @@ impl LiveSession {
             intent,
             now_ns,
             |timeline, targets, kind, focused_window| {
-                if self.renderer.mode() == crate::config::RendererMode::Hybrid
-                    && native_terminal_reshape(command, kind, targets, &self.windows)
-                {
-                    self.renderer.cancel_and_hide();
-                    timeline.cancel();
-                    return;
-                }
                 // Wait for the compositor concurrently with visual setup.
                 if !matches!(self.renderer.mode(), crate::config::RendererMode::Native) {
                     self.pacer.set_active(true);
@@ -876,6 +927,9 @@ impl LiveSession {
             ));
         }
         self.focus.last_foreground = self.controller.backend().foreground_hwnd();
+        if matches!(command, ManagerCommand::TogglePause) && !self.controller.model().is_paused() {
+            self.manage_new_windows(now_ns);
+        }
         true
     }
 

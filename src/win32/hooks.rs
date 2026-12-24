@@ -1,5 +1,5 @@
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 #[cfg(windows)]
 use std::{
@@ -8,7 +8,9 @@ use std::{
 };
 
 use crate::commands::ManagerCommand;
-use crate::input::{HotkeyRouter, KeyDecision, KeyEvent, KeyboardInput, StartMask, vk};
+use crate::input::{
+    HotkeyRouter, InputAction, KeyDecision, KeyEvent, KeyboardInput, StartMask, vk,
+};
 
 // Only the first quick chord may use an unconfirmed Win press for actions
 // other than switching workspaces (in particular, closing a window).
@@ -38,12 +40,40 @@ pub fn passed_app_key_seq() -> u64 {
     PASSED_APP_KEY_SEQ.load(Ordering::Relaxed)
 }
 
+static COMMAND_KEY_SEQ: AtomicU64 = AtomicU64::new(0);
+
+static COMMAND_KEY_TIME: AtomicU32 = AtomicU32::new(0);
+
+/// When the last key of a command went down or up, on the clock of `GetTickCount`.
+pub fn command_key_time_ms() -> u32 {
+    COMMAND_KEY_TIME.load(Ordering::Relaxed)
+}
+
+#[cfg(windows)]
+pub fn is_command_key_down() -> bool {
+    is_key_physically_down(vk::LWIN) || is_key_physically_down(vk::LALT)
+}
+
+/// Goes up when Left Win or Left Alt goes down, usually a moment before a command.
+pub fn command_key_seq() -> u64 {
+    COMMAND_KEY_SEQ.load(Ordering::Relaxed)
+}
+
 #[cfg(windows)]
 const MASK_KEY: u16 = 0xE8; // Unassigned VK. Suppress the Start menu without invoking a command.
 #[cfg(windows)]
 const MASK_TAG: usize = 0x4D574D4B;
 #[cfg(windows)]
 const RELEASE_TAG: usize = 0x4D575755;
+
+/// A lone Left Win tap belongs to the launcher. Without one, it opens Start as usual.
+fn start_mask(decision: KeyDecision, has_launcher: impl Fn() -> bool) -> StartMask {
+    if decision.action == InputAction::ToggleWincast && !has_launcher() {
+        StartMask::None
+    } else {
+        decision.mask
+    }
+}
 
 #[cfg(windows)]
 fn send_start_mask(mask: StartMask) -> bool {
@@ -204,6 +234,15 @@ fn route_key(ev: KeyEvent, time: u32, injected: bool, tag: usize) -> bool {
         PASSED_APP_KEY_SEQ.fetch_add(1, Ordering::Relaxed);
     }
     let mut wake = old_mode != state.router.custom_mode_id();
+    // With another modifier, the user may scroll or click in the app.
+    if matches!(ev.vk, vk::LWIN | vk::LALT) || state.router.win_down() || is_command_key_down() {
+        COMMAND_KEY_TIME.store(time, Ordering::Relaxed);
+    }
+    // While a key repeats, it already counts as down.
+    if ev.is_key_down && matches!(ev.vk, vk::LWIN | vk::LALT) && !is_key_physically_down(ev.vk) {
+        COMMAND_KEY_SEQ.fetch_add(1, Ordering::Relaxed);
+        wake = true;
+    }
     if let Some(input) = input {
         let switch = matches!(
             input.single_command(),
@@ -218,7 +257,9 @@ fn route_key(ev: KeyEvent, time: u32, injected: bool, tag: usize) -> bool {
     // immediately, since the injected callback may arrive in a later gesture.
     let gesture = state.win.last_hook;
     drop(guard);
-    let sent = send_start_mask(decision.mask);
+    let sent = send_start_mask(start_mask(decision, || {
+        crate::input::wincast_receiver().is_ok()
+    }));
     if sent
         && decision.mask == StartMask::Chord
         && let Ok(mut guard) = KEYBOARD_STATE.lock()
@@ -482,7 +523,6 @@ impl Drop for KeyboardHookGuard {
 mod tests {
     use super::*;
     use crate::commands::ManagerCommand;
-    use crate::input::InputAction;
 
     fn hook() -> HookState {
         HookState {
@@ -492,6 +532,22 @@ mod tests {
             ui_thread: 0,
             workspace_keys_queued: 0,
         }
+    }
+
+    #[test]
+    fn a_lone_win_tap_opens_start_unless_a_launcher_runs() {
+        let mut router = HotkeyRouter::default();
+        router.route(down(vk::LWIN));
+        let tap = router.route(up(vk::LWIN));
+        assert_eq!(start_mask(tap, || true), StartMask::Release);
+        assert_eq!(start_mask(tap, || false), StartMask::None);
+        // Windows gets the release, so Start opens.
+        assert!(!tap.consume(false));
+
+        // A shortcut never opens Start.
+        router.route(down(vk::LWIN));
+        let chord = router.route(down(vk::KEY_1));
+        assert_eq!(start_mask(chord, || false), StartMask::Chord);
     }
 
     fn down(vk: u16) -> KeyEvent {

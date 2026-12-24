@@ -44,6 +44,8 @@ fn dual_axis_growth_keeps_the_first_worst_band_and_ordered_strip_hash() {
         has_right_seam: true,
         has_bottom_strip: true,
         has_bottom_seam: true,
+        page: None,
+        fits_sdr: false,
     };
     let tied = analyze_resize_grid(&grid, 800, 400, 1600, 1280);
     assert_eq!(tied.worst_band_dark_bgr, Some([16; 3]));
@@ -95,202 +97,70 @@ fn reused_readback_clears_disappearing_strips_and_seams() {
     }
 }
 
+/// The dark pages of a real Electron app: code in the old area, and only a few
+/// lines and a scroll bar in the new one.
 #[test]
-fn transfer_preview_rejects_a_dark_seam_tied_with_the_outer_margin() {
-    for bg in [[0, 0, 0, 255], [23, 17, 13, 255]] {
-        let mut grid = ResizeGridResult {
-            full: make_grid(|x, y| {
-                if x < 7 && y == 5 {
-                    flat_cell(bg)
-                } else {
-                    rich_cell(bg)
-                }
-            }),
-            has_right_strip: true,
-            right_strip: [flat_cell(bg); STRIP_CELLS],
-            has_right_seam: true,
-            right_seam_strip: [rich_cell(bg); STRIP_CELLS],
-            ..Default::default()
-        };
-        let outer = analyze_resize_grid(&grid, 1354, 1736, 2729, 1736);
-        assert_eq!(outer.seam_dark_cols, 0);
-        if bg[0] == 0 {
-            assert!(outer.painted_oled_preview(), "{outer:?}");
-        } else {
-            assert!(outer.painted_horizontal_preview(), "{outer:?}");
-        }
-        grid.right_seam_strip = grid.right_strip;
-        let tied = analyze_resize_grid(&grid, 1354, 1736, 2729, 1736);
-        assert!(!tied.worst_band_is_seam);
-        assert_ne!(tied.seam_dark_cols, 0);
-        assert!(!tied.painted_oled_preview());
-        assert!(!tied.painted_horizontal_preview());
+fn a_sparse_dark_page_is_shown_while_the_strict_verdict_still_waits() {
+    let page = [30, 30, 30, 255];
+    for bg in [page, [0, 0, 0, 255]] {
+        let sparse = make_grid(|x, y| match (x, y) {
+            (0..=7, 2..=13) if y % 2 == 0 => rich_cell(bg),
+            (8 | 9, 5) | (15, 2..=6) => rich_cell(bg),
+            _ => flat_cell(bg),
+        });
+        let a = analyze_tile_grid(&sparse, 1354, 1736, 2729, 1736);
+        assert!(a.shows_app_layout(false), "{a:?}");
+        assert_ne!(evaluate_frame_analysis(&a, 4., false), FrameVerdict::Valid);
     }
 }
 
 #[test]
-fn oled_preview_does_not_promote_a_black_strip_to_native_readiness() {
-    let grid = make_grid(|_, _| rich_cell([23, 17, 13, 255]));
-    let mut a = analyze_tile_grid(&grid, 1354, 1736, 2729, 1736);
-    a.worst_band_is_seam = false;
-    a.unexposed_bg_bgr = Some([0; 3]);
-    a.worst_band_dark_bgr = a.unexposed_bg_bgr;
-    a.worst_band_non_black_ratio = 0.;
-    a.exposed_non_black_ratio = 0.07;
-    a.exposed_flat_ratio = 0.48;
-    a.quadrant_edges = [8.0, 4.7, 21.4, 5.1];
-    a.max_contiguous_dark_px = 171;
-    assert!(a.painted_oled_preview());
-    assert_eq!(
-        evaluate_frame_analysis(&a, 4., false),
-        FrameVerdict::Rejected(RejectReason::DarkBlankFill)
-    );
-    a.quadrant_edges[3] = 0.;
-    assert!(!a.painted_oled_preview());
-    a.quadrant_edges[3] = 5.;
-    a.worst_band_is_seam = true;
-    assert!(!a.painted_oled_preview());
-    a.worst_band_is_seam = false;
-    a.max_contiguous_dark_px = 682;
-    assert!(!a.painted_oled_preview());
-}
-
-#[test]
-fn tall_oled_preview_requires_painted_rows_and_nonempty_seam() {
-    let grid = make_grid(|_, _| rich_cell([23, 17, 13, 255]));
-    let mut a = analyze_tile_grid(&grid, 2729, 858, 1354, 1736);
-    a.unexposed_bg_bgr = Some([0; 3]);
-    a.worst_band_dark_bgr = a.unexposed_bg_bgr;
-    a.worst_band_non_black_ratio = 0.005;
-    a.exposed_non_black_ratio = 0.11;
-    a.exposed_flat_ratio = 0.42;
-    a.exposed_edge_density = 9.2;
-    a.quadrant_edges = [4.7, 9.7, 5.8, 14.6];
-    a.seam_dark_rows = 0x100;
-    assert!(a.painted_tall_browser_preview());
-    a.worst_band_non_black_ratio = 0.;
-    assert!(!a.painted_tall_browser_preview());
-    a.worst_band_non_black_ratio = 0.005;
-    a.worst_band_is_seam = true;
-    assert!(!a.painted_tall_browser_preview());
-    a.worst_band_is_seam = false;
-    a.dark_rows = 0xff00;
-    assert!(!a.painted_tall_browser_preview());
-    a.dark_rows = 0;
-    a.quadrant_edges[3] = 0.;
-    assert!(!a.painted_tall_browser_preview());
-}
-
-#[test]
-fn mixed_dpi_grid_preview_accepts_painted_margins_but_not_the_unpainted_pane() {
-    let grid = make_grid(|_, _| rich_cell([23, 17, 13, 255]));
-    let mut a = analyze_tile_grid(&grid, 685, 2632, 2729, 858);
-    a.unexposed_bg_bgr = Some([0; 3]);
-    a.worst_band_dark_bgr = Some([0; 3]);
-    a.worst_band_non_black_ratio = 0.07;
-    a.worst_band_dark_flat_ratio = 0.92;
-    a.exposed_non_black_ratio = 0.07;
-    a.exposed_flat_ratio = 0.92;
-    a.exposed_edge_density = 1.3;
-    a.quadrant_edges = [6.1, 2.8, 4.9, 0.];
-    a.max_contiguous_dark_px = 1876;
-    a.dark_cols = 0xfff0;
-    a.seam_dark_cols = 1 << 5;
-    assert!(!a.painted_wide_browser_preview());
-    a.exposed_non_black_ratio = 0.14;
-    a.exposed_flat_ratio = 0.42;
-    a.exposed_edge_density = 6.19;
-    a.quadrant_edges = [9.9, 7.7, 10., 4.5];
-    a.max_contiguous_dark_px = 171;
-    a.dark_cols = 0x4003;
-    assert!(!a.painted_wide_browser_preview());
-    a.seam_dark_cols = 0;
-    assert!(a.painted_wide_browser_preview());
-    assert_eq!(
-        evaluate_frame_analysis(&a, 4., false),
-        FrameVerdict::SuspectFlat(RejectReason::DarkBlankFill)
-    );
-    a.dark_cols |= 1 << 15;
-    assert!(!a.painted_wide_browser_preview());
-    a.dark_cols = 0x4003;
-    a.worst_band_non_black_ratio = 0.;
-    assert!(!a.painted_wide_browser_preview());
-}
-
-#[test]
-fn wide_preview_requires_document_detail_on_both_sides() {
-    let grid = make_grid(|_, _| rich_cell([23, 17, 13, 255]));
-    let mut a = analyze_tile_grid(&grid, 1354, 1736, 2729, 1736);
-    a.worst_band_is_seam = false;
-    a.worst_band_dark_bgr = Some([23, 17, 13]);
-    a.unexposed_bg_bgr = a.worst_band_dark_bgr;
-    a.quadrant_edges = [9.3, 0., 1., 0.];
-    a.max_contiguous_dark_px = 1365;
-    assert!(!a.painted_horizontal_preview());
-    a.max_contiguous_dark_px = 171;
-    assert!(!a.painted_horizontal_preview());
-    a.quadrant_edges = [4.89, 5.5, 0., 0.];
-    assert!(a.painted_horizontal_preview());
-    a.quadrant_edges[2] = 2.;
-    assert!(!a.painted_horizontal_preview());
-    a.quadrant_edges[3] = 2.;
-    a.worst_band_is_seam = true;
-    assert!(!a.painted_horizontal_preview());
-    a.worst_band_is_seam = false;
-    a.worst_band_non_black_ratio = 0.;
-    assert!(!a.painted_horizontal_preview());
-}
-
-#[test]
-fn paired_margin_preview_requires_detail_beyond_the_toolbar() {
-    let grid = make_grid(|_, _| rich_cell([23, 17, 13, 255]));
-    let mut a = analyze_tile_grid(&grid, 1354, 1736, 2729, 858);
-    a.unexposed_bg_bgr = Some([23, 17, 13]);
-    a.worst_band_dark_bgr = a.unexposed_bg_bgr;
-    a.worst_band_is_seam = false;
-    a.exposed_flat_ratio = 0.75;
-    a.max_contiguous_dark_px = a.exposed_span_px / 4;
-    assert!(a.painted_margin_preview());
-    a.quadrant_edges[3] = 0.;
-    assert!(!a.painted_margin_preview());
-    a.quadrant_edges[3] = 1.;
-    a.worst_band_is_seam = true;
-    a.seam_dark_cols = 1 << 8;
-    assert!(!a.painted_margin_preview());
-    assert!(!a.matches_cached_seam(a.interior_edge_density, 1 << 8, 0));
-    a.max_contiguous_dark_px = a.exposed_span_px / 8;
-    a.exposed_flat_ratio = 0.50;
-    // Cached texture without dark pixels at seam column 8 must keep rejecting.
-    assert!(!a.matches_cached_seam(a.interior_edge_density, 0, 0));
-    assert!(!a.matches_cached_seam(a.interior_edge_density, 1 << 9, 0));
-    assert!(a.matches_cached_seam(a.interior_edge_density, 1 << 8, 0));
-    assert!(!a.matches_cached_seam(a.interior_edge_density / 2., 1 << 8, 0));
-    a.worst_band_non_black_ratio = 0.;
-    assert!(!a.matches_cached_seam(a.interior_edge_density, 1 << 8, 0));
-    a.worst_band_is_seam = false;
-    a.worst_band_dark_bgr = Some([32, 32, 32]);
-    assert!(!a.painted_margin_preview());
-
-    // A 171 px dark placeholder column at the seam (tx=8) on 1354x1736 -> 2729x858
-    // must fail matches_cached_seam when the cached texture was painted there.
-    let cached_painted = make_grid(|_, _| rich_cell([23, 17, 13, 255]));
-    let cached_analysis = analyze_tile_grid(&cached_painted, 2729, 858, 2729, 858);
-    assert_eq!(cached_analysis.dark_cols & (1 << 8), 0);
-    let blank_seam = make_grid(|tx, _| {
-        if tx == 8 {
-            flat_cell([23, 17, 13, 255])
-        } else {
-            rich_cell([23, 17, 13, 255])
+fn an_unpainted_area_is_never_shown_even_in_the_page_color() {
+    let page = [30, 30, 30, 255];
+    for blank in [
+        page,
+        [0, 0, 0, 255],
+        [32, 32, 32, 255],
+        [255, 255, 255, 255],
+    ] {
+        for (from, to) in [
+            ((1354, 1736), (2729, 1736)),
+            ((2729, 858), (2729, 1736)),
+            ((1354, 1736), (2729, 858)),
+        ] {
+            let grid = make_grid(|x, y| {
+                let old =
+                    (x + 1) as i32 * to.0 / 16 <= from.0 && (y + 1) as i32 * to.1 / 16 <= from.1;
+                // The frame draws the caption buttons before the page repaints.
+                if (old && y % 2 == 0) || (y < 2 && x > 13) {
+                    rich_cell(page)
+                } else if old {
+                    flat_cell(page)
+                } else {
+                    flat_cell(blank)
+                }
+            });
+            let a = analyze_tile_grid(&grid, from.0, from.1, to.0, to.1);
+            assert!(
+                !a.shows_app_layout(false),
+                "{blank:?} {from:?} {to:?} {a:?}"
+            );
         }
-    });
-    let live_analysis = analyze_tile_grid(&blank_seam, 1354, 1736, 2729, 858);
-    assert!(live_analysis.worst_band_is_seam);
-    assert_ne!(live_analysis.seam_dark_cols & (1 << 8), 0);
-    assert!(!live_analysis.matches_cached_seam(
-        cached_analysis.interior_edge_density,
-        cached_analysis.dark_cols,
-        cached_analysis.dark_rows,
-    ));
+    }
+}
+
+#[test]
+fn a_gutter_in_a_foreign_dark_color_is_not_shown() {
+    let grid = |gutter| {
+        make_grid(move |x, y| match x {
+            13.. => flat_cell(gutter),
+            _ if y % 2 == 0 => rich_cell([44, 36, 32, 255]),
+            _ => flat_cell([44, 36, 32, 255]),
+        })
+    };
+    let shown = |g| analyze_tile_grid(&grid(g), 1354, 1736, 2729, 1736).shows_app_layout(false);
+    assert!(!shown([0, 0, 0, 255]));
+    assert!(shown([44, 36, 32, 255]));
 }
 
 #[test]
@@ -332,8 +202,7 @@ fn electron_close_rejects_the_unpainted_half_and_subsequent_surface_reset() {
             evaluate_frame_analysis(&a, 4., false),
             FrameVerdict::Rejected(RejectReason::DarkBlankFill)
         );
-        assert!(!a.painted_horizontal_preview());
-        assert!(!a.painted_wide_browser_preview());
+        assert!(!a.shows_app_layout(false));
     }
 }
 
@@ -687,7 +556,7 @@ fn mixed_hdr_and_sdr_readbacks_preserve_srgb_colors_and_alpha() {
         ];
         let pending = requests.map(|(texture, white, expected)| {
             let ticket = validator
-                .dispatch_for_resize_with_white_level(texture, 64, 64, 384, 384, white)
+                .dispatch_frame(texture, (64, 64), (384, 384), white, None)
                 .unwrap();
             assert_eq!(ticket.is_compute, compute);
             (ticket, expected)
@@ -1361,17 +1230,6 @@ fn profiler_isolates_transition_categories_decays_instability_and_learns_post_ha
 }
 
 #[test]
-fn reflow_colors_are_opaque_and_ignore_empty_samples() {
-    let bg = [36, 50, 22, 255];
-    let mut grid = [TileCell::from_stats(0, 0, 0, 0, [0; 4], 0, 0, 0); GRID_CELLS];
-    grid[GRID_CELLS - 1] = TileCell::from_stats(36, 36, 0, 0, [116, 130, 102, 255], 102, 130, 0);
-    let bands = extract_safe_edge_bands(&grid, bg);
-    let (last, rest) = bands.reflow_colors.split_last().unwrap();
-    assert_eq!(*last, [46, 60, 32, 255]);
-    assert!(rest.iter().all(|p| *p == bg));
-}
-
-#[test]
 fn safe_edge_bands_never_smear_text_rows_and_preserve_uniform_chrome_and_sidebar() {
     let editor_bg = [24, 22, 26, 255];
     let title_bg = [44, 42, 48, 255];
@@ -1470,6 +1328,8 @@ fn oled_centered_web_page_uses_quiescence_while_non_oled_and_seam_voids_reject()
         quadrant_edges: [3.2, 3.0, 2.8, 3.1],
         exposed_hash: 42,
         content_hash: 99,
+        exposed_blank: false,
+        dark_band_in_page: true,
         dominant_interior_bgra: Some([0, 0, 0, 255]),
         edge_bands: None,
         narrow_vertical_only: false,
@@ -1526,4 +1386,62 @@ fn native_fast_same_dpi_uses_short_stability_dwell() {
     assert_eq!(native_dwell, 24 * 10_000);
     assert_eq!(electron_dwell, 80 * 10_000);
     assert_eq!(native_dpi_dwell, 115 * 10_000);
+}
+
+#[test]
+fn only_a_slow_app_keeps_its_unchanged_window_distrusted_for_long() {
+    let mut prof = AppRepaintProfiler::default();
+    let paint = |prof: &mut AppRepaintProfiler, pid, ms| {
+        prof.record_settled_frame(pid, ms, 1.0, false, false);
+    };
+    assert_eq!(prof.unpainted_limit_ms(1), 600);
+    paint(&mut prof, 1, 60.0);
+    assert_eq!(prof.unpainted_limit_ms(1), 250);
+    paint(&mut prof, 2, 250.0);
+    // A quick small change does not hide that the app can be slow.
+    paint(&mut prof, 2, 40.0);
+    assert_eq!(prof.unpainted_limit_ms(2), 600);
+    paint(&mut prof, 3, 420.0);
+    assert_eq!(prof.unpainted_limit_ms(3), 630);
+}
+
+#[cfg(windows)]
+#[test]
+fn the_shader_reads_the_same_page_from_a_window_at_another_size() {
+    let device = crate::render::d3d11::D3d11Context::new().unwrap();
+    let mut validator = GpuGridValidator::new(device.clone());
+    // Text to the left of `drawn`, and a flat background beyond.
+    let mut read = |w: u32, h: u32, drawn: u32| {
+        let texture = create_test_bgra_texture(&device, w, h, true, |x, y| {
+            let ink = x < drawn && (x * 7 + y * 13) % 11 < 4 && (y / 10) % 2 == 0;
+            if ink {
+                [200, 210, 220, 255]
+            } else {
+                [30, 30, 30, 255]
+            }
+        });
+        let ticket = validator
+            .dispatch_frame(&texture, (w, h), (w, h), 1000, Some(120))
+            .unwrap();
+        let mut grid = ResizeGridResult::default();
+        assert!(
+            validator
+                .try_read_resize_grid(ticket, false, &mut grid)
+                .unwrap()
+        );
+        grid.page.expect("a page")
+    };
+    let before = read(480, 760, 480);
+    let between = read(960, 376, 480);
+    let finished = read(960, 376, 960);
+    let mut tracker = PageTracker::new(
+        vec![EarlierPage {
+            size: (480, 760),
+            page: before,
+            is_current: false,
+        }],
+        Some(finished.clone()),
+    );
+    assert_eq!(tracker.judge(&between, (480, 760)), PageState::Unfinished);
+    assert_eq!(tracker.judge(&finished, (480, 760)), PageState::Known);
 }

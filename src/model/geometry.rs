@@ -136,7 +136,7 @@ impl WorkspaceModel {
             .ok_or(LayoutError::NoFocusedWindow)?;
         if matches!(
             self.windows.get(&focused).map(|w| w.mode),
-            Some(WindowMode::NativeFullscreen { .. })
+            Some(WindowMode::NativeFullscreen { .. } | WindowMode::Fullscreen { .. })
         ) {
             return Ok(());
         }
@@ -293,9 +293,30 @@ impl WorkspaceModel {
                 workspace: ws_num,
                 rect: mon.spec.monitor_rect,
             });
-            return;
+        } else {
+            self.append_tiles(m_idx, ws_idx, out);
         }
 
+        for &fl_id in ws.floating.iter().filter(|&&id| ws.shows(id)) {
+            if let Some(managed) = self.windows.get(&fl_id) {
+                let rect = match managed.mode {
+                    WindowMode::Floating { rect, .. } => rect,
+                    WindowMode::NativeFullscreen { .. } => mon.spec.monitor_rect,
+                    _ => continue,
+                };
+                out.push(TilePlacement {
+                    window: fl_id,
+                    monitor: m_idx,
+                    workspace: ws_num,
+                    rect,
+                });
+            }
+        }
+    }
+
+    fn append_tiles(&self, m_idx: usize, ws_idx: usize, out: &mut Vec<TilePlacement>) {
+        let mon = &self.monitors[m_idx];
+        let ws = &mon.workspaces[ws_idx];
         let start = out.len();
         mon.emit(m_idx, ws_idx, out);
         self.fit_native_minima(&mut out[start..], ws.mode);
@@ -305,30 +326,6 @@ impl WorkspaceModel {
                 Some(WindowMode::NativeFullscreen { .. })
             ) {
                 p.rect = mon.spec.monitor_rect;
-            }
-        }
-
-        for &fl_id in &ws.floating {
-            if let Some(managed) = self.windows.get(&fl_id) {
-                match managed.mode {
-                    WindowMode::Floating { rect, .. } => {
-                        out.push(TilePlacement {
-                            window: fl_id,
-                            monitor: m_idx,
-                            workspace: ws_num,
-                            rect,
-                        });
-                    }
-                    WindowMode::NativeFullscreen { .. } => {
-                        out.push(TilePlacement {
-                            window: fl_id,
-                            monitor: m_idx,
-                            workspace: ws_num,
-                            rect: mon.spec.monitor_rect,
-                        });
-                    }
-                    _ => {}
-                }
             }
         }
     }

@@ -1,7 +1,187 @@
-use super::launch::needs_painted_growth;
 use super::*;
 
+/// Freezes a window that is about to be hidden with its workspace.
+fn freeze_leaver(
+    dev: &SharedCompositorDevice,
+    stage: &MonitorStage,
+    target: &TrackTarget,
+    hwnd: isize,
+) -> Option<PendingExit> {
+    let backend = Win32Backend::new();
+    let rect = target.start.rect;
+    // A tile that is still on its way would jump to where it was going.
+    if stage
+        .nodes
+        .get(&target.window)
+        .is_some_and(|n| n.sm.is_active() && n.current_pose.rect != rect)
+    {
+        return None;
+    }
+    let raw = Win32Backend::raw_window_rect(hwnd)?;
+    let seen = backend.extended_frame_bounds(hwnd)?;
+    let size = (seen.width, seen.height);
+    if !backend.is_uncloaked(hwnd)
+        || !stage.area.overlaps(rect)
+        || !pending_exit_size_matches(size, rect)
+    {
+        return None;
+    }
+    let bands = dev
+        .freeze_window(
+            HWND(stage.surface.raw_handle() as *mut _),
+            HWND(hwnd as *mut _),
+            ((seen.x - raw.x).max(0), (seen.y - raw.y).max(0)),
+            size,
+            Margins::default(),
+            Known::default(),
+        )
+        .ok()?;
+    Some(PendingExit {
+        window: target.window,
+        monitor_id: stage.monitor_id,
+        scale: stage.scale,
+        tile_rect: rect,
+        start_pose: None,
+        source_content_size: size,
+        source: StillSource::DwmFrozen(bands),
+        see_through: f32::from(Win32Backend::opacity(hwnd)) / 255.0,
+        captured_at: Instant::now(),
+    })
+}
+
+/// The axes where a tile is longer than the window that it shows.
+fn uncovered_axes(window: Rect, tile: Rect) -> (bool, bool) {
+    (
+        tile.width > window.width + 1,
+        tile.height > window.height + 1,
+    )
+}
+
+/// How Windows draws the frame of this window.
+pub(super) fn frame_look(
+    known: &mut EdgeFills,
+    config: &HybridCompositorConfig,
+    (display_dpi, area): (u32, Rect),
+    (window, hwnd, rects): (WindowId, Option<isize>, [Rect; 2]),
+    active: bool,
+) -> FrameLook {
+    // A window on its way to a display of another scale gets the frame it had there. Some
+    // windows keep the one they were opened with.
+    let corner = known.corner(window, display_dpi);
+    // It covers the bar too, and gets neither border nor round corners.
+    let fullscreen = rects
+        .iter()
+        .any(|&r| r != area && intersect_rect(r, area) == Some(area));
+    FrameLook {
+        dpi: match corner {
+            Some(Corner::Round { dpi }) => dpi,
+            _ => display_dpi,
+        },
+        framed: !fullscreen && hwnd.is_none_or(has_frame),
+        rounded: config.rounded_corners && corner != Some(Corner::Square),
+        dark: known.is_dark(window, hwnd),
+        active,
+        border_bgra: if active {
+            config.focused_border_bgra
+        } else {
+            config.unfocused_border_bgra
+        },
+    }
+}
+
+/// False for a window that DWM leaves without border and shadow, like one with its own
+/// region.
+fn has_frame(hwnd: isize) -> bool {
+    let mut drawn = BOOL::default();
+    let asked = unsafe {
+        DwmGetWindowAttribute(
+            HWND(hwnd as *mut _),
+            DWMWA_NCRENDERING_ENABLED,
+            (&raw mut drawn).cast(),
+            size_of::<BOOL>() as u32,
+        )
+    };
+    asked.is_err() || drawn.as_bool()
+}
+
 impl HybridCompositor {
+    /// Reads the edges of windows that are about to resize, while they still rest
+    /// on screen. Their pictures are cut to fit the scroll and status bars, so
+    /// the first motion of a window waits until those are measured.
+    fn read_unknown_edges(
+        &mut self,
+        targets: &[TrackTarget],
+        hwnd_by_window: &HashMap<WindowId, isize>,
+    ) {
+        let backend = Win32Backend::new();
+        let mut unknown = Vec::new();
+        let mut limit = Duration::ZERO;
+        let mut opens = false;
+        for target in targets {
+            let (from, to) = (target.start, target.end);
+            let covered = |s: &MonitorStage| s.visible && s.area.overlaps(from.rect);
+            let (false, Some(&hwnd)) = (
+                is_popout_target(target) || self.stages.iter().any(covered),
+                hwnd_by_window.get(&target.window),
+            ) else {
+                continue;
+            };
+            let Some(frame) = backend
+                .extended_frame_bounds(hwnd)
+                .filter(|r| !r.is_empty() && backend.is_uncloaked(hwnd))
+            else {
+                continue;
+            };
+            let dpi = unsafe { GetDpiForWindow(HWND(hwnd as *mut _)) };
+            let rescales = self
+                .stages
+                .iter()
+                .any(|s| s.area.overlaps(to.rect) && s.scale.dpi_x != dpi);
+            let pops_in = from.alpha < to.alpha;
+            let moves = |a: i32, b: i32, now: i32| {
+                rescales || b.abs_diff(now) > 1 || (!pops_in && a.abs_diff(now) > 1)
+            };
+            let axes = if pops_in && !rescales {
+                uncovered_axes(frame, to.rect)
+            } else {
+                (
+                    moves(from.rect.width, to.rect.width, frame.width),
+                    moves(from.rect.height, to.rect.height, frame.height),
+                )
+            };
+            let wanted = Wanted {
+                window: target.window,
+                hwnd,
+                title: query_window_title_hash(hwnd),
+                frame,
+                dpi,
+                axes,
+                bars: !pops_in,
+            };
+            if axes == (false, false)
+                || self.edge_fills.knows(&wanted)
+                || self.edge_fills.prefers_guess(&wanted)
+            {
+                continue;
+            }
+            if self.edge_fills.bars(target.window).is_none() {
+                limit = limit.max(if pops_in {
+                    NEW_WINDOW_READ_LIMIT
+                } else {
+                    EDGE_READ_LIMIT
+                });
+            }
+            opens |= pops_in;
+            unknown.push(wanted);
+        }
+        self.edge_fills.read_screen(unknown);
+        self.edge_fills.wait(limit);
+        if opens {
+            // The overlay hides a new window to fade it in.
+            self.edge_fills.expire_at(Instant::now());
+        }
+    }
+
     /// Prepares all affected monitor stages and persistent `WindowNode`s BEFORE
     /// real Win32 bounds or cloaking change.
     #[allow(clippy::too_many_arguments)]
@@ -25,12 +205,16 @@ impl HybridCompositor {
         self.purge_expired_pending_exits(Instant::now());
         self.last_transition_kind = kind;
         self.last_transition_was_divider = divider;
-        let interrupted_wait = self.pending_launch.take().is_some();
-        self.warm_after_shrink_ns = None;
+        if workspace_area.is_none() {
+            self.pending_launch = None;
+        }
+        self.launched = None;
         let generation = timeline.generation();
         let backend = Win32Backend::new();
 
-        let is_monitor_transfer = workspace_area.is_none()
+        // A window that slides in or out crosses the neighbor display's coordinates.
+        let home = workspace_area.or(timeline.home());
+        let is_monitor_transfer = home.is_none()
             && self.stages.len() > 1
             && targets.iter().any(|t| {
                 self.stages
@@ -67,6 +251,12 @@ impl HybridCompositor {
             }
         }
 
+        self.diag.step("command", now_ns);
+        self.edge_fills.receive(&self.dev.gpu);
+        if workspace_area.is_none() {
+            self.read_unknown_edges(targets, hwnd_by_window);
+        }
+        self.step("edges");
         let mut any_prepared = false;
         let mut any_needs_snapshot_sync = false;
         let levels = crate::render::compositor::color::hdr_white_levels();
@@ -79,7 +269,7 @@ impl HybridCompositor {
             }
         }
         for stage in &mut self.stages {
-            let affected = workspace_area.map_or_else(
+            let affected = home.map_or_else(
                 || {
                     targets.iter().any(|t| {
                         intersect_rect(t.start.rect, stage.area).is_some()
@@ -90,15 +280,21 @@ impl HybridCompositor {
             );
 
             if !affected {
-                if (workspace_area.is_none() || !stage.is_workspace_slide)
-                    && (stage.visible
-                        || stage.has_active_nodes()
+                // A display finishes its own motion.
+                if !stage.visible
+                    && !stage.is_workspace_slide
+                    && (stage.has_active_nodes()
                         || stage.departure.is_some()
                         || !stage.pending_reveal_handoffs.is_empty())
                 {
-                    stage.hide_and_idle_all();
+                    stage.hide_and_idle_all(now_ns);
                 }
                 continue;
+            }
+            if let Some(pending) = &mut self.pending_launch {
+                pending
+                    .entries
+                    .retain(|&(monitor, _), _| monitor != stage.monitor_id);
             }
 
             let mut previous_departure = stage.departure.take();
@@ -106,33 +302,43 @@ impl HybridCompositor {
             stage.begin_transition(timeline, workspace_area.is_some());
 
             let dest_hwnd = HWND(stage.surface.raw_handle() as *mut _);
-            let corner_radius =
-                window_corner_radius_px(stage.scale.dpi_x, self.config.rounded_corners);
             let mut attached_count = 0usize;
             let now_instant = Instant::now();
 
             for &target in targets {
-                let border_bgra = if focused_window == Some(target.window) {
-                    self.config.focused_border_bgra
-                } else {
-                    self.config.unfocused_border_bgra
-                };
+                let hwnd = hwnd_by_window.get(&target.window).copied();
+                let active = focused_window == Some(target.window);
+                let look = frame_look(
+                    &mut self.edge_fills,
+                    &self.config,
+                    (stage.scale.dpi_x, stage.area),
+                    // One of them lies outside the display while a workspace slides.
+                    (target.window, hwnd, [target.start.rect, target.end.rect]),
+                    active,
+                );
 
                 if !stage.is_workspace_slide && is_popout_target(&target) {
-                    let Some(index) = self.pending_exits.iter().position(|exit| {
+                    let retained = self.pending_exits.iter().position(|exit| {
                         exit.matches(&target, stage.monitor_id, stage.scale, now_instant)
-                    }) else {
+                    });
+                    let exit = if let Some(index) = retained {
+                        self.pending_exits.remove(index)
+                    } else if let Some(&hwnd) = hwnd_by_window.get(&target.window)
+                        && let Some(exit) = freeze_leaver(&self.dev, stage, &target, hwnd)
+                    {
+                        any_needs_snapshot_sync = true;
+                        exit
+                    } else {
                         continue;
                     };
-                    let exit = self.pending_exits.remove(index);
                     let content_size = exit.source_content_size;
                     if stage
                         .attach_retained_exit(
                             &self.dev,
                             target,
                             exit,
-                            corner_radius,
-                            border_bgra,
+                            &mut self.frame_skins,
+                            look,
                             now_ns,
                         )
                         .is_ok()
@@ -176,10 +382,18 @@ impl HybridCompositor {
                 let Some(&hwnd) = hwnd_by_window.get(&target.window) else {
                     continue;
                 };
-                if !stage.is_workspace_slide
-                    && !stage.area.overlaps(target.start.rect)
-                    && !stage.area.overlaps(target.end.rect)
-                {
+                let belongs = stage.is_workspace_slide
+                    || stage.area.overlaps(target.start.rect)
+                    || stage.area.overlaps(target.end.rect);
+                // It is on its way to another display, where the next command moves it.
+                let still_leaving = stage
+                    .nodes
+                    .get(&target.window)
+                    .filter(|n| !belongs && n.sm.is_active())
+                    .and_then(|n| Some((n.local_path?, n.current_pose.rect)))
+                    .filter(|(path, now)| path.leaving && stage.area.overlaps(*now))
+                    .map(|(path, start)| LocalTransferPath { start, ..path });
+                if !belongs && still_leaving.is_none() {
                     continue;
                 }
                 let Some(pid) = Win32Backend::current_pid(hwnd) else {
@@ -198,19 +412,34 @@ impl HybridCompositor {
                 let node = match stage.nodes.entry(target.window) {
                     std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::hash_map::Entry::Vacant(entry) => {
-                        match WindowNode::new(
-                            target.window,
-                            &self.dev.gpu,
-                            &self.dev.dcomp,
-                            corner_radius,
-                            border_bgra,
-                        ) {
+                        match WindowNode::new(target.window, &self.dev.gpu, &self.dev.dcomp) {
                             Ok(node) => entry.insert(node),
                             Err(_) => continue,
                         }
                     }
                 };
                 let was_active = node.sm.is_active();
+                // Pictures of a window are opaque, whatever Windows does with it on screen.
+                let shown = if was_active {
+                    node.see_through_at(now_ns)
+                } else {
+                    f32::from(Win32Backend::opacity(hwnd)) / 255.0
+                };
+                let gets_hidden = target.end.alpha == 0
+                    || (stage.is_workspace_slide && !stage.area.overlaps(target.end.rect));
+                node.see_through = (
+                    shown,
+                    if gets_hidden {
+                        shown
+                    } else {
+                        let percent = if active {
+                            self.config.focused_opacity
+                        } else {
+                            self.config.unfocused_opacity
+                        };
+                        f32::from(Win32Backend::planned_opacity(hwnd, percent)) / 255.0
+                    },
+                );
                 let is_interrupted = was_active || stage_had_active || recent_transfer;
 
                 // Compute display-local path for cross-monitor transfers, preserving
@@ -220,9 +449,10 @@ impl HybridCompositor {
                 } else {
                     None
                 };
+                let local_path = still_leaving.or(local_path);
                 let (mut start_pose, end_pose) = match local_path {
                     Some(mut path) => {
-                        if was_active && node.local_path.is_some() {
+                        if was_active && (path.leaving || node.local_path.is_some()) {
                             path.start = node.current_pose.rect;
                         }
                         node.local_path = Some(path);
@@ -259,28 +489,31 @@ impl HybridCompositor {
                     && local_path.is_none()
                     && !divider
                     && !is_popin;
-                // The HWND may already have the next layout while the prior
-                // image is still visible behind a moving clip.
-                let before_cut = node.before_reshape_cut(now_ns) && node.has_reflow_backdrop();
-                let retain_source = local_reflow
-                    && was_active
+                // The window behind an interrupted tile may still be painting the
+                // size it had for a moment. Its image on screen is complete. A window that
+                // slides out in the middle of a resize keeps it to the end.
+                let slides_out = stage.is_workspace_slide && !stage.area.overlaps(end_pose.rect);
+                let interrupted_still = was_active
+                    && was_uncloaked
+                    && (!stage.is_workspace_slide || slides_out)
                     && node.hwnd == hwnd
-                    && node.pid == pid
-                    && node.has_source_backing()
-                    && (before_cut
-                        || (interrupted_wait
-                            && node.authoritative == AuthoritativeContent::SourceSnapshot
-                            && covers_destination(node.effective_source_span(), start_pose.rect)));
-                let source_frame = if retain_source {
-                    node.source_frame
-                } else {
-                    source_frame
-                };
+                    && node.pid == pid;
+                let unpainted = interrupted_still
+                    && !stage.is_workspace_slide
+                    && node.validated_reason.is_none()
+                    && !matches!(
+                        node.authoritative,
+                        AuthoritativeContent::LiveWindow | AuthoritativeContent::None
+                    );
 
                 // Check GPU texture pool for a fresh, non-stale cached destination texture
                 // AND capture the exact lookup result for diagnostics.
-                let needs_hidden_paint =
-                    stage.is_workspace_slide && self.pending_hidden_paint.contains(&target.window);
+                let slides_in = stage.is_workspace_slide || !stage.area.overlaps(start_pose.rect);
+                let needs_hidden_paint = slides_in
+                    && self
+                        .pending_hidden_paint
+                        .get(&target.window)
+                        .is_some_and(|&painted_ns| now_ns < painted_ns);
                 let mut initial_shape = TileTransitionShape::classify(
                     source_frame,
                     end_pose.rect,
@@ -291,17 +524,32 @@ impl HybridCompositor {
                     divider,
                     false,
                 );
-                if needs_hidden_paint && initial_shape == TileTransitionShape::ConstantSize {
+                if (needs_hidden_paint || (unpainted && local_path.is_none()))
+                    && initial_shape == TileTransitionShape::ConstantSize
+                {
                     initial_shape = TileTransitionShape::Grow {
                         cached_dest: false,
                         is_divider: false,
                     };
                 }
-                // Keep the old layout for the first frame of a local reshape.
+                // A local reflow starts on the image already on screen. A cached
+                // layout dissolves in over it at launch.
+                // A window that makes room while its workspace slides in starts larger than
+                // its next layout, so that layout has to be fitted to the tile.
+                let makes_room = !was_uncloaked
+                    && !stage.is_workspace_slide
+                    && (start_pose.rect.width != end_pose.rect.width
+                        || start_pose.rect.height != end_pose.rect.height);
                 let live_move = local_reflow && initial_shape == TileTransitionShape::ConstantSize;
-                let defer_destination = (retain_source && before_cut)
-                    || (local_reflow
-                        && matches!(initial_shape, TileTransitionShape::Reshape { .. }));
+                // Every tile on screen starts from there, however well its next layout is
+                // known. Otherwise the same command would look different each time.
+                let stays_on_screen = was_uncloaked
+                    && local_path.is_none()
+                    && !stage.is_workspace_slide
+                    && !divider
+                    && !is_popin
+                    && initial_shape != TileTransitionShape::ConstantSize;
+                let defer_destination = self.config.gpu_surface_cache && stays_on_screen;
                 let current_title_hash = if live_move {
                     0
                 } else {
@@ -318,6 +566,7 @@ impl HybridCompositor {
                     && !is_leave
                     && !is_popin
                     && !divider
+                    && !makes_room
                     && (!stage.is_workspace_slide || initial_shape.exposes_new_pixels())
                 {
                     match self.pool.lookup_detailed(
@@ -356,8 +605,19 @@ impl HybridCompositor {
                     && !divider
                     && end_pose.rect.width >= source_frame.width
                     && end_pose.rect.height >= source_frame.height;
+                let knows_layout = defer_destination
+                    && self
+                        .pool
+                        .lookup_layout(
+                            target.window,
+                            (end_pose.rect.width, end_pose.rect.height),
+                            stage.scale,
+                            current_title_hash,
+                        )
+                        .is_some();
                 let returned = if (is_enter || workspace_return)
                     && cached_dest.is_none()
+                    && !knows_layout
                     && was_uncloaked
                     && let Some(departure) = &mut previous_departure
                     && let Some(image) = departure.take_return(return_key, node)
@@ -423,7 +683,11 @@ impl HybridCompositor {
                         is_divider: false,
                     };
                 }
-                let reuse_live = live_move
+                // A new live picture is empty in its first frame. A slide that is interrupted
+                // keeps the one it has, or its tiles would blink.
+                let slides_on =
+                    stage.is_workspace_slide && initial_shape == TileTransitionShape::ConstantSize;
+                let reuse_live = (live_move || slides_on)
                     && was_active
                     && node.shape == TileTransitionShape::ConstantSize
                     && node.authoritative == AuthoritativeContent::LiveWindow
@@ -443,8 +707,9 @@ impl HybridCompositor {
                         || node.plan.is_some_and(|p| p.wait_reason.is_some()))
                     && node.validated_reason.is_none()
                 {
-                    self.pending_hidden_paint.insert(target.window);
+                    self.pending_hidden_paint.insert(target.window, NEVER_NS);
                 }
+                let was_shown = was_active && node.hwnd == hwnd;
                 node.hwnd = hwnd;
                 node.pid = pid;
                 node.shape = shape;
@@ -467,78 +732,18 @@ impl HybridCompositor {
                 // slide has no after_placement pass to replace a stale resize plan.
                 node.plan = None;
 
-                // Reuse the image still on screen when another command interrupts a resize.
-                if (divider || (retain_source && cached_dest.is_none()))
-                    && was_active
-                    && node.has_source_backing()
-                    && node
-                        .retarget_source_poses(
-                            &self.dev.gpu,
-                            &self.dev.dcomp,
-                            border_bgra,
-                            stage.area,
-                            start_pose,
-                            end_pose,
-                        )
-                        .is_ok()
-                {
-                    if retain_source && node.preserve_source_edges().is_err() {
-                        self.cancel_and_hide();
-                        return false;
-                    }
-                    if unsafe { stage.tiles_layer.AddVisual(&node.group, false, None) }.is_ok() {
-                        node.attached_to_scene = true;
-                        attached_count += 1;
-                    }
-                    self.diag
-                        .begin_transition(generation, target.window, kind, now_ns, true, true);
-                    self.diag.set_transition_context(
-                        generation,
-                        target.window,
-                        stage.monitor_id,
-                        cache_age_ms,
-                    );
-                    self.diag.set_render_strategy(
-                        generation,
-                        target.window,
-                        stage.monitor_id,
-                        if divider {
-                            "DividerFastRetarget"
-                        } else {
-                            "ReflowRetarget"
-                        },
-                        "RetainedSource",
-                        "None",
-                        dest_lookup_label,
-                        node.source_content_size,
-                        (0, 0),
-                        crate::render::compositor::window_node::compute_source_content_scale(
-                            node.source_backing_dpi,
-                            node.target_dpi,
-                        ),
-                    );
-                    continue;
-                }
-
                 let (mut bg_hint, mut edge_bands_hint, _) =
                     self.pool.window_appearance_hint(target.window);
 
-                // Single-authoritative-content selection:
-                // At any visible instant, a WindowNode displays AT MOST ONE application
-                // layout texture — NEVER pasting a narrow source layout on top of a wider
-                // destination layout (eliminates duplicated controls, double buttons, and
-                // internal seams on both same-monitor and mixed-DPI transitions!).
+                // What the tile shows in its first frame:
                 //
-                // 1. Warm cache (`cached_dest = Some`, fresh, matching title_hash & content_epoch):
-                //    For Grow, Reshape, and MonitorEnter, use `cached_dest` as the SOLE
-                //    authoritative texture (`AuthoritativeContent::CachedDestination`,
-                //    strict 1.00x1.00 scale) inside the animated rounded clip.
-                // 2. Pure Shrink: retain the complete wider `SourceSnapshot` (`1.00x1.00`)
-                //    clipping smoothly until landed, then atomically cut to destination.
-                // 3. Cold/stale cache (`cached_dest = None`): keep `SourceSnapshot` at
-                //    strict 1.00x1.00 (or uniform DPI scale on mixed-DPI) over Layer 0
-                //    `SafeEdgeBands`, then atomically replace it as a single complete unit
-                //    the instant the first valid provisional or confirmed destination frame arrives.
+                // 1. On screen: what was there. The app's last layout at the new size, if
+                //    there is one, dissolves in over it at launch.
+                // 2. Hidden, or from another display: its layout at the new size, or an
+                //    older picture that stands in for it.
+                //
+                // Every picture keeps its native scale (or one uniform DPI scale) and is
+                // fitted to the tile. See `docs/motion.md`.
                 let mut source_backing: Option<StillSource> = None;
                 let mut source_backing_kind: &'static str = "None";
                 let mut source_content_size = (source_frame.width, source_frame.height);
@@ -559,6 +764,28 @@ impl HybridCompositor {
                 let end_ar = end_pose.rect.width.max(1) as f32 / end_pose.rect.height.max(1) as f32;
                 let extreme_aspect = (src_ar / end_ar).max(end_ar / src_ar) >= 2.2;
                 let dpi_differs = source_dpi != 0 && source_dpi != stage.scale.dpi_x;
+                // DWM pays for every frozen slice, so cover only an axis that moves.
+                // A window that leaves for another display keeps its size on the way out.
+                let resizes = |now: i32, lengths: [i32; 2]| {
+                    let mut lengths = lengths.iter();
+                    !is_leave && lengths.any(|l| dpi_differs || l.abs_diff(now) > 1)
+                };
+                let resized_axes = (
+                    resizes(
+                        source_frame.width,
+                        [start_pose.rect.width, end_pose.rect.width],
+                    ),
+                    resizes(
+                        source_frame.height,
+                        [start_pose.rect.height, end_pose.rect.height],
+                    ),
+                );
+                node.edge_bars = self.edge_fills.bars(target.window);
+                let popin_resizes = self.config.gpu_surface_cache
+                    && was_uncloaked
+                    && shape == TileTransitionShape::PopIn
+                    && (source_frame.width.abs_diff(end_pose.rect.width) > 2
+                        || source_frame.height.abs_diff(end_pose.rect.height) > 2);
 
                 let use_cached_dest_as_authoritative = cached_dest.is_some()
                     && (!was_uncloaked
@@ -574,10 +801,15 @@ impl HybridCompositor {
                         .filter(|_| use_cached_dest_as_authoritative)
                         .map(StillSource::GpuSurface)
                 });
+                let gap_axes = match popin_resizes {
+                    true if !dpi_differs => uncovered_axes(source_frame, end_pose.rect),
+                    true => (true, true),
+                    false => resized_axes,
+                };
                 if let Some(dest) = destination {
                     source_backing_kind = match dest {
                         StillSource::GpuSurface(_) => "CachedDest",
-                        StillSource::DwmFrozen { .. } => "FrozenReturn",
+                        StillSource::DwmFrozen(_) => "FrozenReturn",
                     };
                     source_backing = Some(dest);
                     source_content_size = (end_pose.rect.width, end_pose.rect.height);
@@ -589,6 +821,41 @@ impl HybridCompositor {
                     }
                     if cached_dest_edge_bands.is_some() {
                         edge_bands_hint = cached_dest_edge_bands;
+                    }
+                } else if interrupted_still
+                    && !live_move
+                    && let Some(carried) = node.take_visible_still()
+                {
+                    source_backing = Some(carried.still);
+                    source_backing_kind = "Carried";
+                    source_content_size = carried.size;
+                    source_backing_dpi = carried.dpi;
+                    authoritative_content = AuthoritativeContent::SourceSnapshot;
+                } else if popin_resizes {
+                    // A new window keeps its first size on screen until it paints
+                    // the tile. The live window would show the rest in black.
+                    let known = Known {
+                        fill: self.edge_fills.find_or_guess(
+                            (&self.dev.gpu, &self.dev.dcomp),
+                            target.window,
+                            current_title_hash,
+                            source_content_size,
+                            gap_axes,
+                        ),
+                        bars: None,
+                    };
+                    if let Ok(bands) = self.dev.freeze_window(
+                        dest_hwnd,
+                        HWND(hwnd as *mut _),
+                        (pad_l, pad_t),
+                        source_content_size,
+                        Margins::new(source_content_size, source_backing_dpi, node.edge_bars),
+                        known,
+                    ) {
+                        source_backing = Some(StillSource::DwmFrozen(bands));
+                        source_backing_kind = "DwmFrozen";
+                        authoritative_content = AuthoritativeContent::SourceSnapshot;
+                        needs_sync = true;
                     }
                 } else if !matches!(
                     shape,
@@ -647,6 +914,31 @@ impl HybridCompositor {
                         }
                     }
 
+                    // A hidden window cannot be frozen. An old picture is better than
+                    // holding every tile until it has painted.
+                    if source_backing.is_none()
+                        && self.config.gpu_surface_cache
+                        && !was_uncloaked
+                        && local_path.is_none()
+                        && let Some((meta, old)) = self.pool.lookup_hidden(
+                            target.window,
+                            (end_pose.rect.width, end_pose.rect.height),
+                            (source_frame.width, source_frame.height),
+                            stage.scale,
+                            current_title_hash,
+                        )
+                        && meta.hwnd == hwnd
+                    {
+                        source_backing = Some(StillSource::GpuSurface(old));
+                        source_backing_kind = "OldLayout";
+                        source_content_size =
+                            (meta.content_width as i32, meta.content_height as i32);
+                        source_backing_dpi = meta.scale.dpi_x;
+                        authoritative_content = AuthoritativeContent::SourceSnapshot;
+                        cache_hit = true;
+                        cache_age_ms = Some(meta.captured_at.elapsed().as_millis() as u64);
+                    }
+
                     if source_backing.is_none() {
                         // Try very fresh (< 2s) non-stale GPU snapshot of source_frame to
                         // skip WaitForCommitCompletion while guaranteeing current content!
@@ -663,7 +955,6 @@ impl HybridCompositor {
                             SOURCE_MAX_AGE
                         };
                         if self.config.gpu_surface_cache
-                            && !divider
                             && let Ok((meta, src_surf)) = self.pool.lookup_detailed(
                                 target.window,
                                 source_frame.width,
@@ -685,19 +976,44 @@ impl HybridCompositor {
                             cache_hit = true;
                             cache_age_ms = Some(meta.captured_at.elapsed().as_millis() as u64);
                         } else if was_uncloaked
-                            && let Ok((vis, thumb)) = self.dev.create_shared_thumbnail(
+                            && let size = (source_frame.width, source_frame.height)
+                            && let known = (Known {
+                                fill: self.edge_fills.find_or_guess(
+                                    (&self.dev.gpu, &self.dev.dcomp),
+                                    target.window,
+                                    current_title_hash,
+                                    size,
+                                    resized_axes,
+                                ),
+                                // Its bars hardly change, even while the user works in it.
+                                bars: self
+                                    .pool
+                                    .lookup_layout(
+                                        target.window,
+                                        size,
+                                        stage.scale,
+                                        current_title_hash,
+                                    )
+                                    .filter(|(meta, _)| {
+                                        meta.hwnd == hwnd
+                                            && meta.pid == pid
+                                            && lookup_dpi == stage.scale.dpi_x
+                                            && (meta.content_width, meta.content_height)
+                                                == (size.0 as u32, size.1 as u32)
+                                    })
+                                    .map(|(_, bars)| bars),
+                            })
+                            && let Ok(bands) = self.dev.freeze_window(
                                 dest_hwnd,
                                 HWND(hwnd as *mut _),
-                                Rect::new(pad_l, pad_t, source_frame.width, source_frame.height),
-                                source_frame.width,
-                                source_frame.height,
-                                true,
+                                (pad_l, pad_t),
+                                size,
+                                Margins::new(source_content_size, lookup_dpi, node.edge_bars)
+                                    .only(resized_axes),
+                                known,
                             )
                         {
-                            source_backing = Some(StillSource::DwmFrozen {
-                                visual: vis,
-                                _thumb: thumb,
-                            });
+                            source_backing = Some(StillSource::DwmFrozen(bands));
                             source_backing_kind = "DwmFrozen";
                             source_content_size = (source_frame.width, source_frame.height);
                             source_backing_dpi = lookup_dpi;
@@ -721,6 +1037,41 @@ impl HybridCompositor {
                                     thumbnail: None,
                                 });
                             }
+                        } else if was_shown
+                            && !was_uncloaked
+                            && let Some(carried) = node.take_visible_still()
+                        {
+                            source_backing = Some(carried.still);
+                            source_backing_kind = "Carried";
+                            source_content_size = carried.size;
+                            source_backing_dpi = carried.dpi;
+                            authoritative_content = AuthoritativeContent::SourceSnapshot;
+                        } else if was_shown
+                            && !was_uncloaked
+                            && let size = (source_frame.width, source_frame.height)
+                            && let known = (Known {
+                                fill: self.edge_fills.find_or_guess(
+                                    (&self.dev.gpu, &self.dev.dcomp),
+                                    target.window,
+                                    current_title_hash,
+                                    size,
+                                    resized_axes,
+                                ),
+                                bars: None,
+                            })
+                            && let Some(bands) = self.dev.freeze_live(
+                                node,
+                                size,
+                                Margins::new(size, lookup_dpi, None).only(resized_axes),
+                                known,
+                            )
+                        {
+                            source_backing = Some(StillSource::DwmFrozen(bands));
+                            source_backing_kind = "FrozenLive";
+                            source_content_size = size;
+                            source_backing_dpi = lookup_dpi;
+                            authoritative_content = AuthoritativeContent::SourceSnapshot;
+                            needs_sync = true;
                         } else if self.config.gpu_surface_cache
                             && let Some((meta, lkg)) = self.pool.best_aspect_match(
                                 target.window,
@@ -760,6 +1111,7 @@ impl HybridCompositor {
                 } else if !(is_leave
                     || divider
                     || covered_growth
+                    || (popin_resizes && source_backing.is_some())
                     || local_reflow && shape.exposes_new_pixels())
                 {
                     let live_w = if matches!(
@@ -798,6 +1150,13 @@ impl HybridCompositor {
                     None
                 };
 
+                // Without any picture, an old page in the app's own window is still better
+                // than an empty tile that slides in, or that turns around on its way out.
+                let slides_in = stage.is_workspace_slide || !stage.area.overlaps(start_pose.rect);
+                if source_backing.is_none() && !was_uncloaked && (slides_in || was_active) {
+                    authoritative_content = AuthoritativeContent::LiveWindow;
+                }
+
                 // Guard against publishing an empty preview tile when shared-thumbnail
                 // creation fails on a ConstantSize/PopIn/MonitorLeave move with no backing.
                 if local_reflow && shape.exposes_new_pixels() && source_backing.is_none() {
@@ -816,21 +1175,11 @@ impl HybridCompositor {
                     continue;
                 }
 
-                // Show animated border overlay on Grow, Shrink, Reshape, Divider, or Enter
-                // so moving right/bottom edges always keep consistent focused/unfocused borders!
-                let show_border = matches!(
-                    shape,
-                    TileTransitionShape::Grow { .. }
-                        | TileTransitionShape::Shrink
-                        | TileTransitionShape::Reshape { .. }
-                        | TileTransitionShape::MonitorEnter { .. }
-                );
-
-                // Single-authoritative-content invariant: never paste a second destination
-                // layout behind `source_layer`. Layer 0 shows seam-matched SafeEdgeBands
-                // only for cold/shrinking gutters.
+                // Layer 0 shows sampled colors only for a tile without any image.
                 let dest_backing_kind: &'static str = if source_covers_end {
                     "AuthoritativeDest"
+                } else if source_backing.is_some() {
+                    "FittedSource"
                 } else if shape.exposes_new_pixels() {
                     if edge_bands_hint.is_some() {
                         "SafeBands"
@@ -845,41 +1194,44 @@ impl HybridCompositor {
                 any_needs_snapshot_sync |= needs_sync;
 
                 if node
-                    .configure_layers(
-                        &self.dev.gpu,
-                        &self.dev.dcomp,
-                        authoritative_content,
-                        source_backing,
-                        source_content_size,
-                        source_backing_dpi,
-                        stage.scale.dpi_x,
-                        source_covers_end,
-                        live_visual,
-                        bg_hint,
-                        edge_bands_hint,
-                        border_bgra,
-                        show_border,
-                        stage.area,
-                        start_pose,
-                        end_pose,
-                        source_frame,
-                    )
+                    .set_frame(&self.dev.gpu, &self.dev.dcomp, &mut self.frame_skins, look)
                     .is_err()
+                    || node
+                        .configure_layers(
+                            &self.dev.gpu,
+                            &self.dev.dcomp,
+                            authoritative_content,
+                            source_backing,
+                            source_content_size,
+                            source_backing_dpi,
+                            stage.scale.dpi_x,
+                            source_covers_end,
+                            live_visual,
+                            bg_hint,
+                            edge_bands_hint,
+                            stage.area,
+                            start_pose,
+                            end_pose,
+                            source_frame,
+                        )
+                        .is_err()
                 {
                     node.reset_to_idle();
                     continue;
                 }
 
-                if self.config.gpu_surface_cache
-                    && timeline.resize_timing().is_some()
-                    && ((local_reflow && node.shape.exposes_new_pixels())
-                        || (timeline.is_fresh_start()
-                            && needs_painted_growth(kind, timeline, node)))
-                    && node.preserve_source_edges().is_err()
-                {
-                    self.diag.record_device_error();
-                    self.cancel_and_hide();
-                    return false;
+                if source_backing_kind != "None" {
+                    let fill = self.edge_fills.find(
+                        &self.dev.gpu,
+                        &self.dev.dcomp,
+                        target.window,
+                        current_title_hash,
+                        source_content_size,
+                        gap_axes,
+                    );
+                    if let Some(fill) = fill {
+                        let _ = node.fill_gaps(&self.dev.dcomp, source_content_size, &fill);
+                    }
                 }
                 let applied_scale = node.applied_source_scale();
                 let render_strategy: &'static str = match shape {
@@ -896,7 +1248,7 @@ impl HybridCompositor {
                         } else if node.is_showing_cached_destination() {
                             "SingleAuthDestClip"
                         } else {
-                            "SingleAuthSourceBands"
+                            "SingleAuthSourceFit"
                         }
                     }
                 };
@@ -944,14 +1296,25 @@ impl HybridCompositor {
             if attached_count > 0 {
                 any_prepared = true;
             } else {
-                stage.hide_and_idle_all();
+                stage.hide_and_idle_all(now_ns);
             }
         }
 
         if !any_prepared {
             return false;
         }
+        self.step("tree");
+        self.commit_prepared_stages(
+            timeline,
+            now_ns,
+            workspace_area,
+            hwnd_by_window,
+            any_needs_snapshot_sync,
+        )
+    }
 
-        self.commit_prepared_stages(timeline, now_ns, workspace_area, any_needs_snapshot_sync)
+    pub(super) fn step(&mut self, name: &'static str) {
+        let now_ns = self.origin.elapsed().as_nanos() as u64;
+        self.diag.step(name, now_ns);
     }
 }

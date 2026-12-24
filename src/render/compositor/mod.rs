@@ -9,6 +9,7 @@ pub mod capture;
 #[cfg(windows)]
 mod color;
 pub mod diagnostics;
+mod edge_fill;
 pub mod handoff;
 pub mod scene;
 pub mod scheduler;
@@ -20,18 +21,20 @@ pub mod window_node;
 #[cfg(windows)]
 mod active {
     use std::collections::HashMap;
+    use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::mpsc::{self, Receiver};
     use std::time::Instant;
 
     use crate::config::{MotionConfig, RendererMode};
     use crate::displays::DisplayInfo;
+
     use crate::layout::{Rect, WindowId};
     use crate::render::compositor::capture::{
         CaptureEvent, CapturePoolConfig, HybridCaptureManager,
     };
     use crate::render::compositor::scene::{
-        HybridCompositor, HybridCompositorConfig, parse_hex_bgra,
+        HybridCompositor, HybridCompositorConfig, Occasion, parse_hex_bgra,
     };
     use crate::render::compositor::texture_pool::TexturePoolConfig;
     use crate::render::overlay::OverlayPresenter;
@@ -41,6 +44,15 @@ mod active {
     fn diagnostics_enabled(config: &MotionConfig) -> bool {
         config.motion.diagnostics
             || std::env::var_os("MOTIONWM_DIAGNOSTICS").is_some_and(|v| v != "0" && !v.is_empty())
+    }
+
+    /// The tray starts the engine without a console, so the numbers also go to a file.
+    fn log_diagnostics(compositor: &mut HybridCompositor, config: &MotionConfig) {
+        if diagnostics_enabled(config)
+            && let Some(data) = std::env::var_os("LOCALAPPDATA")
+        {
+            compositor.log_diagnostics(&PathBuf::from(data).join("MotionWM").join("motion.log"));
+        }
     }
 
     fn hybrid_compositor_config(config: &MotionConfig) -> HybridCompositorConfig {
@@ -56,6 +68,8 @@ mod active {
                 &config.appearance.unfocused_border_hex,
                 defaults.unfocused_border_bgra,
             ),
+            focused_opacity: config.appearance.focused_opacity,
+            unfocused_opacity: config.appearance.unfocused_opacity,
             adaptive_repaint_protection: config.motion.adaptive_repaint_protection,
             pool: TexturePoolConfig {
                 max_surfaces: config.motion.max_cached_surfaces,
@@ -172,7 +186,8 @@ mod active {
             wake: Arc<dyn Fn() + Send + Sync>,
         ) -> windows::core::Result<Self> {
             let comp_cfg = hybrid_compositor_config(config);
-            let compositor = HybridCompositor::new(displays, origin, comp_cfg)?;
+            let mut compositor = HybridCompositor::new(displays, origin, comp_cfg)?;
+            log_diagnostics(&mut compositor, config);
             let (event_tx, event_rx) = mpsc::channel::<CaptureEvent>();
             let wake_cb = Arc::clone(&wake);
             let capture = HybridCaptureManager::spawn(
@@ -228,6 +243,7 @@ mod active {
                     ..
                 } => {
                     compositor.reconfigure(hybrid_compositor_config(config));
+                    log_diagnostics(compositor, config);
                     capture.reconfigure(capture_pool_config(config));
                 }
             }
@@ -296,11 +312,17 @@ mod active {
             matches!(self, Self::Hybrid { compositor, .. } if compositor.can_warm_cache())
         }
 
+        /// Whether tiles stay on screen after their motion.
         pub fn has_post_slide_hold(&self) -> bool {
             match self {
                 Self::Native { .. } => false,
                 Self::Legacy { overlays, .. } => overlays.has_post_slide_hold(),
-                Self::Hybrid { compositor, .. } => compositor.has_post_slide_hold(),
+                Self::Hybrid {
+                    compositor, origin, ..
+                } => {
+                    let now_ns = origin.elapsed().as_nanos() as u64;
+                    compositor.has_post_slide_hold() || compositor.has_landed_tiles(now_ns)
+                }
             }
         }
 
@@ -324,14 +346,19 @@ mod active {
             }
         }
 
-        pub fn warm_visible_windows(&mut self, visible: &[(WindowId, isize, Rect)], now_ns: u64) {
+        pub fn warm_visible_windows(
+            &mut self,
+            visible: &[(WindowId, isize, Rect)],
+            now_ns: u64,
+            occasion: Occasion,
+        ) {
             if let Self::Hybrid {
                 compositor,
                 capture,
                 ..
             } = self
             {
-                let targets = compositor.build_warm_cache_targets(visible, now_ns);
+                let targets = compositor.build_warm_cache_targets(visible, now_ns, occasion);
                 if !targets.is_empty() {
                     capture.warm_cache(targets);
                 }
@@ -448,10 +475,18 @@ mod active {
                                 capture_targets[0].monitor_id,
                                 capture_targets,
                             );
+                        } else if compositor.runs_elsewhere(generation) {
+                            while let Some(monitor) = capture_targets.last().map(|t| t.monitor_id) {
+                                let here = capture_targets
+                                    .extract_if(.., |t| t.monitor_id == monitor)
+                                    .collect();
+                                capture.track_monitor(generation, monitor, here);
+                            }
                         } else {
                             capture.track(generation, capture_targets);
                         }
-                    } else if workspace_area.is_none() || !compositor.has_active_validation_plans()
+                    } else if workspace_area.is_none() && !compositor.runs_elsewhere(generation)
+                        || !compositor.has_active_validation_plans()
                     {
                         capture.finish();
                     }
@@ -583,7 +618,7 @@ mod active {
                     ..
                 } => {
                     compositor.remove_source(window, cancel);
-                    capture.evict_windows(&[window]);
+                    capture.forget_window(window);
                 }
             }
         }
@@ -611,6 +646,15 @@ mod active {
             }
             if let Self::Hybrid { compositor, .. } = self {
                 compositor.mark_pending_hidden_paint(windows);
+            }
+        }
+
+        /// See [`HybridCompositor::mark_hidden_resize`].
+        pub fn mark_hidden_resize(&mut self, windows: &[WindowId]) {
+            if let Self::Hybrid { compositor, .. } = self
+                && !windows.is_empty()
+            {
+                compositor.mark_hidden_resize(windows);
             }
         }
 
@@ -642,6 +686,37 @@ mod active {
                 Self::Legacy { overlays, .. } => overlays.hide_preview(workspace_area),
                 Self::Hybrid { compositor, .. } => compositor.hide_preview(workspace_area),
             }
+        }
+
+        /// See [`HybridCompositor::fade_out`].
+        pub fn fade_out(&mut self, now_ns: u64) -> bool {
+            match self {
+                Self::Hybrid {
+                    compositor,
+                    capture,
+                    ..
+                } => {
+                    let leaves = compositor.fade_out(now_ns);
+                    notify_committed_handoffs(compositor, capture);
+                    leaves
+                }
+                _ => {
+                    self.cancel_and_hide();
+                    true
+                }
+            }
+        }
+
+        /// See [`HybridCompositor::empty_hidden_stages`].
+        pub fn empty_hidden_stages(&mut self, now_ns: u64) {
+            if let Self::Hybrid { compositor, .. } = self {
+                compositor.empty_hidden_stages(now_ns);
+            }
+        }
+
+        /// True while an overlay that was just hidden still holds its pictures.
+        pub fn is_leaving(&self) -> bool {
+            matches!(self, Self::Hybrid { compositor, .. } if compositor.is_leaving())
         }
 
         pub fn cancel_and_hide(&mut self) {

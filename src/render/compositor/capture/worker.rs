@@ -608,7 +608,7 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
             let tracker = match self.capture_ctx.as_mut().and_then(|ctx| {
                 self.warm
                     .take(&mut previous, &target)
-                    .and_then(|s| s.retarget(ctx, &target, submitted))
+                    .and_then(|s| s.retarget(ctx, &target, submitted, &self.shared))
                     .or_else(|| WgcSession::open(ctx, &target, submitted, &self.shared))
             }) {
                 Some(session) => Tracker::Wgc(Box::new(session)),
@@ -663,7 +663,7 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
             if let Some(session) = self.capture_ctx.as_mut().and_then(|ctx| {
                 self.warm
                     .take(&mut self.active, &target)
-                    .and_then(|s| s.retarget(ctx, &target, None))
+                    .and_then(|s| s.retarget(ctx, &target, None, &self.shared))
                     .or_else(|| WgcSession::open(ctx, &target, None, &self.shared))
             }) {
                 self.active.push(ActiveEntry::validating(
@@ -703,9 +703,6 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
                         return Some(Step::Removed);
                     }
 
-                    if refresh_cache_on_valid && let Some(frame) = s.paint.take_confirming_frame() {
-                        self.publish_cache(target, frame, CacheSource::Watch);
-                    }
                     self.warm.park(
                         target,
                         *s,
@@ -857,20 +854,26 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
                 reason,
             } => {
                 let content_hash = frame.content_hash;
+                // A page that never changed says nothing about the app's speed.
+                let paint_ms = frame
+                    .client_paint_ms
+                    .or_else(|| (!target.follows_page()).then_some(elapsed_ms));
                 let is_multi_stage = {
                     let mut prof = self.shared.profiler();
-                    let measured_repaint = target.target_width > target.old_width
+                    let measured_repaint = (target.follows_page() && target.resizes())
+                        || target.target_width > target.old_width
                         || target.target_height > target.old_height
                         || target.dpi_changed();
                     if !target.cache_only
                         && target.pid != 0
                         && reason != HandoffReason::BoundsFallback
                         && measured_repaint
+                        && let Some(paint_ms) = paint_ms
                     {
                         prof.record_paint_sample(
                             target.pid,
                             target.category,
-                            frame.client_paint_ms.unwrap_or(elapsed_ms),
+                            paint_ms,
                             frame.interior_edge_density,
                             saw_transient,
                             saw_blank_pane,
@@ -883,6 +886,11 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
                 // advance it to monitoring or parking without delivering readiness.
                 if !self.current() {
                     return Step::Superseded;
+                }
+                if reason == HandoffReason::ValidatedFrame
+                    && let Some(page) = &frame.page
+                {
+                    self.shared.pages().remember(&target, page.clone());
                 }
                 if target.cache_only {
                     self.publish_cache(target, frame, CacheSource::Ready);
@@ -905,6 +913,7 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
                         frame_token,
                         newest_received_seq,
                         client_paint_ms: frame.client_paint_ms,
+                        is_shown: frame.is_shown,
                         reason,
                     });
                 }
@@ -987,6 +996,9 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
         // checks the batch before allocating a sequence or changing the entry.
         if matches!(source, CacheSource::Watch) && !self.current() {
             return;
+        }
+        if let Some(page) = frame.page {
+            self.shared.pages().remember(&target, page);
         }
         let frame_token = self.store_frame(Some(snapshot));
         (self.on_event)(CaptureEvent::CacheSnapshotReady {

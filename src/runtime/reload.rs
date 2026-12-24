@@ -382,6 +382,13 @@ impl LiveSession {
         let previous = Arc::clone(&self.config);
         let ipc_outcome = self.drain_ipc_requests(ipc_rx, reload_requested, kb_hook);
         let reset_previews = ipc_outcome.reset_previews;
+        if previous_paused && !self.controller.model().is_paused() {
+            if let Err(err) = self.controller.catch_up(now_ns) {
+                eprintln!("Placement after the pause failed: {err}");
+            }
+            sync_visible_windows(self.controller.model(), &mut self.renderer);
+            self.manage_new_windows(now_ns);
+        }
 
         if ipc_outcome.reloaded {
             self.desktop.supersede_reload();

@@ -182,7 +182,7 @@ impl RecoveryJournal {
                 restored.push(fp);
                 continue;
             }
-            match backend.set_cloaked(fp, false) {
+            match backend.restore_visibility(fp) {
                 Ok(()) => {
                     report.restored += 1;
                     restored.push(fp);

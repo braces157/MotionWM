@@ -10,8 +10,11 @@
 
 #![cfg(windows)]
 
+mod arrival;
 mod cache;
 mod capture_events;
+#[cfg(test)]
+mod film;
 mod launch;
 mod planning;
 mod prepare;
@@ -21,8 +24,10 @@ mod stage;
 mod tests;
 mod workspace;
 
+pub use cache::Occasion;
+
 use stage::SharedCompositorDevice;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -35,7 +40,8 @@ use windows::Win32::Graphics::DirectComposition::{
 };
 use windows::Win32::Graphics::Dwm::{
     DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_RECTSOURCE,
-    DWM_TNP_VISIBLE,
+    DWM_TNP_VISIBLE, DWMWA_NCRENDERING_ENABLED, DwmFlush, DwmGetWindowAttribute,
+    DwmUpdateThumbnailProperties,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
@@ -48,21 +54,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowTextW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos,
     WS_EX_TOPMOST,
 };
-use windows::core::{HRESULT, IUnknown, Interface, PCSTR, Result, w};
+use windows::core::{BOOL, HRESULT, IUnknown, Interface, PCSTR, Result, w};
 
 use crate::displays::DisplayInfo;
-use crate::lab::{DisposableSurface, WATCHDOG_OVERDUE_GRACE_MS};
+use crate::lab::DisposableSurface;
 use crate::layout::{Rect, WindowId};
-use crate::render::compositor::capture::{
-    CaptureEvent, CaptureTarget, PairCapture, ValidatedGpuFrame,
-};
+use crate::render::compositor::capture::{CaptureEvent, CaptureTarget, ValidatedGpuFrame};
 use crate::render::compositor::diagnostics::{DiagnosticsRecorder, DiagnosticsSummary};
+use crate::render::compositor::edge_fill::{EdgeFills, Wanted};
 use crate::render::compositor::handoff::{
     HandoffPlan, NativeAlignment, TileTransitionShape, check_native_alignment,
 };
-use crate::render::compositor::scheduler::{
-    LocalTransferPath, monitor_frame_period_ns, win_sched, window_corner_radius_px,
-};
+use crate::render::compositor::scheduler::{LocalTransferPath, monitor_frame_period_ns, win_sched};
 use crate::render::compositor::state::{
     HandoffReason, NodeAction, NodeEvent, RecoveryReason, WindowCompositorState,
 };
@@ -72,21 +75,34 @@ use crate::render::compositor::texture_pool::{
 };
 use crate::render::compositor::validation::{ClientEngineHint, TransitionCategory};
 use crate::render::compositor::window_node::{
-    AuthoritativeContent, LiveThumbVisual, SharedThumbHandle, StillSource, WindowNode,
-    compute_source_content_scale, plan_atomic_destination_replacement, shrink_landing,
+    AuthoritativeContent, Earlier, LiveThumbVisual, SharedThumbHandle, SizedFrame, StillSource,
+    WindowNode, compute_source_content_scale,
+    fitted::{FrozenBands, Known, Margins},
+    frame::{Corner, FrameLook, FrameSkins},
 };
 use crate::render::d3d11::D3d11Context;
 use crate::timeline::{
-    EvaluatedTrack, FrameStatus, MotionTimeline, Pose, TrackTarget, TransitionKind,
+    EvaluatedTrack, FrameStatus, MotionTimeline, Pose, SlideTiming, TrackTarget, TransitionKind,
     compute_desktop_background_crop, intersect_rect,
 };
 use crate::win32::{PlatformBackend, Win32Backend};
 
+const NEVER_NS: u64 = u64::MAX;
+
+/// A hidden Electron app that does 250 ms of layout work paints a new size within
+/// 300 ms. See `docs/motion.md`.
+const HIDDEN_PAINT_NS: u64 = 450 * 1_000_000;
+
 pub const MAX_TRANSACTION_WAIT_NS: u64 = 220 * 1_000_000;
-// T3 can submit a blank reset after 300 ms and its first painted frame
-// around 500 ms. This is a ceiling, never a minimum dwell.
-const ELECTRON_CLOSE_WAIT_NS: u64 = 720_000_000;
 const EXIT_DURATION_NS: u64 = 180_000_000;
+/// A screen read waits for about one DWM frame.
+const EDGE_READ_LIMIT: Duration = Duration::from_millis(24);
+/// A new window rests where it opened during the read, so nothing seems to wait.
+const NEW_WINDOW_READ_LIMIT: Duration = Duration::from_millis(60);
+
+/// How long the user waits for a page to be laid out before the overlay leaves anyway.
+/// With the last fade, it is gone after 400 ms.
+const OLD_PAGE_LIMIT_NS: u64 = 320 * 1_000_000;
 
 fn accepts_capture(
     stage: (u32, u64),
@@ -97,32 +113,17 @@ fn accepts_capture(
     stage == event && eligible && shape != TileTransitionShape::MonitorLeave
 }
 
-/// A destination-size Chromium capture can still contain a temporary scroll
-/// position. Keep the complete cached layout until the native window takes over.
+/// A Chromium window that arrives from another display can show a temporary scroll
+/// position at its new scale. Keep the complete cached layout until the native window
+/// takes over.
 pub(super) fn keep_arrival_preview(
-    kind: TransitionKind,
     path: Option<LocalTransferPath>,
-    shape: TileTransitionShape,
     engine: ClientEngineHint,
     content: AuthoritativeContent,
 ) -> bool {
-    if engine != ClientEngineHint::ChromiumElectron
-        || content != AuthoritativeContent::CachedDestination
-    {
-        return false;
-    }
-    if let Some(path) = path {
-        return !path.leaving;
-    }
-    kind == TransitionKind::MoveAndFollow
-        && matches!(
-            shape,
-            TileTransitionShape::Shrink
-                | TileTransitionShape::Grow {
-                    is_divider: false,
-                    ..
-                }
-        )
+    engine == ClientEngineHint::ChromiumElectron
+        && content == AuthoritativeContent::CachedDestination
+        && path.is_some_and(|path| !path.leaving)
 }
 
 /// Returns `true` when any resized target reverses a window's width or height
@@ -244,6 +245,9 @@ pub struct HybridCompositorConfig {
     pub rounded_corners: bool,
     pub focused_border_bgra: [u8; 4],
     pub unfocused_border_bgra: [u8; 4],
+    /// Percent, as in the configuration.
+    pub focused_opacity: u8,
+    pub unfocused_opacity: u8,
     pub adaptive_repaint_protection: bool,
     pub pool: TexturePoolConfig,
     pub diagnostics: bool,
@@ -256,6 +260,8 @@ impl Default for HybridCompositorConfig {
             rounded_corners: true,
             focused_border_bgra: [0xF8, 0xB8, 0xCE, 0xFF], // #ceb8f8 in BGRA
             unfocused_border_bgra: [0x4F, 0x43, 0x47, 0xFF], // #47434f in BGRA
+            focused_opacity: 100,
+            unfocused_opacity: 100,
             adaptive_repaint_protection: true,
             pool: TexturePoolConfig::default(),
             diagnostics: false,
@@ -270,7 +276,10 @@ pub fn parse_hex_bgra(hex: &str, fallback: [u8; 4]) -> [u8; 4] {
 
 // A frozen DWM visual belongs to its original stage. Only the immediately
 // following transfer may reuse it, with the same freshness bound as GpuSource.
-const SOURCE_MAX_AGE: Duration = Duration::from_secs(2);
+/// A tile starts from a picture this fresh. An older one could jump back to an earlier line
+/// of a chat or a terminal. A command key brings one, usually 100 to 300 ms ahead.
+const SOURCE_MAX_AGE: Duration = Duration::from_millis(700);
+const DEPARTURE_MAX_AGE: Duration = Duration::from_secs(2);
 // A closing window's validated still is only useful for the reflow command
 // that follows its removal. Keep the pending slot small and short-lived.
 pub(crate) const PENDING_EXIT_MAX: usize = 4;
@@ -297,7 +306,7 @@ struct Departure {
 
 impl Departure {
     fn matches(&self, key: ReturnKey) -> bool {
-        self.key == key && self.captured_at.elapsed() < SOURCE_MAX_AGE
+        self.key == key && self.captured_at.elapsed() < DEPARTURE_MAX_AGE
     }
 
     fn take_return(&mut self, key: ReturnKey, node: &mut WindowNode) -> Option<StillSource> {
@@ -324,6 +333,8 @@ struct PendingExit {
     start_pose: Option<Pose>,
     source_content_size: (i32, i32),
     source: StillSource,
+    /// How opaque the window was, from 0 to 1.
+    see_through: f32,
     captured_at: Instant,
 }
 
@@ -391,28 +402,14 @@ struct ResizePlan {
     category: TransitionCategory,
     adaptive_extra: u64,
     is_reversed_growth: bool,
-    large_shrink: bool,
     was_uncloaked_resize: bool,
-}
-
-fn covers_destination(tex_size: (i32, i32), end: Rect) -> bool {
-    tex_size.0 >= end.width && tex_size.1 >= end.height
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum LaunchMode {
-    Normal,
-    PaintedGrowth,
-    CoveredReflow,
-    CloseReflow,
-    LocalReshape,
 }
 
 #[derive(Default)]
 enum LaunchContent {
     #[default]
     Missing,
-    // Normal launches may keep an existing preview without installing a surface.
+    /// Keeps the preview on screen.
     Preview,
     Staged(StagedSurface),
 }
@@ -433,7 +430,6 @@ impl LaunchEntry {
 struct PendingLaunch {
     generation: u64,
     deadline_ns: u64,
-    mode: LaunchMode,
     entries: HashMap<(u32, WindowId), LaunchEntry>,
     is_monitor_transfer: bool,
     recent_reversal: bool,
@@ -442,10 +438,6 @@ struct PendingLaunch {
 impl PendingLaunch {
     fn ready(&self) -> bool {
         !self.entries.values().any(LaunchEntry::waiting)
-    }
-
-    fn accepts(&self, size: (i32, i32), end: Rect) -> bool {
-        self.mode == LaunchMode::Normal || covers_destination(size, end)
     }
 }
 
@@ -458,7 +450,7 @@ struct MonitorStage {
     refresh_hz: Option<u32>,
     surface: DisposableSurface,
     _target: IDCompositionTarget,
-    _root_visual: IDCompositionVisual2,
+    root_visual: IDCompositionVisual2,
     _wallpaper: Option<(IDCompositionVisual2, SharedThumbHandle)>,
     tiles_layer: IDCompositionVisual2,
     nodes: HashMap<WindowId, WindowNode>,
@@ -471,6 +463,10 @@ struct MonitorStage {
     is_workspace_slide: bool,
     visible: bool,
     static_fallback: bool,
+    /// The stage is fading out over the native windows until this time.
+    dissolve_until_ns: Option<u64>,
+    /// The stage is hidden, but keeps its tiles until this time.
+    empty_at_ns: Option<u64>,
 }
 
 /// Persistent multi-monitor Hybrid GPU Compositor.
@@ -478,6 +474,12 @@ pub struct HybridCompositor {
     dev: SharedCompositorDevice,
     stages: Vec<MonitorStage>,
     pool: GpuTexturePool,
+    edge_fills: EdgeFills,
+    frame_skins: FrameSkins,
+    /// When the latest transition put its first picture on screen.
+    stage_shown_ns: u64,
+    /// The current motion took over from another one, on overlays that were there.
+    interrupts: bool,
     diag: DiagnosticsRecorder,
     config: HybridCompositorConfig,
     origin: Instant,
@@ -490,14 +492,19 @@ pub struct HybridCompositor {
     last_transition_was_divider: bool,
     last_transition_kind: TransitionKind,
     pending_launch: Option<PendingLaunch>,
+    /// The motion of this generation runs already, while its windows are being placed.
+    launched: Option<(u64, SlideTiming)>,
+    /// How long each app took to paint a new size lately.
+    paint_ns: HashMap<WindowId, u64>,
     pending_exits: Vec<PendingExit>,
     /// Windows resized while hidden or cloaked mid-repaint that must pass WGC
     /// validation on their next workspace reveal instead of using raw DirectLive.
-    pending_hidden_paint: HashSet<WindowId>,
+    /// Windows whose size changed while hidden, and when they have probably painted it.
+    /// Until a capture proves it, their next slide ends with a check.
+    pending_hidden_paint: HashMap<WindowId, u64>,
     /// Per-(window, width, height, scale) warm-attempt throttle so moving a window to a
     /// brand-new dimension (e.g. split -> full) is never locked out by an earlier size!
     last_warm_attempt: HashMap<(WindowId, i32, i32, SnapshotScale), Instant>,
-    warm_after_shrink_ns: Option<u64>,
     warm_after_content_change_ns: Option<u64>,
     last_idle_trim: Instant,
     idle_gpu_trim_due: Option<Instant>,
@@ -520,6 +527,10 @@ impl HybridCompositor {
             dev,
             stages,
             pool,
+            edge_fills: EdgeFills::default(),
+            frame_skins: FrameSkins::default(),
+            stage_shown_ns: 0,
+            interrupts: false,
             diag: DiagnosticsRecorder::new(config.diagnostics),
             config,
             origin,
@@ -532,10 +543,11 @@ impl HybridCompositor {
             last_transition_was_divider: false,
             last_transition_kind: TransitionKind::ReflowOrSwap,
             pending_launch: None,
+            launched: None,
+            paint_ns: HashMap::new(),
             pending_exits: Vec::with_capacity(PENDING_EXIT_MAX),
-            pending_hidden_paint: HashSet::with_capacity(8),
+            pending_hidden_paint: HashMap::with_capacity(8),
             last_warm_attempt: HashMap::with_capacity(16),
-            warm_after_shrink_ns: None,
             warm_after_content_change_ns: None,
             last_idle_trim: Instant::now(),
             idle_gpu_trim_due: Some(Instant::now() + Duration::from_secs(8)),
@@ -558,6 +570,11 @@ impl HybridCompositor {
         self.pool.stats()
     }
 
+    /// Keeps the diagnostics in a file as well, while they are enabled.
+    pub fn log_diagnostics(&mut self, path: &std::path::Path) {
+        self.diag.log_to(path);
+    }
+
     pub fn diagnostics_summary(&self) -> DiagnosticsSummary {
         self.diag.summary()
     }
@@ -578,7 +595,6 @@ impl HybridCompositor {
             stage.departure = None;
         }
         self.pending_exits.clear();
-        let rounded_changed = self.config.rounded_corners != config.rounded_corners;
         self.pool.set_cache_enabled(config.gpu_surface_cache);
         if !config.gpu_surface_cache {
             self.warm_after_content_change_ns = None;
@@ -587,14 +603,6 @@ impl HybridCompositor {
         }
         self.diag.set_enabled(config.diagnostics);
         self.config = config;
-        if rounded_changed {
-            for stage in &mut self.stages {
-                let r = window_corner_radius_px(stage.scale.dpi_x, config.rounded_corners);
-                for node in stage.nodes.values() {
-                    let _ = node.set_corner_radius(r);
-                }
-            }
-        }
     }
 
     pub fn set_visible_windows(&mut self, visible: &[WindowId]) {
@@ -602,8 +610,20 @@ impl HybridCompositor {
     }
 
     pub fn mark_pending_hidden_paint(&mut self, windows: &[WindowId]) {
+        self.diag.report_hidden("not known to be painted", windows);
         for &window in windows {
-            self.pending_hidden_paint.insert(window);
+            self.pending_hidden_paint.insert(window, NEVER_NS);
+        }
+    }
+
+    /// Like [`Self::mark_pending_hidden_paint`] for windows that can paint while hidden.
+    pub fn mark_hidden_resize(&mut self, windows: &[WindowId]) {
+        self.diag.report_hidden("resized", windows);
+        let now_ns = self.origin.elapsed().as_nanos() as u64;
+        for &window in windows {
+            let usual_ns = self.paint_ns.get(&window).map_or(0, |ns| ns * 2);
+            let painted_ns = now_ns + usual_ns.max(HIDDEN_PAINT_NS);
+            self.pending_hidden_paint.insert(window, painted_ns);
         }
     }
 
@@ -620,12 +640,14 @@ impl HybridCompositor {
                 })
             });
             if unvalidated {
-                self.pending_hidden_paint.insert(window);
+                self.pending_hidden_paint.insert(window, NEVER_NS);
             }
         }
     }
 
     pub fn invalidate_user_content(&mut self, window: WindowId) {
+        // The background keeps its colors in most cases, and the next picture corrects them.
+        // Reading the screen first would delay the next motion.
         self.pool.invalidate_user_content(window);
         if self.config.gpu_surface_cache {
             let now_ns = self.origin.elapsed().as_nanos() as u64;
@@ -650,6 +672,7 @@ impl HybridCompositor {
 
     pub(crate) fn expire_departures(&mut self) {
         let now = Instant::now();
+        self.edge_fills.receive(&self.dev.gpu);
         if !self.is_visible() {
             if now.saturating_duration_since(self.last_idle_trim) >= Duration::from_secs(5) {
                 self.last_idle_trim = now;
@@ -669,7 +692,7 @@ impl HybridCompositor {
             if stage
                 .departure
                 .as_ref()
-                .is_some_and(|d| d.captured_at.elapsed() >= SOURCE_MAX_AGE)
+                .is_some_and(|d| d.captured_at.elapsed() >= DEPARTURE_MAX_AGE)
             {
                 stage.departure = None;
             }
@@ -701,6 +724,15 @@ impl HybridCompositor {
             return false;
         }
 
+        // A window that is gone cannot tell anymore.
+        let see_through = if Win32Backend::current_pid(handle.hwnd) == Some(handle.pid) {
+            f32::from(Win32Backend::opacity(handle.hwnd)) / 255.0
+        } else {
+            stage.nodes.get(&window).map_or_else(
+                || f32::from(self.config.focused_opacity) / 100.0,
+                |node| node.see_through.1,
+            )
+        };
         let interrupted_pose = stage.nodes.get(&window).and_then(|node| {
             (node.sm.is_active()
                 && node.hwnd == handle.hwnd
@@ -759,6 +791,7 @@ impl HybridCompositor {
             start_pose: interrupted_pose,
             source_content_size,
             source,
+            see_through,
             captured_at: now,
         });
         true
@@ -774,6 +807,16 @@ impl HybridCompositor {
 
     pub fn has_post_slide_hold(&self) -> bool {
         self.stages.iter().any(MonitorStage::has_post_slide_hold)
+    }
+
+    /// Whether a tile has landed that nobody has told so yet.
+    pub fn has_landed_tiles(&self, now_ns: u64) -> bool {
+        let landed = |n: &WindowNode| {
+            let end = n.motion_end_ns();
+            n.sm.is_active() && !n.sm.is_holding_post_slide() && end.is_some_and(|e| now_ns >= e)
+        };
+        let mut stages = self.stages.iter().filter(|s| s.visible);
+        stages.any(|s| s.nodes.values().any(landed))
     }
 
     /// True if any visible stage has an active node (compositing or waiting)
@@ -817,25 +860,33 @@ impl HybridCompositor {
             return;
         };
         timeline.sync_composed_pose(now_ns, last_ns);
-        if area.is_none() {
-            for stage in &mut self.stages {
-                if !stage.visible || stage.is_workspace_slide {
+        for stage in &mut self.stages {
+            let moves = match area {
+                Some(rect) => stage.is_workspace_slide && stage.area == rect,
+                None => !stage.is_workspace_slide,
+            };
+            if !stage.visible || !moves {
+                continue;
+            }
+            for (&win, node) in &mut stage.nodes {
+                if !node.sm.is_active() {
                     continue;
                 }
-                for (&win, node) in &mut stage.nodes {
-                    if !node.sm.is_active() {
-                        continue;
-                    }
-                    node.last_composed_ns = Some(last_ns);
-                    let p = timeline.track_progress(win);
-                    if let Some(path) = node.local_path {
-                        node.current_pose = Pose::new(path.sample(p), node.current_pose.alpha);
-                    } else if let Some(pose) = timeline.track_pose(win) {
-                        node.current_pose = pose;
-                    }
+                let p = timeline.track_progress(win);
+                if let Some(path) = node.local_path {
+                    node.current_pose = Pose::new(path.sample(p), node.current_pose.alpha);
+                } else if let Some(pose) = timeline.track_pose(win) {
+                    node.current_pose = pose;
                 }
             }
         }
+    }
+
+    /// Whether another display is still busy with an earlier command.
+    pub fn runs_elsewhere(&self, generation: u64) -> bool {
+        self.stages
+            .iter()
+            .any(|s| s.visible && s.active_generation != generation && s.has_active_nodes())
     }
 
     /// Safely removes a closed or minimized window without flashing active siblings.
@@ -843,22 +894,41 @@ impl HybridCompositor {
         self.forget_departure(window);
         self.pending_hidden_paint.remove(&window);
         self.pool.remove_window(window);
+        self.edge_fills.remove(window);
+        self.paint_ns.remove(&window);
         if let Some(pending) = &mut self.pending_launch {
             pending.entries.retain(|&(_, w), _| w != window);
         }
+        let now_ns = self.origin.elapsed().as_nanos() as u64;
         let mut dirty = false;
         for stage in &mut self.stages {
-            if let Some(mut node) = stage.nodes.remove(&window) {
+            let others = stage
+                .nodes
+                .iter()
+                .any(|(&w, node)| w != window && node.sm.is_active());
+            let leaves = !stage.visible || stage.dissolve_until_ns.is_some() || !others;
+            if leaves && let Some(node) = stage.nodes.get_mut(&window) {
+                // The stage is on its way out. A tile that disappeared from it now would
+                // show the wallpaper for a frame, so it goes with the stage.
+                node.hwnd = 0;
+                node.shape = TileTransitionShape::PopOut;
+                node.sm.apply(NodeEvent::Recover {
+                    reason: RecoveryReason::EmergencyStop,
+                });
+                node.sm.apply(NodeEvent::RecoveryComplete);
+                if stage.visible && stage.dissolve_until_ns.is_none() {
+                    cancel(stage.area);
+                    stage.hide_and_idle_all(now_ns);
+                    dirty = true;
+                } else if !stage.visible && stage.empty_at_ns.is_none() {
+                    stage.nodes.remove(&window);
+                }
+            } else if let Some(mut node) = stage.nodes.remove(&window) {
                 if node.attached_to_scene {
                     let _ = unsafe { stage.tiles_layer.RemoveVisual(&node.group) };
                     dirty = true;
                 }
                 node.reset_to_idle();
-                if !stage.has_active_nodes() && stage.visible {
-                    cancel(stage.area);
-                    stage.hide_and_idle_all();
-                    dirty = true;
-                }
             }
         }
         if !self
@@ -878,6 +948,7 @@ impl HybridCompositor {
             self.pending_launch = None;
             self.pending_exits.clear();
         }
+        let now_ns = self.origin.elapsed().as_nanos() as u64;
         let mut dirty = false;
         for stage in &mut self.stages {
             if workspace_area.is_none_or(|a| a == stage.area) {
@@ -888,12 +959,51 @@ impl HybridCompositor {
                     if !stage.is_workspace_slide {
                         self.pending_launch = None;
                     }
-                    stage.hide_and_idle_all();
+                    stage.hide_and_idle_all(now_ns);
                     dirty = true;
                 }
             }
         }
         if dirty {
+            let _ = unsafe { self.dev.dcomp.Commit() };
+        }
+    }
+
+    /// Ends every preview, with the usual soft change to the real windows. The user has
+    /// started to work in one of them. A page that is not laid out yet could not show an
+    /// answer, so its tile gets a bit more time. Returns false then, and the overlay stays.
+    pub fn fade_out(&mut self, now_ns: u64) -> bool {
+        let unfinished = |n: &WindowNode| n.page_is_old && n.sm.is_active();
+        let limit_ns = self.stage_shown_ns.saturating_add(OLD_PAGE_LIMIT_NS);
+        if now_ns < limit_ns
+            && self
+                .stages
+                .iter()
+                .any(|s| s.visible && s.nodes.values().any(unfinished))
+        {
+            return false;
+        }
+        self.pending_launch = None;
+        for stage in self.stages.iter_mut().filter(|s| s.visible) {
+            stage.finish_all_nodes();
+        }
+        self.retire_idle_stages(now_ns);
+        true
+    }
+
+    pub fn is_leaving(&self) -> bool {
+        self.stages.iter().any(|s| s.empty_at_ns.is_some())
+    }
+
+    /// Frees the tiles of stages that have left the screen.
+    pub fn empty_hidden_stages(&mut self, now_ns: u64) {
+        let mut emptied = false;
+        for stage in &mut self.stages {
+            if stage.empty_at_ns.is_some_and(|at| now_ns >= at) {
+                emptied |= stage.empty();
+            }
+        }
+        if emptied {
             let _ = unsafe { self.dev.dcomp.Commit() };
         }
     }
@@ -908,6 +1018,8 @@ impl HybridCompositor {
         self.pending_hidden_paint.clear();
         self.cancel_and_hide();
         self.pool.clear();
+        self.edge_fills.clear();
+        self.frame_skins.clear();
         let dev = SharedCompositorDevice::new()?;
         let stages = MonitorStage::build_all(displays, &dev)?;
         let _ = unsafe { dev.dcomp.Commit() };
@@ -921,6 +1033,7 @@ impl HybridCompositor {
 impl Drop for HybridCompositor {
     fn drop(&mut self) {
         self.cancel_and_hide();
+        self.empty_hidden_stages(u64::MAX);
         self.pool.clear();
     }
 }

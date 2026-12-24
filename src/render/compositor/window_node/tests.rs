@@ -22,28 +22,6 @@ fn source_content_scale_is_strictly_1_to_1_on_same_dpi_and_uniform_without_doubl
 }
 
 #[test]
-fn shrink_landing_keeps_a_complete_layout_over_a_newer_cropped_frame() {
-    let wide = TestImage::render_app_layout(320, 120, false);
-    let narrow = TestImage::render_app_layout(160, 120, false);
-    let shrink = TileTransitionShape::Shrink;
-    let start = plan_initial_authoritative_content(shrink, true, true, true);
-    assert_eq!(start.content, AuthoritativeContent::SourceSnapshot);
-    let button = [40, 40, 240, 255];
-    let cropped =
-        TestImage::composite_single_authoritative(start, 160, 120, [0; 4], Some(&wide), None, None);
-    assert_eq!(cropped.count_color_components(button), 0);
-
-    let (kind, image) = shrink_landing(shrink, Some(&cropped), || Some(&narrow)).unwrap();
-    assert_eq!(kind, AuthoritativeContent::CachedDestination);
-    assert_eq!(image.count_color_components(button), 1);
-    let (kind, image) = shrink_landing(shrink, Some(&narrow), || None).unwrap();
-    assert_eq!(kind, AuthoritativeContent::ValidatedDestination);
-    assert_eq!(image.count_color_components(button), 1);
-    assert!(shrink_landing::<&TestImage>(shrink, None, || None).is_none());
-    assert!(shrink_landing(TileTransitionShape::ConstantSize, None, || Some(&narrow)).is_none());
-}
-
-#[test]
 fn single_authoritative_invariant_holds_for_every_shape_and_phase() {
     let shapes = [
         TileTransitionShape::ConstantSize,
@@ -79,18 +57,6 @@ fn single_authoritative_invariant_holds_for_every_shape_and_phase() {
                         "shape={shape:?} cached={cached} violated single-authoritative invariant: {plan:?}"
                     );
                 }
-            }
-        }
-        for in_wait in [false, true] {
-            if let Some(repl) = plan_atomic_destination_replacement(shape, in_wait) {
-                assert_eq!(
-                    repl.visible_layout_layers(),
-                    1,
-                    "atomic replacement must display exactly 1 authoritative layout: {repl:?}"
-                );
-                assert!(repl.attach_validated_layer());
-                assert!(!repl.attach_source_layer());
-                assert!(!repl.attach_live_layer());
             }
         }
     }
@@ -368,9 +334,12 @@ fn pixel_compositor_never_duplicates_right_aligned_button_bottom_button_or_cente
     assert_eq!(f_cold.count_color_components(yellow_stale), 0);
     assert_eq!(f_cold.sidebar_right_edge(sidebar), 24);
 
-    // Provisional arrives while sliding (`in_wait = false`) -> atomic replacement!
-    let prov_plan =
-        plan_atomic_destination_replacement(cold_shape, false).expect("provisional replaces");
+    // The app's own frame replaces the stand-in, first while the tile moves.
+    let prov_plan = AuthoritativeLayerPlan {
+        content: AuthoritativeContent::ValidatedDestination,
+        show_backdrop_bands: false,
+        source_covers_end: true,
+    };
     let f_prov = TestImage::composite_single_authoritative(
         prov_plan,
         280,
@@ -385,10 +354,8 @@ fn pixel_compositor_never_duplicates_right_aligned_button_bottom_button_or_cente
     assert_eq!(f_prov.sidebar_right_edge(sidebar), 24);
 
     // Final validated replaces provisional at full width -> exact 1 copy of every control!
-    let val_plan =
-        plan_atomic_destination_replacement(cold_shape, true).expect("validated replaces");
     let f_val = TestImage::composite_single_authoritative(
-        val_plan,
+        prov_plan,
         320,
         120,
         backdrop,
@@ -419,15 +386,11 @@ fn pixel_compositor_never_duplicates_right_aligned_button_bottom_button_or_cente
     );
     assert_eq!(f_row.count_color_components(red_btn), 1);
     assert_eq!(f_row.sidebar_right_edge(sidebar), 24);
-
-    // Pure shrink holds complete source until landed, then cuts atomically in wait state.
-    assert!(plan_atomic_destination_replacement(TileTransitionShape::Shrink, false).is_none());
-    assert!(plan_atomic_destination_replacement(TileTransitionShape::Shrink, true).is_some());
 }
 
 #[cfg(windows)]
 mod direct_composition {
-    use super::layers::popout_scale_factors;
+    use super::layers::{CONTENT_BLEND_NS, popout_scale_factors};
     use super::*;
     use std::time::Instant;
 
@@ -463,10 +426,18 @@ mod direct_composition {
         let to = Pose::opaque(Rect::new(119, 911, 2729, 857));
 
         for easing in [Easing::Smooth, Easing::Glide, Easing::Linear] {
-            let mut node =
-                WindowNode::new(WindowId(1), &gpu, &device, 14.0, DEFAULT_BACKDROP_BGRA).unwrap();
+            let mut node = WindowNode::new(WindowId(1), &gpu, &device).unwrap();
             node.shape = TileTransitionShape::Reshape { cached_dest: false };
-            node.set_border_visible(true).unwrap();
+            let look = frame::FrameLook {
+                dpi: 168,
+                framed: true,
+                rounded: true,
+                dark: true,
+                active: true,
+                border_bgra: DEFAULT_BACKDROP_BGRA,
+            };
+            node.set_frame(&gpu, &device, &mut frame::FrameSkins::default(), look)
+                .unwrap();
             node.start_pose = from;
             node.current_pose = from;
             node.end_pose = to;
@@ -494,27 +465,6 @@ mod direct_composition {
             let begin = win_sched::begin_qpc_at(&device, Instant::now(), 0).unwrap();
             node.commit_gpu_animations(&device, area, from, to, timing, begin)
                 .unwrap();
-
-            let delay = timing.reshape_cut_delay_ns();
-            assert!((timing.sample(delay as f64 / timing.duration_ns as f64) - 0.5).abs() < 0.0001);
-            let cut = timing.start_ns + delay;
-            node.source_content_size = (from.rect.width, from.rect.height);
-            node.schedule_reshape(
-                &device,
-                Rc::new(node.backdrop_surface.clone()),
-                (to.rect.width, to.rect.height),
-                timing,
-                begin,
-            )
-            .unwrap();
-            node.last_composed_ns = Some(cut - 1);
-            assert!(node.before_reshape_cut(cut + 1));
-            assert_eq!(
-                node.source_content_size,
-                (from.rect.width, from.rect.height)
-            );
-            node.last_composed_ns = Some(cut);
-            assert!(!node.before_reshape_cut(cut + 1));
 
             // Verify X, Y, width, and height share identical normalized progress at every knot.
             for i in 0..ANIMATION_SEGMENTS {
@@ -567,13 +517,9 @@ mod direct_composition {
         let gpu = D3d11Context::new().unwrap();
         let device: IDCompositionDesktopDevice =
             unsafe { DCompositionCreateDevice3(gpu.dxgi_device()) }.unwrap();
-        let mut node =
-            WindowNode::new(WindowId(1), &gpu, &device, 0.0, DEFAULT_BACKDROP_BGRA).unwrap();
+        let mut node = WindowNode::new(WindowId(1), &gpu, &device).unwrap();
         let rect = Rect::new(0, 0, 64, 64);
-        let frozen = StillSource::DwmFrozen {
-            visual: unsafe { device.CreateVisual() }.unwrap(),
-            _thumb: SharedThumbHandle(0),
-        };
+        let frozen = StillSource::DwmFrozen(FrozenBands::blank(&device));
         let cached = StillSource::GpuSurface(Rc::new(node.backdrop_surface.clone()));
         for (shape, content, backing, expected) in [
             (
@@ -623,8 +569,6 @@ mod direct_composition {
                 Some(live),
                 None,
                 None,
-                DEFAULT_BACKDROP_BGRA,
-                false,
                 rect,
                 Pose::opaque(rect),
                 Pose::opaque(rect),
@@ -640,7 +584,7 @@ mod direct_composition {
             if content == AuthoritativeContent::CachedDestination {
                 assert!(node.has_validated_source_backing());
                 assert!(matches!(
-                    node.detached_thumbnail,
+                    node.detached_source,
                     Some(StillSource::DwmFrozen { .. })
                 ));
             }
@@ -653,13 +597,9 @@ mod direct_composition {
         let gpu = D3d11Context::new().unwrap();
         let device: IDCompositionDesktopDevice =
             unsafe { DCompositionCreateDevice3(gpu.dxgi_device()) }.unwrap();
-        let mut node =
-            WindowNode::new(WindowId(1), &gpu, &device, 0.0, DEFAULT_BACKDROP_BGRA).unwrap();
+        let mut node = WindowNode::new(WindowId(1), &gpu, &device).unwrap();
         let rect = Rect::new(0, 0, 64, 64);
-        let frozen = StillSource::DwmFrozen {
-            visual: unsafe { device.CreateVisual() }.unwrap(),
-            _thumb: SharedThumbHandle(0),
-        };
+        let frozen = StillSource::DwmFrozen(FrozenBands::blank(&device));
         let grow = TileTransitionShape::Grow {
             cached_dest: false,
             is_divider: false,
@@ -667,10 +607,19 @@ mod direct_composition {
         for (shape, requested, backing, with_live, expected, expected_covers) in [
             (
                 grow,
-                AuthoritativeContent::LiveWindow,
+                AuthoritativeContent::None,
                 None,
                 true,
                 AuthoritativeContent::None,
+                false,
+            ),
+            // Asked for by a hidden window that slides in without any picture.
+            (
+                grow,
+                AuthoritativeContent::LiveWindow,
+                None,
+                true,
+                AuthoritativeContent::LiveWindow,
                 false,
             ),
             (
@@ -709,8 +658,6 @@ mod direct_composition {
                 live,
                 None,
                 None,
-                DEFAULT_BACKDROP_BGRA,
-                false,
                 rect,
                 Pose::opaque(rect),
                 Pose::opaque(rect),
@@ -722,59 +669,90 @@ mod direct_composition {
         }
     }
 
+    /// DWM needs about 4 ms for every part, and the motion waits for all of them.
     #[test]
-    fn cold_shrink_binds_live_content_without_reusing_a_stale_surface() {
+    fn a_window_with_known_edges_is_frozen_in_one_piece() {
+        use crate::render::compositor::edge_fill::FillSurfaces;
         use windows::Win32::Graphics::DirectComposition::DCompositionCreateDevice3;
         let gpu = D3d11Context::new().unwrap();
         let device: IDCompositionDesktopDevice =
             unsafe { DCompositionCreateDevice3(gpu.dxgi_device()) }.unwrap();
-        let mut node =
-            WindowNode::new(WindowId(1), &gpu, &device, 0.0, DEFAULT_BACKDROP_BGRA).unwrap();
-        let begin = win_sched::begin_qpc_at(&device, Instant::now(), 0).unwrap();
-        assert!(
-            node.schedule_shrink_cut(&device, begin, 180_000_000, None)
-                .is_err()
-        );
-        node.live = Some(LiveThumbVisual {
-            hwnd: 1,
-            visual: unsafe { device.CreateVisual() }.unwrap(),
-            _thumb: SharedThumbHandle(0),
-            origin: (0, 0),
-        });
-        node.schedule_shrink_cut(&device, begin, 180_000_000, None)
+        let node = WindowNode::new(WindowId(1), &gpu, &device).unwrap();
+        let surface = || node.backdrop_surface.clone();
+        let parts = |fill: bool, bars: bool, axes| {
+            let known = fitted::Known {
+                fill: fill.then(|| {
+                    Rc::new(FillSurfaces {
+                        right: Some(surface()),
+                        bottom: Some(surface()),
+                    })
+                }),
+                bars: bars.then(|| Rc::new(surface())),
+            };
+            let size = (900, 700);
+            let margins = fitted::Margins::new(size, 120, None).only(axes);
+            let mut parts = Vec::new();
+            FrozenBands::capture(&device, size, margins, known, |part| {
+                parts.push(part);
+                Ok((unsafe { device.CreateVisual()? }, SharedThumbHandle(0)))
+            })
+            .unwrap()
+            .fit(&device, size, (1200, 900))
             .unwrap();
-        assert_eq!(node.authoritative, AuthoritativeContent::LiveWindow);
-        assert!(node.validated_surface.is_none());
-        let split = Rect::new(1494, 32, 1354, 1736);
-        let full = Rect::new(119, 32, 2729, 1736);
-        node.configure_layers(
-            &gpu,
-            &device,
-            AuthoritativeContent::CachedDestination,
-            Some(StillSource::GpuSurface(Rc::new(
-                node.backdrop_surface.clone(),
-            ))),
-            (full.width, full.height),
-            168,
-            168,
-            true,
-            None,
-            None,
-            None,
-            DEFAULT_BACKDROP_BGRA,
-            false,
-            full,
-            Pose::opaque(split),
-            Pose::opaque(full),
-            split,
-        )
-        .unwrap();
-        assert!(node.live.is_none());
-        assert!(node.detached_live.is_some());
-        node.reset_to_idle();
-        assert!(node.detached_live.is_none());
-        assert!(node.live.is_none());
-        assert_eq!(node.authoritative, AuthoritativeContent::None);
+            parts
+        };
+        for axes in [(true, false), (false, true), (true, true)] {
+            for (fill, bars) in [(true, true), (true, false), (false, true), (false, false)] {
+                let page = parts(fill, bars, axes);
+                assert_eq!(page.len(), 1, "{axes:?} {fill} {bars}");
+                assert_eq!((page[0].x, page[0].y), (0, 0));
+                assert!(page[0].width > 850 && page[0].height > 650);
+            }
+        }
+    }
+
+    #[test]
+    fn a_shrinking_tile_keeps_its_old_picture_until_the_new_layout_fits() {
+        use windows::Win32::Graphics::DirectComposition::DCompositionCreateDevice3;
+        let gpu = D3d11Context::new().unwrap();
+        let device: IDCompositionDesktopDevice =
+            unsafe { DCompositionCreateDevice3(gpu.dxgi_device()) }.unwrap();
+        let mut node = WindowNode::new(WindowId(1), &gpu, &device).unwrap();
+        node.shape = TileTransitionShape::Shrink;
+        node.source_backing = Some(StillSource::DwmFrozen(FrozenBands::blank(&device)));
+        node.authoritative = AuthoritativeContent::SourceSnapshot;
+        node.swap_after_ns = 100;
+        let origin = Instant::now();
+        let frame = |node: &WindowNode| SizedFrame {
+            surface: Rc::new(node.backdrop_surface.clone()),
+            size: (1, 1),
+            earlier: None,
+        };
+        let early = frame(&node);
+        node.show_frame(&device, early, false, origin, 50).unwrap();
+        // An interruption now continues from the picture on screen.
+        assert_eq!(node.authoritative, AuthoritativeContent::SourceSnapshot);
+        assert!(node.has_source_backing());
+        assert!(node.show_waiting_frame(&device, origin, 99).is_none());
+
+        // The rest of the motion hides the change, so it does not wait any longer.
+        node.motion = Some(moving(1_000_000_000));
+        assert_eq!(node.show_waiting_frame(&device, origin, 100), Some((1, 1)));
+        assert_eq!(
+            node.authoritative,
+            AuthoritativeContent::ValidatedDestination
+        );
+        assert!(node.show_waiting_frame(&device, origin, 101).is_none());
+
+        // A frame that turned out to be incomplete never shows.
+        node.blend_until_ns = None;
+        node.swap_after_ns = 200;
+        let late = frame(&node);
+        node.show_frame(&device, late, false, origin, 150).unwrap();
+        node.last_content_hash = Some(7);
+        node.drop_waiting_frame();
+        assert!(node.show_waiting_frame(&device, origin, 200).is_none());
+        assert_eq!(node.last_content_hash, None, "nobody has seen it");
     }
 
     #[test]
@@ -783,14 +761,10 @@ mod direct_composition {
         let gpu = D3d11Context::new().unwrap();
         let device: IDCompositionDesktopDevice =
             unsafe { DCompositionCreateDevice3(gpu.dxgi_device()) }.unwrap();
-        let mut node =
-            WindowNode::new(WindowId(1), &gpu, &device, 0.0, DEFAULT_BACKDROP_BGRA).unwrap();
+        let mut node = WindowNode::new(WindowId(1), &gpu, &device).unwrap();
         node.shape = TileTransitionShape::Shrink;
         for replaced in [false, true] {
-            node.source_backing = Some(StillSource::DwmFrozen {
-                visual: unsafe { device.CreateVisual() }.unwrap(),
-                _thumb: SharedThumbHandle(0),
-            });
+            node.source_backing = Some(StillSource::DwmFrozen(FrozenBands::blank(&device)));
             if replaced {
                 node.detach_source();
             }
@@ -809,26 +783,165 @@ mod direct_composition {
         let gpu = D3d11Context::new().unwrap();
         let device: IDCompositionDesktopDevice =
             unsafe { DCompositionCreateDevice3(gpu.dxgi_device()) }.unwrap();
-        let mut node =
-            WindowNode::new(WindowId(1), &gpu, &device, 0.0, DEFAULT_BACKDROP_BGRA).unwrap();
-        let visual = unsafe { device.CreateVisual() }.unwrap();
-        unsafe { node.source_layer.AddVisual(&visual, false, None) }.unwrap();
-        node.source_backing = Some(StillSource::DwmFrozen {
-            visual,
-            _thumb: SharedThumbHandle(0),
-        });
+        let mut node = WindowNode::new(WindowId(1), &gpu, &device).unwrap();
+        node.source_backing = Some(StillSource::DwmFrozen(FrozenBands::blank(&device)));
         let surface = Rc::new(node.backdrop_surface.clone());
+        let origin = Instant::now();
         for _ in 0..2 {
-            node.present_validated_gpu_surface(surface.clone(), (1, 1))
+            node.present_validated_gpu_surface(&device, surface.clone(), (1, 1), origin, 0)
                 .unwrap();
             assert!(!node.has_source_backing());
-            assert!(node.detached_thumbnail.is_some());
+            assert!(node.detached_source.is_some());
         }
         node.reset_to_idle();
-        assert!(node.detached_thumbnail.is_none());
-        node.source_backing = Some(StillSource::GpuSurface(surface.clone()));
-        node.present_validated_gpu_surface(surface.clone(), (1, 1))
-            .unwrap();
-        assert_eq!(Rc::strong_count(&surface), 2);
+        assert!(node.detached_source.is_none());
+        assert_eq!(Rc::strong_count(&surface), 1);
+    }
+
+    #[test]
+    fn a_new_picture_dissolves_in_over_the_one_on_screen_and_later_frames_join() {
+        use windows::Win32::Graphics::DirectComposition::DCompositionCreateDevice3;
+
+        let gpu = D3d11Context::new().unwrap();
+        let device: IDCompositionDesktopDevice =
+            unsafe { DCompositionCreateDevice3(gpu.dxgi_device()) }.unwrap();
+        let mut node = WindowNode::new(WindowId(1), &gpu, &device).unwrap();
+        let (narrow, wide) = (Rect::new(0, 0, 400, 300), Rect::new(0, 0, 900, 300));
+        node.shape = TileTransitionShape::Grow {
+            cached_dest: false,
+            is_divider: false,
+        };
+        node.configure_layers(
+            &gpu,
+            &device,
+            AuthoritativeContent::SourceSnapshot,
+            Some(StillSource::DwmFrozen(FrozenBands::blank(&device))),
+            (narrow.width, narrow.height),
+            96,
+            96,
+            false,
+            None,
+            None,
+            None,
+            wide,
+            Pose::opaque(narrow),
+            Pose::opaque(wide),
+            narrow,
+        )
+        .unwrap();
+        let origin = Instant::now();
+        let show = |node: &mut WindowNode, settled, now_ns| {
+            let surface = Rc::new(node.backdrop_surface.clone());
+            let frame = SizedFrame {
+                surface: surface.clone(),
+                size: (wide.width, wide.height),
+                earlier: None,
+            };
+            node.show_frame(&device, frame, settled, origin, now_ns)
+                .unwrap();
+            surface
+        };
+        assert_eq!(node.blend_until_ns, None);
+        node.motion = Some(moving(1_000_000_000));
+        let first = show(&mut node, false, MS);
+        let end = MS + CONTENT_BLEND_NS;
+        assert_eq!(node.blend_until_ns, Some(end));
+        // The old picture stays opaque below until the dissolve ends.
+        assert!(node.source_image.is_some());
+
+        // A dissolve is never cut off. The newest picture waits for its end.
+        let skipped = show(&mut node, false, end - 2 * MS);
+        let second = show(&mut node, false, end - MS);
+        assert_eq!(node.blend_until_ns, Some(end));
+        assert_eq!(Rc::strong_count(&skipped), 1);
+        assert!(node.show_waiting_frame(&device, origin, end - 1).is_none());
+        assert!(node.show_waiting_frame(&device, origin, end).is_some());
+        assert_eq!(node.blend_until_ns, Some(end + CONTENT_BLEND_NS));
+        assert!(Rc::strong_count(&first) > 1, "it is still below the second");
+
+        // An interruption takes the newest picture along.
+        let carried = node.take_visible_still().unwrap();
+        assert!(matches!(carried.still, StillSource::GpuSurface(_)));
+        assert_eq!(carried.size, (wide.width, wide.height));
+        assert!(node.take_visible_still().is_none());
+        drop(carried);
+        assert_eq!(Rc::strong_count(&second), 1);
+    }
+
+    /// A tile at rest changes once, even if the app paints its new size in two steps.
+    #[test]
+    fn a_resting_tile_waits_until_its_app_is_quiet() {
+        use windows::Win32::Graphics::DirectComposition::DCompositionCreateDevice3;
+
+        let gpu = D3d11Context::new().unwrap();
+        let device: IDCompositionDesktopDevice =
+            unsafe { DCompositionCreateDevice3(gpu.dxgi_device()) }.unwrap();
+        let origin = Instant::now();
+        let resting = || {
+            let mut node = WindowNode::new(WindowId(1), &gpu, &device).unwrap();
+            node.source_backing = Some(StillSource::DwmFrozen(FrozenBands::blank(&device)));
+            node.authoritative = AuthoritativeContent::SourceSnapshot;
+            node.motion = Some(moving(100 * MS));
+            node
+        };
+        let show = |node: &mut WindowNode, settled, now_ns| {
+            let frame = SizedFrame {
+                surface: Rc::new(node.backdrop_surface.clone()),
+                size: (1, 1),
+                earlier: None,
+            };
+            node.show_frame(&device, frame, settled, origin, now_ns)
+                .unwrap();
+        };
+        let shows_app = |node: &WindowNode| node.has_validated_gpu_surface;
+
+        let mut node = resting();
+        show(&mut node, false, 59 * MS);
+        assert!(shows_app(&node), "the tile still moves");
+
+        let mut node = resting();
+        show(&mut node, false, 200 * MS);
+        show(&mut node, false, 230 * MS);
+        assert!(node.show_waiting_frame(&device, origin, 293 * MS).is_none());
+        assert!(node.show_waiting_frame(&device, origin, 294 * MS).is_some());
+
+        // An app that never rests is shown anyway.
+        let mut node = resting();
+        for ms in (200..304).step_by(20) {
+            show(&mut node, false, ms * MS);
+            assert!(!shows_app(&node), "{ms}");
+        }
+        assert!(node.show_waiting_frame(&device, origin, 304 * MS).is_some());
+
+        // A confirmed picture does not have to wait.
+        let mut node = resting();
+        show(&mut node, true, 200 * MS);
+        assert!(shows_app(&node));
+    }
+
+    const MS: u64 = 1_000_000;
+
+    fn moving(duration_ns: u64) -> NodeMotion {
+        let mut timeline = crate::timeline::MotionTimeline::with_capacity(1);
+        timeline.set_motion(crate::config::MotionSection {
+            compositor_slides: true,
+            reflow_or_swap_ms: duration_ns / MS,
+            ..crate::config::MotionSection::DEFAULT
+        });
+        let (from, to) = (Rect::new(0, 0, 400, 300), Rect::new(0, 0, 900, 300));
+        let target = crate::timeline::TrackTarget {
+            window: WindowId(1),
+            start: Pose::opaque(from),
+            end: Pose::opaque(to),
+            native_scale: true,
+        };
+        let kind = crate::timeline::TransitionKind::ReflowOrSwap;
+        timeline.start_or_retarget(1, 0, kind, &[target]);
+        NodeMotion {
+            from,
+            to,
+            timing: timeline.resize_timing().unwrap(),
+            begin_qpc: 0,
+        }
     }
 }

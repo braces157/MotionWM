@@ -5,6 +5,8 @@ pub mod hooks;
 #[cfg(windows)]
 pub(crate) mod launcher_border;
 #[cfg(windows)]
+mod previews;
+#[cfg(windows)]
 mod shell;
 
 use std::fmt;
@@ -32,7 +34,12 @@ pub struct DiscoveredWindow {
 pub enum PlatformError {
     HandleInvalidOrReused(HandleFingerprint),
     AccessDenied(isize),
-    ApiFailed { api: &'static str, code: i32 },
+    /// The app is busy. It will show or hide its window once it answers.
+    NoAnswer(isize),
+    ApiFailed {
+        api: &'static str,
+        code: i32,
+    },
     UnsupportedPlatform,
 }
 
@@ -50,6 +57,7 @@ impl fmt::Display for PlatformError {
                     "access denied for elevated/inaccessible window {hwnd:#x}"
                 )
             }
+            Self::NoAnswer(hwnd) => write!(f, "window {hwnd:#x} does not answer"),
             Self::ApiFailed { api, code } => write!(f, "Win32 {api} failed (code={code:#x})"),
             Self::UnsupportedPlatform => write!(f, "Win32 backend requires Windows"),
         }
@@ -75,6 +83,14 @@ impl CloakState {
     pub fn is_uncloaked(self) -> bool {
         !self.app && !self.shell && !self.inherited
     }
+}
+
+/// A hidden window on top of the window order, and what was above it before.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub struct RaisedWindow {
+    pub fp: HandleFingerprint,
+    /// The nearest window first. Any of them can close in the meantime.
+    pub above: Vec<isize>,
 }
 
 /// Platform abstraction over native Win32 window placement, cloaking, bounds queries,
@@ -120,6 +136,26 @@ pub trait PlatformBackend {
         self.set_bounds(fp, target)
     }
     fn set_cloaked(&mut self, fp: HandleFingerprint, cloaked: bool) -> Result<(), PlatformError>;
+    fn restore_visibility(&mut self, fp: HandleFingerprint) -> Result<(), PlatformError> {
+        self.set_cloaked(fp, false)
+    }
+    /// Puts windows this manager has cloaked above all others, where they can paint.
+    /// Returns the ones that moved, from top to bottom in their old order.
+    fn raise_hidden(&mut self, _windows: &[HandleFingerprint]) -> Vec<RaisedWindow> {
+        Vec::new()
+    }
+    /// Puts them back below the windows they were under.
+    fn lower_hidden(&mut self, _windows: &[RaisedWindow]) {}
+    /// Whether Alt is down. Alt + Tab lists windows in their order.
+    fn holds_alt(&self) -> bool {
+        false
+    }
+    /// Whether the user looks at window previews, for example in Alt + Tab.
+    fn previews_open(&self) -> bool {
+        false
+    }
+    /// Lets Chromium windows paint although other windows cover them, or stops that.
+    fn wake_covered(&mut self, _on: bool) {}
     fn focus_window(&mut self, fp: HandleFingerprint) -> Result<(), PlatformError>;
     fn foreground_hwnd(&self) -> Option<isize>;
 
@@ -149,10 +185,116 @@ pub struct Win32Backend {
     shell: Option<shell::Shell>,
     preserve_cloak_marker: bool,
     styled: std::collections::HashSet<HandleFingerprint>,
+    preview_sign: Option<previews::PreviewSign>,
+    /// Windows that have not answered yet, whether they were asked to show up, and when.
+    unanswered: std::collections::HashMap<HandleFingerprint, (bool, std::time::Instant)>,
+    /// When the current command began to wait for apps, and how long it has waited.
+    waited: Option<(std::time::Instant, std::time::Duration)>,
 }
+
+/// How long a command waits for apps to hide or show their windows, all of them together.
+/// Most need 1 or 2 ms.
+#[cfg(windows)]
+const ANSWER_TIME: std::time::Duration = std::time::Duration::from_millis(8);
+/// A request waits for the app. It is not repeated before this.
+#[cfg(windows)]
+const ASK_AGAIN: std::time::Duration = std::time::Duration::from_secs(2);
+/// Later than this, it is another command.
+#[cfg(windows)]
+const COMMAND_TIME: std::time::Duration = std::time::Duration::from_millis(100);
 
 #[cfg(windows)]
 impl Win32Backend {
+    fn is_topmost(hwnd: isize) -> bool {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, GetWindowLongW, WS_EX_TOPMOST};
+        let style = unsafe { GetWindowLongW(HWND(hwnd as *mut _), GWL_EXSTYLE) };
+        style as u32 & WS_EX_TOPMOST.0 != 0
+    }
+
+    fn reorder(hwnd: isize, after: windows::Win32::Foundation::HWND) -> bool {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING,
+            SWP_NOSIZE, SetWindowPos,
+        };
+        let flags = SWP_ASYNCWINDOWPOS
+            | SWP_NOACTIVATE
+            | SWP_NOMOVE
+            | SWP_NOOWNERZORDER
+            | SWP_NOSENDCHANGING
+            | SWP_NOSIZE;
+        unsafe { SetWindowPos(HWND(hwnd as *mut _), Some(after), 0, 0, 0, 0, flags) }.is_ok()
+    }
+
+    /// Sorts `windows` the way they lie on screen, the lowest first.
+    pub fn sort_by_depth<T>(windows: &mut [T], hwnd: impl Fn(&T) -> isize) {
+        use windows::Win32::Foundation::{HWND, LPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::EnumWindows;
+        use windows::core::BOOL;
+
+        unsafe extern "system" fn each(hwnd: HWND, all: LPARAM) -> BOOL {
+            unsafe { &mut *(all.0 as *mut Vec<isize>) }.push(hwnd.0 as isize);
+            true.into()
+        }
+        if windows.len() < 2 {
+            return;
+        }
+        let mut all: Vec<isize> = Vec::with_capacity(512);
+        let _ = unsafe { EnumWindows(Some(each), LPARAM(&raw mut all as isize)) };
+        // One that is gone already lies below the others.
+        windows.sort_by_key(|w| {
+            let at = all.iter().position(|&h| h == hwnd(w));
+            std::cmp::Reverse(at.unwrap_or(usize::MAX))
+        });
+    }
+
+    /// `windows` from top to bottom, without those whose own dialogs are still visible.
+    /// A dialog always stays above its owner, so it would come along.
+    fn in_window_order(windows: &[HandleFingerprint]) -> Vec<RaisedWindow> {
+        use windows::Win32::Foundation::{HWND, LPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GW_OWNER, GetWindow, IsWindowVisible,
+        };
+        use windows::core::BOOL;
+
+        struct Order<'a> {
+            windows: &'a [HandleFingerprint],
+            others: Vec<isize>,
+            found: Vec<RaisedWindow>,
+            owners: Vec<isize>,
+        }
+        unsafe extern "system" fn each(hwnd: HWND, order: LPARAM) -> BOOL {
+            let order = unsafe { &mut *(order.0 as *mut Order<'_>) };
+            let id = hwnd.0 as isize;
+            if let Some(&fp) = order.windows.iter().find(|fp| fp.hwnd == id) {
+                order.found.push(RaisedWindow {
+                    fp,
+                    above: order.others.iter().rev().copied().collect(),
+                });
+            } else if unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                if !Win32Backend::is_topmost(id) {
+                    order.others.push(id);
+                }
+                if let Ok(owner) = unsafe { GetWindow(hwnd, GW_OWNER) }
+                    && shell::cloak_state(hwnd).is_ok_and(|state| state == 0)
+                {
+                    order.owners.push(owner.0 as isize);
+                }
+            }
+            true.into()
+        }
+        let mut order = Order {
+            windows,
+            others: Vec::with_capacity(64),
+            found: Vec::with_capacity(windows.len()),
+            owners: Vec::new(),
+        };
+        let _ = unsafe { EnumWindows(Some(each), LPARAM(&raw mut order as isize)) };
+        order.found.retain(|w| !order.owners.contains(&w.fp.hwnd));
+        order.found
+    }
+
     fn place_bounds(
         &mut self,
         fp: HandleFingerprint,
@@ -215,7 +357,26 @@ impl Win32Backend {
             shell: None,
             preserve_cloak_marker: true,
             styled: Default::default(),
+            preview_sign: None,
+            unanswered: Default::default(),
+            waited: None,
         }
+    }
+
+    /// Waits a moment for an app. Several busy apps in one command share the time.
+    fn wait_for(&mut self, done: impl Fn() -> bool) -> bool {
+        let begun = std::time::Instant::now();
+        let (since, spent) = self
+            .waited
+            .filter(|(since, _)| since.elapsed() < COMMAND_TIME)
+            .unwrap_or((begun, std::time::Duration::ZERO));
+        let mut answered = done();
+        while !answered && spent + begun.elapsed() < ANSWER_TIME {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            answered = done();
+        }
+        self.waited = Some((since, spent + begun.elapsed()));
+        answered
     }
 
     pub fn is_revealed(&self, fp: HandleFingerprint) -> bool {
@@ -716,14 +877,30 @@ impl PlatformBackend for Win32Backend {
     ) -> Result<(), PlatformError> {
         self.place_bounds(fp, target, true)
     }
+    fn restore_visibility(&mut self, fp: HandleFingerprint) -> Result<(), PlatformError> {
+        // A fresh backend cannot see a queued hide from the previous process.
+        // Queue the compensating show even when the window is still visible.
+        if fp.pid != std::process::id()
+            && self.is_window_valid(fp)
+            && !self.is_window_hidden(fp.hwnd)
+            && self.is_uncloaked(fp.hwnd)
+        {
+            let asked = (false, std::time::Instant::now());
+            self.unanswered.insert(fp, asked);
+        }
+        // Nothing moves on screen, so every window gets its own time.
+        self.waited = None;
+        self.set_cloaked(fp, false)
+    }
+
     fn set_cloaked(&mut self, fp: HandleFingerprint, cloaked: bool) -> Result<(), PlatformError> {
         use windows::Win32::Foundation::HWND;
         use windows::Win32::Graphics::Dwm::{
             DWM_CLOAKED_APP, DWM_CLOAKED_SHELL, DWMWA_CLOAK, DwmSetWindowAttribute,
         };
         use windows::Win32::UI::WindowsAndMessaging::{
-            IsWindowVisible, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-            SWP_SHOWWINDOW, SetWindowPos,
+            IsWindowVisible, SWP_ASYNCWINDOWPOS, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos,
         };
 
         if !self.is_window_valid(fp) {
@@ -734,8 +911,19 @@ impl PlatformBackend for Win32Backend {
         let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
         let local = fp.pid == std::process::id();
         let reveal_shell = !cloaked && shell::owns_cloak(fp);
+        // An earlier request for the opposite can still be on its way.
+        let asked = self.unanswered.remove(&fp);
+        let changed_mind = asked.is_some_and(|(show, _)| show == cloaked);
+        if let Some((show, at)) = asked
+            && !changed_mind
+            && visible == cloaked
+            && at.elapsed() < ASK_AGAIN
+        {
+            self.unanswered.insert(fp, (show, at));
+            return Err(PlatformError::NoAnswer(fp.hwnd));
+        }
         if cloaked {
-            if !visible || state != 0 {
+            if (!visible || state != 0) && !changed_mind {
                 return Ok(());
             }
             // SWP_HIDEWINDOW can replace a live Chromium thumbnail with an app icon.
@@ -773,7 +961,7 @@ impl PlatformBackend for Win32Backend {
         } else if state != 0 && !(local && state == DWM_CLOAKED_APP) {
             // For example, the user moved the app to a different virtual desktop.
             return Err(PlatformError::AccessDenied(fp.hwnd));
-        } else if state == 0 && visible {
+        } else if state == 0 && visible && !changed_mind {
             return Ok(());
         }
 
@@ -794,7 +982,7 @@ impl PlatformBackend for Win32Backend {
                 api: "DwmSetWindowAttribute(DWMWA_CLOAK)",
                 code: e.code().0,
             })?;
-        } else if visible == cloaked {
+        } else if visible == cloaked || changed_mind {
             // Shell-less apps and windows hidden by older MotionWM builds.
             let visibility = if cloaked {
                 SWP_HIDEWINDOW
@@ -809,19 +997,93 @@ impl PlatformBackend for Win32Backend {
                     0,
                     0,
                     0,
-                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | visibility,
+                    SWP_ASYNCWINDOWPOS
+                        | SWP_NOACTIVATE
+                        | SWP_NOMOVE
+                        | SWP_NOSIZE
+                        | SWP_NOZORDER
+                        | visibility,
                 )
             }
             .map_err(|e| PlatformError::ApiFailed {
                 api: "SetWindowPos(visibility)",
                 code: e.code().0,
             })?;
+            // A busy app must not hold up the command and every other window.
+            let answered = self.wait_for(|| unsafe { IsWindowVisible(hwnd) }.as_bool() != cloaked);
+            if !answered || changed_mind {
+                self.unanswered
+                    .retain(|&fp, _| Self::current_pid(fp.hwnd) == Some(fp.pid));
+                let asked = (!cloaked, std::time::Instant::now());
+                self.unanswered.insert(fp, asked);
+            }
+            if !answered {
+                return Err(PlatformError::NoAnswer(fp.hwnd));
+            }
         }
         let hidden = !unsafe { IsWindowVisible(hwnd) }.as_bool() || shell::cloak_state(hwnd)? != 0;
         if hidden != cloaked {
             return Err(PlatformError::AccessDenied(fp.hwnd));
         }
         Ok(())
+    }
+
+    fn raise_hidden(&mut self, windows: &[HandleFingerprint]) -> Vec<RaisedWindow> {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{HWND_TOP, IsHungAppWindow};
+        let mut raised = Self::in_window_order(windows);
+        // The lowest one first keeps their order.
+        raised.reverse();
+        raised.retain(|&RaisedWindow { fp, .. }| {
+            let hwnd = HWND(fp.hwnd as *mut _);
+            self.is_window_valid(fp)
+                && shell::owns_cloak(fp)
+                && !self.is_uncloaked(fp.hwnd)
+                && !Self::is_topmost(fp.hwnd)
+                // It would only move once it answers again, perhaps in front of the user.
+                && !unsafe { IsHungAppWindow(hwnd) }.as_bool()
+                && Self::reorder(fp.hwnd, HWND_TOP)
+        });
+        raised.reverse();
+        raised
+    }
+
+    fn lower_hidden(&mut self, windows: &[RaisedWindow]) {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+        // Windows of different apps move at different times, so none of them is placed
+        // relative to another one. The lowest one first keeps their order.
+        for RaisedWindow { fp, above } in windows.iter().rev() {
+            // An app that made itself topmost meanwhile would lose that.
+            if !self.is_window_valid(*fp) || Self::is_topmost(fp.hwnd) {
+                continue;
+            }
+            let anchor = above.iter().find(|&&h| {
+                unsafe { IsWindow(Some(HWND(h as *mut _))) }.as_bool() && !Self::is_topmost(h)
+            });
+            if let Some(&h) = anchor {
+                Self::reorder(fp.hwnd, HWND(h as *mut _));
+            }
+        }
+    }
+
+    fn holds_alt(&self) -> bool {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_MENU};
+        let alt = unsafe { GetAsyncKeyState(i32::from(VK_MENU.0)) };
+        alt < 0
+    }
+
+    fn previews_open(&self) -> bool {
+        self.foreground_hwnd().is_some_and(previews::is_switcher)
+    }
+
+    fn wake_covered(&mut self, on: bool) {
+        if on && self.preview_sign.is_none() {
+            self.preview_sign = previews::PreviewSign::new();
+        }
+        if let Some(sign) = &self.preview_sign {
+            sign.show(on);
+        }
     }
 
     fn focus_window(&mut self, fp: HandleFingerprint) -> Result<(), PlatformError> {

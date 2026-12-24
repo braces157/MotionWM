@@ -98,8 +98,8 @@ pub mod live {
     use crate::recovery::{EMERGENCY_STOP_EVENT_NAME, RecoveryJournal};
     use crate::render::clock::CompositorPacer;
     use crate::render::compositor::ActiveRenderer;
+    use crate::render::compositor::scene::Occasion;
     use crate::rules::{RuleEngine, WindowIdentity, WindowRuleAction};
-    use crate::timeline::{TrackTarget, TransitionKind};
     use crate::win32::events::{SystemEvent, SystemEventWindow, WinEventWatcher, take_mouse_moved};
     use crate::win32::hooks::KeyboardHookGuard;
     use crate::win32::launcher_border::LauncherBorder;
@@ -231,6 +231,17 @@ pub mod live {
         last_wm_tick: u64,
         last_input: u32,
         last_key_seq: u64,
+        command_key_seq: u64,
+        /// The keys that apps had received when the last command ran.
+        keys_before_command: u64,
+        /// The user has clicked or typed since that command.
+        took_over: bool,
+        /// A click on a bar can start a command. The button is still down then, and that
+        /// is no click into an app.
+        mouse_was_down: bool,
+        /// Pictures that may still be taken before the command key is released.
+        looks_left: u32,
+        looked_at: Instant,
         cursor: Option<(i32, i32)>,
         title_foreground: Option<isize>,
     }

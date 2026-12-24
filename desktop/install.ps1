@@ -29,7 +29,6 @@ if ($RunAsAdmin -and -not $isAdmin) {
 $root = Split-Path -Parent $PSScriptRoot
 $engine = Join-Path $root 'target\release\motionwm.exe'
 $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-$icon = Join-Path $root 'assets\brand\icons\motionwm.ico'
 $installDir = Join-Path $env:LOCALAPPDATA 'Programs\MotionWM'
 $tray = Join-Path $installDir 'MotionWMTray.exe'
 $configDir = Join-Path $env:APPDATA 'MotionWM'
@@ -69,18 +68,11 @@ if ($EngineOnly) {
     Write-Host 'Updated MotionWM. Choose Start tiling in the tray or open MotionWM from Start.'
     return
 }
-$options = @(
-    '/nologo', '/target:winexe', '/platform:x64', '/langversion:5', '/optimize+'
-    '/reference:System.Windows.Forms.dll', '/reference:System.Drawing.dll'
-    "/win32icon:$icon", "/out:$(Join-Path $installDir 'MotionWMTray.new.exe')"
-)
-& $compiler @options (Join-Path $PSScriptRoot 'MotionWMTray.cs') (Join-Path $PSScriptRoot 'WincastShortcut.cs')
-if ($LASTEXITCODE -ne 0) {
-    throw 'Tray compilation failed.'
-}
+& (Join-Path $PSScriptRoot 'build-tray.ps1') -Destination (Join-Path $installDir 'MotionWMTray.new.exe')
 & (Join-Path $PSScriptRoot 'build-settings.ps1') -Destination (Join-Path $installDir 'MotionWMSettings.new.exe')
 Move-Item -LiteralPath (Join-Path $installDir 'MotionWMSettings.new.exe') -Destination (Join-Path $installDir 'MotionWMSettings.exe') -Force
 Copy-Item -LiteralPath $engine -Destination (Join-Path $installDir 'motionwm.exe') -Force
+Copy-Item -LiteralPath (Join-Path $root 'config.example.toml') -Destination $installDir -Force
 Move-Item -LiteralPath (Join-Path $installDir 'MotionWMTray.new.exe') -Destination $tray -Force
 
 $programs = [Environment]::GetFolderPath('Programs', 'Create')

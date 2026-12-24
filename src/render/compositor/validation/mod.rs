@@ -16,6 +16,7 @@
 mod analysis;
 #[cfg(windows)]
 mod gpu;
+mod page;
 mod profiler;
 #[cfg(windows)]
 mod sampling;
@@ -25,15 +26,20 @@ mod tests;
 pub use analysis::{analyze_resize_grid, analyze_tile_grid};
 #[cfg(windows)]
 pub use gpu::{GpuGridValidator, PendingGridTicket};
+#[cfg(test)]
+pub(in crate::render::compositor) use page::tests as page_tests;
+pub(in crate::render::compositor) use page::{EarlierPage, PageState, PageTracker};
+pub use page::{MAX_PAGE_CELLS, PageMap};
 pub use profiler::{
     AppRepaintProfiler, AppRepaintStats, CategoryRepaintStats, ClientEngineHint, TransitionCategory,
 };
+#[cfg(windows)]
+pub(in crate::render::compositor) use sampling::compile_shader;
 
 use crate::render::compositor::diagnostics::RejectReason;
 
 pub const GRID_DIM: usize = 16;
 pub const GRID_CELLS: usize = GRID_DIM * GRID_DIM;
-pub(super) const REFLOW_DIM: usize = GRID_DIM / 2;
 pub const STRIP_CELLS: usize = GRID_DIM;
 /// 256 full-grid cells + 16 right outer-edge/strip + 16 bottom outer-edge/strip
 /// + 16 right seam-band + 16 bottom seam-band = 320 cells (5 KiB per slot).
@@ -42,7 +48,7 @@ const SUBGRID_SAMPLES_PER_CELL: u32 = 36; // 6x6 samples per tile
 const FLAT_SPREAD_MAX: u32 = 4;
 
 /// Full 16x16 grid plus dedicated GPU-sampled outer-edge and seam resize strips.
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+#[derive(Clone, Eq, PartialEq, Debug)]
 pub struct ResizeGridResult {
     pub full: [TileCell; GRID_CELLS],
     pub right_strip: [TileCell; STRIP_CELLS],
@@ -53,6 +59,11 @@ pub struct ResizeGridResult {
     pub has_bottom_strip: bool,
     pub has_right_seam: bool,
     pub has_bottom_seam: bool,
+    /// Only for windows whose page is followed, and never without a compute shader.
+    pub page: Option<PageMap>,
+    /// Every sampled color of this HDR capture exists in an ordinary window as well. Never
+    /// set without a compute shader.
+    pub fits_sdr: bool,
 }
 
 impl Default for ResizeGridResult {
@@ -67,6 +78,8 @@ impl Default for ResizeGridResult {
             has_bottom_strip: false,
             has_right_seam: false,
             has_bottom_seam: false,
+            page: None,
+            fits_sdr: false,
         }
     }
 }
@@ -82,7 +95,8 @@ pub struct TileCell {
     pub w1: u32,
     /// Packed average BGRA: `b | (g << 8) | (r << 16) | (a << 24)`.
     pub w2: u32,
-    /// Low 8: `min_luma`, 8..16: `max_luma`, 16..24: `avg_chroma`, 24..32: reserved.
+    /// Low 8: `min_luma`, 8..16: `max_luma`, 16..24: `avg_chroma`, 24..32: samples
+    /// brighter than the white of ordinary windows, or more colorful than sRGB.
     pub w3: u32,
 }
 
@@ -140,6 +154,11 @@ impl TileCell {
     }
 
     #[inline]
+    pub fn beyond_sdr_count(self) -> u32 {
+        self.w3 >> 24
+    }
+
+    #[inline]
     pub fn is_flat(self) -> bool {
         self.spread() <= FLAT_SPREAD_MAX && self.edge_count() == 0
     }
@@ -153,7 +172,6 @@ impl TileCell {
 pub struct SafeEdgeBands {
     pub right_bands: [[u8; 4]; GRID_DIM],
     pub bottom_bands: [[u8; 4]; GRID_DIM],
-    pub reflow_colors: [[u8; 4]; REFLOW_DIM * REFLOW_DIM],
 }
 
 /// Complete structural summary derived from a 16x16 frame grid plus exposed bands.
@@ -189,6 +207,11 @@ pub struct FrameAnalysis {
     pub edge_bands: Option<SafeEdgeBands>,
     pub content_hash: u64,
     pub exposed_hash: u64,
+    /// The new area is one flat color. The app has not painted it.
+    pub exposed_blank: bool,
+    /// The flattest dark band has a color that the old area shows too, so it is
+    /// part of the page and not a gutter.
+    pub dark_band_in_page: bool,
     pub narrow_vertical_only: bool,
     pub narrow_marginal_strip: bool,
     pub large_horizontal_growth: bool,
@@ -196,110 +219,30 @@ pub struct FrameAnalysis {
 }
 
 impl FrameAnalysis {
-    /// Evidence for a painted dark outer margin on two-tile reflows.
-    /// A painted toolbar above a blank pane cannot satisfy all four quadrants.
-    pub(super) fn painted_margin_preview(&self) -> bool {
-        !self.worst_band_is_seam && self.has_painted_quadrants()
+    /// Whether the frame shows the app's own layout at the new size, and so
+    /// looks better than any stand-in. It may still change. Retiring the
+    /// overlay needs the stricter [`evaluate_frame_analysis`].
+    pub(in crate::render::compositor) fn shows_app_layout(&self, is_transparent_app: bool) -> bool {
+        let gutter = self.worst_band_dark_flat_ratio >= 0.85 && !self.dark_band_in_page;
+        self.exposed_cells > 0
+            && self.is_opaque(is_transparent_app)
+            && !self.exposed_blank
+            && !gutter
     }
 
-    fn painted_oled_content(&self) -> bool {
-        self.exposed_opaque_ratio >= 0.99
-            && self.worst_band_opaque_ratio >= 0.99
-            && self
-                .unexposed_bg_bgr
-                .is_some_and(|bg| bg.iter().all(|&c| c <= 6))
-            && self
-                .worst_band_dark_bgr
-                .is_some_and(|bg| bg.iter().all(|&c| c <= 6))
-            && !self.worst_band_is_seam
-            && self.exposed_flat_ratio <= 0.55
-            && self.quadrant_edges.iter().all(|&q| q >= 2.)
+    /// Whether a part of the new area is still empty in an app that has no transparent ones.
+    pub(in crate::render::compositor) fn has_hole(&self, is_transparent_app: bool) -> bool {
+        self.exposed_cells > 0
+            && !is_transparent_app
+            && self.unexposed_opaque_ratio >= 0.90
+            && (self.exposed_opaque_ratio < 0.75 || self.worst_band_opaque_ratio < 0.75)
     }
 
-    pub(super) fn painted_oled_preview(&self) -> bool {
-        self.large_horizontal_growth
-            && !self.large_vertical_growth
-            && self.painted_oled_content()
-            && self.seam_dark_cols == 0
-            && self.seam_dark_rows == 0
-            && self.max_contiguous_dark_px <= self.exposed_span_px / 6
-            && self.exposed_non_black_ratio >= 0.05
-            && self.exposed_edge_density >= 2.
-    }
-
-    // A tall OLED page can have very little nonblack area along a text
-    // baseline. Require detail in every row and quadrant, including content
-    // in the darkest strip. A blank bottom pane or solid seam fails here.
-    pub(super) fn painted_tall_browser_preview(&self) -> bool {
-        self.large_vertical_growth
-            && !self.large_horizontal_growth
-            && self.painted_oled_content()
-            && self.worst_band_non_black_ratio > 0.
-            && self.dark_rows == 0
-            && self.max_contiguous_dark_px == 0
-            && self.exposed_non_black_ratio >= 0.08
-            && self.exposed_edge_density >= 4.
-    }
-
-    pub(super) fn painted_wide_browser_preview(&self) -> bool {
-        self.painted_oled_preview()
-            && self.worst_band_non_black_ratio > 0.05
-            && self.dark_cols & (1 << (GRID_DIM - 1)) == 0
-            && self.exposed_edge_density >= 4.
-    }
-
-    pub(super) fn painted_horizontal_preview(&self) -> bool {
-        let [tl, tr, bl, br] = self.quadrant_edges;
-        self.large_horizontal_growth
-            && !self.large_vertical_growth
-            && self.seam_dark_cols == 0
-            && self.seam_dark_rows == 0
-            && !self.worst_band_is_seam
-            && self.worst_band_opaque_ratio >= 0.99
-            && self.worst_band_non_black_ratio >= 0.95
-            && self.exposed_opaque_ratio >= 0.99
-            && self.exposed_non_black_ratio >= 0.95
-            && self.max_contiguous_dark_px <= self.exposed_span_px / 4
-            && tl >= 1.0
-            && tr >= 1.0
-            && tr >= tl * 0.5
-            && (br >= 0.8 || (bl <= 0.25 && br <= 0.25))
-            && self
-                .unexposed_bg_bgr
-                .zip(self.worst_band_dark_bgr)
-                .is_some_and(|(bg, margin)| bgr_matches_close(bg, margin, 8))
-    }
-
-    pub(super) fn matches_cached_seam(
-        &self,
-        cached_edges: f32,
-        cached_dark_cols: u16,
-        cached_dark_rows: u16,
-    ) -> bool {
-        self.worst_band_is_seam
-            && (self.seam_dark_cols != 0 || self.seam_dark_rows != 0)
-            && (self.seam_dark_cols & !cached_dark_cols) == 0
-            && (self.seam_dark_rows & !cached_dark_rows) == 0
-            && self.worst_band_opaque_ratio >= 0.99
-            && self.worst_band_non_black_ratio >= 0.95
-            && self.max_contiguous_dark_px <= self.exposed_span_px / 6
-            && self.exposed_flat_ratio <= 0.65
-            && cached_edges >= 1.0
-            && (self.interior_edge_density - cached_edges).abs() <= cached_edges * 0.10
-            && self.has_painted_quadrants()
-    }
-
-    fn has_painted_quadrants(&self) -> bool {
-        self.exposed_opaque_ratio >= 0.99
-            && self.exposed_non_black_ratio >= 0.95
-            && self.exposed_flat_ratio <= 0.80
-            && self.exposed_edge_density >= 1.0
-            && self.quadrant_edges.iter().all(|&edges| edges >= 0.8)
-            && self.max_contiguous_dark_px <= self.exposed_span_px / 3
-            && self
-                .unexposed_bg_bgr
-                .zip(self.worst_band_dark_bgr)
-                .is_some_and(|(bg, margin)| bgr_matches_close(bg, margin, 8))
+    /// Whether the app has drawn something everywhere in the new area.
+    pub(in crate::render::compositor) fn is_opaque(&self, is_transparent_app: bool) -> bool {
+        is_transparent_app
+            || self.unexposed_opaque_ratio < 0.90
+            || (self.exposed_opaque_ratio >= 0.99 && self.worst_band_opaque_ratio >= 0.99)
     }
 }
 
@@ -447,28 +390,9 @@ pub fn extract_safe_edge_bands(
     smooth_spikes(&mut right_bands);
     smooth_spikes(&mut bottom_bands);
 
-    // Average 2x2 blocks from the existing readback. The reflow backdrop
-    // carries only broad colors, never a second copy of the UI.
-    let reflow_colors = std::array::from_fn(|i| {
-        let tl = (i / REFLOW_DIM) * 2 * GRID_DIM + (i % REFLOW_DIM) * 2;
-        let colors = [tl, tl + 1, tl + GRID_DIM, tl + GRID_DIM + 1].map(|n| {
-            if cells[n].opaque_count() >= 30 {
-                cells[n].avg_bgra()
-            } else {
-                fallback
-            }
-        });
-        let mut color = fallback;
-        for c in 0..3 {
-            let avg = colors.iter().map(|p| u16::from(p[c])).sum::<u16>() / 4;
-            color[c] = ((avg + u16::from(fallback[c])) / 2) as u8;
-        }
-        color
-    });
     SafeEdgeBands {
         right_bands,
         bottom_bands,
-        reflow_colors,
     }
 }
 
@@ -585,10 +509,7 @@ pub fn evaluate_frame_analysis(
     //    Check both aggregate opacity and localized per-band opacity (`worst_band_opaque_ratio`),
     //    while respecting known transparent surfaces (either flagged or observed translucent in
     //    the pre-resize unexposed region).
-    let effectively_transparent = is_transparent_app || analysis.unexposed_opaque_ratio < 0.90;
-    if !effectively_transparent
-        && (analysis.exposed_opaque_ratio < 0.75 || analysis.worst_band_opaque_ratio < 0.75)
-    {
+    if analysis.has_hole(is_transparent_app) {
         return FrameVerdict::Rejected(RejectReason::UnpaintedAlpha);
     }
 

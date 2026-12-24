@@ -9,8 +9,8 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_SRV, D3D11_TEXTURE2D_DESC,
     D3D11_UAV_DIMENSION_BUFFER, D3D11_UNORDERED_ACCESS_VIEW_DESC,
     D3D11_UNORDERED_ACCESS_VIEW_DESC_0, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC,
-    D3D11_USAGE_STAGING, ID3D11Buffer, ID3D11ComputeShader, ID3D11ShaderResourceView,
-    ID3D11Texture2D, ID3D11UnorderedAccessView,
+    D3D11_USAGE_STAGING, ID3D11Buffer, ID3D11ComputeShader, ID3D11Device, ID3D11DeviceContext,
+    ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11UnorderedAccessView,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_UNKNOWN,
@@ -18,7 +18,10 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING;
 
-use super::sampling::{compile_grid_cs_bytecode, scrgb_to_bgra, summarize_2x2_to_cell};
+use super::page::{MAX_PAGE_CELLS, PageGrid, PageMap};
+use super::sampling::{
+    compile_grid_cs_bytecode, compile_page_cs_bytecode, scrgb_to_bgra, summarize_2x2_to_cell,
+};
 use super::{GRID_CELLS, GRID_DIM, RESIZE_GRID_CELLS, ResizeGridResult, STRIP_CELLS, TileCell};
 use crate::render::d3d11::D3d11Context;
 
@@ -44,8 +47,29 @@ struct GridParams {
     pad1: u32,
 }
 
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct PageParams {
+    grid: PageGrid,
+    scrgb_scale: f32,
+}
+
+const GRID_BYTES: usize = std::mem::size_of::<TileCell>() * RESIZE_GRID_CELLS;
+const PAGE_BYTES: usize = std::mem::size_of::<u32>() * MAX_PAGE_CELLS;
+
+/// A second pass over the frame that writes a [`PageMap`].
+struct PagePass {
+    shader: ID3D11ComputeShader,
+    cbuffer: ID3D11Buffer,
+    cells: ID3D11Buffer,
+    view: ID3D11UnorderedAccessView,
+}
+
 struct ComputeReadbackSlot {
     buffer: ID3D11Buffer,
+    /// The page cells behind the grid, and the display scale they were taken at.
+    page: Option<(PageGrid, u32)>,
+    hdr: bool,
     in_use: bool,
     version: u64,
     has_right_strip: bool,
@@ -80,6 +104,7 @@ pub struct GpuGridValidator {
     cbuffer: Option<ID3D11Buffer>,
     uav_buf: Option<ID3D11Buffer>,
     uav: Option<ID3D11UnorderedAccessView>,
+    page_pass: Option<PagePass>,
     compute_slots: Vec<ComputeReadbackSlot>,
     fallback_slots: Vec<FallbackReadbackSlot>,
     next_version: u64,
@@ -94,6 +119,104 @@ pub struct PendingGridTicket {
     pub is_compute: bool,
 }
 
+/// An 8-bit picture keeps such a window as it is. Its rounded corners may be transparent.
+/// This looks at samples, about 30 pixels apart in a maximized window. A smaller highlight
+/// can slip through and is as bright as white until the motion is over.
+fn fits_sdr(cells: &[TileCell; GRID_CELLS]) -> bool {
+    let at_edge = |i: usize| i == 0 || i == GRID_DIM - 1;
+    let is_corner = |i: usize| at_edge(i % GRID_DIM) && at_edge(i / GRID_DIM);
+    cells
+        .iter()
+        .enumerate()
+        .all(|(i, c)| c.beyond_sdr_count() == 0 && (is_corner(i) || c.avg_bgra()[3] == 255))
+}
+
+fn constant_buffer(dev: &ID3D11Device, bytes: usize) -> Option<ID3D11Buffer> {
+    let desc = D3D11_BUFFER_DESC {
+        ByteWidth: bytes as u32,
+        Usage: D3D11_USAGE_DYNAMIC,
+        BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+        CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+        MiscFlags: 0,
+        StructureByteStride: 0,
+    };
+    let mut buffer = None;
+    unsafe { dev.CreateBuffer(&desc, None, Some(&mut buffer)) }.ok()?;
+    buffer
+}
+
+/// A buffer that a shader fills with `count` cells.
+fn cells_buffer(
+    dev: &ID3D11Device,
+    stride: u32,
+    count: u32,
+) -> Option<(ID3D11Buffer, ID3D11UnorderedAccessView)> {
+    let desc = D3D11_BUFFER_DESC {
+        ByteWidth: stride * count,
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_UNORDERED_ACCESS.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: D3D11_RESOURCE_MISC_BUFFER_STRUCTURED.0 as u32,
+        StructureByteStride: stride,
+    };
+    let mut buffer = None;
+    unsafe { dev.CreateBuffer(&desc, None, Some(&mut buffer)) }.ok()?;
+    let buffer = buffer?;
+    let view_desc = D3D11_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_UNKNOWN,
+        ViewDimension: D3D11_UAV_DIMENSION_BUFFER,
+        Anonymous: D3D11_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Buffer: D3D11_BUFFER_UAV {
+                FirstElement: 0,
+                NumElements: count,
+                Flags: 0,
+            },
+        },
+    };
+    let mut view = None;
+    unsafe { dev.CreateUnorderedAccessView(&buffer, Some(&view_desc), Some(&mut view)) }.ok()?;
+    Some((buffer, view?))
+}
+
+/// The caller holds the context lock.
+unsafe fn write_params<T: Copy>(
+    ctx: &ID3D11DeviceContext,
+    buffer: &ID3D11Buffer,
+    value: &T,
+) -> bool {
+    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+    unsafe {
+        if ctx
+            .Map(buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+            .is_err()
+        {
+            return false;
+        }
+        mapped.pData.cast::<T>().write_unaligned(*value);
+        ctx.Unmap(buffer, 0);
+    }
+    true
+}
+
+/// The caller holds the context lock.
+unsafe fn copy_bytes(
+    ctx: &ID3D11DeviceContext,
+    from: &ID3D11Buffer,
+    bytes: usize,
+    to: &ID3D11Buffer,
+    at: usize,
+) {
+    let range = D3D11_BOX {
+        left: 0,
+        top: 0,
+        front: 0,
+        right: bytes as u32,
+        bottom: 1,
+        back: 1,
+    };
+    unsafe { ctx.CopySubresourceRegion(to, 0, at as u32, 0, 0, from, 0, Some(&range)) };
+}
+
 impl GpuGridValidator {
     pub fn new(d3d11: D3d11Context) -> Self {
         let mut validator = Self {
@@ -102,6 +225,7 @@ impl GpuGridValidator {
             cbuffer: None,
             uav_buf: None,
             uav: None,
+            page_pass: None,
             compute_slots: Vec::with_capacity(INITIAL_COMPUTE_SLOTS),
             fallback_slots: Vec::with_capacity(INITIAL_FALLBACK_SLOTS),
             next_version: 1,
@@ -132,7 +256,7 @@ impl GpuGridValidator {
     }
 
     fn create_compute_staging_buffer(&self) -> Option<ID3D11Buffer> {
-        let total_bytes = (std::mem::size_of::<TileCell>() * RESIZE_GRID_CELLS) as u32;
+        let total_bytes = (GRID_BYTES + PAGE_BYTES) as u32;
         let stg_desc = D3D11_BUFFER_DESC {
             ByteWidth: total_bytes,
             Usage: D3D11_USAGE_STAGING,
@@ -191,54 +315,14 @@ impl GpuGridValidator {
             return;
         };
 
-        let cb_desc = D3D11_BUFFER_DESC {
-            ByteWidth: std::mem::size_of::<GridParams>() as u32,
-            Usage: D3D11_USAGE_DYNAMIC,
-            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
-            CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
-            MiscFlags: 0,
-            StructureByteStride: 0,
-        };
-        let mut cb = None;
-        if unsafe { dev.CreateBuffer(&cb_desc, None, Some(&mut cb)) }.is_err() {
-            return;
-        }
-
-        let stride = std::mem::size_of::<TileCell>() as u32;
-        let total_bytes = stride * RESIZE_GRID_CELLS as u32;
-        let uav_desc = D3D11_BUFFER_DESC {
-            ByteWidth: total_bytes,
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: D3D11_BIND_UNORDERED_ACCESS.0 as u32,
-            CPUAccessFlags: 0,
-            MiscFlags: D3D11_RESOURCE_MISC_BUFFER_STRUCTURED.0 as u32,
-            StructureByteStride: stride,
-        };
-        let mut uav_buf = None;
-        if unsafe { dev.CreateBuffer(&uav_desc, None, Some(&mut uav_buf)) }.is_err() {
-            return;
-        }
-        let Some(uav_buf) = uav_buf else {
+        let cb = constant_buffer(dev, std::mem::size_of::<GridParams>());
+        let Some((uav_buf, uav)) = cells_buffer(
+            dev,
+            std::mem::size_of::<TileCell>() as u32,
+            RESIZE_GRID_CELLS as u32,
+        ) else {
             return;
         };
-
-        let view_desc = D3D11_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_UNKNOWN,
-            ViewDimension: D3D11_UAV_DIMENSION_BUFFER,
-            Anonymous: D3D11_UNORDERED_ACCESS_VIEW_DESC_0 {
-                Buffer: D3D11_BUFFER_UAV {
-                    FirstElement: 0,
-                    NumElements: RESIZE_GRID_CELLS as u32,
-                    Flags: 0,
-                },
-            },
-        };
-        let mut uav = None;
-        if unsafe { dev.CreateUnorderedAccessView(&uav_buf, Some(&view_desc), Some(&mut uav)) }
-            .is_err()
-        {
-            return;
-        }
 
         let mut slots = Vec::with_capacity(INITIAL_COMPUTE_SLOTS);
         for _ in 0..INITIAL_COMPUTE_SLOTS {
@@ -247,6 +331,8 @@ impl GpuGridValidator {
             };
             slots.push(ComputeReadbackSlot {
                 buffer,
+                page: None,
+                hdr: false,
                 in_use: false,
                 version: 0,
                 has_right_strip: false,
@@ -259,8 +345,23 @@ impl GpuGridValidator {
         self.shader = Some(cs);
         self.cbuffer = cb;
         self.uav_buf = Some(uav_buf);
-        self.uav = uav;
+        self.uav = Some(uav);
+        self.page_pass = self.create_page_pass();
         self.compute_slots = slots;
+    }
+
+    fn create_page_pass(&self) -> Option<PagePass> {
+        let dev = self.d3d11.device();
+        let mut shader = None;
+        unsafe { dev.CreateComputeShader(compile_page_cs_bytecode()?, None, Some(&mut shader)) }
+            .ok()?;
+        let (cells, view) = cells_buffer(dev, 4, MAX_PAGE_CELLS as u32)?;
+        Some(PagePass {
+            shader: shader?,
+            cbuffer: constant_buffer(dev, std::mem::size_of::<PageParams>())?,
+            cells,
+            view,
+        })
     }
 
     fn init_fallback_staging(&mut self) {
@@ -296,6 +397,8 @@ impl GpuGridValidator {
             let idx = self.compute_slots.len();
             self.compute_slots.push(ComputeReadbackSlot {
                 buffer,
+                page: None,
+                hdr: false,
                 in_use: false,
                 version: 0,
                 has_right_strip: false,
@@ -406,17 +509,17 @@ impl GpuGridValidator {
         valid_w: u32,
         valid_h: u32,
     ) -> Option<PendingGridTicket> {
-        self.dispatch_for_resize_with_white_level(texture, old_w, old_h, valid_w, valid_h, 1000)
+        self.dispatch_frame(texture, (old_w, old_h), (valid_w, valid_h), 1000, None)
     }
 
-    pub(crate) fn dispatch_for_resize_with_white_level(
+    /// With a `page_dpi`, the result also holds a [`PageMap`].
+    pub(crate) fn dispatch_frame(
         &mut self,
         texture: &ID3D11Texture2D,
-        old_w: u32,
-        old_h: u32,
-        valid_w: u32,
-        valid_h: u32,
+        (old_w, old_h): (u32, u32),
+        (valid_w, valid_h): (u32, u32),
         sdr_white_level: u32,
+        page_dpi: Option<u32>,
     ) -> Option<PendingGridTicket> {
         if valid_w == 0 || valid_h == 0 {
             return None;
@@ -494,35 +597,53 @@ impl GpuGridValidator {
                 let cb = self.cbuffer.as_ref().unwrap();
                 let uav_buf = self.uav_buf.as_ref().unwrap();
                 let uav = self.uav.as_ref().unwrap();
+                let page = page_dpi
+                    .zip(self.page_pass.as_ref())
+                    .map(|(dpi, pass)| (PageGrid::new((vw, vh), dpi), dpi, pass))
+                    .filter(|(grid, _, _)| grid.len() > 0);
+                self.compute_slots[slot_idx].hdr = scrgb_scale > 0.0;
+                self.compute_slots[slot_idx].page =
+                    page.as_ref().map(|&(grid, dpi, _)| (grid, dpi));
                 let staging_buf = &self.compute_slots[slot_idx].buffer;
                 let mapped_ok = {
                     let _guard = self.d3d11.lock_context();
                     let ctx = self.d3d11.immediate_context();
                     unsafe {
-                        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                        if ctx
-                            .Map(cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
-                            .is_ok()
-                        {
-                            std::ptr::copy_nonoverlapping(
-                                &params as *const GridParams,
-                                mapped.pData.cast::<GridParams>(),
-                                1,
-                            );
-                            ctx.Unmap(cb, 0);
+                        let mut written = write_params(ctx, cb, &params);
+                        if written {
                             ctx.CSSetShader(cs, None);
                             ctx.CSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
                             ctx.CSSetShaderResources(0, Some(&[Some(srv)]));
                             ctx.CSSetUnorderedAccessViews(0, 1, Some(&Some(uav.clone())), None);
                             ctx.Dispatch(1, 1, 1);
-                            // Unbind immediately so WGC / DComp never sees lingering SRV hazard.
-                            ctx.CSSetShaderResources(0, Some(&[None]));
-                            ctx.CSSetUnorderedAccessViews(0, 1, Some(&None), None);
-                            ctx.CopyResource(staging_buf, uav_buf);
-                            true
-                        } else {
-                            false
                         }
+                        if written && let Some((grid, _, pass)) = page {
+                            let params = PageParams { grid, scrgb_scale };
+                            written = write_params(ctx, &pass.cbuffer, &params);
+                            if written {
+                                ctx.CSSetShader(&pass.shader, None);
+                                ctx.CSSetConstantBuffers(0, Some(&[Some(pass.cbuffer.clone())]));
+                                let view = Some(pass.view.clone());
+                                ctx.CSSetUnorderedAccessViews(0, 1, Some(&view), None);
+                                ctx.Dispatch(grid.cols.div_ceil(8), grid.rows.div_ceil(8), 1);
+                            }
+                        }
+                        // Unbind immediately so WGC / DComp never sees lingering SRV hazard.
+                        ctx.CSSetShaderResources(0, Some(&[None]));
+                        ctx.CSSetUnorderedAccessViews(0, 1, Some(&None), None);
+                        if written {
+                            copy_bytes(ctx, uav_buf, GRID_BYTES, staging_buf, 0);
+                            if let Some((grid, _, pass)) = page {
+                                copy_bytes(
+                                    ctx,
+                                    &pass.cells,
+                                    grid.len() * 4,
+                                    staging_buf,
+                                    GRID_BYTES,
+                                );
+                            }
+                        }
+                        written
                     }
                 };
                 if mapped_ok {
@@ -763,6 +884,13 @@ impl GpuGridValidator {
                     out.has_bottom_strip = slot.has_bottom_strip;
                     out.has_right_seam = slot.has_right_seam;
                     out.has_bottom_seam = slot.has_bottom_seam;
+                    out.page = slot.page.map(|(grid, dpi)| {
+                        let first = unsafe { mapped.pData.cast::<u8>().add(GRID_BYTES) };
+                        let cells =
+                            unsafe { std::slice::from_raw_parts(first.cast::<u32>(), grid.len()) };
+                        PageMap::new(grid, dpi, cells)
+                    });
+                    out.fits_sdr = slot.hdr && fits_sdr(&out.full);
                     unsafe { ctx.Unmap(&slot.buffer, 0) };
                     slot.in_use = false;
                     Ok(true)
@@ -838,6 +966,8 @@ impl GpuGridValidator {
                     out.has_bottom_strip = slot.has_bottom_strip;
                     out.has_right_seam = slot.has_right_seam;
                     out.has_bottom_seam = slot.has_bottom_seam;
+                    out.page = None;
+                    out.fits_sdr = false;
                     unsafe { ctx.Unmap(&slot.texture, 0) };
                     slot.in_use = false;
                     Ok(true)

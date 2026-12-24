@@ -32,26 +32,58 @@ sealed class MotionWMTray : ApplicationContext
     readonly MenuItem pause = new MenuItem("Pause / Resume");
     readonly MenuItem reload = new MenuItem("Reload config");
     WincastShortcut shortcut;
-    RegisteredWaitHandle resume;
+    RegisteredWaitHandle resume, leave;
     Task session;
     bool exiting;
 
+    const string StartSignal = @"Local\MotionWMTray.Start", ExitSignal = @"Local\MotionWMTray.Exit";
+
     [STAThread]
-    static void Main()
+    static int Main(string[] args)
     {
+        if (args.Length == 1 && args[0] == "--exit") return ExitRunning();
         PreferInteractivePriority();
         bool first;
-        using (var start = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\MotionWMTray.Start", out first))
+        using (var start = new EventWaitHandle(false, EventResetMode.AutoReset, StartSignal, out first))
         {
             if (!first)
             {
                 start.Set();
-                return;
+                return 0;
             }
             Application.EnableVisualStyles();
-            using (var context = new MotionWMTray(start))
+            using (var exit = new EventWaitHandle(false, EventResetMode.AutoReset, ExitSignal))
+            using (var context = new MotionWMTray(start, exit))
                 Application.Run(context);
         }
+        return 0;
+    }
+
+    // The installer closes a running tray this way before it replaces the files.
+    static int ExitRunning()
+    {
+        EventWaitHandle signal;
+        try
+        {
+            if (!EventWaitHandle.TryOpenExisting(ExitSignal, out signal)) return 0;
+            using (signal) signal.Set();
+            for (int i = 0; i < 100; ++i)
+            {
+                if (!EventWaitHandle.TryOpenExisting(StartSignal, out signal)) return 0;
+                signal.Dispose();
+                Thread.Sleep(100);
+            }
+        }
+        catch (UnauthorizedAccessException) { /* It runs as administrator, and this process does not. */ }
+        return 1;
+    }
+
+    static void EnsureConfig()
+    {
+        string example = Path.Combine(Application.StartupPath, "config.example.toml");
+        if (File.Exists(Config) || !File.Exists(example)) return;
+        Directory.CreateDirectory(Path.GetDirectoryName(Config));
+        File.Copy(example, Config);
     }
 
     // Wincast uses Above Normal (priority class 6). Keep the tray hook and the
@@ -63,7 +95,7 @@ sealed class MotionWMTray : ApplicationContext
         catch (Exception) { /* Priority is a performance hint, never a startup failure. */ }
     }
 
-    MotionWMTray(EventWaitHandle start)
+    MotionWMTray(EventWaitHandle start, EventWaitHandle exit)
     {
         tiling.Click += delegate { if (session == null) StartSession(); else StopSession(false); };
         pause.Click += delegate { Command("pause"); };
@@ -92,7 +124,11 @@ sealed class MotionWMTray : ApplicationContext
             var ui = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
             resume = ThreadPool.RegisterWaitForSingleObject(start,
                 delegate { ui.Post(delegate { StartSession(); }, null); }, null, Timeout.Infinite, false);
+            leave = ThreadPool.RegisterWaitForSingleObject(exit,
+                delegate { ui.Post(delegate { StopSession(true); }, null); }, null, Timeout.Infinite, false);
             tray.Visible = true;
+            try { EnsureConfig(); }
+            catch (Exception ex) { tray.ShowBalloonTip(5000, "Could not create the configuration", ex.Message, ToolTipIcon.Error); }
             StartSession();
         };
         Application.Idle += ready;
@@ -116,6 +152,12 @@ sealed class MotionWMTray : ApplicationContext
             await session;
         }
         catch (Exception ex) { failure = ex.Message; }
+        if (failure != null)
+        {
+            // A crash leaves the windows of other workspaces hidden. Its journal knows them.
+            try { await RunEngine("recover"); }
+            catch (Exception) { /* The next start tries again. */ }
+        }
         session = null;
         if (exiting)
         {
@@ -351,6 +393,18 @@ sealed class MotionWMTray : ApplicationContext
         }
     }
 
+    // An unpacked copy has no Start menu entry to copy.
+    static void CreateLink(string path)
+    {
+        const BindingFlags Call = BindingFlags.InvokeMethod, Set = BindingFlags.SetProperty;
+        object shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
+        object link = shell.GetType().InvokeMember("CreateShortcut", Call, null, shell, new object[] { path });
+        Type type = link.GetType();
+        type.InvokeMember("TargetPath", Set, null, link, new object[] { Application.ExecutablePath });
+        type.InvokeMember("WorkingDirectory", Set, null, link, new object[] { Application.StartupPath });
+        type.InvokeMember("Save", Call, null, link, null);
+    }
+
     void ToggleStartup(object sender, EventArgs args)
     {
         try
@@ -371,7 +425,8 @@ sealed class MotionWMTray : ApplicationContext
             else
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(StartupLink));
-                File.Copy(StartMenuLink, StartupLink);
+                if (File.Exists(StartMenuLink)) File.Copy(StartMenuLink, StartupLink);
+                else CreateLink(StartupLink);
             }
         }
         catch (Exception ex) { tray.ShowBalloonTip(5000, "MotionWM", ex.Message, ToolTipIcon.Error); }
@@ -382,6 +437,7 @@ sealed class MotionWMTray : ApplicationContext
         if (disposing)
         {
             if (resume != null) resume.Unregister(null);
+            if (leave != null) leave.Unregister(null);
             if (shortcut != null) shortcut.Dispose();
             tray.Dispose();
             menu.Dispose();

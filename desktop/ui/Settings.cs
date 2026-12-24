@@ -418,6 +418,8 @@ namespace MotionWM.Desktop
             public Switch() { Cursor = Cursors.Hand; DoubleBuffered = true; }
             protected override void OnPaint(PaintEventArgs e)
             {
+                // A check box paints no background of its own, which left black corners.
+                e.Graphics.Clear(BackColor);
                 e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
                 int r = Height - 6;
                 using (var brush = new SolidBrush(Checked ? Accent : Color.FromArgb(104, 119, 140)))

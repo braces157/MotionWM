@@ -7,6 +7,9 @@
 //! titles or pixel buffers.
 
 use std::collections::VecDeque;
+use std::fs::File;
+use std::io::Write;
+use std::path::Path;
 
 use crate::layout::WindowId;
 use crate::render::compositor::state::{HandoffReason, RecoveryReason};
@@ -30,6 +33,8 @@ pub enum RejectReason {
     AwaitingStabilityDwell,
     AwaitingReversalGuard,
     GpuReadbackPending,
+    /// Chromium shows its old page at the new size.
+    OldPage,
 }
 
 /// Complete timeline and resource record for one window transition.
@@ -108,7 +113,13 @@ pub struct DiagnosticsRecorder {
     capacity: usize,
     records: VecDeque<TransitionRecord>,
     summary: DiagnosticsSummary,
+    log: Option<File>,
+    /// What happened between a command and its first moving frame, and when.
+    steps: Vec<(&'static str, u64)>,
 }
+
+/// Holds the details of several hundred transitions, but no window titles.
+const LOG_LIMIT: u64 = 1024 * 1024;
 
 impl Default for DiagnosticsRecorder {
     fn default() -> Self {
@@ -123,7 +134,67 @@ impl DiagnosticsRecorder {
             capacity: DEFAULT_RING_CAPACITY,
             records: VecDeque::with_capacity(if enabled { 64 } else { 0 }),
             summary: DiagnosticsSummary::default(),
+            log: None,
+            steps: Vec::new(),
         }
+    }
+
+    /// Also writes everything to a file, and starts a new one when it gets large.
+    pub fn log_to(&mut self, path: &Path) {
+        let large = path.metadata().is_ok_and(|m| m.len() > LOG_LIMIT);
+        let mut options = File::options();
+        options.create(true);
+        if large {
+            options.write(true).truncate(true);
+        } else {
+            options.append(true);
+        }
+        self.log = path
+            .parent()
+            .and_then(|dir| std::fs::create_dir_all(dir).ok())
+            .and_then(|()| options.open(path).ok());
+    }
+
+    pub fn say(&mut self, line: std::fmt::Arguments) {
+        eprintln!("{line}");
+        if let Some(log) = &mut self.log {
+            let _ = writeln!(log, "{line}");
+        }
+    }
+
+    /// Reports what happened to windows on a hidden workspace.
+    pub fn report_hidden(&mut self, what: &str, windows: &[WindowId]) {
+        if self.enabled {
+            for window in windows {
+                self.say(format_args!("[hybrid-diag] hidden win={} {what}", window.0));
+            }
+        }
+    }
+
+    /// Marks a step on the way from the command to the first moving frame.
+    pub fn step(&mut self, name: &'static str, at_ns: u64) {
+        if self.enabled {
+            if name == "command" {
+                self.steps.clear();
+            }
+            self.steps.push((name, at_ns));
+        }
+    }
+
+    /// Reports the steps so far.
+    pub fn report_start(&mut self, generation: u64, kind: TransitionKind) {
+        let steps = std::mem::take(&mut self.steps);
+        let Some(&(_, from)) = steps.first().filter(|_| self.enabled) else {
+            return;
+        };
+        let steps: Vec<_> = steps[1..]
+            .iter()
+            .map(|(name, at)| format!("{name} {:.1}", at.saturating_sub(from) as f64 / 1e6))
+            .collect();
+        self.say(format_args!(
+            "[hybrid-diag] start gen={generation} kind={kind:?} ms: {}",
+            steps.join(", ")
+        ));
     }
 
     #[inline]
@@ -586,7 +657,7 @@ impl DiagnosticsRecorder {
             }
             rec.vram_bytes = vram_bytes;
             rec.active_capture_sessions = active_capture_sessions;
-            eprintln!(
+            let line = format!(
                 "[hybrid-diag] gen={} win={} mon={} kind={:?} cat={:?} eng={:?} dpi={}->{} sz={}x{}->{}x{} tex={}x{}->{}x{} strat={} auth={} src={} dst={} lookup={} evict={:?} scale={:.2}x{:.2} nu={:.2} hit={} age_ms={:?} int={} rej={}({:?}) rev={} seq={}/{} paint_ms={:?} prov_ms={:?} repl_ms={:?} blend_ms={:?} exp={:?} slot={:?} upload={:?} confirm_ms={:?} retire_ms={:.1} reason={:?} vram_mb={:.1}",
                 rec.generation,
                 rec.window.0,
@@ -641,6 +712,7 @@ impl DiagnosticsRecorder {
                 reason,
                 rec.vram_bytes as f64 / (1024.0 * 1024.0),
             );
+            self.say(format_args!("{line}"));
         }
     }
 

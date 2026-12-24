@@ -1,3 +1,4 @@
+use motionwm::commands::{CommandDispatcher, ManagerCommand};
 use motionwm::layout::{
     Direction, MonitorSpec, Rect, ResizeAxis, SplitAxis, TilePlacement, WindowId,
 };
@@ -829,4 +830,126 @@ fn regex_rules_combine_exclusions_and_reject_malformed_expressions() {
     assert_eq!(rules.evaluate(&id), WindowRuleAction::Tile);
     assert!(MotionConfig::from_toml_str(&text.replace("picture.+picture", "[")).is_err());
     assert!(MotionConfig::from_toml_str("[layout]\nscrolling_columns=0").is_err());
+}
+
+#[test]
+fn an_app_returns_from_fullscreen_to_its_own_tile() {
+    for mode in [
+        LayoutMode::EqualColumns,
+        LayoutMode::Dwindle,
+        LayoutMode::Grid,
+        LayoutMode::RightMainVerticalStack,
+    ] {
+        for id in 1..=4 {
+            let mut model = setup(mode, 4);
+            model.focus_window(WindowId(id)).unwrap();
+            let before = placements(&model);
+            model.toggle_fullscreen().unwrap();
+            assert_eq!(tile(&model, id).height, 820, "{mode:?}");
+            model.resize_focused(ResizeAxis::Width, 5).unwrap();
+            model.toggle_fullscreen().unwrap();
+            assert_eq!(placements(&model), before, "{mode:?} {id}");
+        }
+    }
+}
+
+#[test]
+fn a_window_that_comes_to_a_fullscreen_app_is_shown_next_to_it() {
+    let shown = |model: &WorkspaceModel| {
+        let mut ids: Vec<_> = placements(model)
+            .iter()
+            .filter(|p| p.monitor == 1)
+            .map(|p| p.window.0)
+            .collect();
+        ids.sort_unstable();
+        ids
+    };
+    // It opens there.
+    let mut model = setup(LayoutMode::EqualColumns, 2);
+    model.toggle_fullscreen().unwrap();
+    assert_eq!(shown(&model), [2]);
+    model
+        .open_window(WindowId(3), None, Some(1), None, None)
+        .unwrap();
+    assert_eq!(shown(&model), [1, 2, 3]);
+    assert_eq!(model.focused_window(), Some(WindowId(3)));
+
+    // It moves there and is a tile, or fills the display itself.
+    for full in [false, true] {
+        let mut model = setup(LayoutMode::EqualColumns, 2);
+        model.toggle_fullscreen().unwrap();
+        model.focus_window(WindowId(99)).unwrap();
+        if full {
+            model.toggle_fullscreen().unwrap();
+        }
+        model
+            .move_and_follow(Some(WindowId(99)), Some(1), 1)
+            .unwrap();
+        assert_eq!(model.focused_window(), Some(WindowId(99)));
+        if full {
+            assert_eq!(shown(&model), [99]);
+            model.toggle_fullscreen().unwrap();
+        }
+        assert_eq!(shown(&model), [1, 2, 99]);
+    }
+
+    // It is sent there in the background, and must not disturb.
+    let mut model = setup(LayoutMode::EqualColumns, 2);
+    model.toggle_fullscreen().unwrap();
+    model.focus_window(WindowId(99)).unwrap();
+    model.toggle_fullscreen().unwrap();
+    let send = ManagerCommand::SendToWorkspace {
+        monitor: Some(1),
+        workspace: 1,
+    };
+    CommandDispatcher::dispatch(&mut model, send, 0).unwrap();
+    assert_eq!(shown(&model), [2]);
+    model.focus_window(WindowId(2)).unwrap();
+    model.toggle_fullscreen().unwrap();
+    assert_eq!(shown(&model), [1, 2, 99]);
+}
+
+#[test]
+fn a_dialog_stays_above_its_fullscreen_app() {
+    let mut model = setup(LayoutMode::EqualColumns, 2);
+    model.toggle_fullscreen().unwrap();
+    let dialog = Rect::new(300, 200, 400, 300);
+    model
+        .open_window(WindowId(3), None, Some(1), None, Some(dialog))
+        .unwrap();
+    assert_eq!(tile(&model, 3), dialog);
+    assert_eq!(tile(&model, 2).height, 820);
+    model.focus_window(WindowId(2)).unwrap();
+    model.focus_window(WindowId(3)).unwrap();
+    assert_eq!(tile(&model, 2).height, 820, "it still fills the display");
+    // It leaves with the workspace, and comes back with it.
+    model.switch_workspace(Some(1), 2).unwrap();
+    assert!(!placements(&model).iter().any(|p| p.window == WindowId(3)));
+    model.switch_workspace(Some(1), 1).unwrap();
+    assert_eq!(tile(&model, 3), dialog);
+    // As a tile, it needs a place of its own.
+    let mut tiled = model.clone();
+    tiled.toggle_floating().unwrap();
+    assert_eq!(tiled.focused_window(), Some(WindowId(3)));
+    assert_eq!(
+        placements(&tiled).iter().filter(|p| p.monitor == 1).count(),
+        3
+    );
+    model.close_window(Some(WindowId(3))).unwrap();
+    assert_eq!(model.focused_window(), Some(WindowId(2)));
+    model.toggle_fullscreen().unwrap();
+    assert_eq!(tile(&model, 1).width, tile(&model, 2).width);
+}
+
+#[test]
+fn a_removed_display_brings_no_second_fullscreen_app() {
+    let mut model = setup(LayoutMode::EqualColumns, 2);
+    model.toggle_fullscreen().unwrap();
+    model.focus_window(WindowId(99)).unwrap();
+    model.toggle_fullscreen().unwrap();
+    assert_eq!(model.remove_monitor(1).unwrap(), 2);
+    assert_eq!(model.focused_window(), Some(WindowId(99)));
+    assert_eq!(placements(&model).len(), 1);
+    model.toggle_fullscreen().unwrap();
+    assert_eq!(placements(&model).len(), 3);
 }

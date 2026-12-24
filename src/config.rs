@@ -163,12 +163,12 @@ impl MotionSection {
         // in lockstep with config.example.toml: easeOutQuart 1 - (1 - t)^4.
         workspace_easing: Easing::Hyprland,
         window_easing: Easing::Hyprland,
-        workspace_switch_ms: 240,
-        move_and_follow_ms: 200,
-        monitor_transfer_ms: 300,
-        open_ms: 230,
-        small_adjustment_ms: 95,
-        reflow_or_swap_ms: 260,
+        workspace_switch_ms: 165,
+        move_and_follow_ms: 145,
+        monitor_transfer_ms: 220,
+        open_ms: 170,
+        small_adjustment_ms: 75,
+        reflow_or_swap_ms: 180,
         swap_ms: None,
     };
 

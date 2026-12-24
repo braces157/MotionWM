@@ -12,10 +12,7 @@ pub(super) struct StageLaunch {
 
 pub(super) enum ResizeKind {
     Workspace,
-    Placement {
-        large_shrink: bool,
-        live_shrink: bool,
-    },
+    Placement { large_shrink: bool },
 }
 
 impl StageLaunch {
@@ -47,24 +44,19 @@ impl StageLaunch {
         let extreme_growth = node.end_pose.rect.width > node.source_frame.width.saturating_mul(2)
             || node.end_pose.rect.height > node.source_frame.height.saturating_mul(2);
         let is_reversed_growth = should_guard_reversed_growth(self.recent_reversal, node.shape);
-        let (was_uncloaked_resize, large_shrink, needs_reflow_guard) = match kind {
-            ResizeKind::Workspace => (true, false, true),
-            ResizeKind::Placement {
-                large_shrink,
-                live_shrink,
-            } => {
+        let (was_uncloaked_resize, needs_reflow_guard) = match kind {
+            ResizeKind::Workspace => (true, true),
+            ResizeKind::Placement { large_shrink } => {
                 let restored = !node.was_uncloaked
                     && restore_resizes_client(
                         node.source_frame,
                         node.end_pose.rect,
                         node.local_path.is_none() && node.source_dpi == self.scale.dpi_x,
                     );
+                let covered_popin =
+                    node.shape == TileTransitionShape::PopIn && node.has_source_backing();
                 // A live view already follows the native surface.
-                (
-                    restored,
-                    large_shrink,
-                    (restored || large_shrink) && !live_shrink,
-                )
+                (restored, restored || large_shrink || covered_popin)
             }
         };
         let effective_shape = if needs_reflow_guard
@@ -83,7 +75,12 @@ impl StageLaunch {
             self.is_monitor_transfer,
             extreme_growth,
             needs_reflow_guard,
-        );
+        )
+        .max(if is_large_chromium_growth(node) {
+            CHROMIUM_FIRST_PAINT_EXTRA_NS
+        } else {
+            0
+        });
         let category = classify_transition_category(
             effective_shape,
             node.source_frame,
@@ -112,7 +109,6 @@ impl StageLaunch {
             category,
             adaptive_extra,
             is_reversed_growth,
-            large_shrink,
             was_uncloaked_resize,
         }
     }
@@ -124,7 +120,7 @@ impl StageLaunch {
         start_ns: u64,
         duration_ns: u64,
     ) -> HandoffPlan {
-        HandoffPlan::build(
+        let mut plan = HandoffPlan::build(
             resize.effective_shape,
             start_ns,
             duration_ns,
@@ -134,7 +130,20 @@ impl StageLaunch {
             self.is_monitor_transfer,
             resize.is_reversed_growth,
             resize.adaptive_extra,
-        )
+        );
+        if node.engine_hint == ClientEngineHint::ChromiumElectron && plan.wait_reason.is_some() {
+            // The tile shows a complete picture and follows the app, so waiting is free.
+            plan.hard_deadline_ns = plan
+                .hard_deadline_ns
+                .max(start_ns.saturating_add(CHROMIUM_LIMIT_NS));
+        }
+        if node.engine_hint == ClientEngineHint::Terminal {
+            // Never hold the tile for a verdict on pixels that may stay dark.
+            plan.hard_deadline_ns = plan
+                .hard_deadline_ns
+                .min(plan.slide_end_ns.saturating_add(TERMINAL_EXTRA_NS));
+        }
+        plan
     }
 
     pub(super) fn capture_target(
@@ -167,11 +176,30 @@ impl StageLaunch {
             monitor_id: self.monitor_id,
             hdr_white_level: self.scale.hdr_white_level,
             cache_only: false,
-            pair: PairCapture::None,
             category: node.category,
             engine_hint: node.engine_hint,
+            shows_layout: node.is_showing_cached_destination(),
         }
     }
+}
+
+/// Windows Terminal has painted its new size well before a transition lands.
+pub(super) const TERMINAL_EXTRA_NS: u64 = 60 * 1_000_000;
+
+/// The latest that an Electron app's tile gives up, for every kind of resize.
+const CHROMIUM_LIMIT_NS: u64 = 900 * 1_000_000;
+
+/// Electron can submit a blank frame 300 ms after a resize and paint its first
+/// real one around 500 ms. The tile already shows a complete picture, so waiting
+/// costs little. Apps that prove faster get a shorter limit from their profile.
+const CHROMIUM_FIRST_PAINT_EXTRA_NS: u64 = 460 * 1_000_000;
+
+fn is_large_chromium_growth(node: &WindowNode) -> bool {
+    let (from, to) = (node.source_frame, node.end_pose.rect);
+    node.engine_hint == ClientEngineHint::ChromiumElectron
+        && (node.shape.exposes_new_pixels() || node.shape == TileTransitionShape::PopIn)
+        && (to.width.saturating_sub(from.width) > 300
+            || to.height.saturating_sub(from.height) > 300)
 }
 
 fn compute_base_extra_ns(

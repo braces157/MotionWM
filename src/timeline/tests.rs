@@ -577,10 +577,10 @@ fn deferred_cancel_and_last_source_removal_reject_stale_launches() {
     let mut frame = Vec::with_capacity(2);
     for cancel in [true, false] {
         timeline.start_timed(1, 0, TransitionKind::ReflowOrSwap, &targets, 200);
-        timeline.defer_launch(Some(500_000_000));
+        timeline.defer_launch();
         timeline.remove_source(WindowId(1));
-        assert_eq!(timeline.deferred_started_ns(), Some(0));
-        assert_eq!(timeline.scheduled_end_ms(), Some(500));
+        assert!(timeline.is_deferred());
+        assert_eq!(timeline.scheduled_end_ms(), Some(200));
         timeline.evaluate_frame(300_000_000, &mut frame);
         assert_eq!(frame.len(), 1);
         assert_eq!(frame[0].window, WindowId(2));
@@ -591,7 +591,7 @@ fn deferred_cancel_and_last_source_removal_reject_stale_launches() {
         }
         timeline.launch_deferred(310_000_000);
         assert_eq!(timeline.scheduled_end_ms(), None);
-        assert_eq!(timeline.deferred_started_ns(), None);
+        assert!(!timeline.is_deferred());
         assert_eq!(timeline.track_count(), 0);
         assert_eq!(
             timeline.evaluate_frame(320_000_000, &mut frame),
@@ -601,9 +601,9 @@ fn deferred_cancel_and_last_source_removal_reject_stale_launches() {
     }
 
     timeline.start_timed(2, 0, TransitionKind::ReflowOrSwap, &targets, 200);
-    timeline.defer_launch(None);
+    timeline.defer_launch();
     timeline.start_timed(3, 10_000_000, TransitionKind::ReflowOrSwap, &targets, 100);
-    timeline.launch_deferred_with_duration(50_000_000, 200_000_000);
+    timeline.launch_deferred(50_000_000);
     assert_eq!(timeline.scheduled_end_ms(), Some(110));
     assert!(matches!(
         timeline.evaluate_frame(110_000_000, &mut frame),
@@ -641,7 +641,7 @@ fn deferred_launch_holds_at_start_until_launched_and_rebases_deadline() {
         }],
     );
     assert!(!timeline.is_deferred());
-    timeline.defer_launch(None);
+    timeline.defer_launch();
     assert!(timeline.is_deferred());
 
     let mut frame = Vec::with_capacity(2);
@@ -677,61 +677,32 @@ fn deferred_launch_holds_at_start_until_launched_and_rebases_deadline() {
 }
 
 #[test]
-fn cold_close_compression_is_linear_and_bounded() {
-    for (wait_ms, expected_ns) in [
-        (0, 260_000_000),
-        (100, 260_000_000),
-        (120, 260_000_000),
-        (285, 216_666_667),
-        (450, 173_333_333),
-        (700, 173_333_333),
-    ] {
-        let duration = |ns| compressed_cold_close_duration_ns(ns, wait_ms * 1_000_000);
-        assert_eq!(duration(260_000_000), expected_ns);
-        assert_eq!(duration(80_000_000), 80_000_000);
-        assert_eq!(duration(0), 0);
-    }
+#[cfg(windows)]
+fn a_fresh_motion_starts_with_its_first_visible_frame_and_keeps_its_duration() {
+    let mut timeline = MotionTimeline::with_capacity(1);
+    timeline.set_motion(MotionSection {
+        compositor_slides: true,
+        reflow_or_swap_ms: 260,
+        ..MotionSection::DEFAULT
+    });
+    let target = TrackTarget {
+        window: WindowId(1),
+        start: Pose::opaque(Rect::new(0, 0, 640, 720)),
+        end: Pose::opaque(Rect::new(0, 0, 1280, 720)),
+        native_scale: true,
+    };
+    timeline.start_or_retarget(1, 10_000_000, TransitionKind::ReflowOrSwap, &[target]);
+    timeline.start_when_visible(43_000_000);
+    let timing = timeline.resize_timing().unwrap();
     assert_eq!(
-        compressed_cold_close_duration_ns(200_000_000, u64::MAX),
-        150_000_000
+        (timing.start_ns, timing.duration_ns),
+        (43_000_000, 260_000_000)
     );
-}
 
-#[test]
-fn deferred_launch_overrides_duration_only_once_and_preserves_zero_override() {
-    for (override_ns, visible_ns) in [(170_000_000, 170_000_000), (0, 260_000_000)] {
-        let mut timeline = MotionTimeline::with_capacity(1);
-        timeline.set_motion(MotionSection {
-            compositor_slides: true,
-            reflow_or_swap_ms: 260,
-            ..MotionSection::DEFAULT
-        });
-        let target = TrackTarget {
-            window: WindowId(1),
-            start: Pose::opaque(Rect::new(0, 0, 640, 720)),
-            end: Pose::opaque(Rect::new(0, 0, 1280, 720)),
-            native_scale: true,
-        };
-        timeline.start_or_retarget(1, 10_000_000, TransitionKind::ReflowOrSwap, &[target]);
-        timeline.defer_launch(None);
-        assert_eq!(timeline.deferred_started_ns(), Some(10_000_000));
-        let launch = 460_000_000;
-        timeline.launch_deferred_with_duration(launch, override_ns);
-        assert_eq!(timeline.deferred_started_ns(), None);
-        timeline.launch_deferred_with_duration(launch + 1, 1);
-        let mut frame = Vec::new();
-        timeline.evaluate_frame(launch, &mut frame);
-        assert_eq!(frame[0].pose, target.start);
-        assert!(matches!(
-            timeline.evaluate_frame(launch + visible_ns - 1, &mut frame),
-            FrameStatus::Active { .. }
-        ));
-        assert!(matches!(
-            timeline.evaluate_frame(launch + visible_ns, &mut frame),
-            FrameStatus::Completed { .. }
-        ));
-        assert_eq!(frame[0].pose, target.end);
-    }
+    // An interruption continues from the frame on screen without a new delay.
+    timeline.start_or_retarget(2, 90_000_000, TransitionKind::ReflowOrSwap, &[target]);
+    timeline.start_when_visible(120_000_000);
+    assert_eq!(timeline.resize_timing().unwrap().start_ns, 90_000_000);
 }
 
 #[test]
@@ -751,8 +722,8 @@ fn deferred_reflow_preserves_the_full_visible_curve() {
             native_scale: true,
         };
         timeline.start_or_retarget(1, 0, TransitionKind::ReflowOrSwap, &[target]);
-        timeline.defer_launch(Some(720_000_000));
-        assert_eq!(timeline.scheduled_end_ms(), Some(720));
+        timeline.defer_launch();
+        assert_eq!(timeline.scheduled_end_ms(), Some(260));
         let launch = wait_ms * 1_000_000;
         timeline.launch_deferred(launch);
         assert_eq!(timeline.scheduled_end_ms(), Some(wait_ms + 260));
@@ -769,7 +740,7 @@ fn deferred_reflow_preserves_the_full_visible_curve() {
 
 #[test]
 #[cfg(windows)]
-fn native_reflow_keeps_the_outer_corner_fixed_through_reversal() {
+fn reflow_keeps_the_outer_corner_fixed_through_reversal() {
     let tall = Pose::opaque(Rect::new(1494, 32, 1354, 1736));
     let wide = Pose::opaque(Rect::new(119, 911, 2729, 857));
     let window = WindowId(1);
@@ -789,26 +760,23 @@ fn native_reflow_keeps_the_outer_corner_fixed_through_reversal() {
                 native_scale: true,
             };
             timeline.start_or_retarget(1, 0, TransitionKind::ReflowOrSwap, &[target]);
-            timeline.defer_launch(None);
+            timeline.defer_launch();
             let mut frames = Vec::new();
             timeline.evaluate_frame(90_000_000, &mut frames);
             assert_eq!(frames[0].pose, start);
             timeline.launch_deferred(140_000_000);
-            timeline.use_native_reflow();
             let timing = timeline.track_resize_timing(window).unwrap();
             let mut last = start.rect;
             for ms in 0..=180 {
                 timeline.evaluate_frame((140 + ms) * 1_000_000, &mut frames);
                 let p = frames[0].pose.rect;
                 assert_eq!((p.right(), p.bottom()), (2848, 1768));
-                if ms > 0 && ms < 180 {
-                    assert!((1355..2729).contains(&p.width));
-                    assert!((858..1736).contains(&p.height));
-                }
-                if ms != 0 {
-                    assert_ne!(p.x, last.x);
-                    assert_ne!(p.y, last.y);
-                }
+                assert!((1354..=2729).contains(&p.width));
+                assert!((857..=1736).contains(&p.height));
+                // Both edges approach their target without ever turning back.
+                let closer =
+                    |now: i32, then: i32, end: i32| now.abs_diff(end) <= then.abs_diff(end);
+                assert!(closer(p.x, last.x, end.rect.x) && closer(p.y, last.y, end.rect.y));
                 let t = ms as f64 / 180.;
                 let position = if easing == Easing::Linear {
                     t
@@ -821,7 +789,6 @@ fn native_reflow_keeps_the_outer_corner_fixed_through_reversal() {
             }
             assert_eq!(last, end.rect);
             timeline.start_or_retarget(2, 350_000_000, TransitionKind::ReflowOrSwap, &[target]);
-            timeline.use_native_reflow();
             timeline.sync_composed_pose(440_000_000, 440_000_000);
             timeline.start_or_retarget(
                 3,
@@ -834,7 +801,11 @@ fn native_reflow_keeps_the_outer_corner_fixed_through_reversal() {
                 }],
             );
             let mid = timeline.slide_targets().next().unwrap().start.rect;
-            assert_eq!(mid, Rect::new(807, 472, 2041, 1296));
+            assert_eq!(
+                mid,
+                Pose::interpolate(start, end, timing.sample(0.5)).rect,
+                "a reversal must start from the frame on screen"
+            );
         }
     }
 }
@@ -867,7 +838,6 @@ fn mixed_reflow_keeps_the_shared_edge_aligned() {
             ),
         ],
     );
-    timeline.use_native_reflow();
     let mut frames = Vec::new();
     for ms in 0..=240 {
         timeline.evaluate_frame(ms * 1_000_000, &mut frames);

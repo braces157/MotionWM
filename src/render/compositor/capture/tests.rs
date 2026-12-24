@@ -274,9 +274,9 @@ fn rapid_reversal_never_bypasses_mixed_dpi_stability_and_keeps_fast_native_path(
         monitor_id: 0,
         hdr_white_level: None,
         cache_only: false,
-        pair: PairCapture::None,
         category: TransitionCategory::SmallAdjustment,
         engine_hint: ClientEngineHint::NativeFast,
+        shows_layout: false,
     };
     assert!(!should_monitor_until_handoff(&target, false));
     target.engine_hint = ClientEngineHint::ChromiumElectron;
@@ -284,90 +284,6 @@ fn rapid_reversal_never_bypasses_mixed_dpi_stability_and_keeps_fast_native_path(
     target.engine_hint = ClientEngineHint::NativeFast;
     target.target_dpi = 120;
     assert!(should_monitor_until_handoff(&target, false));
-}
-
-#[cfg(windows)]
-#[test]
-fn covered_margin_waits_for_continuous_evidence() {
-    let first = 1_000_000;
-    assert!(!margin_settled(None, first + 5_000_000));
-    assert!(!margin_settled(Some(first), first + 890_000));
-    assert!(margin_settled(Some(first), first + 900_000));
-    assert!(!margin_settled(Some(first + 880_000), first + 900_000));
-
-    // Failed copy keeps emitted_preview false so the next covered frame retries.
-    assert!(cold_pair_needs_preview(
-        PairCapture::Cold,
-        false,
-        Some(first)
-    ));
-    assert!(!cold_pair_needs_preview(
-        PairCapture::Cold,
-        true,
-        Some(first)
-    ));
-    assert!(!cold_pair_needs_preview(PairCapture::Cold, false, None));
-    assert!(!cold_pair_needs_preview(
-        PairCapture::None,
-        false,
-        Some(first)
-    ));
-}
-
-#[cfg(windows)]
-#[test]
-fn transfer_validates_exposed_strips_even_when_native_size_shrinks() {
-    use crate::render::compositor::validation::{
-        FrameVerdict, GRID_CELLS, ResizeGridResult, STRIP_CELLS, TileCell, analyze_resize_grid,
-        evaluate_frame_analysis,
-    };
-    let mut target = CaptureTarget {
-        generation: 1,
-        content_epoch: 0,
-        window: WindowId(1),
-        hwnd: 1,
-        pid: 20,
-        old_width: 1200,
-        old_height: 1000,
-        target_width: 900,
-        target_height: 750,
-        not_before_ns: 0,
-        is_reversed_growth: false,
-        previous_content_hash: None,
-        deadline_ns: 590_000_000,
-        monitor_deadline_ns: 0,
-        adaptive_protection: true,
-        was_uncloaked_resize: false,
-        source_dpi: 192,
-        target_dpi: 96,
-        monitor_id: 0,
-        hdr_white_level: None,
-        cache_only: false,
-        pair: PairCapture::Transfer {
-            source_span: (600, 500),
-        },
-        category: TransitionCategory::MonitorDpiTransfer,
-        engine_hint: ClientEngineHint::ChromiumElectron,
-    };
-    let rich = TileCell::from_stats(36, 36, 12, 48, [70, 90, 110, 255], 20, 180, 40);
-    let black = TileCell::from_stats(36, 0, 0, 0, [0, 0, 0, 255], 0, 0, 0);
-    let grid = ResizeGridResult {
-        full: [rich; GRID_CELLS],
-        has_right_strip: true,
-        right_strip: [black; STRIP_CELLS],
-        ..Default::default()
-    };
-    assert!(target.is_shrink());
-    let (w, h) = target.validation_span();
-    assert_eq!((w, h), (600, 500));
-    let analysis = analyze_resize_grid(&grid, w, h, target.target_width, target.target_height);
-    assert_eq!(analysis.worst_band_non_black_ratio, 0.);
-    assert!(matches!(
-        evaluate_frame_analysis(&analysis, 4., false),
-        FrameVerdict::Rejected(_)
-    ));
-    target.pair = PairCapture::None;
-    assert_eq!(target.validation_span(), (1200, 1000));
 }
 
 #[cfg(windows)]
@@ -395,15 +311,13 @@ fn resting_reshape_recaptures_only_the_final_size_in_the_same_content_epoch() {
         monitor_id: 0,
         hdr_white_level: None,
         cache_only: false,
-        pair: PairCapture::Cold,
         category: TransitionCategory::LayoutReshape,
         engine_hint: ClientEngineHint::ChromiumElectron,
+        shows_layout: false,
     };
     let now = 700_000_000;
-    assert!(target.resting_after_reshape(now).is_none());
-    target.pair = PairCapture::None;
     let idle = target.resting_after_reshape(now).unwrap();
-    assert_eq!(idle.validation_span(), (2729, 858));
+    assert_eq!((idle.old_width, idle.old_height), (2729, 858));
     assert_eq!(idle.content_epoch, 7);
     assert!(idle.cache_only && idle.generation == 0 && idle.deadline_ns > now);
     assert!(idle.resting_after_reshape(now).is_none());
@@ -436,9 +350,9 @@ fn monitor_deadline_honors_paired_reveal_tail_with_bounded_fallback() {
         monitor_id: 0,
         hdr_white_level: None,
         cache_only: false,
-        pair: PairCapture::Cold,
         category: TransitionCategory::LayoutReshape,
         engine_hint: ClientEngineHint::ChromiumElectron,
+        shows_layout: false,
     };
     assert_eq!(target.effective_monitor_deadline_ns(), 790_000_000);
     target.monitor_deadline_ns = 1_240_000_000;
@@ -555,9 +469,9 @@ fn mixed_dpi_target() -> CaptureTarget {
         monitor_id: 0,
         hdr_white_level: None,
         cache_only: false,
-        pair: PairCapture::None,
         category: TransitionCategory::SmallAdjustment,
         engine_hint: ClientEngineHint::NativeFast,
+        shows_layout: false,
     };
 
     target.target_dpi = 192;
@@ -571,6 +485,7 @@ fn stable_sample() -> confirm::Sample {
     analysis.content_hash = 123;
     confirm::Sample {
         analysis,
+        page: None,
         frame_seq: 1,
         qpc: 100 * 10_000,
         frame_ns: Some(100_000_000),
@@ -614,12 +529,12 @@ fn timer_and_arrival_confirm_identical_evidence_at_the_same_deadline() {
         let now = now * 10_000;
         for state in [&mut timer, &mut arrival] {
             assert!(matches!(
-                state.valid(&check, &sample, None, false, || None),
+                state.valid(&check, &sample, None, true, false, || None),
                 PollResult::Rejected(RejectReason::AwaitingStabilityDwell)
             ));
         }
         let timed = timer.on_timer(&check, &seq, now);
-        let arrived = arrival.valid(&check, &sample, None, false, || Some(now));
+        let arrived = arrival.valid(&check, &sample, None, true, false, || Some(now));
         if !expected {
             assert!(timed.is_none());
             assert!(matches!(
@@ -667,7 +582,7 @@ fn invalidation_during_stability_dwell_discards_the_candidate() {
     let mut seq = completed_frame();
     let mut sample = stable_sample();
     assert!(matches!(
-        paint.valid(&check, &sample, None, false, || None),
+        paint.valid(&check, &sample, None, true, false, || None),
         PollResult::Rejected(RejectReason::AwaitingStabilityDwell)
     ));
     seq.on_external_invalidation();
@@ -678,7 +593,7 @@ fn invalidation_during_stability_dwell_discards_the_candidate() {
     seq.on_validation_completed(sample.frame_seq);
     sample.qpc = 500 * 10_000;
     assert!(matches!(
-        paint.valid(&check, &sample, None, false, || None),
+        paint.valid(&check, &sample, None, true, false, || None),
         PollResult::Rejected(RejectReason::AwaitingStabilityDwell)
     ));
     assert!(paint.on_timer(&check, &seq, 615 * 10_000 - 1).is_none());
@@ -711,10 +626,10 @@ fn structural_growth_restarts_dwell_but_does_not_extend_max_hold() {
     for (now, ready) in [(559, false), (560, true)] {
         let mut sample = stable_sample();
         let mut paint = PaintState::default();
-        paint.valid(&check, &sample, None, false, || None);
+        paint.valid(&check, &sample, None, true, false, || None);
         sample.analysis.interior_edge_density += 10.0;
         sample.qpc = now * 10_000;
-        let result = paint.valid(&check, &sample, None, false, || None);
+        let result = paint.valid(&check, &sample, None, true, false, || None);
         assert_eq!(matches!(result, PollResult::Ready { .. }), ready);
     }
 }
@@ -724,12 +639,21 @@ fn make_tex(
     gpu: &crate::render::d3d11::D3d11Context,
     w: u32,
 ) -> windows::Win32::Graphics::Direct3D11::ID3D11Texture2D {
+    make_tex_sized(gpu, w, 64)
+}
+
+#[cfg(windows)]
+fn make_tex_sized(
+    gpu: &crate::render::d3d11::D3d11Context,
+    w: u32,
+    h: u32,
+) -> windows::Win32::Graphics::Direct3D11::ID3D11Texture2D {
     use windows::Win32::Graphics::Direct3D11::{D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT};
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 
     let desc = D3D11_TEXTURE2D_DESC {
         Width: w,
-        Height: 64,
+        Height: h,
         MipLevels: 1,
         ArraySize: 1,
         Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -962,11 +886,18 @@ fn provisional_growth_restarts_reversal_dwell_without_retaining_the_preview_text
     for provisional in [true, false] {
         let mut state = PaintState::default();
         let mut sample = stable_sample();
-        state.valid(&check, &sample, None, false, || None);
+        state.valid(&check, &sample, None, true, false, || None);
         sample.frame_seq = 2;
         sample.qpc = 155 * 10_000;
         sample.analysis.interior_edge_density += 10.0;
-        let result = state.valid(&check, &sample, Some(test_snapshot()), provisional, || None);
+        let result = state.valid(
+            &check,
+            &sample,
+            Some(test_snapshot()),
+            true,
+            provisional,
+            || None,
+        );
         if !provisional {
             // Current reversal-only frames do not track a structural peak.
             assert!(matches!(result, PollResult::Ready { .. }));
@@ -979,11 +910,12 @@ fn provisional_growth_restarts_reversal_dwell_without_retaining_the_preview_text
         sample.frame_seq = 3;
         sample.qpc = 210 * 10_000 - 1;
         assert!(matches!(
-            state.valid(&check, &sample, None, false, || None),
+            state.valid(&check, &sample, None, true, false, || None),
             PollResult::Rejected(RejectReason::AwaitingReversalGuard)
         ));
         sample.qpc += 1;
-        let PollResult::Ready { frame, .. } = state.valid(&check, &sample, None, false, || None)
+        let PollResult::Ready { frame, .. } =
+            state.valid(&check, &sample, None, true, false, || None)
         else {
             panic!("reversal dwell should have elapsed")
         };
@@ -1119,4 +1051,322 @@ fn evict_windows_pruning_last_target_still_replaces_superseded_active_entries() 
     assert!(guard.finish_active);
     assert!(!guard.replace_all);
     assert!(guard.replace_monitors.is_empty());
+}
+
+/// A painted frame of a dark page at the new size. Its margins are as dark as an
+/// unpainted window, so the strict verdict never accepts it.
+#[cfg(windows)]
+fn dark_page(hash: u64, page: Option<PageMap>) -> confirm::Sample {
+    let mut sample = stable_sample();
+    let a = &mut sample.analysis;
+    a.exposed_cells = 60;
+    a.exposed_opaque_ratio = 1.0;
+    a.unexposed_opaque_ratio = 1.0;
+    a.worst_band_opaque_ratio = 1.0;
+    a.exposed_non_black_ratio = 1.0;
+    a.worst_band_non_black_ratio = 1.0;
+    a.worst_band_dark_flat_ratio = 1.0;
+    a.worst_band_dark_bgr = Some([30; 3]);
+    a.worst_band_is_seam = true;
+    a.dark_band_in_page = true;
+    a.exposed_blank = false;
+    a.content_hash = hash;
+    sample.page = page;
+    sample
+}
+
+/// A Chromium window that changed its width, and what its worker has seen of it.
+#[cfg(windows)]
+struct Resize {
+    shared: Arc<CaptureShared>,
+    target: CaptureTarget,
+    paint: confirm::PaintState,
+    phase: worker::EntryPhase,
+}
+
+#[cfg(windows)]
+impl Resize {
+    fn new(from: i32, to: i32) -> Self {
+        let shared = test_shared();
+        shared
+            .profiler()
+            .set_client_engine_hint(20, ClientEngineHint::ChromiumElectron);
+        Self {
+            shared,
+            target: CaptureTarget {
+                old_width: from,
+                target_width: to,
+                target_dpi: 168,
+                category: TransitionCategory::SplitToFull,
+                engine_hint: ClientEngineHint::ChromiumElectron,
+                ..mixed_dpi_target()
+            },
+            paint: confirm::PaintState::default(),
+            phase: worker::EntryPhase::Validating,
+        }
+    }
+
+    fn check(&self) -> confirm::ConfirmationContext<'_> {
+        confirm::ConfirmationContext {
+            target: &self.target,
+            shared: &self.shared,
+            origin_qpc: Some(0),
+            startup_us: None,
+            newest_received_seq: 1,
+        }
+    }
+
+    fn frame(&mut self, ms: i64, mut sample: confirm::Sample) -> confirm::PollResult {
+        sample.qpc = ms * 10_000;
+        let mut paint = std::mem::take(&mut self.paint);
+        let result = paint.on_frame(
+            &self.check(),
+            sample,
+            false,
+            self.phase,
+            || Some(ms * 10_000),
+            || Some(test_snapshot()),
+        );
+        self.paint = paint;
+        result
+    }
+
+    /// When the app counts as done if no other frame comes.
+    fn done_ms(&mut self, from: i64) -> Option<i64> {
+        let mut paint = std::mem::take(&mut self.paint);
+        let done = (from..1_000).find(|ms| {
+            let ready = paint.on_timer(&self.check(), &completed_frame(), ms * 10_000);
+            matches!(ready, Some(confirm::PollResult::Ready { .. }))
+        });
+        self.paint = paint;
+        done
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_dark_page_is_shown_at_once_and_settles_without_a_strictly_valid_frame() {
+    use confirm::PollResult;
+    // Without a compute shader, nothing is known about the page.
+    let mut resize = Resize::new(1354, 2729);
+    let mut blank = dark_page(1, None);
+    blank.analysis.exposed_blank = true;
+    assert!(matches!(resize.frame(0, blank), PollResult::Rejected(_)));
+    let PollResult::Provisional(shown) = resize.frame(0, dark_page(2, None)) else {
+        panic!("a painted page must not wait for the strict verdict")
+    };
+    assert_eq!(shown.content_hash, 2);
+    // The same picture again is no news. A changed one is.
+    let again = resize.frame(0, dark_page(2, None));
+    assert!(matches!(again, PollResult::Rejected(_)));
+    let changed = resize.frame(0, dark_page(3, None));
+    assert!(matches!(changed, PollResult::Provisional(_)));
+    assert_eq!(resize.done_ms(100), Some(160));
+}
+
+/// A window of this width in pixels whose page is laid out for another one.
+#[cfg(windows)]
+fn laid_out(width: i32, page_width: i32) -> Option<PageMap> {
+    use crate::render::compositor::validation::page_tests::page;
+    Some(page(width as u32 / 16, 60, page_width as u32 / 16))
+}
+
+#[cfg(windows)]
+#[test]
+fn chromium_is_done_when_its_page_is_and_not_when_its_frame_is() {
+    use confirm::PollResult;
+    for (from, to) in [(1354, 2729), (2729, 1354)] {
+        let mut resize = Resize::new(from, to);
+        for (i, ms) in [10, 60, 150, 240].into_iter().enumerate() {
+            // Spinners and hover effects change the picture all the time.
+            let old = dark_page(i as u64, laid_out(to, from));
+            let result = resize.frame(ms, old);
+            assert!(
+                matches!(result, PollResult::Rejected(RejectReason::OldPage)),
+                "{from} -> {to} at {ms} ms"
+            );
+        }
+        let new = resize.frame(280, dark_page(9, laid_out(to, to)));
+        assert!(matches!(new, PollResult::Provisional(_)), "shown at once");
+        assert_eq!(resize.done_ms(281), Some(328), "quiet for 48 ms");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_layout_from_the_last_visit_is_done_at_once_and_replaced_only_once() {
+    use crate::render::compositor::validation::PageTracker;
+    use confirm::{PaintState, PollResult};
+    let mut resize = Resize::new(1354, 2729);
+    resize.target.shows_layout = true;
+    let last_visit = laid_out(2729, 2729);
+    resize.paint = PaintState::following(PageTracker::new(Vec::new(), last_visit.clone()));
+    let old = resize.frame(30, dark_page(1, laid_out(2729, 1354)));
+    assert!(matches!(old, PollResult::Rejected(RejectReason::OldPage)));
+    let PollResult::Ready { frame, reason, .. } = resize.frame(90, dark_page(2, last_visit)) else {
+        panic!("the tile shows exactly this")
+    };
+    assert_eq!(reason, HandoffReason::ValidatedFrame);
+    assert!(frame.captured.is_none(), "nothing new to show");
+    // If the old page comes back, the app was not done.
+    resize.phase = worker::EntryPhase::MonitoringUntilHandoff {
+        last_content_hash: 2,
+        confirmed_via_quiescence: false,
+    };
+    let back = resize.frame(100, dark_page(3, laid_out(2729, 1354)));
+    assert!(matches!(back, PollResult::Revoked { .. }));
+
+    // The app has other text now. It scrolls into place in two steps.
+    resize.paint = PaintState::following(PageTracker::new(Vec::new(), laid_out(2729, 2000)));
+    resize.phase = worker::EntryPhase::Validating;
+    let shown = |r| matches!(r, PollResult::Provisional(_));
+    assert!(!shown(resize.frame(90, dark_page(4, laid_out(2729, 2400)))));
+    assert!(!shown(
+        resize.frame(120, dark_page(5, laid_out(2729, 2729)))
+    ));
+    assert_eq!(resize.done_ms(121), Some(168), "after the second step");
+}
+
+#[cfg(windows)]
+#[test]
+fn an_accepted_app_that_changes_again_has_to_be_quiet_again() {
+    use confirm::PollResult;
+    let mut resize = Resize::new(1354, 2729);
+    let _ = resize.frame(30, dark_page(1, laid_out(2729, 1354)));
+    let _ = resize.frame(60, dark_page(2, laid_out(2729, 2200)));
+    assert_eq!(resize.done_ms(61), Some(108));
+    resize.phase = worker::EntryPhase::MonitoringUntilHandoff {
+        last_content_hash: 2,
+        confirmed_via_quiescence: false,
+    };
+    // A spinner is no reason to wait.
+    let spinner = resize.frame(150, dark_page(3, laid_out(2729, 2200)));
+    assert!(matches!(spinner, PollResult::Pending));
+    let wrapped = resize.frame(160, dark_page(4, laid_out(2729, 2729)));
+    assert!(matches!(wrapped, PollResult::Revoked { .. }));
+    resize.phase = worker::EntryPhase::Validating;
+    assert_eq!(resize.done_ms(161), Some(208));
+}
+
+/// A finished page in which a video has this share of the rows.
+#[cfg(windows)]
+fn with_video(width: i32, rows: u32, frame: u32) -> Option<PageMap> {
+    use crate::render::compositor::validation::page_tests::window;
+    Some(window(width as u32 / 16, 60, |x, y| {
+        let text = 60 + ((y * 90 + x) * 37 % 150) as u8;
+        match y {
+            10.. if y < 10 + rows => ((frame * 41 % 70) as u8, (150 + (x * y * frame) % 100) as u8),
+            _ if y % 2 == 1 => (20, 20),
+            _ => (20, text),
+        }
+    }))
+}
+
+#[cfg(windows)]
+#[test]
+fn a_page_that_never_rests_holds_the_tile_only_once_more() {
+    use confirm::PollResult;
+    let accepted = worker::EntryPhase::MonitoringUntilHandoff {
+        last_content_hash: 0,
+        confirmed_via_quiescence: false,
+    };
+    // A video in the page is shown, and no reason to doubt the layout.
+    let mut resize = Resize::new(1354, 2729);
+    let _ = resize.frame(10, dark_page(1, laid_out(2729, 1354)));
+    let _ = resize.frame(60, dark_page(2, with_video(2729, 12, 1)));
+    assert!(resize.done_ms(61).is_some());
+    resize.phase = accepted;
+    for n in 2..8 {
+        let next = resize.frame(
+            150 + i64::from(n),
+            dark_page(9 + u64::from(n), with_video(2729, 12, n)),
+        );
+        assert!(matches!(next, PollResult::Provisional(_)), "frame {n}");
+    }
+    // One that fills the window looks like a new page every time.
+    let mut resize = Resize::new(1354, 2729);
+    let _ = resize.frame(10, dark_page(1, laid_out(2729, 1354)));
+    let _ = resize.frame(60, dark_page(2, with_video(2729, 50, 1)));
+    assert!(resize.done_ms(61).is_some());
+    let mut revoked = 0;
+    for n in 2..8 {
+        resize.phase = accepted;
+        let next = resize.frame(
+            150 + i64::from(n),
+            dark_page(9 + u64::from(n), with_video(2729, 50, n)),
+        );
+        revoked += u32::from(matches!(next, PollResult::Revoked { .. }));
+    }
+    assert_eq!(revoked, 1);
+}
+
+#[cfg(windows)]
+#[test]
+fn the_watch_after_a_motion_stores_only_a_settled_layout() {
+    use confirm::PollResult;
+    let mut resize = Resize::new(1354, 2729);
+    let _ = resize.frame(10, dark_page(1, laid_out(2729, 1354)));
+    let _ = resize.frame(60, dark_page(2, laid_out(2729, 2729)));
+    assert!(resize.done_ms(61).is_some());
+    resize.phase = resize.phase.after_handoff(Instant::now());
+    let other = resize.frame(200, dark_page(3, laid_out(2729, 2200)));
+    assert!(matches!(other, PollResult::Pending), "still moving");
+    let same = resize.frame(210, dark_page(4, laid_out(2729, 2729)));
+    assert!(matches!(same, PollResult::Provisional(_)));
+}
+
+#[cfg(windows)]
+#[test]
+fn a_new_part_that_stays_empty_is_never_taken_for_the_layout() {
+    let mut resize = Resize::new(1354, 2729);
+    for _ in 0..4 {
+        let mut known = resize.shared.profiler();
+        known.record_settled_frame(resize.target.pid, 60.0, 1.0, false, false);
+    }
+    let _ = resize.frame(20, dark_page(1, laid_out(2729, 1354)));
+    assert_eq!(
+        resize.done_ms(21),
+        Some(850),
+        "even if the app is usually quick"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_window_that_returns_before_it_has_painted_is_recognized() {
+    use confirm::PollResult;
+    let mut resize = Resize::new(1354, 2729);
+    // It got this size while it was hidden.
+    let page = |target: &CaptureTarget, w, page_w| {
+        let sized = CaptureTarget {
+            target_width: w,
+            ..*target
+        };
+        (sized, laid_out(w, page_w).unwrap())
+    };
+    resize.target.source_dpi = 96;
+    resize.target.target_dpi = 96;
+    let (painted, last_page) = page(&resize.target, 1354, 1354);
+    resize.shared.pages().remember(&painted, last_page);
+    resize.target.old_width = 2729;
+    let tracker = resize.shared.pages().tracker(&resize.target);
+    resize.paint = confirm::PaintState::following(tracker);
+    let old = resize.frame(20, dark_page(1, laid_out(2729, 1354)));
+    assert!(matches!(old, PollResult::Rejected(RejectReason::OldPage)));
+    let new = resize.frame(90, dark_page(2, laid_out(2729, 2729)));
+    assert!(!matches!(new, PollResult::Rejected(RejectReason::OldPage)));
+}
+
+#[cfg(windows)]
+#[test]
+fn a_page_that_looks_the_same_at_every_size_gives_up_waiting() {
+    let mut resize = Resize::new(2729, 1354);
+    let _ = resize.frame(20, dark_page(1, laid_out(1354, 1354)));
+    assert_eq!(resize.done_ms(21), Some(600));
+    for _ in 0..4 {
+        let mut known = resize.shared.profiler();
+        known.record_settled_frame(resize.target.pid, 60.0, 1.0, false, false);
+    }
+    let _ = resize.frame(20, dark_page(1, laid_out(1354, 1354)));
+    assert_eq!(resize.done_ms(21), Some(250), "a quick app");
 }

@@ -1,0 +1,1420 @@
+//! The plain background along a window's right and bottom edges.
+//!
+//! A growing tile needs something to show between the app's last image and its
+//! moving edge. Repeating the pixels next to the gap, as Hyprland does, draws
+//! every row of text as a long streak. The most common color of each pixel row
+//! near the edge has no text in it: glyphs cover only a small part of a row. The
+//! title bar, the page and the status bar each continue in their own color, as
+//! if the app simply had more room. Whatever sits on the page, such as a chat
+//! bubble or a code block, ends where it ends.
+
+use crate::layout::Rect;
+
+use super::window_node::fitted::{BOTTOM_LOGICAL_PX, EdgeBars, SCROLL_LOGICAL_PX};
+
+/// How far in from the edge bars to look for the background.
+const DEPTH_LOGICAL_PX: i32 = 96;
+/// The padding that most pages keep between their content and the scroll bar.
+const PADDING_LOGICAL_PX: i32 = 12;
+/// The share of the padding that one color needs to settle a row on its own.
+const PADDING_SHARE: f32 = 0.6;
+/// Title bars have no such padding. Caption buttons reach the edge.
+const CAPTION_LOGICAL_PX: i32 = 40;
+/// Rules, underlines and highlights thinner than this do not continue.
+const THIN_LOGICAL_PX: i32 = 14;
+/// The tallest strip at the bottom that counts as a status bar.
+const BAR_LOGICAL_PX: i32 = 60;
+/// A photo behind the page changes color all the time. Blending its rows over this
+/// distance keeps it from continuing as stripes.
+const BLEND_LOGICAL_PX: i32 = 64;
+/// Leaves out the window's own border.
+const BORDER_LOGICAL_PX: i32 = 3;
+/// A scroll bar changes color this often from top to bottom, counting its thumb
+/// and arrows. Text does so on every line.
+const SCROLL_BAR_CHANGES: usize = 10;
+/// The share of a row that one color needs before it counts as background.
+const CLEAR_SHARE: f32 = 0.4;
+/// Below a toolbar, whose buttons reach the edge.
+const PAGE_LOGICAL_PX: i32 = 128;
+/// The arrow button at the end of a scroll bar.
+const ARROW_LOGICAL_PX: i32 = 20;
+/// Samples per row. Enough to outvote text without reading every pixel.
+const SAMPLES: usize = 80;
+/// Holds the round corner of a window at any scale up to 300 %, and a bit more.
+const CORNER_PX: i32 = 32;
+/// What one more read of the screen costs, as the number of pixels that take as long:
+/// every read waits for DWM once.
+const READ_COST_PX: i64 = 900_000;
+/// Scatters the samples of a longer row, so they cannot fall in step with text.
+const SCATTER: usize = 7919;
+
+/// A pixel in the format of its image, zero-extended to eight bytes.
+pub(in crate::render::compositor) type Pixel = u64;
+
+/// Row-major pixels of a strip. `wide` pixels are four half floats (scRGB),
+/// the others are BGRA bytes.
+pub(super) struct Strip {
+    pub width: usize,
+    pub height: usize,
+    pub wide: bool,
+    pub px: Vec<Pixel>,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub(super) struct EdgeFill {
+    pub size: (i32, i32),
+    pub wide: bool,
+    /// One color per row of the window, or empty.
+    pub right: Vec<Pixel>,
+    /// One color per column of the window, or empty.
+    pub bottom: Vec<Pixel>,
+    /// Known together with the rows.
+    pub bars: Option<EdgeBars>,
+}
+
+/// Room for the edge bars at the end of an axis.
+fn edge(logical: i32, len: i32, dpi: u32) -> i32 {
+    scaled(logical, dpi).min(len / 3)
+}
+
+/// The right and bottom parts of a window that hold its background colors and
+/// edge bars, as `(x, y, width, height)`.
+pub(super) fn strips(size: (i32, i32), dpi: u32) -> [(i32, i32, i32, i32); 2] {
+    let depth = |bars: i32, len: i32| {
+        let body = len - edge(bars, len, dpi);
+        len - body + scaled(DEPTH_LOGICAL_PX, dpi).min(body / 2).max(1)
+    };
+    let (w, h) = (
+        depth(SCROLL_LOGICAL_PX, size.0),
+        depth(BAR_LOGICAL_PX, size.1),
+    );
+    [(size.0 - w, 0, w, size.1), (0, size.1 - h, size.0, h)]
+}
+
+/// Joins the parts of the screen whose gap is cheaper to read than to skip.
+fn merge_reads(mut parts: Vec<Rect>) -> Vec<Rect> {
+    let size = |r: &Rect| i64::from(r.width) * i64::from(r.height);
+    let around = |a: &Rect, b: &Rect| {
+        Rect::from_ltrb(
+            a.left().min(b.left()),
+            a.top().min(b.top()),
+            a.right().max(b.right()),
+            a.bottom().max(b.bottom()),
+        )
+    };
+    let mut i = 0;
+    while i < parts.len() {
+        let joins = (i + 1..parts.len()).find(|&j| {
+            size(&around(&parts[i], &parts[j])) <= size(&parts[i]) + size(&parts[j]) + READ_COST_PX
+        });
+        match joins {
+            Some(j) => {
+                parts[i] = around(&parts[i], &parts[j]);
+                parts.swap_remove(j);
+                // The larger part may reach others now.
+                i = 0;
+            }
+            None => i += 1,
+        }
+    }
+    parts
+}
+
+/// The colors of a window at another size: both ends of the edge keep their bars.
+fn resample(colors: &[Pixel], len: usize) -> Vec<Pixel> {
+    let old = colors.len();
+    (0..len)
+        .map(|i| match i < len / 2 {
+            true => colors[i.min(old / 2)],
+            false => colors[old - (len - i).min(old.div_ceil(2))],
+        })
+        .collect()
+}
+
+fn scaled(logical: i32, dpi: u32) -> i32 {
+    logical * if dpi == 0 { 96 } else { dpi as i32 } / 96
+}
+
+impl EdgeFill {
+    pub fn from_strips(
+        size: (i32, i32),
+        dpi: u32,
+        right: Option<&Strip>,
+        bottom: Option<&Strip>,
+    ) -> Self {
+        let thin = scaled(THIN_LOGICAL_PX, dpi) as usize;
+        let padding = scaled(PADDING_LOGICAL_PX, dpi) as usize;
+        let wide = right.or(bottom).is_some_and(|s| s.wide);
+        let scroll = edge(SCROLL_LOGICAL_PX, size.0, dpi) as usize;
+        let mut rows = right.map_or_else(Vec::new, |s| {
+            let body = (s.width - scroll.min(s.width - 1)).max(1);
+            let near = padding.min(body);
+            let caption = scaled(CAPTION_LOGICAL_PX, dpi) as usize;
+            let lines = (0..s.height).map(|y| {
+                let start = y * s.width;
+                let near = (y >= caption).then_some((start + body - near, 1, near));
+                (near, (start, 1, body))
+            });
+            background(lines, s, thin)
+        });
+        let bars = right.and_then(|s| {
+            let bottom = status_bar(&rows, wide, dpi)?;
+            let top = (scaled(PAGE_LOGICAL_PX, dpi) as usize).min(s.height / 3);
+            let end = bottom + scaled(ARROW_LOGICAL_PX, dpi);
+            let page = top..s.height.saturating_sub(end as usize).max(top + 1);
+            Some(EdgeBars {
+                right: scroll_bar(
+                    s,
+                    page,
+                    scroll,
+                    edge(BORDER_LOGICAL_PX, size.0, dpi) as usize,
+                ),
+                bottom,
+            })
+        });
+        let mut columns = bottom.map_or_else(Vec::new, |s| {
+            let bar = bars.map_or(edge(BOTTOM_LOGICAL_PX, size.1, dpi), |b| b.bottom);
+            let body = (s.height - (bar as usize).min(s.height - 1)).max(1);
+            let near = padding.min(body);
+            let lines = (0..s.width).map(|x| {
+                let near = (x + (body - near) * s.width, s.width, near);
+                (Some(near), (x, s.width, body))
+            });
+            background(lines, s, thin)
+        });
+        for lines in [&mut rows, &mut columns] {
+            without_border(lines, scaled(BORDER_LOGICAL_PX, dpi) as usize);
+            soften(
+                lines,
+                wide,
+                thin * 2,
+                scaled(BLEND_LOGICAL_PX, dpi) as usize / 2,
+            );
+        }
+        Self {
+            size,
+            wide,
+            right: rows,
+            bottom: columns,
+            bars,
+        }
+    }
+}
+
+/// How much of the window's bottom moves with its edge: the status bar, or just
+/// the border if there is none. `rows` are the colors along the right edge.
+fn status_bar(rows: &[Pixel], wide: bool, dpi: u32) -> Option<i32> {
+    let border = scaled(BORDER_LOGICAL_PX, dpi);
+    let above = rows.len().checked_sub(border as usize + 1)?;
+    let run = rows[..=above]
+        .iter()
+        .rev()
+        .take_while(|&&row| similar(row, rows[above], wide));
+    let bar = run.count() as i32 + border;
+    Some(if bar <= scaled(BAR_LOGICAL_PX, dpi) {
+        bar
+    } else {
+        border
+    })
+}
+
+/// How many columns at the right edge belong to a scroll bar or to empty page.
+/// The desktop can shine through the outermost ones.
+fn scroll_bar(strip: &Strip, rows: std::ops::Range<usize>, most: usize, border: usize) -> i32 {
+    let calm = |x: usize| {
+        let at = |y: usize| strip.px[y * strip.width + x];
+        let changes = rows
+            .clone()
+            .skip(1)
+            // Text is stronger than the photo that a page may have behind it.
+            .filter(|&y| apart(at(y), at(y - 1), strip.wide) > 20);
+        changes.count() <= SCROLL_BAR_CHANGES
+    };
+    let inner = (0..strip.width).rev().take(most).skip(border);
+    ((border + inner.take_while(|&x| calm(x)).count()) as i32).max(1)
+}
+
+/// The first index, step and length of a run of pixels.
+type Line = (usize, usize, usize);
+
+/// One background color per line. Each line may name a short part of itself that
+/// decides alone if it is clear.
+fn background(
+    lines: impl Iterator<Item = (Option<Line>, Line)>,
+    strip: &Strip,
+    thin: usize,
+) -> Vec<Pixel> {
+    let mut votes = Vec::with_capacity(SAMPLES + 1);
+    let mut vote = |(start, step, len): Line, share: f32| {
+        let spread = if len > SAMPLES { SCATTER } else { 1 };
+        votes.clear();
+        votes.extend((0..len.min(SAMPLES)).map(|i| {
+            let px = strip.px[start + (i * spread) % len * step];
+            (key(px, strip.wide), px)
+        }));
+        let (px, count) = most_common(&mut votes)?;
+        (count as f32 >= votes.len() as f32 * share).then_some(px)
+    };
+    let mut colors: Vec<Option<Pixel>> = lines
+        .map(|(near, whole)| {
+            near.and_then(|near| vote(near, PADDING_SHARE))
+                .or_else(|| vote(whole, CLEAR_SHARE))
+        })
+        .collect();
+    close_thin_marks(&mut colors, strip.wide, thin);
+    clear_page(&mut colors, strip.wide);
+
+    // A photo has no clear background. Continue its nearest plain line, or give
+    // the whole edge one color.
+    if colors.iter().all(Option::is_none) {
+        let skip = strip.px.len().div_ceil(4096).max(1);
+        let mut votes: Vec<_> = strip
+            .px
+            .iter()
+            .step_by(skip)
+            .map(|&px| (key(px, strip.wide), px))
+            .collect();
+        let px = most_common(&mut votes).map_or(0, |(px, _)| px);
+        return vec![px; colors.len()];
+    }
+    let known: Vec<usize> = (0..colors.len()).filter(|&i| colors[i].is_some()).collect();
+    (0..colors.len())
+        .map(|i| {
+            let next = known.partition_point(|&k| k < i);
+            let near = [next.checked_sub(1), Some(next)]
+                .into_iter()
+                .flatten()
+                .filter_map(|n| known.get(n))
+                .min_by_key(|k| k.abs_diff(i));
+            colors[*near.expect("one line is known")].expect("known lines have a color")
+        })
+        .collect()
+}
+
+fn most_common(votes: &mut [(u16, Pixel)]) -> Option<(Pixel, usize)> {
+    votes.sort_unstable_by_key(|v| v.0);
+    votes
+        .chunk_by(|a, b| a.0 == b.0)
+        .max_by_key(|run| run.len())
+        .map(|run| (run[run.len() / 2].1, run.len()))
+}
+
+/// The first and last lines show the window's own border, which is no background.
+fn without_border(lines: &mut [Pixel], border: usize) {
+    let (last, border) = (lines.len(), border.min(lines.len() / 3));
+    if border > 0 {
+        let (first, end) = (lines[border], lines[last - border - 1]);
+        lines[..border].fill(first);
+        lines[last - border..].fill(end);
+    }
+}
+
+/// Removes marks between two lines of the same color.
+fn close_thin_marks(colors: &mut [Option<Pixel>], wide: bool, thin: usize) {
+    let mut i = 1;
+    while i < colors.len() {
+        let Some(before) = colors[i - 1] else {
+            i += 1;
+            continue;
+        };
+        let same = |c: Option<Pixel>| c.is_some_and(|c| similar(c, before, wide));
+        if !same(colors[i]) {
+            let end = (i + thin + 1).min(colors.len());
+            if let Some(resume) = (i + 1..end).find(|&j| same(colors[j])) {
+                colors[i..resume].fill(Some(before));
+                i = resume;
+            }
+        }
+        i += 1;
+    }
+}
+
+/// The most common color is the page. Anything between two parts of it lies on
+/// the page. Bars and panels lie beside it, and keep their colors.
+fn clear_page(colors: &mut [Option<Pixel>], wide: bool) {
+    let mut votes: Vec<_> = colors
+        .iter()
+        .flatten()
+        .map(|&px| (key(px, wide), px))
+        .collect();
+    let Some((page, _)) = most_common(&mut votes) else {
+        return;
+    };
+    let is_page = |c: &Option<Pixel>| c.is_some_and(|c| similar(c, page, wide));
+    if let (Some(first), Some(last)) = (
+        colors.iter().position(is_page),
+        colors.iter().rposition(is_page),
+    ) {
+        for color in &mut colors[first..=last] {
+            if !is_page(color) {
+                *color = Some(page);
+            }
+        }
+    }
+}
+
+/// Blends the lines of a photo with their neighbors. A bar or page has one color for
+/// at least `solid` lines, and keeps a sharp edge to anything that stands out from it.
+fn soften(colors: &mut [Pixel], wide: bool, solid: usize, reach: usize) {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for i in 0..colors.len() {
+        match runs.last_mut() {
+            Some(run) if similar(colors[i], colors[run.0], wide) => run.1 = i + 1,
+            _ => runs.push((i, i + 1)),
+        }
+    }
+    let sharp = |a: &(usize, usize), b: &(usize, usize)| {
+        (a.1 - a.0).max(b.1 - b.0) >= solid && apart(colors[b.0 - 1], colors[b.0], wide) > 12
+    };
+    let photos: Vec<_> = runs
+        .chunk_by(|a, b| !sharp(a, b))
+        .filter(|part| part.len() > 1)
+        .map(|part| (part[0].0, part[part.len() - 1].1))
+        .filter(|(from, to)| to - from >= solid)
+        .collect();
+    for (from, to) in photos {
+        let mut sums = vec![[0f32; 3]];
+        for &px in &colors[from..to] {
+            let (sum, px) = (sums[sums.len() - 1], channels(px, wide));
+            sums.push([0, 1, 2].map(|c| sum[c] + px[c]));
+        }
+        for i in 0..to - from {
+            // The same distance to both sides, so the ends keep their color.
+            let near = reach.min(i).min(to - from - 1 - i);
+            let (a, b) = (sums[i - near], sums[i + near + 1]);
+            let mean = [0, 1, 2].map(|c| (b[c] - a[c]) / (2 * near + 1) as f32);
+            colors[from + i] = with_channels(colors[from + i], mean, wide);
+        }
+    }
+}
+
+/// The three color channels as stored: bytes, or half floats read as numbers.
+fn channels(px: Pixel, wide: bool) -> [f32; 3] {
+    if wide {
+        [0, 16, 32].map(|shift| half_to_f32((px >> shift) as u16))
+    } else {
+        [16, 8, 0].map(|shift| f32::from((px >> shift) as u8))
+    }
+}
+
+fn with_channels(px: Pixel, [r, g, b]: [f32; 3], wide: bool) -> Pixel {
+    if wide {
+        let [r, g, b] = [r, g, b].map(|v| u64::from(f32_to_half(v)));
+        px & !0xffff_ffff_ffff | r | g << 16 | b << 32
+    } else {
+        let [r, g, b] = [r, g, b].map(|v| (v + 0.5) as u64);
+        px & !0xff_ffff | r << 16 | g << 8 | b
+    }
+}
+
+fn half_to_f32(bits: u16) -> f32 {
+    let exponent = i32::from(bits >> 10 & 31);
+    let fraction = f32::from(bits & 1023) / 1024.0;
+    let size = match exponent {
+        0 => fraction * 2f32.powi(-14),
+        _ => (1.0 + fraction) * 2f32.powi(exponent - 15),
+    };
+    if bits >> 15 == 1 { -size } else { size }
+}
+
+/// For the ordinary range of a desktop. Tiny numbers become zero.
+fn f32_to_half(value: f32) -> u16 {
+    let sign = if value < 0.0 { 0x8000 } else { 0 };
+    let size = value.abs();
+    if size < 2f32.powi(-14) {
+        return sign;
+    }
+    let bits = size.min(65504.0).to_bits();
+    let half = (bits >> 13) - (112 << 10) + (bits >> 12 & 1);
+    sign | half.min(0x7bff) as u16
+}
+
+fn similar(a: Pixel, b: Pixel, wide: bool) -> bool {
+    apart(a, b, wide) <= 6
+}
+
+/// The largest difference between two colors in any channel.
+fn apart(a: Pixel, b: Pixel, wide: bool) -> u8 {
+    let (a, b) = (rgb(a, wide), rgb(b, wide));
+    let channel = |c: usize| a[c].abs_diff(b[c]);
+    channel(0).max(channel(1)).max(channel(2))
+}
+
+fn key(px: Pixel, wide: bool) -> u16 {
+    let [r, g, b] = rgb(px, wide).map(|c| u16::from(c >> 3));
+    r << 10 | g << 5 | b
+}
+
+/// The color on a perceptual 8-bit scale. Only used to compare pixels.
+fn rgb(px: Pixel, wide: bool) -> [u8; 3] {
+    if wide {
+        let table = half_table();
+        [0, 16, 32].map(|shift| table[(px >> shift) as u16 as usize])
+    } else {
+        [(px >> 16) as u8, (px >> 8) as u8, px as u8]
+    }
+}
+
+/// Half float to 8-bit gamma. Desktop white sits near 2.5 in scRGB.
+fn half_table() -> &'static [u8] {
+    static TABLE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        (0..=u16::MAX)
+            .map(|bits| {
+                let value = half_to_f32(bits).max(0.0);
+                ((value / 2.5).min(1.0).powf(1.0 / 2.2) * 255.0) as u8
+            })
+            .collect()
+    })
+}
+
+#[cfg(windows)]
+pub(super) use active::*;
+
+#[cfg(windows)]
+mod active {
+    use super::*;
+    use crate::layout::WindowId;
+    use crate::render::compositor::window_node::frame::Corner;
+    use crate::render::d3d11::D3d11Context;
+    use crate::win32::Win32Backend;
+    use std::collections::HashMap;
+    use std::rc::Rc;
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::time::{Duration, Instant};
+    use windows::Win32::Foundation::{E_FAIL, HWND, POINT};
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ,
+        D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, ID3D11Texture2D,
+    };
+    use windows::Win32::Graphics::DirectComposition::{
+        IDCompositionDesktopDevice, IDCompositionSurface,
+    };
+    use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmGetWindowAttribute};
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+        DXGI_SAMPLE_DESC,
+    };
+    use windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING;
+    use windows::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
+        DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HGDIOBJ, ReleaseDC, SRCCOPY, SelectObject,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowDisplayAffinity, WDA_NONE};
+    use windows::core::{BOOL, Result};
+
+    /// Sizes remembered per window, newest last.
+    const SIZES_PER_WINDOW: usize = 4;
+
+    /// A strip of a captured window on its way from the GPU.
+    struct SentStrip {
+        staging: ID3D11Texture2D,
+        width: u32,
+        height: u32,
+        wide: bool,
+    }
+
+    impl SentStrip {
+        fn send(
+            gpu: &D3d11Context,
+            texture: &ID3D11Texture2D,
+            (x, y, w, h): (i32, i32, i32, i32),
+        ) -> Result<Self> {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { texture.GetDesc(&mut desc) };
+            let wide = match desc.Format {
+                DXGI_FORMAT_B8G8R8A8_UNORM => false,
+                DXGI_FORMAT_R16G16B16A16_FLOAT => true,
+                _ => return Err(E_FAIL.into()),
+            };
+            let (x, y, width, height) = (x as u32, y as u32, w as u32, h as u32);
+            if x + width > desc.Width || y + height > desc.Height {
+                return Err(E_FAIL.into());
+            }
+            let staging_desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: desc.Format,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut staging = None;
+            unsafe {
+                gpu.device()
+                    .CreateTexture2D(&staging_desc, None, Some(&mut staging))?
+            };
+            let staging = staging.ok_or(E_FAIL)?;
+            let part = D3D11_BOX {
+                left: x,
+                top: y,
+                front: 0,
+                right: x + width,
+                bottom: y + height,
+                back: 1,
+            };
+            let _guard = gpu.lock_context();
+            unsafe {
+                gpu.immediate_context().CopySubresourceRegion(
+                    &staging,
+                    0,
+                    0,
+                    0,
+                    0,
+                    texture,
+                    0,
+                    Some(&part),
+                );
+            }
+            Ok(Self {
+                staging,
+                width,
+                height,
+                wide,
+            })
+        }
+
+        /// `None` while the GPU still works on it.
+        fn receive(&self, gpu: &D3d11Context) -> Option<Result<Strip>> {
+            let _guard = gpu.lock_context();
+            let context = gpu.immediate_context();
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            let flags = D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32;
+            let map =
+                unsafe { context.Map(&self.staging, 0, D3D11_MAP_READ, flags, Some(&mut mapped)) };
+            match map {
+                Err(e) if e.code() == DXGI_ERROR_WAS_STILL_DRAWING => return None,
+                Err(e) => return Some(Err(e)),
+                Ok(()) => {}
+            }
+            let (width, height) = (self.width as usize, self.height as usize);
+            let mut px = Vec::with_capacity(width * height);
+            for row in 0..height {
+                unsafe {
+                    let line = mapped
+                        .pData
+                        .cast::<u8>()
+                        .add(row * mapped.RowPitch as usize);
+                    if self.wide {
+                        px.extend_from_slice(std::slice::from_raw_parts(line.cast(), width));
+                    } else {
+                        let line = std::slice::from_raw_parts(line.cast::<u32>(), width);
+                        px.extend(line.iter().map(|&p| Pixel::from(p | 0xff00_0000)));
+                    }
+                }
+            }
+            unsafe { context.Unmap(&self.staging, 0) };
+            Some(Ok(Strip {
+                width,
+                height,
+                wide: self.wide,
+                px,
+            }))
+        }
+    }
+
+    /// Both edges of a captured window on their way from the GPU.
+    struct SentEdges {
+        from: Wanted,
+        strips: [SentStrip; 2],
+        read: [Option<Strip>; 2],
+    }
+
+    /// More would only pile up copies of windows that keep changing.
+    const MOST_SENT: usize = 4;
+
+    /// Colors along both edges, ready to stretch over a gap.
+    pub(in crate::render::compositor) struct FillSurfaces {
+        /// One pixel wide, as tall as the window.
+        pub right: Option<IDCompositionSurface>,
+        /// One pixel tall, as wide as the window.
+        pub bottom: Option<IDCompositionSurface>,
+    }
+
+    impl FillSurfaces {
+        fn new(
+            gpu: &D3d11Context,
+            device: &IDCompositionDesktopDevice,
+            fill: &EdgeFill,
+        ) -> Result<Self> {
+            let surface = |px: &[Pixel], width: usize, height: usize| {
+                (!px.is_empty())
+                    .then(|| color_surface(gpu, device, px, fill.wide, width as u32, height as u32))
+                    .transpose()
+            };
+            Ok(Self {
+                right: surface(&fill.right, 1, fill.right.len())?,
+                bottom: surface(&fill.bottom, fill.bottom.len(), 1)?,
+            })
+        }
+    }
+
+    pub(in crate::render::compositor) fn color_surface(
+        gpu: &D3d11Context,
+        device: &IDCompositionDesktopDevice,
+        px: &[Pixel],
+        wide: bool,
+        width: u32,
+        height: u32,
+    ) -> Result<IDCompositionSurface> {
+        let (format, size) = if wide {
+            (DXGI_FORMAT_R16G16B16A16_FLOAT, 8)
+        } else {
+            (DXGI_FORMAT_B8G8R8A8_UNORM, 4)
+        };
+        let bytes: Vec<u8> = px
+            .iter()
+            .flat_map(|p| p.to_le_bytes().into_iter().take(size as usize))
+            .collect();
+        let surface =
+            unsafe { device.CreateSurface(width, height, format, DXGI_ALPHA_MODE_PREMULTIPLIED)? };
+        let _guard = gpu.lock_context();
+        let mut at = POINT::default();
+        unsafe {
+            let texture: ID3D11Texture2D = surface.BeginDraw(None, &mut at)?;
+            let part = D3D11_BOX {
+                left: at.x as u32,
+                top: at.y as u32,
+                front: 0,
+                right: at.x as u32 + width,
+                bottom: at.y as u32 + height,
+                back: 1,
+            };
+            gpu.immediate_context().UpdateSubresource(
+                &texture,
+                0,
+                Some(&part),
+                bytes.as_ptr().cast(),
+                width * size,
+                0,
+            );
+            surface.EndDraw()?;
+        }
+        Ok(surface)
+    }
+
+    struct Known {
+        fill: EdgeFill,
+        title: u64,
+        surfaces: Option<Rc<FillSurfaces>>,
+    }
+
+    impl Known {
+        fn covers(&self, title: u64, size: (i32, i32), (across, down): (bool, bool)) -> bool {
+            self.fill.size.0.abs_diff(size.0) <= 2
+                && self.fill.size.1.abs_diff(size.1) <= 2
+                && (title == 0 || self.title == title)
+                && !(across && self.fill.right.is_empty())
+                && !(down && self.fill.bottom.is_empty())
+        }
+    }
+
+    /// A window whose edges have to be read from the screen.
+    #[derive(Clone, Copy)]
+    pub(in crate::render::compositor) struct Wanted {
+        pub window: WindowId,
+        pub hwnd: isize,
+        pub title: u64,
+        pub frame: Rect,
+        pub dpi: u32,
+        /// The edges that need colors.
+        pub axes: (bool, bool),
+        /// Whether the scroll bar and the status bar matter too.
+        pub bars: bool,
+    }
+
+    /// The edges of the requested windows and when the screen was read.
+    /// The last part is empty if something covered the window's corner.
+    type Reading = (Instant, Vec<(Wanted, EdgeFill, Option<Corner>)>);
+
+    /// A corner that could not be read this often is left alone.
+    const CORNER_TRIES: u32 = 4;
+
+    /// Background colors of the managed windows. Most are learned from idle
+    /// captures. The rest are read from the screen on a helper thread.
+    #[derive(Default)]
+    pub(in crate::render::compositor) struct EdgeFills {
+        known: HashMap<WindowId, Vec<Known>>,
+        bars: HashMap<WindowId, EdgeBars>,
+        /// The corner of a window and the scale the window had then.
+        /// For every scale that the window has been seen at.
+        corners: HashMap<(WindowId, u32), Corner>,
+        corner_tries: HashMap<(WindowId, u32), u32>,
+        dark: HashMap<WindowId, bool>,
+        reader: Option<(Sender<Vec<Wanted>>, Receiver<Reading>)>,
+        unanswered: usize,
+        sent: Vec<SentEdges>,
+        /// The windows no longer look like themselves on screen after this time.
+        usable_until: Option<Instant>,
+        landed: Vec<Wanted>,
+    }
+
+    impl EdgeFills {
+        pub fn learn(&mut self, window: WindowId, title: u64, mut fill: EdgeFill) {
+            if let Some(bars) = fill.bars {
+                self.bars.insert(window, bars);
+            }
+            let sizes = self.known.entry(window).or_default();
+            let same = |k: &Known| k.fill.size == fill.size && k.title == title;
+            let old = sizes.iter().position(same).map(|i| sizes.remove(i));
+            if let Some(old) = old
+                && old.fill.wide == fill.wide
+            {
+                // A screen read may cover one axis only.
+                if fill.right.is_empty() {
+                    fill.right = old.fill.right;
+                }
+                if fill.bottom.is_empty() {
+                    fill.bottom = old.fill.bottom;
+                }
+            }
+            if sizes.len() >= SIZES_PER_WINDOW {
+                sizes.remove(0);
+            }
+            sizes.push(Known {
+                fill,
+                title,
+                surfaces: None,
+            });
+        }
+
+        pub fn remove(&mut self, window: WindowId) {
+            self.known.remove(&window);
+            self.bars.remove(&window);
+            self.corners.retain(|&(w, _), _| w != window);
+            self.corner_tries.retain(|&(w, _), _| w != window);
+            self.dark.remove(&window);
+        }
+
+        pub fn bars(&self, window: WindowId) -> Option<EdgeBars> {
+            self.bars.get(&window).copied()
+        }
+
+        /// Whether a resting window should be looked at. Asks a few times at most.
+        pub fn wants_corner(&mut self, window: WindowId, dpi: u32) -> bool {
+            if self.unanswered > 0 || self.corner(window, dpi).is_some() {
+                return false;
+            }
+            let tries = self.corner_tries.entry((window, dpi)).or_default();
+            *tries += 1;
+            *tries <= CORNER_TRIES
+        }
+
+        /// The corner of the window, if it was measured at this scale.
+        pub fn corner(&self, window: WindowId, dpi: u32) -> Option<Corner> {
+            self.corners.get(&(window, dpi)).copied()
+        }
+
+        /// Whether the window has a dark title bar. A closed window keeps its last answer.
+        pub fn is_dark(&mut self, window: WindowId, hwnd: Option<isize>) -> bool {
+            let mut dark = BOOL::default();
+            let asked = hwnd.is_some_and(|hwnd| {
+                unsafe {
+                    DwmGetWindowAttribute(
+                        HWND(hwnd as *mut _),
+                        DWMWA_USE_IMMERSIVE_DARK_MODE,
+                        (&raw mut dark).cast(),
+                        size_of::<BOOL>() as u32,
+                    )
+                }
+                .is_ok()
+            });
+            if asked {
+                self.dark.insert(window, dark.as_bool());
+            }
+            self.dark.get(&window).copied().unwrap_or(false)
+        }
+
+        /// Surfaces belong to a graphics device, and frames to a display's scale.
+        pub fn clear(&mut self) {
+            self.known.clear();
+            self.sent.clear();
+            self.corners.clear();
+            self.corner_tries.clear();
+        }
+
+        pub fn knows(&self, w: &Wanted) -> bool {
+            let size = (w.frame.width, w.frame.height);
+            let mut sizes = self.known.get(&w.window).into_iter().flatten();
+            sizes.any(|k| k.covers(w.title, size, w.axes))
+        }
+
+        /// The screen shows a see-through window mixed with what lies below it. Colors that
+        /// a capture brought, even of another size, come closer.
+        pub fn prefers_guess(&self, w: &Wanted) -> bool {
+            self.known.contains_key(&w.window) && Win32Backend::opacity(w.hwnd) < 255
+        }
+
+        /// Colors for an image of `size` that cover the given axes.
+        pub fn find(
+            &mut self,
+            gpu: &D3d11Context,
+            device: &IDCompositionDesktopDevice,
+            window: WindowId,
+            title: u64,
+            size: (i32, i32),
+            axes: (bool, bool),
+        ) -> Option<Rc<FillSurfaces>> {
+            let known = self
+                .known
+                .get_mut(&window)?
+                .iter_mut()
+                .rfind(|k| k.covers(title, size, axes))?;
+            if known.surfaces.is_none() {
+                known.surfaces = Some(Rc::new(FillSurfaces::new(gpu, device, &known.fill).ok()?));
+            }
+            known.surfaces.clone()
+        }
+
+        /// The same for a window that has not been seen at this size or with this page. Its
+        /// newest colors are a better guess than an empty gap.
+        pub fn find_or_guess(
+            &mut self,
+            (gpu, device): (&D3d11Context, &IDCompositionDesktopDevice),
+            window: WindowId,
+            title: u64,
+            size: (i32, i32),
+            axes: (bool, bool),
+        ) -> Option<Rc<FillSurfaces>> {
+            let known = self.find(gpu, device, window, title, size, axes);
+            let (across, down) = axes;
+            if known.is_some() || !across && !down {
+                return known;
+            }
+            let fits =
+                |f: &EdgeFill| !(across && f.right.is_empty() || down && f.bottom.is_empty());
+            let known = self.known.get(&window)?.iter().rfind(|k| fits(&k.fill))?;
+            let sized = |colors: &[Pixel], len: i32| match colors {
+                [] => Vec::new(),
+                _ => resample(colors, len.max(1) as usize),
+            };
+            let fill = EdgeFill {
+                size,
+                right: sized(&known.fill.right, size.1),
+                bottom: sized(&known.fill.bottom, size.0),
+                ..known.fill.clone()
+            };
+            FillSurfaces::new(gpu, device, &fill).ok().map(Rc::new)
+        }
+
+        /// Reads the edges of a captured window without waiting for the GPU, which can be
+        /// busy with the app. [`Self::receive`] learns them.
+        pub fn send(&mut self, gpu: &D3d11Context, texture: &ID3D11Texture2D, from: Wanted) {
+            self.sent.retain(|s| s.from.window != from.window);
+            if self.sent.len() >= MOST_SENT {
+                self.sent.remove(0);
+            }
+            let size = (from.frame.width, from.frame.height);
+            let [right, bottom] =
+                strips(size, from.dpi).map(|part| SentStrip::send(gpu, texture, part));
+            if let (Ok(right), Ok(bottom)) = (right, bottom) {
+                self.sent.push(SentEdges {
+                    from,
+                    strips: [right, bottom],
+                    read: [None, None],
+                });
+            }
+        }
+
+        /// Learns what has arrived from the GPU.
+        pub fn receive(&mut self, gpu: &D3d11Context) {
+            for mut edges in std::mem::take(&mut self.sent) {
+                let mut failed = false;
+                for (strip, read) in edges.strips.iter().zip(&mut edges.read) {
+                    if read.is_none()
+                        && let Some(result) = strip.receive(gpu)
+                    {
+                        failed |= result.is_err();
+                        *read = result.ok();
+                    }
+                }
+                if let [Some(right), Some(bottom)] = &edges.read {
+                    let from = edges.from;
+                    let size = (from.frame.width, from.frame.height);
+                    let fill = EdgeFill::from_strips(size, from.dpi, Some(right), Some(bottom));
+                    self.learn(from.window, from.title, fill);
+                    self.landed.push(from);
+                } else if !failed {
+                    self.sent.push(edges);
+                }
+            }
+        }
+
+        /// Reads the edges of visible windows in the background. Ask while they
+        /// are still on screen in their old place, and call [`Self::expire_at`]
+        /// with the time that ends.
+        pub fn read_screen(&mut self, wanted: Vec<Wanted>) {
+            if wanted.is_empty() {
+                return;
+            }
+            let (requests, _) = self.reader.get_or_insert_with(|| {
+                let (request_tx, request_rx) = mpsc::channel::<Vec<Wanted>>();
+                let (fill_tx, fill_rx) = mpsc::channel();
+                std::thread::spawn(move || {
+                    for wanted in request_rx {
+                        let _ = fill_tx.send(read_edges(&wanted));
+                    }
+                });
+                (request_tx, fill_rx)
+            });
+            if requests.send(wanted).is_ok() {
+                self.unanswered += 1;
+                self.usable_until = None;
+            }
+        }
+
+        /// Waits for colors that were asked for just before a motion. Without
+        /// them the first frames would show repeated pixels.
+        pub fn wait(&mut self, limit: Duration) {
+            let deadline = Instant::now() + limit;
+            while self.unanswered > 0
+                && let Some((_, fills)) = &self.reader
+                && let Ok(reading) =
+                    fills.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            {
+                self.unanswered -= 1;
+                self.keep(reading);
+            }
+        }
+
+        /// Takes what the helper thread has read since the last call.
+        pub fn arrived(&mut self) -> Vec<Wanted> {
+            self.wait(Duration::ZERO);
+            std::mem::take(&mut self.landed)
+        }
+
+        /// A later reading would show a moving tile or the wallpaper.
+        pub fn expire_at(&mut self, at: Instant) {
+            self.usable_until = Some(at);
+        }
+
+        fn keep(&mut self, (taken, batch): Reading) {
+            if self.usable_until.is_some_and(|until| taken > until) {
+                return;
+            }
+            for (wanted, fill, frame) in batch {
+                if let Some(frame) = frame {
+                    let place = (wanted.window, wanted.dpi);
+                    self.corners.insert(place, frame);
+                    self.corner_tries.remove(&place);
+                }
+                if self.prefers_guess(&wanted) {
+                    continue;
+                }
+                self.learn(wanted.window, wanted.title, fill);
+                self.landed.push(wanted);
+            }
+        }
+    }
+
+    fn read_edges(wanted: &[Wanted]) -> Reading {
+        let on_screen = |part: (i32, i32, i32, i32), frame: Rect| {
+            Rect::new(frame.x + part.0, frame.y + part.1, part.2, part.3)
+        };
+        let jobs: Vec<_> = wanted
+            .iter()
+            .filter(|w| is_readable(w))
+            .map(|w| {
+                let size = (w.frame.width, w.frame.height);
+                let [right, bottom] = strips(size, w.dpi);
+                // The bars show only on the right.
+                let right = (w.axes.0 || w.bars).then(|| on_screen(right, w.frame));
+                let bottom = w.axes.1.then(|| on_screen(bottom, w.frame));
+                // A new window has it measured once it rests.
+                let corner = w
+                    .bars
+                    .then(|| on_screen((0, 0, CORNER_PX, CORNER_PX), w.frame));
+                (w, right, bottom, corner)
+            })
+            .collect();
+        let parts = jobs
+            .iter()
+            .flat_map(|(_, r, b, corner)| [*r, *b, *corner])
+            .flatten()
+            .collect();
+        let areas = merge_reads(parts);
+        let Some(screens) = areas
+            .iter()
+            .map(|&area| read_screen_area(area))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return (Instant::now(), Vec::new());
+        };
+        let taken = Instant::now();
+        let crop = |part: Rect| {
+            let holds = |all: &Rect| {
+                all.left() <= part.left()
+                    && all.top() <= part.top()
+                    && all.right() >= part.right()
+                    && all.bottom() >= part.bottom()
+            };
+            let at = areas.iter().position(holds).expect("every part is read");
+            let (all, screen) = (areas[at], &screens[at]);
+            let (x, y) = ((part.x - all.x) as usize, (part.y - all.y) as usize);
+            let (w, h) = (part.width as usize, part.height as usize);
+            Strip {
+                width: w,
+                height: h,
+                wide: false,
+                px: (y..y + h)
+                    .flat_map(|row| &screen[row * all.width as usize + x..][..w])
+                    .map(|&p| Pixel::from(p | 0xff00_0000))
+                    .collect(),
+            }
+        };
+        let fills = jobs
+            .into_iter()
+            .map(|(w, right, bottom, corner)| {
+                let (right, bottom) = (right.map(crop), bottom.map(crop));
+                let size = (w.frame.width, w.frame.height);
+                let fill = EdgeFill::from_strips(size, w.dpi, right.as_ref(), bottom.as_ref());
+                let frame = corner
+                    .filter(|_| is_corner_free(w))
+                    .map(|corner| Corner::from_run(border_start(&crop(corner))));
+                (*w, fill, frame)
+            })
+            .collect();
+        (taken, fills)
+    }
+
+    /// Where the solid run of the top border starts, on a picture of the top left corner.
+    /// `None` if the window has no border of one color.
+    fn border_start(corner: &Strip) -> Option<i32> {
+        let last = corner.width - 1;
+        let at = |x: usize, y: usize| corner.px[y * corner.width + x];
+        let border = at(last, 0);
+        // A border is one to three pixels thick, on both sides.
+        let thin = |run: usize| (1..=3).contains(&run);
+        let across = (0..last).take_while(|&y| at(last, y) == border).count();
+        let down = (0..last).take_while(|&x| at(x, last) == border).count();
+        (thin(across) && thin(down))
+            .then(|| (0..=last).rev().take_while(|&x| at(x, 0) == border).last())
+            .flatten()
+            .map(|x| x as i32)
+    }
+
+    fn is_corner_free(w: &Wanted) -> bool {
+        let last = CORNER_PX - 1;
+        [(last, 0), (0, last), (last, last)].iter().all(|&(x, y)| {
+            let at = Win32Backend::window_at_point(w.frame.x + x, w.frame.y + y);
+            at == Some(w.hwnd)
+        })
+    }
+
+    /// Protected windows read as black, and a covered window shows its cover.
+    fn is_readable(w: &Wanted) -> bool {
+        let mut affinity = WDA_NONE.0;
+        let _ = unsafe { GetWindowDisplayAffinity(HWND(w.hwnd as *mut _), &mut affinity) };
+        let x = w.frame.right() - (w.frame.width / 8).max(1);
+        affinity == WDA_NONE.0
+            && [1, 2, 3].iter().all(|i| {
+                let y = w.frame.y + w.frame.height * i / 4;
+                Win32Backend::window_at_point(x, y) == Some(w.hwnd)
+            })
+    }
+
+    fn read_screen_area(area: Rect) -> Option<Vec<u32>> {
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: area.width,
+                biHeight: -area.height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        unsafe {
+            let screen = GetDC(None);
+            let memory = CreateCompatibleDC(Some(screen));
+            let mut bits = std::ptr::null_mut();
+            let bitmap =
+                CreateDIBSection(Some(memory), &info, DIB_RGB_COLORS, &mut bits, None, 0).ok();
+            let px = bitmap.and_then(|bitmap| {
+                let previous = SelectObject(memory, HGDIOBJ(bitmap.0));
+                let copied = BitBlt(
+                    memory,
+                    0,
+                    0,
+                    area.width,
+                    area.height,
+                    Some(screen),
+                    area.x,
+                    area.y,
+                    SRCCOPY,
+                )
+                .is_ok();
+                let len = (area.width * area.height) as usize;
+                let px =
+                    copied.then(|| std::slice::from_raw_parts(bits.cast::<u32>(), len).to_vec());
+                SelectObject(memory, previous);
+                let _ = DeleteObject(HGDIOBJ(bitmap.0));
+                px
+            });
+            let _ = DeleteDC(memory);
+            ReleaseDC(None, screen);
+            px
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TITLE: Pixel = 0xff2b_2f3a;
+    const PAGE: Pixel = 0xff46_4d5c;
+    const TEXT: Pixel = 0xffcc_d2d8;
+    const STATUS: Pixel = 0xff20_7ac0;
+
+    fn strip(width: usize, height: usize, paint: impl Fn(usize, usize) -> Pixel) -> Strip {
+        Strip {
+            width,
+            height,
+            wide: false,
+            px: (0..width * height)
+                .map(|i| paint(i % width, i / width))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn text_and_thin_rules_vanish_while_bars_stay_crisp() {
+        let app = strip(120, 400, |x, y| match y {
+            0..32 => TITLE,
+            380.. => STATUS,
+            // Glyphs cover a third of a text row.
+            _ if y % 20 < 11 && x % 3 == 0 => TEXT,
+            // A rule across the whole width.
+            200..203 => TEXT,
+            _ => PAGE,
+        });
+        let fill = EdgeFill::from_strips((900, 400), 96, Some(&app), None);
+        assert_eq!(fill.right.len(), 400);
+        assert!(fill.bottom.is_empty());
+        for (y, &px) in fill.right.iter().enumerate() {
+            let expected = match y {
+                0..32 => TITLE,
+                380.. => STATUS,
+                _ => PAGE,
+            };
+            assert_eq!(px, expected, "row {y}");
+        }
+    }
+
+    #[test]
+    fn a_photo_continues_without_stripes_and_keeps_its_scroll_bar() {
+        let gray = |v: usize| 0xff00_0000 | (v << 16 | v << 8 | v) as Pixel;
+        for wide in [false, true] {
+            // A title bar over a photo that gets darker and flickers from row to
+            // row. A scroll bar thumb lies on the photo.
+            let mut app = strip(120, 400, |x, y| match y {
+                0..32 => TITLE,
+                200..260 if x > 105 => gray(140),
+                _ => gray(110 - y / 5 + (y * 7) % 13),
+            });
+            if wide {
+                app.wide = true;
+                for px in &mut app.px {
+                    let [r, g, b] = channels(*px, false).map(|v| v / 100.0);
+                    *px = with_channels(0x3c00 << 48, [r, g, b], true);
+                }
+            }
+            let fill = EdgeFill::from_strips((900, 400), 96, Some(&app), None);
+            let step = |y: usize| apart(fill.right[y], fill.right[y - 1], wide);
+            assert!(step(32) > 20, "the title bar keeps a sharp edge");
+            let worst = (60..380).map(step).max().unwrap();
+            assert!(worst <= 2, "a stripe of {worst} levels, wide: {wide}");
+            assert!(apart(fill.right[60], fill.right[380], wide) > 30);
+            assert_eq!(fill.bars.unwrap().right, SCROLL_LOGICAL_PX);
+        }
+    }
+
+    #[test]
+    fn half_floats_survive_a_round_trip() {
+        for bits in [0u16, 0x3c00, 0x4100, 0x2e66, 0xbc00, 0x7bff] {
+            assert_eq!(f32_to_half(half_to_f32(bits)), bits);
+        }
+    }
+
+    #[test]
+    fn the_status_bar_is_measured_and_a_page_without_one_moves_only_its_border() {
+        let app = |bar: usize| {
+            let part = strip(120, 400, move |_, y| match y {
+                399.. => TITLE,
+                _ if y >= 400 - bar => STATUS,
+                _ => PAGE,
+            });
+            let fill = EdgeFill::from_strips((900, 400), 96, Some(&part), None);
+            fill.bars.unwrap().bottom
+        };
+        assert_eq!(app(22), 22);
+        assert_eq!(app(0), BORDER_LOGICAL_PX);
+        // A large footer is part of the page.
+        assert_eq!(app(150), BORDER_LOGICAL_PX);
+        let unknown = EdgeFill::from_strips((900, 400), 96, None, None);
+        assert_eq!(unknown.bars, None);
+    }
+
+    #[test]
+    fn columns_keep_the_sidebar_apart_from_the_page() {
+        // The text ends in the middle of a line.
+        let app = strip(300, 156, |x, y| match x {
+            0..80 => TITLE,
+            _ if y % 20 < 6 && x < 260 && x % 3 == 0 => TEXT,
+            _ => PAGE,
+        });
+        let fill = EdgeFill::from_strips((300, 500), 96, None, Some(&app));
+        assert!(fill.bottom[..80].iter().all(|&p| p == TITLE));
+        assert!(fill.bottom[80..].iter().all(|&p| p == PAGE));
+    }
+
+    #[test]
+    fn a_bubble_or_card_does_not_continue_past_its_own_edge() {
+        const CARD: Pixel = 0xff60_6060;
+        // 18 px of scroll bar, 20 px of padding, then the content.
+        let chat = strip(114, 500, |x, y| match (x, y) {
+            (_, 0..32) => TITLE,
+            (_, 480..) => STATUS,
+            (..76, 100..180) => CARD,
+            // Cut off by the status bar, so the page shows only above it.
+            (..76, 400..) => CARD,
+            _ => PAGE,
+        });
+        let full_width = strip(114, 500, |_, y| match y {
+            0..32 => TITLE,
+            480.. => STATUS,
+            100..180 => CARD,
+            _ => PAGE,
+        });
+        for app in [chat, full_width] {
+            let fill = EdgeFill::from_strips((900, 500), 96, Some(&app), None);
+            for (y, &px) in fill.right.iter().enumerate() {
+                let expected = match y {
+                    0..32 => TITLE,
+                    480.. => STATUS,
+                    _ => PAGE,
+                };
+                assert_eq!(px, expected, "row {y}");
+            }
+        }
+        // A panel beside the page is not on it.
+        let panel = strip(114, 500, |_, y| if y < 300 { PAGE } else { CARD });
+        let fill = EdgeFill::from_strips((900, 500), 96, Some(&panel), None);
+        assert_eq!((fill.right[299], fill.right[300]), (PAGE, CARD));
+    }
+
+    #[test]
+    fn a_wide_card_above_the_status_bar_is_not_the_page() {
+        const CARD: Pixel = 0xff60_6060;
+        let right = strip(114, 500, |_, y| if y >= 460 { STATUS } else { PAGE });
+        // Most of the width, and most of the depth, but not the last few pixels.
+        let bottom = strip(600, 156, |x, y| match (x, y) {
+            (_, 116..) => STATUS,
+            (60..540, ..96) => CARD,
+            _ => PAGE,
+        });
+        let fill = EdgeFill::from_strips((600, 500), 96, Some(&right), Some(&bottom));
+        assert_eq!(fill.bars.unwrap().bottom, 40);
+        assert!(fill.bottom.iter().all(|&p| p == PAGE));
+    }
+
+    #[test]
+    fn only_a_scroll_bar_rides_on_the_right_edge() {
+        let app = |bar: usize| {
+            let part = strip(114, 500, move |x, y| {
+                if x >= 114 - bar {
+                    if (60..150).contains(&y) { TITLE } else { PAGE }
+                } else if y % 20 < 11 && (x + y) % 3 == 0 {
+                    TEXT
+                } else {
+                    PAGE
+                }
+            });
+            let fill = EdgeFill::from_strips((900, 500), 96, Some(&part), None);
+            fill.bars.unwrap().right
+        };
+        assert_eq!(app(12), 12);
+        // Text up to the edge stays with its line.
+        assert_eq!(app(0), BORDER_LOGICAL_PX);
+        assert_eq!(app(40), SCROLL_LOGICAL_PX);
+    }
+
+    #[test]
+    fn a_photo_continues_its_nearest_plain_line_without_noise() {
+        let noise =
+            |x: usize, y: usize| 0xff00_0000 | ((x * 7919 + y * 104_729) as u64 & 0xff_ffff);
+        let part = strip(100, 200, |x, y| if y < 50 { PAGE } else { noise(x, y) });
+        let fill = EdgeFill::from_strips((400, 200), 96, Some(&part), None);
+        assert!(fill.right.iter().all(|&p| p == PAGE));
+
+        let photo = strip(100, 200, noise);
+        let fill = EdgeFill::from_strips((400, 200), 96, Some(&photo), None);
+        assert!(fill.right.iter().all(|&p| p == fill.right[0]));
+    }
+
+    #[test]
+    fn wide_pixels_compare_by_visible_color_and_keep_their_bits() {
+        // scRGB halves: 0.5 page, 0.502 dither, 2.5 text.
+        let page = 0x3c00_3800_3800_3800;
+        let dither = 0x3c00_3804_3804_3804;
+        let text = 0x3c00_4100_4100_4100;
+        let mut app = strip(90, 60, |x, y| match (x + y) % 4 {
+            0 if y % 20 < 9 => text,
+            1 => dither,
+            _ => page,
+        });
+        app.wide = true;
+        let fill = EdgeFill::from_strips((500, 60), 96, Some(&app), None);
+        assert!(fill.wide && fill.right.iter().all(|&p| p == page || p == dither));
+    }
+
+    #[test]
+    fn only_parts_that_lie_close_are_read_together() {
+        let right = Rect::new(2529, 0, 200, 1736);
+        let corner = Rect::new(2697, 0, 32, 32);
+        assert_eq!(merge_reads(vec![right, corner]), [right]);
+        // Everything between the strips of a large window takes longer than a second read.
+        let bottom = Rect::new(0, 1536, 2729, 200);
+        assert_eq!(merge_reads(vec![right, bottom, corner]).len(), 2);
+        let small = [Rect::new(880, 0, 120, 600), Rect::new(0, 500, 1000, 100)];
+        assert_eq!(merge_reads(small.to_vec()), [Rect::new(0, 0, 1000, 600)]);
+        // The strips of six tiles in a row.
+        let tiles = (0..6)
+            .map(|i| Rect::new(i * 160 + 40, 0, 120, 600))
+            .collect();
+        assert_eq!(merge_reads(tiles).len(), 1);
+    }
+
+    #[test]
+    fn colors_of_another_size_keep_the_bars_at_both_ends() {
+        let old: Vec<Pixel> = [vec![TITLE; 30], vec![PAGE; 340], vec![STATUS; 30]].concat();
+        for len in [100, 399, 400, 401, 900] {
+            let new = resample(&old, len);
+            assert_eq!(new.len(), len);
+            assert_eq!((new[0], new[29], new[len / 2]), (TITLE, TITLE, PAGE));
+            assert_eq!((new[len - 30], new[len - 1]), (STATUS, STATUS));
+            assert!(new[30..len - 30].iter().all(|&c| c == PAGE));
+        }
+        assert_eq!(resample(&[TITLE], 3), [TITLE; 3]);
+    }
+
+    #[test]
+    fn strips_stay_inside_the_body_at_any_size() {
+        for size in [(2729, 1736), (380, 340), (40, 30), (3, 3)] {
+            for (i, (x, y, w, h)) in strips(size, 168).into_iter().enumerate() {
+                assert!(x >= 0 && y >= 0 && w > 0 && h > 0, "{size:?} strip {i}");
+                assert!(x + w <= size.0 && y + h <= size.1, "{size:?} strip {i}");
+            }
+        }
+    }
+}

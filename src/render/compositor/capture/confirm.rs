@@ -124,7 +124,14 @@ pub(crate) struct PaintEvidence {
     pub saw_blank_pane: bool,
     pub content_changed: bool,
     pub saw_reflow_delta: bool,
+    /// The page itself was seen to change, which needs no further proof.
+    pub laid_out: bool,
 }
+
+/// A page that has changed may move once more, usually within two frames.
+const LAYOUT_QUIET_MS: i64 = 48;
+/// Text that keeps coming in, a video or a list that scrolls must not hold the tile.
+const LAYOUT_HOLD_MS: i64 = 120;
 
 pub(crate) fn compute_confirmation_requirements(
     prof: &AppRepaintProfiler,
@@ -145,7 +152,19 @@ pub(crate) fn compute_confirmation_requirements(
         saw_blank_pane,
         content_changed,
         saw_reflow_delta,
+        laid_out,
     } = evidence;
+    // A frame of the size before has other dimensions, and one that only looks like it has
+    // the old page. So a new page is proof enough, even right after a reversal.
+    if laid_out {
+        return ConfirmationRequirements {
+            needs_reversal_guard: false,
+            needs_stability_peak: true,
+            min_elapsed_100ns: 0,
+            dwell_100ns: LAYOUT_QUIET_MS * 10_000,
+            max_hold_100ns: LAYOUT_HOLD_MS * 10_000,
+        };
+    }
     let is_multi_stage = prof.is_multi_stage_app(pid);
     let rev_guard = if is_reversed_growth {
         prof.reversal_guard_100ns(pid, adaptive_protection, saw_transient, content_changed)
@@ -218,15 +237,14 @@ pub(super) use state::*;
 mod state {
     use super::super::worker::EntryPhase;
     use super::super::{
-        CaptureShared, CaptureTarget, ClientEngineHint, ConfirmationRequirements, FrameSequencer,
-        HandoffReason, PaintEvidence, PairCapture, RejectReason, ResizeFacts, SafeEdgeBands,
-        TransitionCategory, ValidatedGpuFrame, cold_pair_needs_preview,
-        compute_confirmation_requirements, margin_settled,
+        CaptureShared, CaptureTarget, ConfirmationRequirements, FrameSequencer, HandoffReason,
+        PaintEvidence, RejectReason, ResizeFacts, SafeEdgeBands, ValidatedGpuFrame,
+        compute_confirmation_requirements,
     };
     use crate::render::compositor::validation::{
-        FrameAnalysis, FrameVerdict, StructuralPeak, evaluate_frame_analysis,
+        ClientEngineHint, FrameAnalysis, FrameVerdict, PageMap, PageState, PageTracker,
+        StructuralPeak, evaluate_frame_analysis,
     };
-    use crate::render::win_capture::qpc_100ns;
 
     pub(in super::super) struct ConfirmationContext<'a> {
         pub target: &'a CaptureTarget,
@@ -237,6 +255,17 @@ mod state {
     }
 
     impl ConfirmationContext<'_> {
+        /// How long an unchanged window counts as not painted yet. A busy Electron app
+        /// can show a blank page, or its old page cut off, for this long. The tile
+        /// looks right meanwhile, so waiting is free, while giving up is not.
+        fn unpainted_100ns(&self) -> i64 {
+            let target = self.target;
+            if target.cache_only || target.engine_hint != ClientEngineHint::ChromiumElectron {
+                return 0;
+            }
+            self.shared.profiler().unpainted_limit_ms(target.pid) * 10_000
+        }
+
         fn requirements(&self, evidence: PaintEvidence) -> ConfirmationRequirements {
             let t = self.target;
             let large_change = (t.target_width - t.old_width).abs() > 300
@@ -247,11 +276,21 @@ mod state {
                 is_reversed_growth: t.is_reversed_growth,
                 dpi_changed: t.dpi_changed(),
                 large_change,
-                large_shrink: large_change && t.is_shrink(),
+                // Electron shows its old page cut off after any shrink.
+                large_shrink: t.is_shrink()
+                    && (large_change
+                        || (t.engine_hint == ClientEngineHint::ChromiumElectron
+                            && (t.target_width, t.target_height) != (t.old_width, t.old_height))),
                 was_uncloaked_resize: t.was_uncloaked_resize,
             };
-            let prof = self.shared.profiler();
-            compute_confirmation_requirements(&prof, facts, evidence)
+            let mut reqs = {
+                let prof = self.shared.profiler();
+                compute_confirmation_requirements(&prof, facts, evidence)
+            };
+            if facts.large_shrink && !evidence.saw_reflow_delta {
+                reqs.min_elapsed_100ns = reqs.min_elapsed_100ns.max(self.unpainted_100ns());
+            }
+            reqs
         }
 
         fn paint_ms(&self, qpc: i64) -> Option<f64> {
@@ -290,6 +329,9 @@ mod state {
         pub observed_transparent: bool,
         pub client_paint_ms: Option<f64>,
         pub captured: Option<ValidatedGpuFrame>,
+        pub page: Option<PageMap>,
+        /// The tile shows this page already, up to a spinner or a caret.
+        pub is_shown: bool,
     }
 
     pub(in super::super) enum PollResult {
@@ -316,13 +358,25 @@ mod state {
         None,
         Quiescent(Quiescence),
         Confirming(Confirmation),
+        /// Chromium still shows its old page.
+        OldPage(OldPage),
     }
 
+    #[derive(Copy, Clone)]
+    struct OldPage {
+        since_qpc_100ns: i64,
+        /// The app cannot be done: the new part of its window is empty, or it had another
+        /// layout at this size before.
+        unfinished: bool,
+    }
+
+    /// The overlay gives up on an app after 900 ms. This leaves time for its last fade.
+    const UNFINISHED_100NS: i64 = 850 * 10_000;
+
     struct Quiescence {
-        painted_margin_since: Option<i64>,
-        emitted_preview: bool,
         first_qpc_100ns: i64,
         exposed_hash: u64,
+        painted: bool,
         frame: Frame,
     }
 
@@ -335,6 +389,16 @@ mod state {
     }
 
     impl Confirmation {
+        fn new(sample: &Sample, evidence: PaintEvidence, frame: Frame) -> Self {
+            Self {
+                started_qpc_100ns: sample.qpc,
+                first_stable_qpc_100ns: sample.qpc,
+                peak: StructuralPeak::from_analysis(&sample.analysis),
+                evidence,
+                frame,
+            }
+        }
+
         fn due(
             &self,
             reqs: ConfirmationRequirements,
@@ -351,7 +415,11 @@ mod state {
         }
 
         fn observe(&mut self, sample: &Sample, mut frame: Frame, track_growth: bool) -> bool {
-            let grew = track_growth && self.peak.observe_growth(&sample.analysis);
+            // A page is compared as a whole, so spinners and carets do not count.
+            let grew = match (&self.frame.page, &sample.page) {
+                (Some(before), Some(now)) => !now.is_same_layout(before),
+                _ => track_growth && self.peak.observe_growth(&sample.analysis),
+            };
             if grew {
                 self.first_stable_qpc_100ns = sample.qpc;
                 self.evidence.saw_reflow_delta = true;
@@ -365,17 +433,30 @@ mod state {
         }
     }
 
+    /// A shrunk app whose page has not changed for this long keeps its layout.
+    const SAME_LAYOUT_100NS: i64 = 90 * 10_000;
+
     #[derive(Default)]
     pub(in super::super) struct PaintState {
         candidate: Candidate,
         saw_transient: bool,
         saw_blank_pane: bool,
         first_valid_qpc_100ns: Option<i64>,
-        emitted_provisional: bool,
+        /// The picture the tile shows, and its page.
+        shown_hash: Option<u64>,
+        shown_page: Option<PageMap>,
+        /// The app shows a page for the new size, and not its old one cut off.
+        reflowed: bool,
+        /// The page tracker has seen that.
+        laid_out: bool,
+        /// A layout that was accepted has changed again.
+        doubted: bool,
+        page: PageTracker,
     }
 
     pub(in super::super) struct Sample {
         pub analysis: FrameAnalysis,
+        pub page: Option<PageMap>,
         pub frame_seq: u64,
         pub qpc: i64,
         pub frame_ns: Option<u64>,
@@ -397,16 +478,115 @@ mod state {
                 observed_transparent: self.analysis.unexposed_opaque_ratio < 0.90,
                 client_paint_ms: None,
                 captured,
+                page: self.page.clone(),
+                is_shown: false,
             }
         }
     }
 
     impl PaintState {
+        /// Follows a window whose page is known from earlier captures.
+        pub fn following(page: PageTracker) -> Self {
+            Self {
+                page,
+                ..Self::default()
+            }
+        }
+
         pub fn invalidate(&mut self, transient: bool) {
             self.saw_transient |= transient;
             self.first_valid_qpc_100ns = None;
-            self.emitted_provisional = false;
+            self.shown_hash = None;
+            self.shown_page = None;
             self.candidate = Candidate::None;
+        }
+
+        /// Whether the tile should show this frame now. An old page cut off at the
+        /// new size looks worse than the old picture that already covers the tile.
+        fn wants_to_show(
+            &mut self,
+            target: &CaptureTarget,
+            sample: &Sample,
+            is_transparent: bool,
+        ) -> bool {
+            if target.cache_only
+                || !sample.exact_size
+                || self.shown_hash == Some(sample.analysis.content_hash)
+            {
+                return false;
+            }
+            if self.laid_out && sample.page.is_some() {
+                // The tile already shows a layout for this size. Replace it only once,
+                // when the app has settled on another one.
+                return !target.shows_layout
+                    && self.is_news(sample)
+                    && sample.analysis.is_opaque(is_transparent);
+            }
+            !target.first_frame_may_be_cut_off() && sample.analysis.shows_app_layout(is_transparent)
+        }
+
+        /// Whether the page looks different from the one on the tile. A spinner is no
+        /// reason to draw the tile again.
+        fn is_news(&self, sample: &Sample) -> bool {
+            match (&self.shown_page, &sample.page) {
+                (Some(shown), Some(page)) => !page.is_same_layout(shown),
+                _ => true,
+            }
+        }
+
+        /// Follows the page of a Chromium window. `None` for all others.
+        fn judge(&mut self, target: &CaptureTarget, sample: &Sample) -> Option<PageState> {
+            let page = sample.page.as_ref()?;
+            if !target.compares_pages() || !sample.exact_size {
+                return None;
+            }
+            // Without a resize, only a page that is known from before tells anything. The
+            // app may have finished long ago. The same goes for a page of another scale.
+            if (!target.resizes() || target.dpi_changed()) && !self.page.recognizes(page) {
+                return None;
+            }
+            let old = (target.old_width, target.old_height);
+            // Less than one cell cannot change a layout, so the old page is the new one.
+            if target.resizes()
+                && target.changes_less_than(page.cell_px())
+                && self.page.shows_page_of(page, old)
+            {
+                return Some(PageState::Known);
+            }
+            Some(self.page.judge_at(page, old, target.target_height))
+        }
+
+        /// Chromium shows its old page at the new size. The tile looks better, so nobody
+        /// gets to see this frame, and it proves nothing.
+        fn on_old_page(
+            &mut self,
+            sample: &Sample,
+            phase: EntryPhase,
+            unfinished: bool,
+        ) -> PollResult {
+            let reason = RejectReason::OldPage;
+            match phase {
+                EntryPhase::PostHandoffWatch { .. } => PollResult::Pending,
+                EntryPhase::MonitoringUntilHandoff { .. } => {
+                    self.invalidate(false);
+                    PollResult::Revoked {
+                        frame_seq: sample.frame_seq,
+                        reason,
+                    }
+                }
+                EntryPhase::Validating => {
+                    self.first_valid_qpc_100ns = None;
+                    let since_qpc_100ns = match &self.candidate {
+                        Candidate::OldPage(old) => old.since_qpc_100ns,
+                        _ => sample.qpc,
+                    };
+                    self.candidate = Candidate::OldPage(OldPage {
+                        since_qpc_100ns,
+                        unfinished,
+                    });
+                    PollResult::Rejected(reason)
+                }
+            }
         }
 
         pub fn take_confirming_frame(&mut self) -> Option<Frame> {
@@ -431,11 +611,12 @@ mod state {
             if !conf.due(check.requirements(evidence), check.origin_qpc, now, grew) {
                 return None;
             }
-            Some(check.ready(
-                self.take_confirming_frame()?,
-                evidence,
-                HandoffReason::ValidatedFrame,
-            ))
+            let mut frame = self.take_confirming_frame()?;
+            if let (Some(page), Some(shown)) = (&frame.page, &self.shown_page) {
+                frame.is_shown = page.is_same_layout(shown);
+            }
+            self.shown_page.clone_from(&frame.page);
+            Some(check.ready(frame, evidence, HandoffReason::ValidatedFrame))
         }
 
         // The caller drains the frame pool and all pending GPU work before checking time.
@@ -449,28 +630,75 @@ mod state {
                 Candidate::Confirming(c)
                     if seq.is_quiescent_with_latest(c.frame.frame_seq, false) =>
                 {
+                    let unchanged = now.saturating_sub(c.first_stable_qpc_100ns);
+                    if check.target.first_frame_may_be_cut_off()
+                        && unchanged >= SAME_LAYOUT_100NS.max(check.unpainted_100ns())
+                    {
+                        c.evidence.saw_reflow_delta = true;
+                        self.reflowed = true;
+                    }
                     self.finish_if_due(check, now, false)
                 }
                 Candidate::Quiescent(q)
                     if seq.is_quiescent_with_latest(q.frame.frame_seq, false) =>
                 {
-                    let wait = check
-                        .shared
-                        .profiler()
-                        .flat_pane_quiescence_for_category_100ns(
-                            check.target.pid,
-                            check.target.category,
-                        );
-                    if now.saturating_sub(q.first_qpc_100ns) < wait
-                        && !margin_settled(q.painted_margin_since, now)
-                    {
+                    let (pid, category) = (check.target.pid, check.target.category);
+                    let mut wait = {
+                        let prof = check.shared.profiler();
+                        prof.flat_pane_quiescence_for_category_100ns(pid, category)
+                    };
+                    // An empty page looks like one that the app has not painted yet.
+                    if !q.painted {
+                        wait = wait.max(check.unpainted_100ns());
+                    }
+                    if now.saturating_sub(q.first_qpc_100ns) < wait {
                         return None;
                     }
                     let frame = std::mem::take(&mut q.frame);
                     self.candidate = Candidate::None;
                     Some(check.ready(frame, self.evidence(), HandoffReason::StaticQuiescence))
                 }
+                Candidate::OldPage(old) => {
+                    // Some pages look the same at every size. Then the tile looks like
+                    // the window, and there is nothing to show.
+                    let resized = check.origin_qpc.unwrap_or(old.since_qpc_100ns);
+                    let limit = if old.unfinished {
+                        UNFINISHED_100NS
+                    } else {
+                        check.unpainted_100ns()
+                    };
+                    if now.saturating_sub(resized) < limit {
+                        return None;
+                    }
+                    self.candidate = Candidate::None;
+                    let evidence = self.evidence();
+                    let frame = Frame::default();
+                    Some(check.ready(frame, evidence, HandoffReason::StaticQuiescence))
+                }
                 _ => None,
+            }
+        }
+
+        /// Begins to wait until the app is quiet.
+        fn confirming(
+            &mut self,
+            check: &ConfirmationContext<'_>,
+            sample: &Sample,
+            captured: Option<ValidatedGpuFrame>,
+        ) -> Candidate {
+            self.first_valid_qpc_100ns = Some(sample.qpc);
+            let mut frame = sample.frame(captured);
+            frame.client_paint_ms = check.paint_ms(sample.qpc);
+            let evidence = self.evidence_of(check.target, &frame);
+            Candidate::Confirming(Confirmation::new(sample, evidence, frame))
+        }
+
+        fn evidence_of(&self, target: &CaptureTarget, frame: &Frame) -> PaintEvidence {
+            PaintEvidence {
+                content_changed: target
+                    .previous_content_hash
+                    .is_some_and(|prev| prev != frame.content_hash),
+                ..self.evidence()
             }
         }
 
@@ -478,6 +706,8 @@ mod state {
             PaintEvidence {
                 saw_transient: self.saw_transient,
                 saw_blank_pane: self.saw_blank_pane,
+                saw_reflow_delta: self.reflowed,
+                laid_out: self.laid_out,
                 ..Default::default()
             }
         }
@@ -488,6 +718,7 @@ mod state {
             sample: Sample,
             provisional_only: bool,
             phase: EntryPhase,
+            clock: impl FnOnce() -> Option<i64>,
             copy: impl FnOnce() -> Option<ValidatedGpuFrame>,
         ) -> PollResult {
             let target = check.target;
@@ -495,6 +726,60 @@ mod state {
             let monitoring = !matches!(phase, EntryPhase::Validating);
             let exact_size = sample.exact_size;
             let analysis = sample.analysis;
+            let page = self.judge(target, &sample);
+            match page {
+                Some(state @ (PageState::Unfinished | PageState::Unchanged)) => {
+                    let unfinished = state == PageState::Unfinished || target.shows_layout;
+                    return self.on_old_page(&sample, phase, unfinished);
+                }
+                Some(_) if matches!(phase, EntryPhase::MonitoringUntilHandoff { .. }) => {
+                    if !self.is_news(&sample) {
+                        return PollResult::Pending;
+                    }
+                    let other = |shown| {
+                        let page = sample.page.as_ref();
+                        page.is_some_and(|page| page.is_other_page(shown))
+                    };
+                    if !self.doubted && self.shown_page.as_ref().is_some_and(other) {
+                        // The app was not done after all. Wait until this layout is quiet
+                        // too, but only once: some pages never are.
+                        self.doubted = true;
+                        self.laid_out = true;
+                        self.reflowed = true;
+                        let captured = if exact_size { copy() } else { None };
+                        self.candidate = self.confirming(check, &sample, captured);
+                        return PollResult::Revoked {
+                            frame_seq: sample.frame_seq,
+                            reason: RejectReason::AwaitingStabilityDwell,
+                        };
+                    }
+                    self.shown_page.clone_from(&sample.page);
+                }
+                Some(state) if matches!(phase, EntryPhase::PostHandoffWatch { .. }) => {
+                    // Only a settled layout may be stored for the next motion.
+                    let settled = state == PageState::Known || !self.is_news(&sample);
+                    if provisional_only || !settled {
+                        return PollResult::Pending;
+                    }
+                }
+                Some(PageState::Known)
+                    if !monitoring && !provisional_only && !target.is_reversed_growth =>
+                {
+                    self.reflowed = true;
+                    self.shown_page.clone_from(&sample.page);
+                    self.candidate = Candidate::None;
+                    let captured = if target.shows_layout { None } else { copy() };
+                    let mut frame = sample.frame(captured);
+                    frame.client_paint_ms = check.paint_ms(sample.qpc);
+                    frame.is_shown = target.shows_layout;
+                    let evidence = self.evidence();
+                    return check.ready(frame, evidence, HandoffReason::ValidatedFrame);
+                }
+                _ => {}
+            }
+            let laid_out = page.is_some();
+            self.laid_out |= laid_out;
+            self.reflowed |= laid_out;
 
             let (baseline_edges, is_transparent) = {
                 let prof = shared.profiler();
@@ -502,63 +787,41 @@ mod state {
                 (st.baseline_edge_density, st.is_transparent)
             };
 
-            let observed_transparent = analysis.unexposed_opaque_ratio < 0.90;
-
+            let show = self.wants_to_show(target, &sample, is_transparent);
+            let painted = exact_size && (laid_out || analysis.shows_app_layout(is_transparent));
             let mut verdict = evaluate_frame_analysis(&analysis, baseline_edges, is_transparent);
-            // A one-pixel difference in the old split can move the seam probe
-            // onto a dark line on a fully painted page. Require a fresh exact
-            // destination reference and matching structure before starting dwell.
-            let matched_seam = matches!(
-                target.pair,
-                PairCapture::Cached {
-                    edge_density_bits,
-                    dark_cols,
-                    dark_rows,
-                } if exact_size
-                    && !observed_transparent
-                    && !is_transparent
-                    && analysis.matches_cached_seam(
-                        f32::from_bits(edge_density_bits),
-                        dark_cols,
-                        dark_rows,
-                    )
-            );
-            let opaque_browser = !target.cache_only
-                && exact_size
-                && !is_transparent
-                && !observed_transparent
-                && target.engine_hint == ClientEngineHint::ChromiumElectron;
-            let local_reshape = opaque_browser
-                && target.source_dpi == target.target_dpi
+            // The page has reached the new area. What is dark or flat there belongs to it.
+            if laid_out
                 && matches!(
-                    target.category,
-                    TransitionCategory::LayoutReshape | TransitionCategory::RapidReversal
-                );
-            let painted_tall = local_reshape
-                && target.old_width > target.target_width
-                && target.old_height < target.target_height
-                && analysis.painted_tall_browser_preview();
-            if (matched_seam || painted_tall)
-                && verdict == FrameVerdict::Rejected(RejectReason::DarkBlankFill)
+                    verdict,
+                    FrameVerdict::Rejected(RejectReason::DarkBlankFill)
+                        | FrameVerdict::SuspectFlat(
+                            RejectReason::DarkBlankFill | RejectReason::FlatUnpaintedPane
+                        )
+                )
+            {
+                verdict = FrameVerdict::Valid;
+            }
+            // Dark pages have dark margins, and can stay that way for good. Give
+            // them time to settle instead of rejecting every frame.
+            if verdict == FrameVerdict::Rejected(RejectReason::DarkBlankFill)
+                && !target.cache_only
+                && (painted || (analysis.exposed_blank && analysis.dark_band_in_page))
             {
                 verdict = FrameVerdict::SuspectFlat(RejectReason::DarkBlankFill);
             }
-            let horizontal_transfer = opaque_browser
-                && matches!(target.pair, PairCapture::Transfer { .. })
-                && target.source_dpi == target.target_dpi
-                && target.old_height == target.target_height;
+            // A light page that is still blank passes for a finished one.
+            if verdict == FrameVerdict::Valid
+                && !painted
+                && analysis.exposed_blank
+                && check.unpainted_100ns() > 0
+            {
+                verdict = FrameVerdict::SuspectFlat(RejectReason::FlatUnpaintedPane);
+            }
             match verdict {
                 FrameVerdict::Rejected(reason) => {
                     self.invalidate(true);
                     self.saw_blank_pane = true;
-                    if !monitoring
-                        && horizontal_transfer
-                        && reason == RejectReason::DarkBlankFill
-                        && analysis.painted_oled_preview()
-                        && let Some(frame) = copy()
-                    {
-                        return PollResult::Provisional(sample.frame(Some(frame)));
-                    }
                     if monitoring {
                         PollResult::Revoked {
                             frame_seq: sample.frame_seq,
@@ -569,11 +832,19 @@ mod state {
                     }
                 }
                 FrameVerdict::SuspectFlat(reason) => {
+                    if monitoring && painted {
+                        // After the handoff only strictly valid frames may be cached.
+                        return if matches!(phase, EntryPhase::PostHandoffWatch { .. }) {
+                            PollResult::Pending
+                        } else {
+                            Self::refresh(&sample, copy())
+                        };
+                    }
                     // An already accepted flat margin is allowed to stay flat during monitoring.
                     if phase.confirmed_via_quiescence() {
                         return PollResult::Pending;
                     }
-                    self.saw_blank_pane = true;
+                    self.saw_blank_pane |= !painted;
                     if monitoring {
                         self.invalidate(false);
                         return PollResult::Revoked {
@@ -582,47 +853,11 @@ mod state {
                         };
                     }
                     self.first_valid_qpc_100ns = None;
-                    self.emitted_provisional = false;
-                    let (previous, prev_emitted) = match &self.candidate {
-                        Candidate::Quiescent(q) => (q.painted_margin_since, q.emitted_preview),
-                        _ => {
-                            self.candidate = Candidate::None;
-                            (None, false)
-                        }
-                    };
-                    let paired_margin =
-                        matches!(target.pair, PairCapture::Cold | PairCapture::Cached { .. })
-                            && exact_size
-                            && !observed_transparent
-                            && !is_transparent
-                            && (analysis.painted_margin_preview() || matched_seam);
-                    let painted_wide = opaque_browser && analysis.painted_wide_browser_preview();
-                    let reshape_margin = painted_tall
-                        || (local_reshape
-                            && painted_wide
-                            && target.old_width < target.target_width
-                            && target.old_height > target.target_height);
-                    let painted_margin_since = (reason == RejectReason::DarkBlankFill
-                        && (paired_margin || reshape_margin))
-                        .then_some(previous.unwrap_or(sample.qpc));
-                    let browser_preview = reason == RejectReason::DarkBlankFill
-                        && (painted_tall
-                            || painted_wide
-                            || ((horizontal_transfer
-                                || (opaque_browser && target.local_horizontal_growth()))
-                                && analysis.painted_horizontal_preview()));
-                    let emitted_preview =
-                        prev_emitted && (painted_margin_since.is_some() || browser_preview);
-                    let needs_preview =
-                        cold_pair_needs_preview(target.pair, emitted_preview, painted_margin_since)
-                            || (browser_preview && !emitted_preview);
+                    if !matches!(self.candidate, Candidate::Quiescent(_)) {
+                        self.candidate = Candidate::None;
+                    }
 
-                    let captured =
-                        if exact_size && (target.pair == PairCapture::None || needs_preview) {
-                            copy()
-                        } else {
-                            None
-                        };
+                    let captured = if exact_size { copy() } else { None };
                     let mut frame = sample.frame(captured);
                     frame.client_paint_ms = check.paint_ms(sample.qpc);
                     let mut first_qpc_100ns = sample.qpc;
@@ -640,49 +875,43 @@ mod state {
                             frame.captured = q.frame.captured.take();
                         }
                     }
-
-                    // Move the only texture into a covered preview. The candidate
-                    // keeps the same metadata and can accept a later snapshot.
-                    let preview = if needs_preview {
-                        frame.captured.take().map(|texture| Frame {
-                            captured: Some(texture),
-                            ..frame.clone()
-                        })
-                    } else {
-                        None
-                    };
+                    let preview = show.then(|| self.preview(&frame)).flatten();
                     self.candidate = Candidate::Quiescent(Quiescence {
-                        painted_margin_since,
-                        emitted_preview: emitted_preview || preview.is_some(),
                         first_qpc_100ns,
                         exposed_hash: analysis.exposed_hash,
+                        painted: painted && (self.reflowed || !target.first_frame_may_be_cut_off()),
                         frame,
                     });
-                    if let Some(frame) = preview {
-                        return PollResult::Provisional(frame);
-                    }
-                    PollResult::Rejected(reason)
+                    preview.unwrap_or(PollResult::Rejected(reason))
                 }
                 FrameVerdict::Valid => {
                     if matches!(self.candidate, Candidate::Quiescent(_)) {
                         self.candidate = Candidate::None;
                     }
-                    let cached = matches!(target.pair, PairCapture::Cached { .. });
-                    let captured = if exact_size && !(cached && provisional_only && !monitoring) {
-                        copy()
-                    } else {
-                        None
-                    };
+                    let captured = if exact_size { copy() } else { None };
                     if monitoring {
-                        return if captured.is_some() {
-                            PollResult::Provisional(sample.frame(captured))
-                        } else {
-                            PollResult::Pending
-                        };
+                        return Self::refresh(&sample, captured);
                     }
-                    self.valid(check, &sample, captured, provisional_only, qpc_100ns)
+                    self.valid(check, &sample, captured, show, provisional_only, clock)
                 }
             }
+        }
+
+        /// Keeps a tile that already shows the app up to date.
+        fn refresh(sample: &Sample, captured: Option<ValidatedGpuFrame>) -> PollResult {
+            if captured.is_some() {
+                PollResult::Provisional(sample.frame(captured))
+            } else {
+                PollResult::Pending
+            }
+        }
+
+        /// Shares the frame's immutable texture with the tile.
+        fn preview(&mut self, frame: &Frame) -> Option<PollResult> {
+            frame.captured.as_ref()?;
+            self.shown_hash = Some(frame.content_hash);
+            self.shown_page = frame.page.clone();
+            Some(PollResult::Provisional(frame.clone()))
         }
 
         pub fn valid(
@@ -690,6 +919,7 @@ mod state {
             check: &ConfirmationContext<'_>,
             sample: &Sample,
             captured: Option<ValidatedGpuFrame>,
+            show: bool,
             provisional_only: bool,
             clock: impl FnOnce() -> Option<i64>,
         ) -> PollResult {
@@ -697,21 +927,8 @@ mod state {
             let first = *self.first_valid_qpc_100ns.get_or_insert(sample.qpc);
             let mut frame = sample.frame(captured);
             frame.client_paint_ms = check.paint_ms(first);
-            let evidence = PaintEvidence {
-                content_changed: target
-                    .previous_content_hash
-                    .is_some_and(|prev| prev != frame.content_hash),
-                ..self.evidence()
-            };
-            let start = |frame| {
-                Candidate::Confirming(Confirmation {
-                    started_qpc_100ns: sample.qpc,
-                    first_stable_qpc_100ns: sample.qpc,
-                    peak: StructuralPeak::from_analysis(&sample.analysis),
-                    evidence,
-                    frame,
-                })
-            };
+            let evidence = self.evidence_of(target, &frame);
+            let start = |frame| Candidate::Confirming(Confirmation::new(sample, evidence, frame));
             if provisional_only {
                 // Track growth even on reversal-only probes. The event owns this
                 // texture, and only a current frame can accumulate content changes.
@@ -725,7 +942,10 @@ mod state {
                         self.candidate = start(timing);
                     }
                 }
-                return PollResult::Provisional(frame);
+                return show
+                    .then(|| self.preview(&frame))
+                    .flatten()
+                    .unwrap_or(PollResult::Pending);
             }
             if target.cache_only {
                 return check.ready(
@@ -740,26 +960,19 @@ mod state {
                 return check.ready(frame, evidence, HandoffReason::ValidatedFrame);
             }
             let now = clock().unwrap_or(sample.qpc);
+            let preview = show.then(|| self.preview(&frame)).flatten();
             if let Candidate::Confirming(c) = &mut self.candidate {
                 c.evidence.content_changed |= evidence.content_changed;
+                c.evidence.saw_reflow_delta |= evidence.saw_reflow_delta;
                 let grew = c.observe(sample, frame, base.needs_stability_peak);
                 if let Some(ready) = self.finish_if_due(check, now, grew) {
                     return ready;
                 }
             } else {
-                // A first current snapshot can share its immutable texture with the preview.
-                let preview = if !matches!(target.pair, PairCapture::Cached { .. })
-                    && !self.emitted_provisional
-                {
-                    frame.captured.clone()
-                } else {
-                    None
-                };
                 self.candidate = start(frame);
-                if preview.is_some() {
-                    self.emitted_provisional = true;
-                    return PollResult::Provisional(sample.frame(preview));
-                }
+            }
+            if let Some(preview) = preview {
+                return preview;
             }
             PollResult::Rejected(if base.needs_reversal_guard {
                 RejectReason::AwaitingReversalGuard
@@ -1030,17 +1243,17 @@ impl WgcSession {
         provisional_only: bool,
         phase: EntryPhase,
     ) -> PollResult {
-        let (width, height) = target.validation_span();
         let analysis = analyze_resize_grid(
             grid_buf,
-            width,
-            height,
+            target.old_width,
+            target.old_height,
             target.target_width,
             target.target_height,
         );
 
         let sample = Sample {
             analysis,
+            page: grid_buf.page.clone(),
             frame_seq: inflight.frame_seq,
             qpc: inflight.frame_qpc,
             frame_ns: inflight.frame_ns,
@@ -1054,11 +1267,11 @@ impl WgcSession {
         };
         let check = self.check(target, shared);
         self.paint
-            .on_frame(&check, sample, provisional_only, phase, || {
+            .on_frame(&check, sample, provisional_only, phase, qpc_100ns, || {
                 if !phase.needs_snapshot_copy() {
                     return None;
                 }
-                ctx.copy_validated_snapshot(shared, target, inflight, &analysis)
+                ctx.copy_validated_snapshot(shared, target, inflight, &analysis, grid_buf.fits_sdr)
             })
     }
 

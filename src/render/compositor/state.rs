@@ -362,9 +362,9 @@ impl WindowStateMachine {
                     hard_deadline_ns,
                     reason,
                 } if cur == generation => {
-                    // Cap extension at +64 ms beyond the existing deadline so a blend
-                    // grace extension can never create an unbounded hold.
-                    let capped = min_deadline_ns.min(hard_deadline_ns.saturating_add(64_000_000));
+                    // Cap the extension beyond the existing deadline, so a dissolve and
+                    // its presentation can never create an unbounded hold.
+                    let capped = min_deadline_ns.min(hard_deadline_ns.saturating_add(120_000_000));
                     if capped > hard_deadline_ns {
                         self.state = WindowCompositorState::WaitingForNativeFrame {
                             generation,

@@ -110,10 +110,18 @@ impl WorkspaceModel {
             let src_ws = &mut self.monitors[managed.monitor].workspaces[src_ws_idx];
             src_ws.remove_tiled(id);
             src_ws.floating.retain(|&w| w != id);
-            if src_ws.fullscreen == Some(id) {
-                src_ws.fullscreen = None;
-            }
+            src_ws.forget_fullscreen(id);
             src_ws.ensure_focus();
+        }
+        let floats = matches!(
+            managed.mode,
+            WindowMode::Floating { .. }
+                | WindowMode::NativeFullscreen {
+                    previous: NativeFullscreenPrevious::Floating { .. }
+                }
+        );
+        if follow && !floats {
+            self.leave_fullscreen(dst_mon, dst_ws_idx)?;
         }
 
         // Insert into destination workspace and activate/focus it atomically.
@@ -121,16 +129,31 @@ impl WorkspaceModel {
         let dst_usable = self.monitors[dst_mon].usable_rect;
         let dst_gap = self.monitors[dst_mon].inner_gap_px;
         let dst_ws = &mut self.monitors[dst_mon].workspaces[dst_ws_idx];
+        let mut demoted = None;
         match managed.mode {
             WindowMode::Tiling => {
                 dst_ws.insert_tiled(id, dst_usable, dst_gap)?;
             }
             WindowMode::Floating { .. } => {
-                dst_ws.floating.push(id);
+                dst_ws.push_float(id, follow);
                 dst_ws.focused_window = Some(id);
             }
-            WindowMode::Fullscreen { .. } => {
-                dst_ws.fullscreen = Some(id);
+            WindowMode::Fullscreen {
+                previous_was_floating,
+            } => {
+                // Only one app can fill the display. Without the user, the one that is
+                // there stays.
+                let fills = dst_ws.fullscreen.is_none();
+                if fills {
+                    dst_ws.fullscreen = Some(id);
+                }
+                if !previous_was_floating {
+                    dst_ws.insert_tiled(id, dst_usable, dst_gap)?;
+                    demoted = (!fills).then_some(WindowMode::Tiling);
+                } else if !fills {
+                    dst_ws.floating.push(id);
+                    demoted = Some(WindowMode::centered_float(dst_usable));
+                }
                 dst_ws.focused_window = Some(id);
             }
             WindowMode::NativeFullscreen { previous } => match previous {
@@ -138,7 +161,7 @@ impl WorkspaceModel {
                     dst_ws.insert_tiled(id, dst_usable, dst_gap)?;
                 }
                 NativeFullscreenPrevious::Floating { .. } => {
-                    dst_ws.floating.push(id);
+                    dst_ws.push_float(id, follow);
                     dst_ws.focused_window = Some(id);
                 }
             },
@@ -156,6 +179,9 @@ impl WorkspaceModel {
         if let Some(entry) = self.windows.get_mut(&id) {
             if managed.monitor != dst_mon {
                 entry.mode.relocate_float(src_usable, dst_usable);
+            }
+            if let Some(mode) = demoted {
+                entry.mode = mode;
             }
             entry.monitor = dst_mon;
             entry.workspace = workspace;
@@ -175,11 +201,14 @@ impl WorkspaceModel {
         let ws_idx = (managed.workspace - 1) as usize;
         self.focused_monitor = managed.monitor;
         self.monitors[managed.monitor].activate(ws_idx);
-        if let Some(fullscreen) = self.monitors[managed.monitor].workspaces[ws_idx].fullscreen
-            && fullscreen != window
-        {
-            self.monitors[managed.monitor].workspaces[ws_idx].focused_window = Some(fullscreen);
-            self.toggle_fullscreen()?;
+        let returns_floating = matches!(
+            managed.mode,
+            WindowMode::Minimized {
+                previous_was_floating: true
+            }
+        );
+        if !returns_floating && !self.monitors[managed.monitor].workspaces[ws_idx].shows(window) {
+            self.leave_fullscreen(managed.monitor, ws_idx)?;
         }
         if matches!(managed.mode, WindowMode::Minimized { .. }) {
             self.toggle_minimized_window(window)?;
@@ -505,11 +534,24 @@ impl WorkspaceModel {
                 migrated += 1;
             }
             if let Some(fs_id) = ws.fullscreen {
-                dst_ws.fullscreen = Some(fs_id);
+                let tiled = dst_ws.owns_slot(fs_id);
+                let fills = dst_ws.fullscreen.is_none();
+                if fills {
+                    dst_ws.fullscreen = Some(fs_id);
+                    dst_ws.above_fullscreen = ws.above_fullscreen;
+                } else if !tiled {
+                    let _ = dst_ws.insert_tiled(fs_id, fallback_usable, fallback_gap);
+                }
                 if let Some(w) = self.windows.get_mut(&fs_id) {
                     w.monitor = fallback_idx;
+                    if !fills {
+                        w.mode = WindowMode::Tiling;
+                    }
                 }
-                migrated += 1;
+                migrated += usize::from(!tiled);
+            }
+            if let Some(full) = dst_ws.fullscreen {
+                dst_ws.focused_window = Some(full);
             }
         }
 

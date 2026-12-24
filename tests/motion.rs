@@ -160,12 +160,12 @@ fn default_motion_matches_the_hyprland_preset_curve_and_durations() {
         config.motion.reflow_or_swap_ms
     );
     for (kind, expected_ms) in [
-        (TransitionKind::WorkspaceSwitch, 240),
-        (TransitionKind::MoveAndFollow, 200),
-        (TransitionKind::MonitorTransfer, 300),
-        (TransitionKind::Open, 230),
-        (TransitionKind::SmallAdjustment, 95),
-        (TransitionKind::ReflowOrSwap, 260),
+        (TransitionKind::WorkspaceSwitch, 165),
+        (TransitionKind::MoveAndFollow, 145),
+        (TransitionKind::MonitorTransfer, 220),
+        (TransitionKind::Open, 170),
+        (TransitionKind::SmallAdjustment, 75),
+        (TransitionKind::ReflowOrSwap, 180),
     ] {
         assert_eq!(kind.duration_ms(), expected_ms);
     }
@@ -206,17 +206,17 @@ fn default_motion_matches_the_hyprland_preset_curve_and_durations() {
     let mut timeline = MotionTimeline::with_capacity(1);
     let mut frame = Vec::new();
     timeline.start_or_retarget(1, 0, TransitionKind::WorkspaceSwitch, &[track]);
-    timeline.evaluate_frame(120_000_000, &mut frame);
+    timeline.evaluate_frame(82_500_000, &mut frame);
     assert_eq!(
         frame[0].pose,
         Pose::interpolate(track.start, track.end, curve.sample(0.5))
     );
     assert!(matches!(
-        timeline.evaluate_frame(239_000_000, &mut frame),
+        timeline.evaluate_frame(164_000_000, &mut frame),
         FrameStatus::Active { .. }
     ));
     assert!(matches!(
-        timeline.evaluate_frame(240_000_000, &mut frame),
+        timeline.evaluate_frame(165_000_000, &mut frame),
         FrameStatus::Completed { .. }
     ));
     assert_eq!(frame[0].pose, track.end);
@@ -750,7 +750,8 @@ fn reversing_resize_mid_flight_reverses_smoothly_without_stalling_or_overshootin
             let dt = 1_000_000_000 / hz;
             for step in [2u64, 4, 8] {
                 let now = step * dt;
-                if now >= duration {
+                // The last pixels take the last quarter.
+                if now * 4 >= duration * 3 {
                     continue;
                 }
                 let mut tl = MotionTimeline::with_capacity(1);

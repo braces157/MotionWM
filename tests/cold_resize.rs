@@ -9,12 +9,12 @@ use motionwm::displays::{GapConfig, inspect_displays};
 use motionwm::lab::DisposableSurface;
 use motionwm::layout::{Rect, WindowId};
 use motionwm::render::compositor::capture::{CaptureEvent, HybridCaptureManager};
-use motionwm::render::compositor::scene::HybridCompositor;
+use motionwm::render::compositor::scene::{HybridCompositor, Occasion};
 use motionwm::timeline::{MotionTimeline, Pose, TrackTarget, TransitionKind};
 use windows::Win32::Foundation::{COLORREF, HWND, RECT};
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{
-    DC_BRUSH, FillRect, GetDC, GetPixel, GetStockObject, HBRUSH, ReleaseDC, SetDCBrushColor,
+    DC_BRUSH, FillRect, GetDC, GetStockObject, HBRUSH, ReleaseDC, SetDCBrushColor,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, HWND_NOTOPMOST, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowLongW, SetWindowPos,
@@ -53,25 +53,9 @@ fn paint(hwnd: HWND, rect: Rect, painted_width: i32) {
 }
 
 #[test]
-#[ignore = "displays a small nonactivating test window on a Windows 11 x64 build 26300 desktop"]
-fn cold_move_and_follow_waits_for_real_pixels() {
-    check_cold_resize(TransitionKind::MoveAndFollow, false);
-}
-
-#[test]
-#[ignore = "displays a small nonactivating test window on a Windows 11 x64 desktop"]
-fn cold_reshape_never_exposes_the_unpainted_right_side() {
-    check_cold_resize(TransitionKind::ReflowOrSwap, false);
-}
-
-#[test]
 #[ignore = "uses a small nonactivating window and compositor on a Windows desktop"]
-fn workspace_switch_interrupts_pending_growth_without_inheriting_its_timeout() {
-    check_cold_resize(TransitionKind::MoveAndFollow, true);
-}
-
-fn check_cold_resize(kind: TransitionKind, interrupt: bool) {
-    let reshape = kind == TransitionKind::ReflowOrSwap;
+fn workspace_switch_interrupts_unpainted_growth_without_inheriting_its_timeout() {
+    let kind = TransitionKind::MoveAndFollow;
     let mut display = inspect_displays(GapConfig::default())
         .unwrap()
         .displays
@@ -79,7 +63,7 @@ fn check_cold_resize(kind: TransitionKind, interrupt: bool) {
         .find(|display| display.is_primary)
         .unwrap();
     let full = Rect::new(display.work_rect.x + 72, display.work_rect.y + 72, 720, 216);
-    let split = Rect::new(full.x, full.y, 350, if reshape { 360 } else { full.height });
+    let split = Rect::new(full.x, full.y, 350, full.height);
     display.work_rect = Rect::new(full.x, full.y, full.width, split.height);
     let origin = Instant::now();
     let mut scene = match HybridCompositor::new(&[display], origin, Default::default()) {
@@ -112,15 +96,6 @@ fn check_cold_resize(kind: TransitionKind, interrupt: bool) {
         .unwrap()
     };
     paint(hwnd, split, split.width);
-    let (sender, receiver) = mpsc::channel();
-    let capture = HybridCaptureManager::spawn(
-        origin,
-        Some(scene.gpu_context()),
-        Default::default(),
-        move |event| {
-            let _ = sender.send(event);
-        },
-    );
     let window = WindowId(1);
     std::thread::sleep(Duration::from_millis(600));
     let handles = HashMap::from([(window, source.raw_handle())]);
@@ -176,162 +151,48 @@ fn check_cold_resize(kind: TransitionKind, interrupt: bool) {
     paint(hwnd, full, split.width);
     let probes = scene.after_placement(&mut timeline, &handles, &[], |_, _, _, base| base);
     assert_eq!(probes.len(), 1);
-    if interrupt {
-        assert!(scene.has_pending_launch());
-        let mut slide = MotionTimeline::with_capacity(1);
-        slide.set_motion(MotionSection {
-            compositor_slides: true,
-            workspace_switch_ms: 195,
-            ..MotionSection::DEFAULT
-        });
-        let start = now();
-        let kind = TransitionKind::WorkspaceSwitch;
-        let outgoing = [TrackTarget {
-            window,
-            start: Pose::opaque(full),
-            end: Pose::opaque(Rect::new(
-                full.x - full.width,
-                full.y,
-                full.width,
-                full.height,
-            )),
-            native_scale: false,
-        }];
-        slide.start_or_retarget(2, start, kind, &outgoing);
-        assert!(scene.prepare_transition(
-            &mut slide,
-            start,
-            Some(full),
-            &outgoing,
-            &handles,
-            None,
-            kind,
-            false
-        ));
-        scene.present_frame(&mut slide, start + 220_000_000, Some(full));
-        assert!(!slide.is_active());
-        assert!(!scene.has_pending_launch());
-        assert!(
-            !scene.is_visible(),
-            "a cancelled resize kept the workspace overlay visible"
-        );
-        assert_eq!(scene.diagnostics_summary().timeout_handoffs, 0);
-        source.hide();
-        return;
-    }
-    let start = Instant::now();
-    capture.track(1, probes);
-    let mut painted_full_ns: Option<u64> = None;
-    let mut captured = false;
-    let mut samples = Vec::new();
-    let mut next_sample = Duration::from_millis(20);
-    while start.elapsed() < Duration::from_millis(850) && scene.is_visible() {
-        unsafe {
-            use windows::Win32::UI::WindowsAndMessaging::{
-                DispatchMessageW, PM_REMOVE, PeekMessageW, TranslateMessage,
-            };
-            let mut msg = Default::default();
-            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-        }
-        if start.elapsed() >= Duration::from_millis(245) && painted_full_ns.is_none() {
-            let before_paint = now();
-            paint(hwnd, full, full.width);
-            painted_full_ns = Some(before_paint);
-        }
-        if !captured {
-            unsafe {
-                let dc = GetDC(Some(hwnd));
-                windows::Win32::Graphics::Gdi::SetPixel(
-                    dc,
-                    8,
-                    8,
-                    COLORREF(start.elapsed().as_millis() as u32),
-                );
-                ReleaseDC(Some(hwnd), dc);
-            }
-        }
-        for event in receiver.try_iter() {
-            let (frame, event_frame_ns) = match event {
-                CaptureEvent::FrameReady {
-                    frame_token,
-                    frame_ns,
-                    ..
-                }
-                | CaptureEvent::ProvisionalFrame {
-                    frame_token,
-                    frame_ns,
-                    ..
-                } => (capture.take_validated_frame(frame_token), frame_ns),
-                _ => (None, None),
-            };
-            if frame.is_some() && !captured {
-                eprintln!("received pixels after {:?}", start.elapsed());
-                let full_ns = painted_full_ns.expect("accepted a partially painted destination");
-                assert!(
-                    event_frame_ns.is_some_and(|captured_ns| captured_ns >= full_ns),
-                    "launched with a frame captured before full repaint: captured={event_frame_ns:?} full_ns={full_ns}"
-                );
-                captured = true;
-            }
-            scene.on_capture_event(event, frame, now());
-            scene.try_launch_pending(&mut timeline, now());
-        }
-        scene.present_frame(&mut timeline, now(), None);
-        std::thread::sleep(Duration::from_millis(1));
-        if start.elapsed() < next_sample {
-            continue;
-        }
-        next_sample = start.elapsed() + Duration::from_millis(20);
-        unsafe {
-            let dc = GetDC(None);
-            let sample = |offset| GetPixel(dc, full.x + offset, full.y + 90).0;
-            samples.push((
-                start.elapsed().as_millis(),
-                sample(split.width - 4),
-                sample(402),
-                sample(684),
-            ));
-            ReleaseDC(None, dc);
-        }
-    }
-    let retired = !scene.is_visible();
-    assert_eq!(scene.pool_stats().hits, 0);
-    scene.cancel_and_hide();
+    // The app has not painted its new size, and the tile is already moving.
+    assert!(scene.is_visible() && !scene.has_pending_launch());
+    assert!(timeline.is_active());
+    let mut slide = MotionTimeline::with_capacity(1);
+    slide.set_motion(MotionSection {
+        compositor_slides: true,
+        workspace_switch_ms: 195,
+        ..MotionSection::DEFAULT
+    });
+    let start = now();
+    let kind = TransitionKind::WorkspaceSwitch;
+    let outgoing = [TrackTarget {
+        window,
+        start: Pose::opaque(full),
+        end: Pose::opaque(Rect::new(
+            full.x - full.width,
+            full.y,
+            full.width,
+            full.height,
+        )),
+        native_scale: false,
+    }];
+    slide.start_or_retarget(2, start, kind, &outgoing);
+    assert!(scene.prepare_transition(
+        &mut slide,
+        start,
+        Some(full),
+        &outgoing,
+        &handles,
+        None,
+        kind,
+        false
+    ));
+    scene.present_frame(&mut slide, start + 220_000_000, Some(full));
+    assert!(!slide.is_active());
+    assert!(!scene.has_pending_launch());
+    assert!(
+        !scene.is_visible(),
+        "a cancelled resize kept the workspace overlay visible"
+    );
+    assert_eq!(scene.diagnostics_summary().timeout_handoffs, 0);
     source.hide();
-    assert!(
-        captured && retired,
-        "captured={captured} retired={retired} sessions={}",
-        capture.active_session_count()
-    );
-    let dark = samples
-        .iter()
-        .filter(|(_, edge, middle, right)| {
-            [*edge, *middle, *right]
-                .iter()
-                .any(|&px| px == 0x18161c || px == 0x000000)
-        })
-        .count();
-    assert_eq!(
-        dark, 0,
-        "the growing clip exposed the default dark backdrop or unpainted black fill"
-    );
-    eprintln!("samples={} dark={dark}", samples.len());
-    let painted = |color| matches!(color, GREEN | CYAN);
-    assert!(samples.iter().any(|&(ms, edge, middle, right)| ms < 245
-        && painted(edge)
-        && !painted(middle)
-        && !painted(right)));
-    let intermediate_width = samples
-        .iter()
-        .any(|&(_, _, middle, right)| painted(middle) && !painted(right));
-    assert!(
-        intermediate_width,
-        "expected visible growth after paint, got a jump for {kind:?}: {samples:?}"
-    );
-    assert!(samples.iter().any(|&(_, _, _, right)| painted(right)));
 }
 
 #[test]
@@ -391,8 +252,11 @@ fn warm_wgc_session_retargets_after_cache_warm_with_zero_startup() {
     let now = || origin.elapsed().as_nanos() as u64;
 
     // 1. Idle cache warm should capture a snapshot AND park the WGC session warm.
-    let warm_targets =
-        scene.build_warm_cache_targets(&[(window, source.raw_handle(), split)], now());
+    let warm_targets = scene.build_warm_cache_targets(
+        &[(window, source.raw_handle(), split)],
+        now(),
+        Occasion::Idle,
+    );
     assert_eq!(warm_targets.len(), 1);
     capture.warm_cache(warm_targets);
     let warm_t0 = Instant::now();
@@ -492,7 +356,12 @@ fn warm_wgc_session_retargets_after_cache_warm_with_zero_startup() {
             scene.on_capture_event(event, frame, now());
             scene.try_launch_pending(&mut timeline, now());
         }
-        scene.present_frame(&mut timeline, now(), None);
+        // Like the session, which stops presenting after the landing.
+        if timeline.is_active() {
+            scene.present_frame(&mut timeline, now(), None);
+        } else {
+            scene.tick_post_slide_hold(now());
+        }
         std::thread::sleep(Duration::from_millis(1));
     }
     let retired = !scene.is_visible();

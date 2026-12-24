@@ -29,6 +29,7 @@ use crate::render::d3d11::D3d11Context;
 /// mid-frame tearing or overwriting of active/retiring visuals.
 #[derive(Clone)]
 pub struct GpuSnapshotHandle {
+    format: DXGI_FORMAT,
     pub surface: Rc<IDCompositionSurface>,
 }
 
@@ -82,6 +83,7 @@ impl GpuTexturePool {
         width: u32,
         height: u32,
         scale: SnapshotScale,
+        bytes_per_pixel: usize,
     ) -> bool {
         if !self.cache_enabled || width == 0 || height == 0 || scale.dpi_x == 0 {
             return false;
@@ -94,14 +96,9 @@ impl GpuTexturePool {
         }) {
             return true;
         }
-        let bpp = if scale.hdr_white_level.is_some() {
-            8
-        } else {
-            4
-        };
         let Some(bytes) = (width as usize)
             .checked_mul(height as usize)
-            .and_then(|pixels| pixels.checked_mul(bpp))
+            .and_then(|pixels| pixels.checked_mul(bytes_per_pixel))
         else {
             return false;
         };
@@ -203,14 +200,9 @@ impl GpuTexturePool {
             {
                 continue;
             }
-            let format = if meta.scale.hdr_white_level.is_some() {
-                DXGI_FORMAT_R16G16B16A16_FLOAT
-            } else {
-                DXGI_FORMAT_B8G8R8A8_UNORM
-            };
             remaining -= meta.byte_size;
             self.free_surfaces.push(FreeSurface {
-                key: (meta.content_width, meta.content_height, format),
+                key: (meta.content_width, meta.content_height, slot.payload.format),
                 bytes: meta.byte_size,
                 surface: slot.payload.surface,
             });
@@ -264,6 +256,54 @@ impl GpuTexturePool {
             Instant::now(),
         )?;
         Ok((*meta, Rc::clone(&handle.surface)))
+    }
+
+    /// See [`TexturePoolCore::confirm`].
+    pub fn confirm(
+        &mut self,
+        window: WindowId,
+        size: (i32, i32),
+        scale: SnapshotScale,
+        title_hash: u64,
+    ) {
+        self.core
+            .confirm(window, size, scale, title_hash, Instant::now());
+    }
+
+    /// See [`TexturePoolCore::lookup_layout`].
+    pub fn lookup_layout(
+        &mut self,
+        window: WindowId,
+        size: (i32, i32),
+        scale: SnapshotScale,
+        title_hash: u64,
+    ) -> Option<(GpuTextureMeta, Rc<IDCompositionSurface>)> {
+        let (meta, handle) =
+            self.core
+                .lookup_layout(window, size, scale, title_hash, Instant::now())?;
+        Some((*meta, Rc::clone(&handle.surface)))
+    }
+
+    /// The best picture of a window that is still hidden, in this order: its layout at
+    /// the size it is about to have, its layout at the size it has, and whatever was
+    /// on screen last.
+    pub fn lookup_hidden(
+        &mut self,
+        window: WindowId,
+        next: (i32, i32),
+        current: (i32, i32),
+        scale: SnapshotScale,
+        title_hash: u64,
+    ) -> Option<(GpuTextureMeta, Rc<IDCompositionSurface>)> {
+        let sized = [next, current]
+            .into_iter()
+            .find_map(|size| self.lookup_layout(window, size, scale, title_hash));
+        sized.or_else(|| {
+            let (meta, handle) =
+                self.core
+                    .latest_layout(window, scale, title_hash, Instant::now())?;
+            Some((*meta, Rc::clone(&handle.surface)))
+        })
     }
 
     pub fn has_fresh_snapshot(
@@ -399,22 +439,19 @@ impl GpuTexturePool {
         {
             return Err(E_FAIL.into());
         }
-        let bytes_per_pixel = match (desc.Format, scale.hdr_white_level) {
-            (DXGI_FORMAT_B8G8R8A8_UNORM, None) => 4,
-            (DXGI_FORMAT_R16G16B16A16_FLOAT, Some(_)) => 8,
-            _ => return Err(E_FAIL.into()),
-        };
+        let bytes_per_pixel = bytes_per_pixel(desc.Format).ok_or(E_FAIL)?;
+        if bytes_per_pixel == 8 && scale.hdr_white_level.is_none() {
+            return Err(E_FAIL.into());
+        }
 
         let now = Instant::now();
         let current_epoch = self.core.content_epoch(window);
-        if let Some((meta, handle)) = self.core.find_reusable_mut(
-            window,
-            copy_w,
-            copy_h,
-            scale,
-            generation,
-            GpuSnapshotHandle::is_exclusively_owned,
-        ) {
+        if let Some((meta, handle)) =
+            self.core
+                .find_reusable_mut(window, copy_w, copy_h, scale, generation, |handle| {
+                    handle.is_exclusively_owned() && handle.format == desc.Format
+                })
+        {
             blit_gpu_texture_to_dcomp(gpu, &handle.surface, src_texture, copy_w, copy_h)?;
             meta.hwnd = hwnd;
             meta.pid = pid;
@@ -489,10 +526,22 @@ impl GpuTexturePool {
         let result = Rc::clone(&surface);
         self.core.insert_validated(
             meta,
-            GpuSnapshotHandle { surface },
+            GpuSnapshotHandle {
+                surface,
+                format: desc.Format,
+            },
             GpuSnapshotHandle::is_exclusively_owned,
         );
         Ok(result)
+    }
+}
+
+/// The formats of our pictures. HDR content needs half floats.
+pub(crate) fn bytes_per_pixel(format: DXGI_FORMAT) -> Option<usize> {
+    match format {
+        DXGI_FORMAT_B8G8R8A8_UNORM => Some(4),
+        DXGI_FORMAT_R16G16B16A16_FLOAT => Some(8),
+        _ => None,
     }
 }
 

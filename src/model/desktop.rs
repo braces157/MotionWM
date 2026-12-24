@@ -162,6 +162,7 @@ impl Session {
                     next.active_workspace(index).unwrap()
                 },
                 model.monitors[index].usable_rect,
+                false,
             );
         }
         for index in 0..next.monitor_count() {
@@ -245,7 +246,13 @@ impl Session {
                             WindowMode::NativeFullscreen { .. } | WindowMode::Minimized { .. }
                         ) || matches!(win.mode, WindowMode::NativeFullscreen { .. })
                             || matches!(win.mode, WindowMode::Floating { .. })
-                                && !matches!(mode, WindowMode::Floating { .. })
+                                && !matches!(
+                                    mode,
+                                    WindowMode::Floating { .. }
+                                        | WindowMode::Fullscreen {
+                                            previous_was_floating: true
+                                        }
+                                )
                         {
                             continue;
                         }
@@ -323,6 +330,11 @@ impl Session {
                     .filter_map(|w| remap.get(w).copied())
                     .collect();
                 ws.fullscreen = ws.fullscreen.and_then(|w| remap.get(&w).copied());
+                let above = std::mem::take(&mut ws.above_fullscreen);
+                if ws.fullscreen.is_some() {
+                    let known = above.iter().filter_map(|w| remap.get(w).copied());
+                    ws.above_fullscreen = known.collect();
+                }
                 ws.focused_window = ws.focused_window.and_then(|w| remap.get(&w).copied());
                 ws.main_ratio_bps = ws
                     .main_ratio_bps
@@ -331,7 +343,7 @@ impl Session {
                 if ws.equal_tiles.len()
                     + ws.stacks.iter().map(|s| s.len() - 1).sum::<usize>()
                     + ws.floating.len()
-                    + usize::from(ws.fullscreen.is_some())
+                    + usize::from(ws.fullscreen.is_some_and(|w| !ws.owns_slot(w)))
                     != remap.len()
                     || ws.dwindle.len() != ws.equal_tiles.len()
                     || ws.equal_tiles.iter().any(|t| !ws.dwindle.contains(t.id))
@@ -413,7 +425,10 @@ impl Disconnected {
                 .iter()
                 .position(|k| k == &old_keys[w.monitor])
                 .unwrap_or(primary);
-            next.append_unmatched(w, index, w.workspace, old.monitors[w.monitor].usable_rect);
+            let home = &old.monitors[w.monitor];
+            let ws = home.workspaces.get(usize::from(w.workspace - 1));
+            let above = ws.is_some_and(|ws| ws.above_fullscreen.contains(&w.id));
+            next.append_unmatched(w, index, w.workspace, home.usable_rect, above);
         }
         if let Some(focused) = old.focused_window()
             && let Some(win) = next.window(focused).copied()
@@ -424,7 +439,8 @@ impl Disconnected {
             mon.active_workspace = usize::from(win.workspace - 1);
             let ws = &mut mon.workspaces[mon.active_workspace];
             ws.select_member(focused);
-            ws.focused_window = ws.fullscreen.or(Some(focused));
+            let shown = Some(focused).filter(|&w| ws.shows(w));
+            ws.focused_window = shown.or(ws.fullscreen);
         }
         next.paused = old.paused;
         next.generation = old.generation + 1;
@@ -452,6 +468,7 @@ impl WorkspaceModel {
         monitor: usize,
         workspace: u8,
         from: Rect,
+        above_fullscreen: bool,
     ) {
         let mon = &mut self.monitors[monitor];
         let workspace = workspace.min(mon.max_workspaces as u8);
@@ -468,7 +485,12 @@ impl WorkspaceModel {
             WindowMode::Floating { .. }
             | WindowMode::NativeFullscreen {
                 previous: NativeFullscreenPrevious::Floating { .. },
-            } => ws.floating.push(win.id),
+            } => {
+                ws.floating.push(win.id);
+                if above_fullscreen {
+                    ws.above_fullscreen.push(win.id);
+                }
+            }
             WindowMode::Fullscreen { .. } if ws.fullscreen.is_none() => {
                 ws.fullscreen = Some(win.id);
             }
@@ -481,7 +503,8 @@ impl WorkspaceModel {
                     .expect("new member");
             }
         }
-        ws.focused_window = ws.fullscreen.or(prev).or(Some(win.id));
+        let prev = prev.filter(|&w| ws.shows(w));
+        ws.focused_window = prev.or(ws.fullscreen).or(Some(win.id));
         ws.ensure_focus();
         self.windows.insert(win.id, win);
     }

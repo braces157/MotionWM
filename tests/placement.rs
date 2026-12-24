@@ -8,7 +8,7 @@ use motionwm::layout::{MonitorSpec, Rect, WindowId};
 use motionwm::model::{HandleFingerprint, WorkspaceModel};
 use motionwm::recovery::RecoveryJournal;
 use motionwm::timeline::{EvaluatedTrack, Pose};
-use motionwm::win32::{CloakState, PlatformBackend, PlatformError};
+use motionwm::win32::{CloakState, PlatformBackend, PlatformError, RaisedWindow};
 
 #[derive(Clone, Debug)]
 struct MockWindow {
@@ -35,9 +35,17 @@ struct MockBackend {
     reject_visibility: bool,
     reject_bounds: bool,
     denied_handles: Vec<isize>,
+    /// Apps that are too busy to hide or show their windows.
+    busy_handles: Vec<isize>,
     journal_path: Option<std::path::PathBuf>,
     visibility_log: Vec<(isize, bool, usize)>,
     changes: std::rc::Rc<std::cell::Cell<usize>>,
+    alt: bool,
+    switcher: bool,
+    /// The layout lists hidden windows from the bottom of the window order to the top.
+    reversed_order: bool,
+    /// How often covered windows were woken, and whether they are awake.
+    woken: (usize, bool),
 }
 
 impl MockBackend {
@@ -133,6 +141,9 @@ impl PlatformBackend for MockBackend {
         if self.reject_visibility || self.denied_handles.contains(&fp.hwnd) {
             return Err(PlatformError::AccessDenied(fp.hwnd));
         }
+        if self.busy_handles.contains(&fp.hwnd) {
+            return Err(PlatformError::NoAnswer(fp.hwnd));
+        }
         self.changes.set(self.changes.get() + 1);
         let Some(w) = self.windows.get_mut(&fp.hwnd) else {
             return Err(PlatformError::HandleInvalidOrReused(fp));
@@ -151,6 +162,45 @@ impl PlatformBackend for MockBackend {
             w.hidden = false;
         }
         Ok(())
+    }
+
+    fn raise_hidden(&mut self, windows: &[HandleFingerprint]) -> Vec<RaisedWindow> {
+        for fp in windows {
+            assert!(self.windows[&fp.hwnd].shell_cloaked, "only hidden windows");
+            self.event_log.push(format!("raise:{}", fp.hwnd));
+        }
+        let above: Vec<_> = self.foreground.into_iter().collect();
+        let mut raised: Vec<_> = windows
+            .iter()
+            .map(|&fp| RaisedWindow {
+                fp,
+                above: above.clone(),
+            })
+            .collect();
+        if self.reversed_order {
+            raised.reverse();
+        }
+        raised
+    }
+
+    fn lower_hidden(&mut self, windows: &[RaisedWindow]) {
+        for RaisedWindow { fp, above } in windows {
+            assert!(self.windows[&fp.hwnd].shell_cloaked, "only hidden windows");
+            self.event_log
+                .push(format!("lower:{}:{}", fp.hwnd, above.first().unwrap_or(&0)));
+        }
+    }
+
+    fn holds_alt(&self) -> bool {
+        self.alt
+    }
+
+    fn previews_open(&self) -> bool {
+        self.switcher
+    }
+
+    fn wake_covered(&mut self, on: bool) {
+        self.woken = (self.woken.0 + usize::from(on), on);
     }
 
     fn focus_window(&mut self, fp: HandleFingerprint) -> Result<(), PlatformError> {
@@ -287,7 +337,7 @@ fn glide_workspace_fades_in_place_and_reverses_from_the_visible_opacity() {
 fn workspace_slides_finish_at_their_own_deadlines() {
     let mut ctrl = concurrent_slides();
     let initial = sample_slides(&mut ctrl, 1100);
-    let later = sample_slides(&mut ctrl, 1200);
+    let later = sample_slides(&mut ctrl, 1140);
     for i in 0..2 {
         assert!(later[i].unwrap().rect.x > initial[i].unwrap().rect.x);
     }
@@ -345,7 +395,7 @@ fn watchdog_and_source_removal_retire_only_their_own_monitor() {
 }
 
 #[test]
-fn a_failed_preview_is_local_and_reflow_supersedes_all_slides() {
+fn a_failed_preview_is_local_and_a_reflow_ends_only_the_slide_on_its_display() {
     let mut ctrl = concurrent_slides();
     ctrl.execute_with_preview(switch(4), 1_150_000_000, |timeline, _| timeline.cancel())
         .unwrap();
@@ -356,9 +406,83 @@ fn a_failed_preview_is_local_and_reflow_supersedes_all_slides() {
     open(&mut ctrl, 3, 1, 1_200_000_000);
     let mut frames = Vec::new();
     ctrl.for_each_preview(|area, _| frames.push(area));
-    assert_eq!(frames, [None]);
+    assert_eq!(frames, [None, Some(specs()[0].work_rect)]);
     ctrl.cancel_previews();
     assert_eq!(sample_slides(&mut ctrl, 1220), [None; 2]);
+}
+
+#[test]
+fn a_command_on_one_display_lets_the_other_finish_its_motion() {
+    let place = |ctrl: &mut Controller<MockBackend>, id: u32, at_ms: u64| {
+        let mut frame = Vec::new();
+        ctrl.for_each_preview(|area, timeline| {
+            if area.is_none() {
+                timeline.evaluate_frame(at_ms * 1_000_000, &mut frame);
+            }
+        });
+        let tile = frame.iter().find(|t| t.window == WindowId(id));
+        tile.map(|t| t.pose)
+    };
+    let start = || {
+        let mut ctrl = controller();
+        for (at, (id, monitor)) in [(1, 1), (2, 1), (3, 0)].into_iter().enumerate() {
+            open(&mut ctrl, id, monitor, at as u64 * 1_000_000_000);
+        }
+        // Two tiles make room on the primary display.
+        open(&mut ctrl, 4, 1, 4_000_000_000);
+        let midway = place(&mut ctrl, 1, 4_050).unwrap();
+        (ctrl, midway)
+    };
+    // Another tile opens on the portrait display.
+    let (mut ctrl, midway) = start();
+    open(&mut ctrl, 5, 0, 4_050_000_000);
+    assert_eq!(place(&mut ctrl, 1, 4_050), Some(midway));
+    assert!(place(&mut ctrl, 5, 4_050).is_some());
+    let mut visible = Vec::new();
+    ctrl.model().collect_visible_placements(&mut visible);
+    let rest = visible
+        .iter()
+        .find(|p| p.window == WindowId(1))
+        .unwrap()
+        .rect;
+    assert_ne!(midway.rect, rest);
+    assert_eq!(place(&mut ctrl, 1, 4_900), Some(Pose::opaque(rest)));
+
+    // Its workspace changes: that slide has a clock of its own.
+    let (mut ctrl, midway) = start();
+    let slide = ManagerCommand::SwitchWorkspace {
+        monitor: Some(0),
+        workspace: 3,
+    };
+    ctrl.execute_command(slide, 4_050_000_000).unwrap();
+    assert_eq!(place(&mut ctrl, 1, 4_050), Some(midway));
+    // On the same display, the slide takes over.
+    ctrl.execute_command(switch(2), 4_060_000_000).unwrap();
+    assert_eq!(place(&mut ctrl, 1, 4_060), None);
+}
+
+#[test]
+fn a_tile_that_fills_the_display_grows_over_its_neighbor() {
+    let mut ctrl = controller();
+    open(&mut ctrl, 1, 1, 0);
+    open(&mut ctrl, 2, 1, 1_000_000_000);
+    let mut before = Vec::new();
+    ctrl.model().collect_visible_placements(&mut before);
+    let rest = before
+        .iter()
+        .find(|p| p.window == WindowId(1))
+        .unwrap()
+        .rect;
+    let full = ManagerCommand::ToggleFullscreen;
+    ctrl.execute_with_preview(full, 2_000_000_000, |_, tracks| {
+        // Back to front.
+        let windows: Vec<_> = tracks.iter().map(|t| t.window.0).collect();
+        assert_eq!(windows, [1, 2]);
+        assert_eq!(tracks[0].start, Pose::opaque(rest));
+        assert_eq!(tracks[0].end, Pose::opaque(rest));
+    })
+    .unwrap();
+    assert!(ctrl.backend().windows[&1].shell_cloaked);
 }
 
 #[test]
@@ -854,7 +978,7 @@ fn native_release_ignores_non_tiles_hidden_and_unavailable_windows() {
 }
 
 #[test]
-fn late_move_or_resize_has_two_pixel_tolerance_and_one_correction() {
+fn late_move_or_resize_gets_one_correction_and_two_pixels_are_tolerated_after_it() {
     for delta in [
         [3, 0, 0, 0],
         [0, -3, 0, 0],
@@ -880,23 +1004,200 @@ fn late_move_or_resize_has_two_pixel_tolerance_and_one_correction() {
         };
         ctrl.handle_external_event(event, 600);
         let actions = ctrl.poll_settle_checks(600 + NORMAL_SETTLE_DELAY_MS);
+        assert!(
+            matches!(actions.as_slice(), [SettleAction::Corrected { .. }]),
+            "{delta:?}"
+        );
+        ctrl.handle_external_event(event, 601 + NORMAL_SETTLE_DELAY_MS);
+        let next = ctrl.poll_settle_checks(601 + 2 * NORMAL_SETTLE_DELAY_MS);
         if delta[0] == 2 {
-            assert!(matches!(actions.as_slice(), [SettleAction::Matched { .. }]));
-            assert_eq!(ctrl.backend().windows[&1].set_bounds_calls, 1);
+            assert!(matches!(next.as_slice(), [SettleAction::Matched { .. }]));
         } else {
-            assert!(
-                matches!(actions.as_slice(), [SettleAction::Corrected { .. }]),
-                "{delta:?}"
-            );
-            ctrl.handle_external_event(event, 601 + NORMAL_SETTLE_DELAY_MS);
-            let next = ctrl.poll_settle_checks(601 + 2 * NORMAL_SETTLE_DELAY_MS);
             assert!(matches!(
                 next.as_slice(),
                 [SettleAction::SkippedAlreadyCorrected { .. }]
             ));
-            assert_eq!(ctrl.backend().windows[&1].set_bounds_calls, 2);
         }
+        assert_eq!(ctrl.backend().windows[&1].set_bounds_calls, 2);
     }
+}
+
+#[test]
+fn a_window_that_is_one_pixel_off_goes_back_to_its_tile() {
+    let mut ctrl = controller();
+    open(&mut ctrl, 1, 1, 0);
+    ctrl.poll_settle_checks(500);
+    let target = ctrl.backend().windows[&1].bounds;
+    ctrl.backend_mut().windows.get_mut(&1).unwrap().bounds.x += 1;
+    let event = ExternalWindowEvent::LateAppResize {
+        window: WindowId(1),
+    };
+    ctrl.handle_external_event(event, 600);
+    ctrl.poll_settle_checks(600 + NORMAL_SETTLE_DELAY_MS);
+    assert_eq!(ctrl.backend().windows[&1].bounds, target);
+}
+
+#[test]
+fn after_a_pause_every_window_is_back_in_its_place() {
+    let mut ctrl = controller();
+    ctrl.execute_command(switch(2), 0).unwrap();
+    for id in 1..=3 {
+        open(&mut ctrl, id, 1, 100_000_000);
+    }
+    ctrl.execute_command(ManagerCommand::TogglePause, 1_000_000_000)
+        .unwrap();
+    ctrl.backend_mut().windows.remove(&2);
+    ctrl.execute_command(
+        ManagerCommand::CloseWindow {
+            window: Some(WindowId(2)),
+        },
+        1_100_000_000,
+    )
+    .unwrap();
+    // The user puts a window somewhere else.
+    ctrl.backend_mut().windows.get_mut(&3).unwrap().bounds = Rect::new(5, 5, 300, 200);
+    ctrl.execute_command(ManagerCommand::TogglePause, 2_000_000_000)
+        .unwrap();
+    let mut tiles = Vec::new();
+    ctrl.model().collect_visible_placements(&mut tiles);
+    assert_eq!(tiles.len(), 2);
+    for tile in tiles {
+        let native = &ctrl.backend().windows[&(tile.window.0 as isize)];
+        assert_eq!(native.bounds, tile.rect);
+        assert!(!native.shell_cloaked);
+    }
+}
+
+#[test]
+fn what_the_taskbar_did_during_a_pause_counts_afterwards() {
+    let mut ctrl = controller();
+    ctrl.execute_command(switch(2), 0).unwrap();
+    for id in 1..=3 {
+        open(&mut ctrl, id, 1, 100_000_000);
+    }
+    let minimize = |id| ManagerCommand::MinimizeWindow {
+        window: WindowId(id),
+    };
+    ctrl.execute_command(minimize(1), 500_000_000).unwrap();
+    ctrl.backend_mut().windows.get_mut(&1).unwrap().minimized = true;
+    ctrl.execute_command(ManagerCommand::TogglePause, 1_000_000_000)
+        .unwrap();
+    // One comes back, another one goes.
+    ctrl.backend_mut().windows.get_mut(&1).unwrap().minimized = false;
+    ctrl.backend_mut().windows.get_mut(&2).unwrap().minimized = true;
+    ctrl.execute_command(minimize(2), 1_100_000_000).unwrap();
+    ctrl.execute_command(ManagerCommand::TogglePause, 2_000_000_000)
+        .unwrap();
+    let mut tiles = Vec::new();
+    ctrl.model().collect_visible_placements(&mut tiles);
+    let mut ids: Vec<_> = tiles.iter().map(|t| t.window.0).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, [1, 3]);
+    for tile in tiles {
+        let native = &ctrl.backend().windows[&(tile.window.0 as isize)];
+        assert_eq!(native.bounds, tile.rect);
+    }
+}
+
+#[test]
+fn a_hidden_window_that_leaves_its_workspace_does_not_stay_hidden() {
+    for close in [true, false] {
+        let mut ctrl = controller();
+        ctrl.execute_command(switch(2), 0).unwrap();
+        open(&mut ctrl, 1, 1, 100_000_000);
+        ctrl.execute_command(switch(4), 1_000_000_000).unwrap();
+        ctrl.backend_mut().denied_handles.push(1);
+        let window = WindowId(1);
+        let command = if close {
+            ManagerCommand::CloseWindow {
+                window: Some(window),
+            }
+        } else {
+            ManagerCommand::MinimizeWindow { window }
+        };
+        ctrl.execute_command(command, 2_000_000_000).unwrap();
+        assert_eq!(ctrl.recovery().hidden_count(), 1);
+        ctrl.backend_mut().denied_handles.clear();
+        ctrl.poll_settle_checks(2_050);
+        assert!(!ctrl.backend().windows[&1].shell_cloaked);
+        assert_eq!(ctrl.recovery().hidden_count(), 0);
+    }
+}
+
+#[test]
+fn a_window_that_could_not_be_hidden_is_hidden_a_moment_later() {
+    let mut ctrl = controller();
+    ctrl.execute_command(switch(2), 0).unwrap();
+    open(&mut ctrl, 1, 1, 100_000_000);
+    ctrl.backend_mut().denied_handles.push(1);
+    assert!(ctrl.execute_command(switch(4), 1_000_000_000).is_err());
+    assert!(!ctrl.backend().windows[&1].shell_cloaked);
+    assert_eq!(ctrl.recovery().hidden_count(), 0);
+    assert!(ctrl.has_pending_settle());
+    ctrl.poll_settle_checks(1_050);
+    assert_eq!(ctrl.recovery().hidden_count(), 0);
+
+    ctrl.backend_mut().denied_handles.clear();
+    ctrl.poll_settle_checks(1_200);
+    assert!(ctrl.backend().windows[&1].shell_cloaked);
+    assert_eq!(ctrl.recovery().hidden_count(), 1);
+    ctrl.poll_settle_checks(60_000);
+    assert!(!ctrl.has_pending_settle());
+
+    // It does not answer for a long time. Asking often would be a waste.
+    ctrl.backend_mut().denied_handles.push(1);
+    assert!(ctrl.execute_command(switch(2), 61_000_000_000).is_err());
+    for now in (61_000..90_000).step_by(12) {
+        ctrl.poll_settle_checks(now);
+    }
+    assert!(!ctrl.has_pending_settle());
+    assert_eq!(ctrl.recovery().hidden_count(), 1, "a restart can show it");
+    ctrl.backend_mut().denied_handles.clear();
+    ctrl.poll_settle_checks(96_000);
+    assert!(!ctrl.backend().windows[&1].shell_cloaked);
+}
+
+#[test]
+fn a_busy_app_does_not_fail_the_command_and_keeps_its_record() {
+    let mut ctrl = controller();
+    ctrl.execute_command(switch(2), 0).unwrap();
+    open(&mut ctrl, 1, 1, 100_000_000);
+    ctrl.backend_mut().busy_handles.push(1);
+    ctrl.execute_command(switch(4), 1_000_000_000).unwrap();
+    // It disappears once it answers, and a crash before that must not lose it.
+    assert_eq!(ctrl.recovery().hidden_count(), 1);
+    ctrl.execute_command(switch(2), 1_020_000_000).unwrap();
+    assert_eq!(ctrl.recovery().hidden_count(), 1);
+    ctrl.backend_mut().busy_handles.clear();
+    ctrl.poll_settle_checks(1_100);
+    assert!(!ctrl.backend().windows[&1].shell_cloaked);
+    assert_eq!(ctrl.recovery().hidden_count(), 0);
+    assert_eq!(ctrl.backend().foreground, Some(1), "it has the focus now");
+}
+
+#[test]
+fn siblings_go_back_below_the_others_in_their_own_order() {
+    let mut ctrl = controller();
+    ctrl.execute_command(switch(2), 0).unwrap();
+    for id in 1..=3 {
+        open(&mut ctrl, id, 1, 100_000_000);
+    }
+    ctrl.execute_command(follow(3, 4), 1_000_000_000).unwrap();
+    // The app that is lower on the screen can be higher in the window order.
+    let raised = |ctrl: &Controller<MockBackend>, what: &str| -> Vec<String> {
+        let log = &ctrl.backend().event_log;
+        let of = |e: &String| Some(e.strip_prefix(what)?.split(':').next()?.to_owned());
+        log.iter().filter_map(of).collect()
+    };
+    ctrl.backend_mut().reversed_order = true;
+    ctrl.execute_command(follow(3, 2), 1_010_000_000).unwrap();
+    assert_eq!(raised(&ctrl, "lower:"), raised(&ctrl, "raise:"));
+
+    ctrl.backend_mut().event_log.clear();
+    ctrl.execute_command(follow(3, 4), 2_000_000_000).unwrap();
+    ctrl.execute_command(follow(3, 2), 2_010_000_000).unwrap();
+    let order = raised(&ctrl, "lower:");
+    assert_eq!(order, ["2", "1"], "{:?}", ctrl.backend().event_log);
 }
 
 #[test]
@@ -1907,41 +2208,373 @@ fn move_out_of_split() -> Controller<MockBackend> {
     ctrl
 }
 
-#[test]
-fn hidden_survivor_keeps_its_painted_split_after_settle() {
-    let mut ctrl = move_out_of_split();
-    let calls = ctrl.backend().windows[&1].set_bounds_calls;
-    for tick in [1499, 1500, 2000] {
-        ctrl.poll_settle_checks(tick);
-        let survivor = &ctrl.backend().windows[&1];
-        assert!(survivor.shell_cloaked);
-        assert_eq!(survivor.bounds.width, 1354);
-        assert_eq!(survivor.set_bounds_calls, calls);
+fn follow(window: u32, workspace: u8) -> ManagerCommand {
+    ManagerCommand::MoveAndFollow {
+        window: Some(WindowId(window)),
+        monitor: None,
+        workspace,
     }
-    assert!(!ctrl.has_pending_settle());
-    assert!(ctrl.take_hidden_resized_windows().is_empty());
 }
 
 #[test]
-fn move_back_reuses_the_original_split_before_and_after_settle() {
-    for delay in [120, 1000] {
-        let mut ctrl = move_out_of_split();
-        let calls = ctrl.backend().windows[&1].set_bounds_calls;
-        ctrl.poll_settle_checks(1000 + delay);
-        ctrl.execute_command(
-            ManagerCommand::MoveAndFollow {
-                window: Some(WindowId(2)),
-                monitor: None,
-                workspace: 2,
-            },
-            (1000 + delay) * 1_000_000,
-        )
-        .unwrap();
-        ctrl.poll_settle_checks(2500);
-        let survivor = &ctrl.backend().windows[&1];
-        assert!(!survivor.shell_cloaked);
-        assert_eq!(survivor.bounds.width, 1354);
-        assert_eq!(survivor.set_bounds_calls, calls);
+fn a_window_left_behind_paints_its_new_size_on_top_while_it_is_hidden() {
+    let mut ctrl = move_out_of_split();
+    assert!(ctrl.has_hidden_work());
+    // The motion on screen comes first.
+    assert!(ctrl.poll_hidden_tiles(1140).resized.is_empty());
+    assert_eq!(ctrl.backend().windows[&1].bounds.width, 1354);
+
+    assert_eq!(ctrl.poll_hidden_tiles(1260).resized, [WindowId(1)]);
+    assert_eq!(ctrl.backend().windows[&1].bounds.width, 2729);
+    ctrl.poll_hidden_tiles(2000);
+    assert!(ctrl.has_hidden_work(), "it still has time to paint");
+    let done = ctrl.poll_hidden_tiles(2200);
+    assert!(done.unpainted.is_empty());
+    assert!(!ctrl.has_hidden_work());
+
+    let log = &ctrl.backend().event_log;
+    let from = log.iter().position(|e| e == "cloak:1:true").unwrap();
+    assert_eq!(
+        log[from..],
+        ["cloak:1:true", "raise:1", "bounds:1", "lower:1:2"]
+    );
+
+    // Coming back finds nothing left to do.
+    let calls = ctrl.backend().windows[&1].set_bounds_calls;
+    ctrl.execute_command(switch(2), 9_000_000_000).unwrap();
+    let survivor = &ctrl.backend().windows[&1];
+    assert!(!survivor.shell_cloaked);
+    assert_eq!(survivor.set_bounds_calls, calls);
+}
+
+#[test]
+fn a_quick_move_back_finds_the_old_split_untouched() {
+    let mut ctrl = move_out_of_split();
+    let calls = ctrl.backend().windows[&1].set_bounds_calls;
+    ctrl.poll_hidden_tiles(1120);
+    ctrl.execute_command(follow(2, 2), 1_120_000_000).unwrap();
+    assert!(!ctrl.has_hidden_work());
+    ctrl.poll_hidden_tiles(3000);
+    ctrl.poll_settle_checks(3000);
+    let survivor = &ctrl.backend().windows[&1];
+    assert!(!survivor.shell_cloaked);
+    assert_eq!(survivor.bounds.width, 1354);
+    assert_eq!(survivor.set_bounds_calls, calls);
+}
+
+#[test]
+fn a_window_that_comes_back_while_it_paints_is_in_its_place_before_it_shows() {
+    let mut ctrl = move_out_of_split();
+    ctrl.poll_hidden_tiles(1260);
+    // The resize may still be on its way, so the old size must be asked for again.
+    ctrl.backend_mut().windows.get_mut(&1).unwrap().bounds.width = 1354;
+    let calls = ctrl.backend().windows[&1].set_bounds_calls;
+    ctrl.execute_command(follow(2, 2), 1_300_000_000).unwrap();
+    assert_eq!(ctrl.backend().windows[&1].set_bounds_calls, calls + 1);
+    ctrl.poll_hidden_tiles(5000);
+    let log = &ctrl.backend().event_log;
+    let when = |what: &str| log.iter().rposition(|e| e.starts_with(what)).unwrap();
+    assert!(when("lower:1") < when("cloak:1:false"), "{log:?}");
+
+    // Explorer can show a window before the manager hears of it.
+    let mut ctrl = move_out_of_split();
+    ctrl.backend_mut()
+        .windows
+        .get_mut(&1)
+        .unwrap()
+        .shell_cloaked = false;
+    assert!(ctrl.poll_hidden_tiles(1260).resized.is_empty());
+    assert_eq!(ctrl.backend().windows[&1].bounds.width, 1354);
+}
+
+#[test]
+fn the_window_order_is_back_before_alt_tab_opens() {
+    let mut ctrl = move_out_of_split();
+    ctrl.poll_hidden_tiles(1260);
+    ctrl.backend_mut().alt = true;
+    assert_eq!(ctrl.poll_hidden_tiles(1300).unpainted, [WindowId(1)]);
+    assert_eq!(ctrl.backend().event_log.last().unwrap(), "lower:1:2");
+}
+
+#[test]
+fn a_window_goes_on_painting_for_its_preview_in_alt_tab() {
+    let mut ctrl = move_out_of_split();
+    ctrl.poll_hidden_tiles(1260);
+    assert_eq!(ctrl.backend().woken, (0, false), "on top it paints anyway");
+    ctrl.backend_mut().alt = true;
+    ctrl.poll_hidden_tiles(1300);
+    assert_eq!(ctrl.backend().woken, (1, true));
+
+    // The switcher comes to the front and goes away again. The order stays as it is.
+    ctrl.backend_mut().switcher = true;
+    ctrl.backend_mut().foreground = Some(99);
+    ctrl.poll_hidden_tiles(1400);
+    ctrl.backend_mut().alt = false;
+    ctrl.backend_mut().switcher = false;
+    ctrl.backend_mut().foreground = Some(77);
+    ctrl.poll_hidden_tiles(1500);
+    assert_eq!(ctrl.backend().event_log.last().unwrap(), "lower:1:2");
+    assert_eq!(ctrl.backend().woken, (1, true), "it may not be done yet");
+    ctrl.poll_hidden_tiles(2200);
+    assert_eq!(ctrl.backend().woken, (1, false));
+    assert!(!ctrl.has_hidden_work());
+    assert_eq!(ctrl.backend().event_log.last().unwrap(), "lower:1:2");
+}
+
+#[test]
+fn alt_tab_right_after_a_move_shows_the_new_size() {
+    let mut ctrl = move_out_of_split();
+    ctrl.backend_mut().alt = true;
+    ctrl.poll_hidden_tiles(1080);
+    assert_eq!(ctrl.backend().windows[&1].bounds.width, 2729);
+    let log = &ctrl.backend().event_log;
+    assert_eq!(log[log.len() - 2..], ["lower:1:2", "bounds:1"]);
+    assert_eq!(ctrl.backend().woken, (1, true));
+
+    // The app comes back in the middle of it.
+    ctrl.execute_command(follow(2, 2), 1_200_000_000).unwrap();
+    ctrl.poll_hidden_tiles(1220);
+    assert!(!ctrl.has_hidden_work());
+    assert_eq!(ctrl.backend().woken, (1, false));
+}
+
+#[test]
+fn every_preview_is_up_to_date_while_the_switcher_is_open() {
+    let mut ctrl = controller();
+    ctrl.poll_hidden_tiles(100);
+    ctrl.backend_mut().switcher = true;
+    ctrl.poll_hidden_tiles(200);
+    ctrl.poll_hidden_tiles(5000);
+    assert_eq!(ctrl.backend().woken, (1, true));
+    ctrl.backend_mut().switcher = false;
+    ctrl.poll_hidden_tiles(5100);
+    assert_eq!(ctrl.backend().woken, (1, false));
+
+    // Chromium must not go on painting covered windows after the manager has stopped.
+    ctrl.backend_mut().switcher = true;
+    ctrl.poll_hidden_tiles(5200);
+    ctrl.emergency_stop_and_restore();
+    assert_eq!(ctrl.backend().woken, (2, false));
+}
+
+#[test]
+fn a_hidden_window_that_refuses_its_size_is_asked_once() {
+    let mut ctrl = move_out_of_split();
+    let old = ctrl.backend().windows[&1].bounds;
+    ctrl.backend_mut()
+        .windows
+        .get_mut(&1)
+        .unwrap()
+        .refuse_resize_override = Some(old);
+    ctrl.poll_hidden_tiles(1260);
+    ctrl.poll_hidden_tiles(3000);
+    ctrl.poll_settle_checks(3000);
+    let calls = ctrl.backend().windows[&1].set_bounds_calls;
+    ctrl.execute_command(switch(3), 4_000_000_000).unwrap();
+    assert!(!ctrl.has_hidden_work());
+    ctrl.poll_hidden_tiles(9000);
+    assert_eq!(ctrl.backend().windows[&1].set_bounds_calls, calls);
+}
+
+/// Workspace 4 is on screen. Window 2 was just sent from it to window 1 on workspace 2.
+fn sent_away() -> Controller<MockBackend> {
+    let mut ctrl = controller();
+    ctrl.execute_command(switch(2), 0).unwrap();
+    open(&mut ctrl, 1, 1, 100_000_000);
+    ctrl.execute_command(switch(4), 1_000_000_000).unwrap();
+    open(&mut ctrl, 2, 1, 2_000_000_000);
+    open(&mut ctrl, 3, 1, 2_500_000_000);
+    ctrl.execute_command(
+        ManagerCommand::FocusWindow {
+            window: WindowId(2),
+        },
+        2_600_000_000,
+    )
+    .unwrap();
+    ctrl.execute_command(
+        ManagerCommand::SendToWorkspace {
+            monitor: Some(1),
+            workspace: 2,
+        },
+        3_000_000_000,
+    )
+    .unwrap();
+    assert!(ctrl.backend().windows[&2].shell_cloaked);
+    ctrl
+}
+
+#[test]
+fn an_app_sent_away_gets_its_place_while_hidden() {
+    let mut ctrl = sent_away();
+    ctrl.poll_hidden_tiles(4000);
+    for id in [1, 2] {
+        assert_eq!(ctrl.backend().windows[&id].bounds.width, 1354);
+    }
+}
+
+#[test]
+fn a_hidden_window_gets_the_place_it_has_when_its_turn_comes() {
+    let mut ctrl = sent_away();
+    ctrl.execute_command(
+        ManagerCommand::CloseWindow {
+            window: Some(WindowId(2)),
+        },
+        3_050_000_000,
+    )
+    .unwrap();
+    ctrl.poll_hidden_tiles(4000);
+    assert_eq!(ctrl.backend().windows[&1].bounds.width, 2729);
+}
+
+#[test]
+fn a_hidden_window_that_gets_covered_starts_over() {
+    let mut ctrl = move_out_of_split();
+    ctrl.poll_hidden_tiles(1260);
+    // The user clicks another app before this one has painted.
+    ctrl.backend_mut().foreground = Some(77);
+    assert_eq!(ctrl.poll_hidden_tiles(1400).resized, [WindowId(1)]);
+    assert_eq!(ctrl.backend().event_log.last().unwrap(), "raise:1");
+    assert!(ctrl.poll_hidden_tiles(2200).resized.is_empty());
+    assert!(ctrl.has_hidden_work());
+    ctrl.poll_hidden_tiles(2300);
+    // It goes back to where it was before the first time.
+    assert_eq!(ctrl.backend().event_log.last().unwrap(), "lower:1:2");
+}
+
+#[test]
+fn a_window_hidden_before_its_last_resize_arrived_is_checked_later() {
+    let mut ctrl = two_workspaces();
+    let full = ctrl.backend().windows[&3].bounds;
+    ctrl.execute_command(follow(2, 4), 10_000_000_000).unwrap();
+    let half = ctrl.backend().windows[&3].bounds;
+    // The busy app still reports its old size when it is hidden again.
+    let set = |ctrl: &mut Controller<MockBackend>, rect| {
+        ctrl.backend_mut().windows.get_mut(&3).unwrap().bounds = rect;
+    };
+    set(&mut ctrl, full);
+    ctrl.execute_command(follow(2, 2), 10_100_000_000).unwrap();
+    assert!(ctrl.has_hidden_work());
+    set(&mut ctrl, half);
+    ctrl.poll_hidden_tiles(11_000);
+    assert_eq!(ctrl.backend().windows[&3].bounds, full);
+}
+
+#[test]
+fn recovery_puts_the_window_order_back() {
+    let mut ctrl = move_out_of_split();
+    ctrl.recover_windows();
+    let log = &ctrl.backend().event_log;
+    let when = |what: &str| log.iter().rposition(|e| e.starts_with(what)).unwrap();
+    assert!(when("lower:1") < when("cloak:1:false"), "{log:?}");
+    assert!(!ctrl.has_hidden_work());
+}
+
+fn hybrid_controller() -> Controller<MockBackend> {
+    let mut ctrl = controller();
+    ctrl.set_motion(motionwm::config::MotionSection {
+        compositor_slides: true,
+        ..motionwm::config::MotionSection::DEFAULT
+    });
+    ctrl
+}
+
+/// The tracks of `command` as window, start and end.
+fn tracks_of(
+    ctrl: &mut Controller<MockBackend>,
+    command: ManagerCommand,
+    now_ms: u64,
+) -> Vec<(u32, Rect, Rect)> {
+    let mut seen = Vec::new();
+    ctrl.execute_with_preview(command, now_ms * 1_000_000, |timeline, tracks| {
+        // A window that is already moving starts from where it is.
+        let mut frame = Vec::new();
+        timeline.evaluate_frame(now_ms * 1_000_000, &mut frame);
+        seen = tracks
+            .iter()
+            .map(|t| {
+                let pose = frame.iter().find(|f| f.window == t.window).unwrap().pose;
+                assert_eq!((pose.alpha, t.end.alpha), (255, 255));
+                (t.window.0, pose.rect, t.end.rect)
+            })
+            .collect();
+    })
+    .unwrap();
+    seen
+}
+
+/// Workspace 2 holds 1 and 2 side by side, workspace 4 holds 3 alone.
+fn two_workspaces() -> Controller<MockBackend> {
+    let mut ctrl = hybrid_controller();
+    ctrl.execute_command(switch(4), 0).unwrap();
+    open(&mut ctrl, 3, 1, 1_000_000_000);
+    ctrl.execute_command(switch(2), 2_000_000_000).unwrap();
+    open(&mut ctrl, 1, 1, 3_000_000_000);
+    open(&mut ctrl, 2, 1, 4_000_000_000);
+    ctrl
+}
+
+#[test]
+fn both_workspaces_slide_while_the_app_goes_straight_to_its_place() {
+    let mut ctrl = two_workspaces();
+    let at = |ctrl: &Controller<MockBackend>, id| ctrl.backend().windows[&id].bounds;
+    let (left, moving, resident) = (at(&ctrl, 1), at(&ctrl, 2), at(&ctrl, 3));
+    let width = specs()[1].work_rect.width;
+    let shifted = |r: Rect, dx| Rect::new(r.x + dx, r.y, r.width, r.height);
+
+    let tracks = tracks_of(&mut ctrl, follow(2, 4), 10_000);
+    let (makes_room, placed) = (at(&ctrl, 3), at(&ctrl, 2));
+    assert!(makes_room.width < resident.width);
+    assert_eq!(
+        tracks,
+        [
+            (1, left, shifted(left, -width)),
+            // It arrives at the size the user left it with and makes room on the way.
+            (3, shifted(resident, width), makes_room),
+            (2, moving, placed),
+        ]
+    );
+
+    // And back the other way.
+    ctrl.poll_hidden_tiles(11_000);
+    ctrl.poll_hidden_tiles(12_000);
+    let tracks = tracks_of(&mut ctrl, follow(2, 2), 20_000);
+    assert_eq!(tracks[0], (3, makes_room, shifted(makes_room, width)));
+    assert_eq!(tracks[1].0, 1);
+    assert_eq!(tracks[1].1.x, left.x - width);
+    assert_eq!(tracks[1].1.width, resident.width, "it had taken the space");
+    assert_eq!(tracks[1].2, left);
+}
+
+#[test]
+fn a_second_move_takes_over_every_window_that_is_still_on_screen() {
+    let mut ctrl = two_workspaces();
+    tracks_of(&mut ctrl, follow(2, 4), 10_000);
+    let mut frame = Vec::new();
+    ctrl.timeline_mut()
+        .evaluate_frame(10_020_000_000, &mut frame);
+    let on_screen = |id| {
+        let seen = frame.iter().find(|f| f.window == WindowId(id)).unwrap();
+        seen.pose.rect
+    };
+    let was = [1, 2, 3].map(on_screen);
+
+    let area = specs()[1].work_rect;
+    for command in [follow(2, 1), switch(2), switch(1)] {
+        let mut ctrl = two_workspaces();
+        tracks_of(&mut ctrl, follow(2, 4), 10_000);
+        ctrl.timeline_mut()
+            .evaluate_frame(10_020_000_000, &mut Vec::new());
+        let tracks = tracks_of(&mut ctrl, command, 10_020);
+        for (id, rect) in [1, 2, 3].into_iter().zip(was) {
+            let track = tracks.iter().find(|t| t.0 == id);
+            let &(_, start, end) = track.expect("every window keeps moving");
+            assert_eq!(start, rect, "{command:?}: window {id} jumped");
+            let stays = ctrl
+                .model()
+                .window(WindowId(id))
+                .is_some_and(|w| ctrl.model().active_workspace(1) == Some(w.workspace));
+            assert_eq!(end.overlaps(area), stays, "{command:?}: window {id}");
+        }
     }
 }
 
@@ -1981,14 +2614,12 @@ fn assert_resize_under_preview(
 #[test]
 fn focusing_a_hidden_survivor_resizes_it_between_preview_and_reveal() {
     let mut ctrl = move_out_of_split();
-    ctrl.poll_settle_checks(2000);
-    assert_eq!(ctrl.backend().windows[&1].bounds.width, 1354);
     assert_resize_under_preview(
         &mut ctrl,
         ManagerCommand::FocusWindow {
             window: WindowId(1),
         },
-        2_000_000_000,
+        1_100_000_000,
         &[1],
         2729,
     );

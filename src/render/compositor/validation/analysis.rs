@@ -361,6 +361,47 @@ impl BandScan<'_> {
     }
 }
 
+/// Rows that can hold a title bar with caption buttons.
+const CAPTION_ROWS: usize = 2;
+
+/// Whether every cell that lies fully in the new area has the same flat color.
+/// `None` when the growth is too narrow to cover a cell.
+fn is_exposed_blank(
+    cells: &[TileCell; GRID_CELLS],
+    (ow, oh): (f32, f32),
+    (nw, nh): (f32, f32),
+) -> Option<bool> {
+    let last = GRID_DIM - 1;
+    let mut range: Option<([u8; 3], [u8; 3])> = None;
+    for ty in CAPTION_ROWS..GRID_DIM {
+        for tx in 0..GRID_DIM {
+            // Rounded corners show whatever is behind the window.
+            if ty == last && (tx == 0 || tx == last) {
+                continue;
+            }
+            let x = tx as f32 * nw / GRID_DIM as f32;
+            let y = ty as f32 * nh / GRID_DIM as f32;
+            if x < ow - 0.5 && y < oh - 0.5 {
+                continue;
+            }
+            let cell = cells[ty * GRID_DIM + tx];
+            if !cell.is_flat() {
+                return Some(false);
+            }
+            let [b, g, r, _] = cell.avg_bgra();
+            let (lo, hi) = range.get_or_insert(([b, g, r], [b, g, r]));
+            for (c, v) in [b, g, r].into_iter().enumerate() {
+                lo[c] = lo[c].min(v);
+                hi[c] = hi[c].max(v);
+                if hi[c] - lo[c] > 6 {
+                    return Some(false);
+                }
+            }
+        }
+    }
+    range.map(|_| true)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn analyze_grid_impl(
     cells: &[TileCell; GRID_CELLS],
@@ -721,6 +762,15 @@ fn analyze_grid_impl(
         0
     };
     let exposed_all_same_color = exposed.opaque_cells > 0 && exp_color_spread <= 6;
+    let exposed_blank = is_exposed_blank(cells, (ow, oh), (nw, nh))
+        .unwrap_or(exposed_all_same_color && exposed_flat_ratio >= 0.98);
+    let dark_band_in_page = worst_band_dark_bgr.is_some_and(|band| {
+        unexposed_flat_bins[..unexposed_flat_bin_len]
+            .iter()
+            .any(|&(_, n, sum)| {
+                (0..3).all(|c| (sum[c] / u64::from(n)).abs_diff(u64::from(band[c])) <= 12)
+            })
+    });
     let exposed_color_bgr = if exposed.opaque_cells > 0 {
         [
             (exposed.color_sum[0] / exposed.opaque_cells as u64) as u8,
@@ -793,6 +843,8 @@ fn analyze_grid_impl(
         dominant_interior_bgra,
         edge_bands,
         content_hash: hash,
+        exposed_blank,
+        dark_band_in_page,
         exposed_hash: exposed.hash,
         narrow_vertical_only,
         narrow_marginal_strip,

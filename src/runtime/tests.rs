@@ -75,6 +75,7 @@ fn hover_highlight_moves_border_without_changing_focus_and_throttles() {
 #[cfg(windows)]
 mod live {
     use super::*;
+    use crate::timeline::TransitionKind;
     use crate::win32::PlatformError;
     const FP: HandleFingerprint = HandleFingerprint { hwnd: 41, pid: 22 };
 
@@ -600,74 +601,6 @@ mod live {
         assert_eq!(frames[0].pose.rect.width, 1354);
     }
 
-    #[test]
-    fn only_terminal_reshapes_bypass_capture() {
-        use crate::timeline::Pose;
-        let mut app = registered(1);
-        app.bar_meta.process_name = "WindowsTerminal".into();
-        let mut windows = WindowRegistry::new();
-        windows
-            .hwnd_by_win
-            .extend([(WindowId(1), 42), (WindowId(2), 43)]);
-        windows.by_hwnd.extend([(42, app), (43, registered(2))]);
-        let mut target = TrackTarget {
-            window: WindowId(1),
-            start: Pose::opaque(Rect::new(0, 0, 2700, 565)),
-            end: Pose::opaque(Rect::new(0, 0, 896, 1736)),
-            native_scale: true,
-        };
-        let reflow = TransitionKind::ReflowOrSwap;
-        let command = ManagerCommand::Layout(None);
-        assert!(native_terminal_reshape(
-            command,
-            reflow,
-            &[target],
-            &windows
-        ));
-        assert!(!native_terminal_reshape(
-            command,
-            TransitionKind::MonitorTransfer,
-            &[target],
-            &windows
-        ));
-        windows.by_hwnd.get_mut(&43).unwrap().bar_meta.process_name = "chrome".into();
-        let browser = TrackTarget {
-            window: WindowId(2),
-            ..target
-        };
-        assert!(!native_terminal_reshape(
-            command,
-            reflow,
-            &[target, browser],
-            &windows
-        ));
-        target.start = Pose::opaque(Rect::new(0, 0, 895, 1736));
-        target.end = Pose::opaque(Rect::new(0, 0, 1354, 1736));
-        for action in [
-            ManagerCommand::Stack(crate::layout::Direction::Left),
-            ManagerCommand::SendToWorkspace {
-                monitor: None,
-                workspace: 4,
-            },
-        ] {
-            assert!(native_terminal_reshape(action, reflow, &[target], &windows));
-            assert!(!native_terminal_reshape(
-                action,
-                reflow,
-                &[target, browser],
-                &windows
-            ));
-        }
-        target.start = Pose::opaque(Rect::new(0, 0, 2700, 565));
-        target.end = Pose::opaque(Rect::new(0, 580, 2700, 565));
-        assert!(!native_terminal_reshape(
-            command,
-            reflow,
-            &[target],
-            &windows
-        ));
-    }
-
     fn registered(window: u32) -> ManagedMeta {
         ManagedMeta {
             window_id: WindowId(window),
@@ -906,6 +839,7 @@ mod live {
             &mut last_seen,
             &mut last_key_seq,
             1_100,
+            0,
             10,
             false,
             true
@@ -914,6 +848,7 @@ mod live {
             &mut last_seen,
             &mut last_key_seq,
             1_160,
+            0,
             10,
             false,
             true
@@ -925,6 +860,7 @@ mod live {
             &mut last_seen,
             &mut last_key_seq,
             1_160,
+            0,
             10,
             true,
             true
@@ -936,6 +872,7 @@ mod live {
             &mut last_seen,
             &mut last_key_seq,
             1_260,
+            0,
             11,
             false,
             true
@@ -947,6 +884,7 @@ mod live {
             &mut last_seen,
             &mut last_key_seq,
             1_800,
+            0,
             11,
             true,
             false
@@ -958,6 +896,7 @@ mod live {
             &mut last_seen,
             &mut last_key_seq,
             2_000,
+            0,
             11,
             true,
             true
@@ -966,9 +905,21 @@ mod live {
             &mut last_seen,
             &mut last_key_seq,
             2_000,
+            0,
             11,
             true,
             true
         ));
+
+        // Holding Win or Shift for the next command is no work in the app. A click is.
+        for (tick, key, acted) in [
+            (9_000, 9_000, false),
+            (9_120, 9_110, false),
+            (9_900, 9_110, true),
+        ] {
+            let seen =
+                poll_idle_user_input(&mut last_seen, &mut last_key_seq, tick, key, 11, true, true);
+            assert_eq!(seen, acted, "at {tick}");
+        }
     }
 }

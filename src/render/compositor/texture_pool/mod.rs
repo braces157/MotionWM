@@ -20,7 +20,9 @@ pub const DEFAULT_POOL_MAX_BYTES: usize = 160 * 1024 * 1024;
 /// Default maximum size/DPI variants retained per window (full, split-col, split-row, portrait).
 pub const DEFAULT_POOL_MAX_VARIANTS: usize = 6;
 /// Default surface retention TTL (5 minutes for pool allocation reuse).
-pub const DEFAULT_POOL_TTL: Duration = Duration::from_secs(300);
+///
+/// An old picture still has the right layout for its size, see [`TexturePoolCore::lookup_layout`].
+pub const DEFAULT_POOL_TTL: Duration = Duration::from_secs(1800);
 /// Maximum age for reusing a cached destination surface as authoritative during Grow/Reshape/Enter.
 pub const DESTINATION_CACHE_MAX_AGE: Duration = Duration::from_secs(60);
 /// Maximum age before a resting visible window refreshes its background warm snapshot.
@@ -574,6 +576,85 @@ impl<T> TexturePoolCore<T> {
         Ok((&slot.meta, &slot.payload))
     }
 
+    /// The window was just seen to look like its newest picture of this size.
+    pub fn confirm(
+        &mut self,
+        window: WindowId,
+        (width, height): (i32, i32),
+        scale: SnapshotScale,
+        title_hash: u64,
+        now: Instant,
+    ) {
+        let Some(st) = self.windows.get_mut(&window) else {
+            return;
+        };
+        let epoch = st.content_epoch;
+        let newest = st
+            .variants
+            .iter_mut()
+            .filter(|slot| {
+                slot.meta.validity == TextureValidity::Valid
+                    && slot.meta.title_hash == title_hash
+                    && slot.meta.matches_size_and_scale(width, height, scale)
+            })
+            .max_by_key(|slot| slot.meta.captured_at);
+        if let Some(slot) = newest {
+            slot.meta.captured_at = now;
+            slot.meta.content_epoch = epoch;
+        }
+    }
+
+    /// The newest picture of `window` at this size and scale under the same title,
+    /// even if the user has worked in the app since. The layout is right and some
+    /// content may be out of date, so show it only until the app has painted.
+    pub fn lookup_layout(
+        &mut self,
+        window: WindowId,
+        (width, height): (i32, i32),
+        scale: SnapshotScale,
+        title_hash: u64,
+        now: Instant,
+    ) -> Option<(&GpuTextureMeta, &T)> {
+        let fits = |m: &GpuTextureMeta| m.matches_size_and_scale(width, height, scale);
+        self.newest(window, title_hash, now, fits)
+    }
+
+    /// The newest picture of `window` at any size, for a window that has resized
+    /// since anyone saw it.
+    pub fn latest_layout(
+        &mut self,
+        window: WindowId,
+        scale: SnapshotScale,
+        title_hash: u64,
+        now: Instant,
+    ) -> Option<(&GpuTextureMeta, &T)> {
+        self.newest(window, title_hash, now, |m| m.scale == scale)
+    }
+
+    fn newest(
+        &mut self,
+        window: WindowId,
+        title_hash: u64,
+        now: Instant,
+        fits: impl Fn(&GpuTextureMeta) -> bool,
+    ) -> Option<(&GpuTextureMeta, &T)> {
+        if title_hash == 0 {
+            return None;
+        }
+        let st = self.windows.get_mut(&window)?;
+        let slot = st
+            .variants
+            .iter_mut()
+            .filter(|slot| {
+                slot.meta.validity == TextureValidity::Valid
+                    && slot.meta.title_hash == title_hash
+                    && fits(&slot.meta)
+            })
+            .max_by_key(|slot| slot.meta.captured_at)?;
+        slot.meta.last_used = now;
+        Some((&slot.meta, &slot.payload))
+    }
+
     /// Returns `true` if a valid snapshot matching `(window, width, height, scale)` is
     /// already cached and fresher than `max_age` without mutating hit/miss telemetry.
     pub fn has_fresh_snapshot(
@@ -842,6 +923,8 @@ fn newest_valid_index<T>(variants: &[WindowSlot<T>]) -> Option<usize> {
 
 #[cfg(windows)]
 mod upload;
+#[cfg(windows)]
+pub(crate) use upload::bytes_per_pixel;
 #[cfg(windows)]
 pub use upload::{GpuSnapshotHandle, GpuTexturePool};
 

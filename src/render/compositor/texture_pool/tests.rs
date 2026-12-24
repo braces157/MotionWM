@@ -614,14 +614,16 @@ fn cache_only_admission_checks_format_dimensions_and_enabled_state() {
         hdr_white_level: std::num::NonZeroU32::new(2500),
         ..sdr(96)
     };
-    assert!(pool.can_admit_cache_only(window, 512, 512, sdr(96)));
-    assert!(pool.can_admit_cache_only(window, 512, 256, hdr));
-    assert!(!pool.can_admit_cache_only(window, 512, 512, hdr));
-    assert!(!pool.can_admit_cache_only(window, u32::MAX, u32::MAX, hdr));
-    assert!(!pool.can_admit_cache_only(window, 0, 512, sdr(96)));
-    assert!(!pool.can_admit_cache_only(window, 512, 0, sdr(96)));
+    assert!(pool.can_admit_cache_only(window, 512, 512, sdr(96), 4));
+    assert!(pool.can_admit_cache_only(window, 512, 256, hdr, 8));
+    assert!(!pool.can_admit_cache_only(window, 512, 512, hdr, 8));
+    // An ordinary window on an HDR display.
+    assert!(pool.can_admit_cache_only(window, 512, 512, hdr, 4));
+    assert!(!pool.can_admit_cache_only(window, u32::MAX, u32::MAX, hdr, 8));
+    assert!(!pool.can_admit_cache_only(window, 0, 512, sdr(96), 4));
+    assert!(!pool.can_admit_cache_only(window, 512, 0, sdr(96), 4));
     pool.set_cache_enabled(false);
-    assert!(!pool.can_admit_cache_only(window, 64, 64, sdr(96)));
+    assert!(!pool.can_admit_cache_only(window, 64, 64, sdr(96), 4));
 }
 
 #[cfg(windows)]
@@ -661,7 +663,7 @@ fn pinned_window_passes_global_preflight_and_rejected_upload_remains_presentable
     };
     let pinned = upload(&mut pool, 64);
     let before = pool.stats();
-    assert!(pool.can_admit_cache_only(window, 32, 64, sdr(96)));
+    assert!(pool.can_admit_cache_only(window, 32, 64, sdr(96), 4));
     let active = upload(&mut pool, 32);
     assert_eq!(pool.stats(), before);
     assert_eq!(Rc::strong_count(&active), 1);
@@ -817,4 +819,49 @@ fn reused_surface_replaces_stale_density_on_measured_zero_but_preserves_unmeasur
         .expect("lookup after Some(0.0)");
     assert_eq!(meta_zero.baseline_edge_density, 0.0);
     assert_eq!(meta_zero.dark_band_mask, (0, 0));
+}
+
+#[test]
+fn an_old_layout_needs_the_same_size_scale_and_title() {
+    let mut pool: TexturePoolCore<Rc<&'static str>> = TexturePoolCore::default();
+    let t0 = Instant::now();
+    let mut m = mk_meta(1, 2729, 858, 168, 1, TextureValidity::Valid, t0, 10);
+    m.title_hash = 0xAAA1;
+    assert!(pool.insert_validated(m, Rc::new("chat"), |p| Rc::strong_count(p) == 1));
+    pool.invalidate_user_content(WindowId(1));
+    let later = t0 + Duration::from_secs(400);
+
+    let mut find = |size, dpi, title| {
+        pool.lookup_layout(WindowId(1), size, sdr(dpi), title, later)
+            .map(|(_, payload)| **payload)
+    };
+    assert_eq!(find((2729, 858), 168, 0xAAA1), Some("chat"));
+    assert_eq!(find((2729, 900), 168, 0xAAA1), None);
+    assert_eq!(find((2729, 858), 120, 0xAAA1), None);
+    assert_eq!(find((2729, 858), 168, 0xBBB2), None);
+    assert_eq!(find((2729, 858), 168, 0), None, "an unknown title");
+    let mut latest = |dpi, title| {
+        pool.latest_layout(WindowId(1), sdr(dpi), title, later)
+            .map(|(_, payload)| **payload)
+    };
+    assert_eq!(latest(168, 0xAAA1), Some("chat"), "at any size");
+    assert_eq!(latest(120, 0xAAA1), None);
+    assert_eq!(latest(168, 0xBBB2), None);
+
+    // It still does not count as a current picture.
+    let age = Duration::from_secs(600);
+    assert_eq!(
+        pool.lookup_detailed(WindowId(1), 2729, 858, sdr(168), age, 0xAAA1, later)
+            .err(),
+        Some(CacheMissReason::StaleUserContent)
+    );
+    assert!(!pool.has_fresh_snapshot(WindowId(1), 2729, 858, sdr(168), age, later));
+
+    // Until the window is seen to look like it.
+    let second = Duration::from_secs(1);
+    pool.confirm(WindowId(1), (2729, 900), sdr(168), 0xAAA1, later);
+    pool.confirm(WindowId(1), (2729, 858), sdr(168), 0xBBB2, later);
+    assert!(!pool.has_fresh_snapshot(WindowId(1), 2729, 858, sdr(168), second, later));
+    pool.confirm(WindowId(1), (2729, 858), sdr(168), 0xAAA1, later);
+    assert!(pool.has_fresh_snapshot(WindowId(1), 2729, 858, sdr(168), second, later));
 }

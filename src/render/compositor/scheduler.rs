@@ -58,6 +58,9 @@ pub struct LocalTransferPath {
     pub leaving: bool,
 }
 
+/// A tile that waits right next to the display would leave its shadow at the edge.
+const SHADOW_REACH_PX: i32 = 64;
+
 impl LocalTransferPath {
     pub fn between(area: Rect, from: Rect, to: Rect) -> Option<Self> {
         let (local, remote, leaving) = match (area.overlaps(from), area.overlaps(to)) {
@@ -67,13 +70,13 @@ impl LocalTransferPath {
         };
         let mut outside = local;
         if remote.right() <= area.left() {
-            outside.x = area.left() - local.width;
+            outside.x = area.left() - local.width - SHADOW_REACH_PX;
         } else if remote.left() >= area.right() {
-            outside.x = area.right();
+            outside.x = area.right() + SHADOW_REACH_PX;
         } else if remote.bottom() <= area.top() {
-            outside.y = area.top() - local.height;
+            outside.y = area.top() - local.height - SHADOW_REACH_PX;
         } else {
-            outside.y = area.bottom();
+            outside.y = area.bottom() + SHADOW_REACH_PX;
         }
         let (start, end) = if leaving {
             (local, outside)
@@ -211,37 +214,73 @@ pub(crate) mod win_sched {
                 0.0,
             )?;
             anim.End(dur_s, to_alpha)?;
-            effect.SetOpacity(&anim)?;
         }
-        Ok(())
+        animate_opacity(effect, from_alpha, &anim)
     }
 
-    pub(crate) fn apply_shrink_reveal_ramp(
-        device: &IDCompositionDesktopDevice,
+    /// Runs an opacity animation that starts at `from`. A new effect is opaque,
+    /// and DirectComposition shows that until the animation's start time. Most
+    /// start a frame or two ahead, which would flash.
+    pub(crate) fn animate_opacity(
         effect: &IDCompositionEffectGroup,
+        from: f32,
+        animation: &IDCompositionAnimation,
+    ) -> Result<()> {
+        unsafe {
+            effect.SetOpacity2(from)?;
+            effect.SetOpacity(animation)
+        }
+    }
+
+    fn opacity_effect(
+        device: &IDCompositionDesktopDevice,
+        from: f32,
+        animation: &IDCompositionAnimation,
+    ) -> Result<IDCompositionEffectGroup> {
+        let effect = unsafe { device.CreateEffectGroup()? };
+        animate_opacity(&effect, from, animation)?;
+        Ok(effect)
+    }
+
+    /// Holds `from` until `duration_ns` has passed, then switches to `to`.
+    pub(crate) fn opacity_step(
+        device: &IDCompositionDesktopDevice,
         begin_qpc: i64,
         duration_ns: u64,
-    ) -> Result<()> {
-        if duration_ns == 0 {
-            unsafe { effect.SetOpacity2(1.0)? };
-            return Ok(());
-        }
-        let dur_s = duration_ns as f64 / 1e9;
-        let hold_s = dur_s * 0.86;
-        let fade_s = dur_s - hold_s;
-        if hold_s <= 0.0 || fade_s <= 0.0 {
-            unsafe { effect.SetOpacity2(1.0)? };
-            return Ok(());
-        }
-        let anim = unsafe { device.CreateAnimation() }?;
+        from: f32,
+        to: f32,
+    ) -> Result<IDCompositionEffectGroup> {
         unsafe {
+            let anim = device.CreateAnimation()?;
             anim.SetAbsoluteBeginTime(begin_qpc)?;
-            anim.AddCubic(0.0, 0.0, 0.0, 0.0, 0.0)?;
-            anim.AddCubic(hold_s, 0.0, (1.0 / fade_s) as f32, 0.0, 0.0)?;
-            anim.End(dur_s, 1.0)?;
-            effect.SetOpacity(&anim)?;
+            anim.AddCubic(0.0, from, 0.0, 0.0, 0.0)?;
+            anim.End(duration_ns as f64 / 1e9, to)?;
+            opacity_effect(device, from, &anim)
         }
-        Ok(())
+    }
+
+    /// Fades along `3t^2 - 2t^3`, with no visible start or stop.
+    pub(crate) fn opacity_ease(
+        device: &IDCompositionDesktopDevice,
+        begin_qpc: i64,
+        duration_ns: u64,
+        (from, to): (f32, f32),
+    ) -> Result<IDCompositionEffectGroup> {
+        let seconds = duration_ns.max(1) as f64 / 1e9;
+        let delta = f64::from(to - from);
+        unsafe {
+            let anim = device.CreateAnimation()?;
+            anim.SetAbsoluteBeginTime(begin_qpc)?;
+            anim.AddCubic(
+                0.0,
+                from,
+                0.0,
+                (3.0 * delta / seconds.powi(2)) as f32,
+                (-2.0 * delta / seconds.powi(3)) as f32,
+            )?;
+            anim.End(seconds, to)?;
+            opacity_effect(device, from, &anim)
+        }
     }
 }
 
@@ -284,11 +323,11 @@ mod tests {
         let leave = LocalTransferPath::between(primary, on_prim, on_port).unwrap();
         assert!(leave.leaving);
         assert_eq!(leave.start, on_prim);
-        assert_eq!(leave.end.right(), primary.left());
+        assert_eq!(leave.end.right(), primary.left() - SHADOW_REACH_PX);
 
         let enter = LocalTransferPath::between(portrait, on_prim, on_port).unwrap();
         assert!(!enter.leaving);
-        assert_eq!(enter.start.left(), portrait.right());
+        assert_eq!(enter.start.left(), portrait.right() + SHADOW_REACH_PX);
         assert_eq!(enter.end, on_port);
     }
 }

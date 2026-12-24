@@ -3,21 +3,23 @@
 //! Each `WindowNode` owns reusable COM visuals, transforms, clips, opacity
 //! effects, GPU-sampled interior backdrop and safe uniform-band continuation
 //! layers, cached destination backing, immutable displayed GPU snapshot
-//! references, validated WGC GPU surface layer, and native-thickness animated
-//! border overlays matching `focused_border_hex` / `unfocused_border_hex`.
+//! references, validated WGC GPU surface layer, and a copy of the border and the
+//! shadow that Windows draws around the real window (`frame`).
 //!
 //! ## Native-Scale & Single-Authoritative-Content Principles
 //! 1. Same-DPI window resizing NEVER stretches source UI textures non-uniformly:
 //!    `compute_source_content_scale` returns `(1.0, 1.0)` on same-DPI transitions
 //!    and strictly uniform `(dpi_ratio, dpi_ratio)` ONLY when `source_backing_dpi`
 //!    differs from `target_dpi` (preventing double DPI scaling and aspect distortion).
-//! 2. At any visible instant, a `WindowNode` displays AT MOST ONE authoritative
-//!    application layout texture (`AuthoritativeContent`). Source and destination
-//!    layouts are NEVER simultaneously stacked over each other, eliminating
-//!    duplicated controls, double buttons, and internal visual seams.
+//! 2. One image owns the tile (`AuthoritativeContent`). A newer image dissolves in
+//!    over the one it replaces within `CONTENT_BLEND_NS`, then stands alone.
+//! 3. Every image covers the whole tile at any size (`fitted`), so a transition
+//!    never has to wait for the application to paint.
 
 use super::handoff::TileTransitionShape;
 
+pub mod fitted;
+pub mod frame;
 #[cfg(windows)]
 mod layers;
 #[cfg(test)]
@@ -25,10 +27,8 @@ mod tests;
 
 /// Which single visual representation currently owns a [`WindowNode`]'s content pixels.
 ///
-/// Structural invariant: `source_layer` (`SourceSnapshot | CachedDestination`),
-/// `live_slot` (`LiveWindow`), and `validated_visual` (`ValidatedDestination`) are
-/// mutually exclusive while visible. Incompatible application layouts can never
-/// appear simultaneously inside the same window.
+/// One image owns the tile at a time. The image it replaces stays below only while
+/// the new one dissolves in.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum AuthoritativeContent {
     None,
@@ -38,7 +38,7 @@ pub enum AuthoritativeContent {
     SourceSnapshot,
     /// Fresh, non-stale destination-sized texture inside the animated tile clip.
     CachedDestination,
-    /// Freshly captured & GPU-validated destination frame (atomically replaces prior layout).
+    /// Freshly captured & GPU-validated destination frame (dissolves in over the prior layout).
     ValidatedDestination,
 }
 
@@ -122,39 +122,6 @@ pub fn plan_initial_authoritative_content(
     )
 }
 
-/// Computes the atomic single-authoritative replacement plan when a fresh validated or
-/// provisional destination texture arrives (`0 ms` atomic cut — never stacks two layouts).
-pub fn plan_atomic_destination_replacement(
-    shape: TileTransitionShape,
-    in_wait_state: bool,
-) -> Option<AuthoritativeLayerPlan> {
-    // Pure shrinks keep the complete wider source clipping smoothly until landed, then cut.
-    if matches!(shape, TileTransitionShape::Shrink) && !in_wait_state {
-        return None;
-    }
-    Some(AuthoritativeLayerPlan {
-        content: AuthoritativeContent::ValidatedDestination,
-        show_backdrop_bands: true,
-        source_covers_end: true,
-    })
-}
-
-/// Chromium can submit a crop of the wide layout at the new dimensions. Keep
-/// the complete, current-epoch layout ahead of that unconfirmed capture.
-#[cfg(any(windows, test))]
-pub(super) fn shrink_landing<T>(
-    shape: TileTransitionShape,
-    staged: Option<T>,
-    fresh_cache: impl FnOnce() -> Option<T>,
-) -> Option<(AuthoritativeContent, T)> {
-    if shape != TileTransitionShape::Shrink {
-        return None;
-    }
-    fresh_cache()
-        .map(|frame| (AuthoritativeContent::CachedDestination, frame))
-        .or_else(|| staged.map(|frame| (AuthoritativeContent::ValidatedDestination, frame)))
-}
-
 /// Computes the exact source-texture scale `(sx, sy)` to apply to Layer 2 (`source_layer`).
 ///
 /// - Same-DPI transitions (or unknown DPI): strictly `(1.0, 1.0)` — window geometry
@@ -178,20 +145,23 @@ use {
     crate::layout::{Rect, WindowId},
     crate::render::compositor::handoff::HandoffPlan,
     crate::render::compositor::scheduler::{LocalTransferPath, win_sched},
-    crate::render::compositor::state::{HandoffReason, WindowStateMachine},
+    crate::render::compositor::state::{HandoffReason, NodeEvent, WindowStateMachine},
     crate::render::compositor::validation::{
-        ClientEngineHint, GRID_DIM, REFLOW_DIM, SafeEdgeBands, TransitionCategory,
+        ClientEngineHint, GRID_DIM, SafeEdgeBands, TransitionCategory,
     },
     crate::render::d3d11::D3d11Context,
     crate::timeline::{Pose, SlideTiming},
+    fitted::{Fitted, FrozenBands},
+    frame::{FrameLook, FrameSkins, WindowFrame},
+    layers::WaitingFrame,
     std::rc::Rc,
     windows::Win32::Foundation::{E_FAIL, POINT},
     windows::Win32::Graphics::Direct3D11::{D3D11_BOX, ID3D11Texture2D},
     windows::Win32::Graphics::DirectComposition::{
         DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR,
-        DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, IDCompositionDesktopDevice,
-        IDCompositionEffectGroup, IDCompositionRectangleClip, IDCompositionScaleTransform,
-        IDCompositionSurface, IDCompositionVisual2,
+        DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, DCOMPOSITION_OPACITY_MODE_LAYER,
+        IDCompositionDesktopDevice, IDCompositionEffectGroup, IDCompositionRectangleClip,
+        IDCompositionScaleTransform, IDCompositionSurface, IDCompositionVisual2,
     },
     windows::Win32::Graphics::Dwm::DwmUnregisterThumbnail,
     windows::Win32::Graphics::Dxgi::Common::{
@@ -222,11 +192,56 @@ impl Drop for SharedThumbHandle {
 pub enum StillSource {
     /// Immutable-while-displayed DirectComposition GPU surface from `GpuTexturePool`.
     GpuSurface(Rc<IDCompositionSurface>),
-    /// Cold-start DWM frozen thumbnail fallback when no GPU snapshot exists yet.
-    DwmFrozen {
-        visual: IDCompositionVisual2,
-        _thumb: SharedThumbHandle,
-    },
+    /// The window as DWM last composed it, for tiles without a fresh GPU snapshot.
+    DwmFrozen(FrozenBands),
+}
+
+/// A picture of the app at the tile's new size.
+pub struct SizedFrame {
+    pub surface: Rc<IDCompositionSurface>,
+    pub size: (i32, i32),
+    /// Set for an earlier picture of this size, which never authorizes the handoff.
+    pub earlier: Option<Earlier>,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum Earlier {
+    /// Nothing has happened in the app since.
+    Current,
+    /// The user has worked in the app since. The title was this one.
+    Old { title: u64 },
+}
+
+#[cfg(windows)]
+/// The image on screen when another command interrupts a transition.
+pub struct CarriedStill {
+    pub still: StillSource,
+    pub size: (i32, i32),
+    pub dpi: u32,
+}
+
+#[cfg(windows)]
+/// The running edge animation. Images that arrive later join its clock.
+#[derive(Copy, Clone)]
+struct NodeMotion {
+    from: Rect,
+    to: Rect,
+    timing: SlideTiming,
+    begin_qpc: i64,
+}
+
+#[cfg(windows)]
+impl NodeMotion {
+    fn progress_at(&self, now_ns: u64) -> f64 {
+        let elapsed = now_ns.saturating_sub(self.timing.start_ns) as f64;
+        let t = (elapsed / self.timing.duration_ns.max(1) as f64).min(1.0);
+        self.timing.sample(t)
+    }
+
+    fn rect_at(&self, now_ns: u64) -> Rect {
+        let (from, to) = (Pose::opaque(self.from), Pose::opaque(self.to));
+        Pose::interpolate(from, to, self.progress_at(now_ns)).rect
+    }
 }
 
 #[cfg(windows)]
@@ -236,169 +251,6 @@ pub struct LiveThumbVisual {
     pub visual: IDCompositionVisual2,
     pub _thumb: SharedThumbHandle,
     pub origin: (i32, i32),
-}
-
-#[cfg(windows)]
-/// Reusable 4-edge GPU-colored border frame tracking animated tile edges with
-/// native DWM thickness and matching rounded outer clipping.
-struct BorderFrameVisuals {
-    container: IDCompositionVisual2,
-    surface: IDCompositionSurface,
-    current_bgra: [u8; 4],
-    thickness: i32,
-    top: IDCompositionVisual2,
-    top_scale: IDCompositionScaleTransform,
-    bottom: IDCompositionVisual2,
-    bottom_scale: IDCompositionScaleTransform,
-    left: IDCompositionVisual2,
-    left_scale: IDCompositionScaleTransform,
-    right: IDCompositionVisual2,
-    right_scale: IDCompositionScaleTransform,
-    visible: bool,
-}
-
-#[cfg(windows)]
-impl BorderFrameVisuals {
-    fn new(
-        gpu: &D3d11Context,
-        device: &IDCompositionDesktopDevice,
-        initial_bgra: [u8; 4],
-    ) -> Result<Self> {
-        let surface = unsafe {
-            device.CreateSurface(
-                1,
-                1,
-                DXGI_FORMAT_B8G8R8A8_UNORM,
-                DXGI_ALPHA_MODE_PREMULTIPLIED,
-            )?
-        };
-        fill_1x1_surface(gpu, &surface, initial_bgra)?;
-        let container = unsafe { device.CreateVisual()? };
-
-        let mk_edge = || -> Result<(IDCompositionVisual2, IDCompositionScaleTransform)> {
-            let v = unsafe { device.CreateVisual()? };
-            let s = unsafe { device.CreateScaleTransform()? };
-            unsafe {
-                v.SetContent(&surface)?;
-                v.SetTransform(&s)?;
-                v.SetBitmapInterpolationMode(
-                    DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-                )?;
-                container.AddVisual(&v, false, None)?;
-            }
-            Ok((v, s))
-        };
-
-        let (top, top_scale) = mk_edge()?;
-        let (bottom, bottom_scale) = mk_edge()?;
-        let (left, left_scale) = mk_edge()?;
-        let (right, right_scale) = mk_edge()?;
-
-        Ok(Self {
-            container,
-            surface,
-            current_bgra: initial_bgra,
-            thickness: 1,
-            top,
-            top_scale,
-            bottom,
-            bottom_scale,
-            left,
-            left_scale,
-            right,
-            right_scale,
-            visible: false,
-        })
-    }
-
-    fn set_color(&mut self, gpu: &D3d11Context, bgra: [u8; 4]) -> Result<()> {
-        if self.current_bgra != bgra {
-            fill_1x1_surface(gpu, &self.surface, bgra)?;
-            self.current_bgra = bgra;
-        }
-        Ok(())
-    }
-
-    fn set_static_geometry(&mut self, width: i32, height: i32, thickness: i32) -> Result<()> {
-        let t = thickness.clamp(1, 3);
-        self.thickness = t;
-        let w = width.max(t) as f32;
-        let h = height.max(t) as f32;
-        let tf = t as f32;
-        unsafe {
-            self.top.SetOffsetX2(0.0)?;
-            self.top.SetOffsetY2(0.0)?;
-            self.top_scale.SetScaleX2(w)?;
-            self.top_scale.SetScaleY2(tf)?;
-
-            self.left.SetOffsetX2(0.0)?;
-            self.left.SetOffsetY2(0.0)?;
-            self.left_scale.SetScaleX2(tf)?;
-            self.left_scale.SetScaleY2(h)?;
-
-            self.right.SetOffsetX2((w - tf).max(0.0))?;
-            self.right.SetOffsetY2(0.0)?;
-            self.right_scale.SetScaleX2(tf)?;
-            self.right_scale.SetScaleY2(h)?;
-
-            self.bottom.SetOffsetX2(0.0)?;
-            self.bottom.SetOffsetY2((h - tf).max(0.0))?;
-            self.bottom_scale.SetScaleX2(w)?;
-            self.bottom_scale.SetScaleY2(tf)?;
-        }
-        Ok(())
-    }
-
-    fn animate_edges(
-        &mut self,
-        device: &IDCompositionDesktopDevice,
-        from: Rect,
-        to: Rect,
-        timing: SlideTiming,
-        begin_qpc: i64,
-    ) -> Result<()> {
-        let t = self.thickness.clamp(1, 3);
-        let max_w = from.width.max(to.width).max(t) as f32;
-        let max_h = from.height.max(to.height).max(t) as f32;
-        let tf = t as f32;
-        unsafe {
-            self.top_scale.SetScaleX2(max_w)?;
-            self.top_scale.SetScaleY2(tf)?;
-            self.left_scale.SetScaleX2(tf)?;
-            self.left_scale.SetScaleY2(max_h)?;
-            self.right_scale.SetScaleX2(tf)?;
-            self.right_scale.SetScaleY2(max_h)?;
-            self.bottom_scale.SetScaleX2(max_w)?;
-            self.bottom_scale.SetScaleY2(tf)?;
-
-            if from.width != to.width {
-                let anim_r = win_sched::create_curve_animation(
-                    device,
-                    timing,
-                    begin_qpc,
-                    (from.width - t).max(0) as f32,
-                    (to.width - t).max(0) as f32,
-                )?;
-                self.right.SetOffsetX(&anim_r)?;
-            } else {
-                self.right.SetOffsetX2((to.width - t).max(0) as f32)?;
-            }
-
-            if from.height != to.height {
-                let anim_b = win_sched::create_curve_animation(
-                    device,
-                    timing,
-                    begin_qpc,
-                    (from.height - t).max(0) as f32,
-                    (to.height - t).max(0) as f32,
-                )?;
-                self.bottom.SetOffsetY(&anim_b)?;
-            } else {
-                self.bottom.SetOffsetY2((to.height - t).max(0) as f32)?;
-            }
-        }
-        Ok(())
-    }
 }
 
 #[cfg(windows)]
@@ -423,8 +275,25 @@ pub struct WindowNode {
     pub was_uncloaked: bool,
     pub needs_snapshot_sync: bool,
     pub validated_ready_at_ns: Option<u64>,
-    reshape_cut_ns: Option<u64>,
-    pub(crate) last_composed_ns: Option<u64>,
+    /// A picture of the new size has to wait until then, see [`Self::show_frame`].
+    pub swap_after_ns: u64,
+    waiting_frame: Option<WaitingFrame>,
+    /// Shows an old picture of the new size, which the app replaces once it paints.
+    pub shows_old_layout: bool,
+    /// The newest frame of the app still shows its old page at the new size.
+    pub page_is_old: bool,
+    /// When the app got its new size. Taken by its first picture.
+    pub placed_ns: Option<u64>,
+    /// How opaque Windows draws the window before and after this motion, from 0 to 1.
+    pub see_through: (f32, f32),
+    motion: Option<NodeMotion>,
+    /// The motion that a new command interrupts. It stays on screen until the first
+    /// commit of the new one.
+    interrupted: Option<NodeMotion>,
+    /// Height of the app's status bar, once its edges are known.
+    pub(crate) edge_bars: Option<fitted::EdgeBars>,
+    /// When the image on screen finishes dissolving into a newer one.
+    pub blend_until_ns: Option<u64>,
     pub validated_reason: Option<HandoffReason>,
     pub has_validated_gpu_surface: bool,
     pub authoritative: AuthoritativeContent,
@@ -436,6 +305,8 @@ pub struct WindowNode {
     // when opaque so Windows 11 DirectComposition never pins a reused EffectGroup at a
     // previous animation's End() opacity.
     pub group: IDCompositionVisual2,
+    /// Holds every picture of the app, cut to the tile.
+    _body: IDCompositionVisual2,
     pub clip: IDCompositionRectangleClip,
     group_fade: Option<IDCompositionEffectGroup>,
     pub popin_scale: IDCompositionScaleTransform,
@@ -445,7 +316,6 @@ pub struct WindowNode {
     backdrop_surface: IDCompositionSurface,
     right_bands_surface: IDCompositionSurface,
     bottom_bands_surface: IDCompositionSurface,
-    reflow_surface: IDCompositionSurface,
     backdrop_scale: IDCompositionScaleTransform,
     backdrop_bgra: [u8; 4],
     current_edge_bands: Option<SafeEdgeBands>,
@@ -453,28 +323,33 @@ pub struct WindowNode {
     // Single authoritative pre-validation layout visual (EITHER SourceSnapshot OR
     // CachedDestination — NEVER stacked simultaneously with another UI layout!)
     source_layer: IDCompositionVisual2,
-    source_clip: IDCompositionRectangleClip,
     source_scale: IDCompositionScaleTransform,
-    source_gpu_visual: IDCompositionVisual2,
+    source_image: Option<Fitted>,
     source_backing: Option<StillSource>,
-    detached_thumbnail: Option<StillSource>,
+    // Keeps replaced pixels alive while they are still fading out.
+    detached_source: Option<StillSource>,
+    fading_surface: Option<Rc<IDCompositionSurface>>,
     pub source_content_size: (i32, i32),
     source_covers_end: bool,
 
     // Live DWM shared visual (only attached on ConstantSize/PopIn/Shrink reveal)
     live_slot: IDCompositionVisual2,
-    live_fade: Option<IDCompositionEffectGroup>,
     pub live: Option<LiveThumbVisual>,
+    /// The tile shows the window itself on top of its last picture.
+    pub follows_window: bool,
+    follow_slot: IDCompositionVisual2,
     detached_live: Option<LiveThumbVisual>,
 
-    // Freshly validated/provisional destination GPU surface (atomically replaces
-    // `source_layer` in the same DirectComposition commit so zero duplicate UI exists!)
-    validated_visual: IDCompositionVisual2,
+    // Freshly validated, provisional or cached destination picture. It dissolves in
+    // over `source_layer`.
+    validated_layer: IDCompositionVisual2,
+    validated_image: Option<Fitted>,
     validated_surface: Option<Rc<IDCompositionSurface>>,
-    pub staged_shrink: Option<(Rc<IDCompositionSurface>, (i32, i32))>,
 
-    // Layer 5: Consistent rounded focused/unfocused border frame
-    border: BorderFrameVisuals,
+    /// The shadow below the content and the border above it.
+    frame: WindowFrame,
+    /// How far the content stays inside the tile, below the border.
+    clip_inset: f32,
 }
 
 #[cfg(windows)]
@@ -483,10 +358,9 @@ impl WindowNode {
         window: WindowId,
         gpu: &D3d11Context,
         device: &IDCompositionDesktopDevice,
-        corner_radius_px: f32,
-        border_bgra: [u8; 4],
     ) -> Result<Self> {
         let group = unsafe { device.CreateVisual()? };
+        let body = unsafe { device.CreateVisual()? };
         let clip = unsafe { device.CreateRectangleClip()? };
         let popin_scale = unsafe { device.CreateScaleTransform()? };
 
@@ -514,14 +388,6 @@ impl WindowNode {
                 DXGI_ALPHA_MODE_PREMULTIPLIED,
             )?
         };
-        let reflow_surface = unsafe {
-            device.CreateSurface(
-                REFLOW_DIM as u32,
-                REFLOW_DIM as u32,
-                DXGI_FORMAT_B8G8R8A8_UNORM,
-                DXGI_ALPHA_MODE_PREMULTIPLIED,
-            )?
-        };
         fill_1x1_surface(gpu, &backdrop_surface, DEFAULT_BACKDROP_BGRA)?;
         let default_strip = [DEFAULT_BACKDROP_BGRA; GRID_DIM];
         fill_band_surface(
@@ -542,20 +408,18 @@ impl WindowNode {
         let backdrop_scale = unsafe { device.CreateScaleTransform()? };
 
         let source_layer = unsafe { device.CreateVisual()? };
-        let source_clip = unsafe { device.CreateRectangleClip()? };
         let source_scale = unsafe { device.CreateScaleTransform()? };
-        let source_gpu_visual = unsafe { device.CreateVisual()? };
 
         let live_slot = unsafe { device.CreateVisual()? };
-        let validated_visual = unsafe { device.CreateVisual()? };
+        let validated_layer = unsafe { device.CreateVisual()? };
+        let follow_slot = unsafe { device.CreateVisual()? };
 
-        let border = BorderFrameVisuals::new(gpu, device, border_bgra)?;
+        let frame = WindowFrame::new(device)?;
 
         unsafe {
             clip.SetLeft2(0.0)?;
             clip.SetTop2(0.0)?;
-            apply_clip_radii(&clip, corner_radius_px)?;
-            group.SetClip(&clip)?;
+            body.SetClip(&clip)?;
             popin_scale.SetScaleX2(1.0)?;
             popin_scale.SetScaleY2(1.0)?;
             group.SetTransform(&popin_scale)?;
@@ -571,13 +435,18 @@ impl WindowNode {
             source_layer
                 .SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR)?;
 
-            // Deterministic back-to-front visual stack inside the clipped group.
-            // `source_layer`, `live_slot`, and `validated_visual` are strictly mutually
-            // exclusive while visible (single-authoritative-content invariant).
-            group.AddVisual(&backdrop_visual, false, None)?;
-            group.AddVisual(&source_layer, false, None)?;
-            group.AddVisual(&live_slot, false, None)?;
-            group.AddVisual(&validated_visual, false, None)?;
+            // Deterministic back-to-front visual stack inside the clipped body.
+            // The top layer owns the tile. The one below stays only while it fades out.
+            body.AddVisual(&backdrop_visual, false, None)?;
+            body.AddVisual(&source_layer, false, None)?;
+            body.AddVisual(&live_slot, false, None)?;
+            body.AddVisual(&validated_layer, false, None)?;
+            body.AddVisual(&follow_slot, false, None)?;
+            // The shadow would shine through a window that fades layer by layer.
+            group.SetOpacityMode(DCOMPOSITION_OPACITY_MODE_LAYER)?;
+            group.AddVisual(frame.shadow(), false, None)?;
+            group.AddVisual(&body, false, None)?;
+            group.AddVisual(frame.border(), false, None)?;
         }
 
         Ok(Self {
@@ -600,46 +469,71 @@ impl WindowNode {
             was_uncloaked: false,
             needs_snapshot_sync: false,
             validated_ready_at_ns: None,
-            reshape_cut_ns: None,
-            last_composed_ns: None,
+            swap_after_ns: 0,
+            waiting_frame: None,
+            shows_old_layout: false,
+            page_is_old: false,
+            placed_ns: None,
+            motion: None,
+            interrupted: None,
+            edge_bars: None,
+            blend_until_ns: None,
             validated_reason: None,
             has_validated_gpu_surface: false,
             authoritative: AuthoritativeContent::None,
             last_content_hash: None,
             attached_to_scene: false,
             group,
+            _body: body,
             clip,
             group_fade: None,
+            see_through: (1.0, 1.0),
             popin_scale,
             backdrop_visual,
             backdrop_surface,
             right_bands_surface,
             bottom_bands_surface,
-            reflow_surface,
             backdrop_scale,
             backdrop_bgra: DEFAULT_BACKDROP_BGRA,
             current_edge_bands: None,
             source_layer,
-            source_clip,
             source_scale,
-            source_gpu_visual,
+            source_image: None,
             source_backing: None,
-            detached_thumbnail: None,
+            detached_source: None,
+            fading_surface: None,
             source_content_size: (0, 0),
             source_covers_end: false,
             live_slot,
-            live_fade: None,
             live: None,
+            follows_window: false,
+            follow_slot,
             detached_live: None,
-            validated_visual,
+            validated_layer,
+            validated_image: None,
             validated_surface: None,
-            staged_shrink: None,
-            border,
+            frame,
+            clip_inset: 0.0,
         })
     }
 
-    pub fn set_corner_radius(&self, radius_px: f32) -> Result<()> {
-        apply_clip_radii(&self.clip, radius_px)
+    /// Gives the tile the border and the shadow of its window.
+    pub fn set_frame(
+        &mut self,
+        gpu: &D3d11Context,
+        device: &IDCompositionDesktopDevice,
+        skins: &mut FrameSkins,
+        look: FrameLook,
+    ) -> Result<()> {
+        self.frame.wear(gpu, device, skins, look)?;
+        // The content ends below the middle of the border, so neither its corners nor
+        // its soft edge stick out.
+        self.clip_inset = look.inset_px();
+        unsafe {
+            self.clip.SetLeft2(self.clip_inset)?;
+            self.clip.SetTop2(self.clip_inset)?;
+        }
+        apply_clip_radii(&self.clip, look.radius_px() - self.clip_inset)
     }
 
     pub fn set_backdrop_color(&mut self, gpu: &D3d11Context, bgra: [u8; 4]) -> Result<bool> {
@@ -667,36 +561,10 @@ impl WindowNode {
                 1,
                 &bands.bottom_bands,
             )?;
-            fill_band_surface(
-                gpu,
-                &self.reflow_surface,
-                REFLOW_DIM as u32,
-                REFLOW_DIM as u32,
-                &bands.reflow_colors,
-            )?;
             self.current_edge_bands = Some(bands);
             return Ok(true);
         }
         Ok(false)
-    }
-
-    pub fn set_border_color(&mut self, gpu: &D3d11Context, bgra: [u8; 4]) -> Result<()> {
-        self.border.set_color(gpu, bgra)
-    }
-
-    pub fn set_border_visible(&mut self, visible: bool) -> Result<()> {
-        if visible == self.border.visible {
-            return Ok(());
-        }
-        unsafe {
-            if visible {
-                self.group.AddVisual(&self.border.container, false, None)?;
-            } else {
-                self.group.RemoveVisual(&self.border.container)?;
-            }
-        }
-        self.border.visible = visible;
-        Ok(())
     }
 
     /// Clears dynamic transition bindings when returning cleanly to `Idle`,
@@ -705,35 +573,41 @@ impl WindowNode {
     pub fn reset_to_idle(&mut self) {
         unsafe {
             let _ = self.source_layer.RemoveAllVisuals();
-            let _ = self.source_layer.SetClip(None);
             let _ = self.source_layer.SetEffect(None);
             let _ = self.source_scale.SetScaleX2(1.0);
             let _ = self.source_scale.SetScaleY2(1.0);
             let _ = self.live_slot.RemoveAllVisuals();
             let _ = self.live_slot.SetEffect(None);
-            let _ = self.source_gpu_visual.SetContent(None);
-            let _ = self.validated_visual.SetContent(None);
-            let _ = self.validated_visual.SetEffect(None);
+            let _ = self.follow_slot.RemoveAllVisuals();
+            let _ = self.validated_layer.RemoveAllVisuals();
+            let _ = self.validated_layer.SetEffect(None);
             let _ = self.group.SetEffect(None);
             let _ = self.popin_scale.SetScaleX2(1.0);
             let _ = self.popin_scale.SetScaleY2(1.0);
         }
-        let _ = self.set_border_visible(false);
         self.group_fade = None;
-        self.live_fade = None;
+        self.source_image = None;
+        self.validated_image = None;
         self.source_backing = None;
-        self.detached_thumbnail = None;
+        self.detached_source = None;
+        self.fading_surface = None;
         self.live = None;
+        self.follows_window = false;
         self.detached_live = None;
         self.validated_surface = None;
-        self.staged_shrink = None;
         self.plan = None;
         self.local_path = None;
         self.needs_snapshot_sync = false;
         self.validated_ready_at_ns = None;
+        self.swap_after_ns = 0;
+        self.waiting_frame = None;
+        self.shows_old_layout = false;
+        self.page_is_old = false;
+        self.placed_ns = None;
         self.validated_reason = None;
-        self.reshape_cut_ns = None;
-        self.last_composed_ns = None;
+        self.motion = None;
+        self.interrupted = None;
+        self.blend_until_ns = None;
         self.has_validated_gpu_surface = false;
         self.authoritative = AuthoritativeContent::None;
         self.source_content_size = (0, 0);
@@ -744,14 +618,6 @@ impl WindowNode {
         self.engine_hint = ClientEngineHint::Unknown;
         self.category = TransitionCategory::SmallAdjustment;
         self.was_uncloaked = false;
-    }
-
-    pub(crate) fn has_reflow_backdrop(&self) -> bool {
-        self.has_source_backing()
-            && self.current_edge_bands.is_some()
-            && self.was_uncloaked
-            && self.source_dpi == self.target_dpi
-            && self.local_path.is_none()
     }
 
     pub fn has_source_backing(&self) -> bool {
@@ -782,28 +648,73 @@ impl WindowNode {
         }
         if matches!(self.source_backing, Some(StillSource::DwmFrozen { .. })) {
             self.source_backing.take()
-        } else if self.shape == TileTransitionShape::Shrink && self.source_backing.is_none() {
-            self.detached_thumbnail.take()
+        } else if self.shape == TileTransitionShape::Shrink
+            && self.source_backing.is_none()
+            && matches!(self.detached_source, Some(StillSource::DwmFrozen(_)))
+        {
+            self.detached_source.take()
         } else {
             None
         }
     }
 
+    /// Extends a running wait so the new picture finishes dissolving in.
+    pub(crate) fn keep_until_blended(&mut self, generation: u64) {
+        let Some(end) = self.blend_until_ns else {
+            return;
+        };
+        let mut deadline_ns = end;
+        if let Some(plan) = &mut self.plan {
+            deadline_ns = deadline_ns.saturating_add(plan.present_grace_ns);
+            if plan.wait_reason.is_some() {
+                // An app that never stops painting must not hold the overlay forever.
+                let more = deadline_ns.saturating_sub(plan.hard_deadline_ns);
+                let more = more.min(plan.extension_ns);
+                plan.extension_ns -= more;
+                plan.hard_deadline_ns += more;
+                deadline_ns = deadline_ns.min(plan.hard_deadline_ns);
+            }
+        }
+        self.sm.apply(NodeEvent::ExtendWaitDeadline {
+            generation,
+            min_deadline_ns: deadline_ns,
+        });
+    }
+
+    /// Takes the image on screen. The window behind it may not have painted the
+    /// interrupted size yet, so a new picture of it could be half black.
+    pub fn take_visible_still(&mut self) -> Option<CarriedStill> {
+        let (still, dpi) = match self.authoritative {
+            AuthoritativeContent::SourceSnapshot => {
+                (self.source_backing.take()?, self.source_backing_dpi)
+            }
+            AuthoritativeContent::CachedDestination
+            | AuthoritativeContent::ValidatedDestination => {
+                match self.validated_surface.take().map(StillSource::GpuSurface) {
+                    Some(still) => (still, self.target_dpi),
+                    None => (self.source_backing.take()?, self.source_backing_dpi),
+                }
+            }
+            AuthoritativeContent::LiveWindow | AuthoritativeContent::None => return None,
+        };
+        Some(CarriedStill {
+            still,
+            size: self.source_content_size,
+            dpi,
+        })
+    }
+
     fn detach_source(&mut self) {
-        // DwmUnregisterThumbnail takes effect independently of the pending DComp
-        // commit. Keep the frozen registration alive until reset, even if several
-        // provisional frames replace each other before the stage hides.
-        if let Some(frozen @ StillSource::DwmFrozen { .. }) = self.source_backing.take() {
-            self.detached_thumbnail = Some(frozen);
+        // DwmUnregisterThumbnail takes effect at once, ahead of the pending DComp
+        // commit, and the pool may reuse a released surface. Keep the replaced
+        // pixels until reset, even if several frames follow before the stage hides.
+        if let Some(source) = self.source_backing.take() {
+            self.detached_source = Some(source);
         }
     }
 
     pub fn is_showing_cached_destination(&self) -> bool {
         self.authoritative == AuthoritativeContent::CachedDestination
-    }
-
-    pub(crate) fn preserve_source_edges(&self) -> Result<()> {
-        unsafe { self.source_layer.SetClip(None) }
     }
 }
 
@@ -854,7 +765,7 @@ fn fill_band_surface(
 }
 
 #[cfg(windows)]
-fn fill_1x1_surface(
+pub(in crate::render::compositor) fn fill_1x1_surface(
     gpu: &D3d11Context,
     surface: &IDCompositionSurface,
     bgra: [u8; 4],

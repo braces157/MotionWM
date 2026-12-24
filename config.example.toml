@@ -33,6 +33,7 @@ hover_highlight = true
 stack_tabs = true
 # Width 0 keeps native borders. Other values are logical pixels from 1 to 12.
 border_width = 0
+# Percent. Lower values let the wallpaper show through, for example 94 and 82.
 focused_opacity = 100
 unfocused_opacity = 100
 hide_title_bars = false
@@ -67,18 +68,19 @@ gpu_surface_cache = true
 # Set each option independently to keep sliding workspaces or wrapping swaps.
 workspace_easing = "hyprland"
 window_easing = "hyprland"
-workspace_switch_ms = 240
-move_and_follow_ms = 200
+workspace_switch_ms = 165
+move_and_follow_ms = 145
 # Mixed-DPI windows can finish painting under a stationary preview.
-monitor_transfer_ms = 300
-open_ms = 230
-small_adjustment_ms = 95
-# Optional separate duration for same-size swaps. Other reflows keep the value below.
-# swap_ms = 110
-reflow_or_swap_ms = 260
+monitor_transfer_ms = 220
+open_ms = 170
+small_adjustment_ms = 75
+# Swaps of tiles that keep their size. Leave it out to use the value below.
+swap_ms = 165
+reflow_or_swap_ms = 180
 
 [input]
-# Bare Left Win tap sends this registered Windows message to toggle Wincast.
+# A lone Left Win tap opens Start. While the Wincast launcher runs, it gets this
+# registered Windows message instead.
 bare_win_message = "Wincast_Toggle"
 route_launcher_to_cursor_monitor = true
 resize_step_percent = 2

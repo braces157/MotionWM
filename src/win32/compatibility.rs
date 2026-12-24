@@ -12,8 +12,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
     SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SetLayeredWindowAttributes, SetPropW,
     SetWindowLongW, SetWindowPos, WINDOW_LONG_PTR_INDEX, WM_GETMINMAXINFO, WM_NULL, WS_CAPTION,
-    WS_CHILD, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOPMOST, WS_POPUP,
-    WS_SYSMENU, WS_THICKFRAME,
+    WS_CHILD, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::core::{PCWSTR, w};
 
@@ -196,7 +195,42 @@ fn our_layer(h: HWND, flags: usize) -> bool {
         && alpha == (flags >> ALPHA_SHIFT) as u8
 }
 
+/// An app that drives its own layered surface keeps it. Windows cannot layer a window
+/// that owns its device context.
+fn takes_opacity(h: HWND, ours: bool) -> bool {
+    let layered = unsafe { GetWindowLongW(h, GWL_EXSTYLE) } as u32 & WS_EX_LAYERED.0 != 0;
+    (!layered || ours) && unsafe { GetClassLongW(h, GCL_STYLE) } & (CS_CLASSDC.0 | CS_OWNDC.0) == 0
+}
+
+fn alpha_of(percent: u8) -> u8 {
+    ((u32::from(percent.clamp(1, 100)) * 255 + 50) / 100) as u8
+}
+
 impl Win32Backend {
+    /// How opaque Windows draws this window now, from 0 to 255. Its live pictures and
+    /// captures leave that out.
+    pub fn opacity(hwnd: isize) -> u8 {
+        let (mut alpha, mut kind) = (0, Default::default());
+        let h = HWND(hwnd as *mut _);
+        let asked =
+            unsafe { GetLayeredWindowAttributes(h, None, Some(&mut alpha), Some(&mut kind)) };
+        if asked.is_ok() && kind.contains(LWA_ALPHA) {
+            alpha
+        } else {
+            255
+        }
+    }
+
+    /// The opacity that [`Self::apply_style`] will give this window.
+    pub fn planned_opacity(hwnd: isize, percent: u8) -> u8 {
+        let h = HWND(hwnd as *mut _);
+        if takes_opacity(h, our_layer(h, changes(h))) {
+            alpha_of(percent)
+        } else {
+            Self::opacity(hwnd)
+        }
+    }
+
     /// Only changes opt-in attributes. None restores the original topmost band.
     pub fn apply_style(
         &mut self,
@@ -229,11 +263,8 @@ impl Win32Backend {
             && (hidden || (captioned && style & WS_THICKFRAME.0 != 0 && style & WS_POPUP.0 == 0));
         let layered = ex & WS_EX_LAYERED.0 != 0;
         let owned = layered && our_layer(h, old);
-        let alpha = ((u32::from(opacity.clamp(1, 100)) * 255 + 50) / 100) as u8;
-        let dim = alpha < 255
-            && (!layered || owned)
-            && ex & WS_EX_NOREDIRECTIONBITMAP.0 == 0
-            && unsafe { GetClassLongW(h, GCL_STYLE) } & (CS_CLASSDC.0 | CS_OWNDC.0) == 0;
+        let alpha = alpha_of(opacity);
+        let dim = alpha < 255 && takes_opacity(h, owned);
         let above = ex & WS_EX_TOPMOST.0 != 0;
         let original = match old & (ABOVE | BELOW) {
             ABOVE => false,

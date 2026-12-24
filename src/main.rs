@@ -53,6 +53,10 @@ fn main() -> ExitCode {
         Some("pause") => cmd_ipc(IpcRequest::TogglePause),
         Some("stop") => cmd_stop(),
         Some("recover") => cmd_recover(),
+        Some("--version" | "-V") => {
+            println!("motionwm {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
         Some("--help" | "-h" | "help") | None => {
             print_usage();
             ExitCode::SUCCESS

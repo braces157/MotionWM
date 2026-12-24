@@ -98,6 +98,11 @@ impl AuthoritativeWorkspace {
         }
     }
 
+    /// Whether a window has a tile, alone or as a member of a stack.
+    pub(super) fn owns_slot(&self, id: WindowId) -> bool {
+        self.tiling_contains(id) || self.stacks.iter().any(|s| s.contains(&id))
+    }
+
     pub(super) fn detach_member(&mut self, id: WindowId) -> bool {
         let Some(index) = self.stacks.iter().position(|s| s.contains(&id)) else {
             return false;
@@ -175,7 +180,8 @@ impl WorkspaceModel {
     pub fn unstack(&mut self) -> Result<(), ModelError> {
         let mon = &mut self.monitors[self.focused_monitor];
         let ws = &mut mon.workspaces[mon.active_workspace];
-        if let Some(id) = ws.focused_window
+        if ws.fullscreen.is_none()
+            && let Some(id) = ws.focused_window
             && ws.detach_member(id)
         {
             ws.insert_tiled(id, mon.usable_rect, mon.inner_gap_px)?;

@@ -168,7 +168,11 @@ struct AuthoritativeWorkspace {
     equal_tiles: Vec<EqualTile>,
     dwindle: DwindleTree,
     floating: Vec<WindowId>,
+    /// Fills the display. A tiled app keeps its tile, which it returns to.
     fullscreen: Option<WindowId>,
+    /// Floating windows that appeared over the fullscreen app, like its own dialogs.
+    #[serde(default)]
+    above_fullscreen: Vec<WindowId>,
     focused_window: Option<WindowId>,
 }
 
@@ -187,6 +191,7 @@ impl Default for AuthoritativeWorkspace {
             dwindle: DwindleTree::new(InsertionSide::Second),
             floating: Vec::new(),
             fullscreen: None,
+            above_fullscreen: Vec::new(),
             focused_window: None,
         }
     }
@@ -259,8 +264,32 @@ impl AuthoritativeWorkspace {
         true
     }
 
+    /// The user sees a window that comes with the focus, also over a fullscreen app.
+    fn push_float(&mut self, id: WindowId, focused: bool) {
+        self.floating.push(id);
+        if focused && self.fullscreen.is_some() {
+            self.above_fullscreen.push(id);
+        }
+    }
+
+    /// Whether a window can be seen while another one fills the display.
+    fn shows(&self, id: WindowId) -> bool {
+        self.fullscreen
+            .is_none_or(|full| full == id || self.above_fullscreen.contains(&id))
+    }
+
+    /// A window that leaves, or that stops filling the display.
+    fn forget_fullscreen(&mut self, id: WindowId) {
+        self.above_fullscreen.retain(|&w| w != id);
+        if self.fullscreen == Some(id) {
+            self.fullscreen = None;
+            self.above_fullscreen.clear();
+        }
+    }
+
     fn ensure_focus(&mut self) {
         if let Some(fw) = self.focused_window
+            && self.shows(fw)
             && (self.tiling_contains(fw)
                 || self.floating.contains(&fw)
                 || self.fullscreen == Some(fw))
@@ -667,12 +696,17 @@ impl WorkspaceModel {
         let gap = mon.inner_gap_px;
         if follow {
             mon.activate(ws_idx);
+            if floating.is_none() {
+                self.leave_fullscreen(target_mon, ws_idx)?;
+            }
         }
+        let mon = &mut self.monitors[target_mon];
 
         let mode = match floating {
             Some(rect) => {
-                mon.workspaces[ws_idx].floating.push(window);
-                mon.workspaces[ws_idx].focused_window = Some(window);
+                let ws = &mut mon.workspaces[ws_idx];
+                ws.push_float(window, follow);
+                ws.focused_window = Some(window);
                 WindowMode::Floating {
                     rect,
                     centered: true,
@@ -722,9 +756,7 @@ impl WorkspaceModel {
             let ws = &mut mon.workspaces[ws_idx];
             ws.remove_tiled(id);
             ws.floating.retain(|&w| w != id);
-            if ws.fullscreen == Some(id) {
-                ws.fullscreen = None;
-            }
+            ws.forget_fullscreen(id);
             ws.ensure_focus();
         }
         self.collapse_trailing_empty(managed.monitor);

@@ -68,7 +68,7 @@ fn content_invalidation_schedules_one_idle_warm_without_followup_input() {
     let now = origin.elapsed().as_nanos() as u64;
     assert!(!compositor.cache_warm_due(now));
     assert!(compositor.cache_warm_due(now + 800_000_000));
-    compositor.build_warm_cache_targets(&[], now + 800_000_000);
+    compositor.build_warm_cache_targets(&[], now + 800_000_000, Occasion::Idle);
     assert!(!compositor.cache_warm_due(now + 900_000_000));
 }
 
@@ -92,22 +92,10 @@ fn cross_monitor_capture_event_routes_to_entering_stage_in_both_display_orders()
 
 #[test]
 fn cached_chromium_arrival_keeps_its_layout_until_native_reveal() {
-    use crate::render::compositor::handoff::TileTransitionShape::MonitorEnter;
     use crate::render::compositor::scheduler::LocalTransferPath;
     use crate::render::compositor::validation::ClientEngineHint::*;
     use crate::render::compositor::window_node::AuthoritativeContent::{
         CachedDestination, SourceSnapshot, ValidatedDestination,
-    };
-    use crate::timeline::TransitionKind::MonitorTransfer;
-
-    let keep_arrival_preview = |path, engine, content| {
-        keep_arrival_preview(
-            MonitorTransfer,
-            path,
-            MonitorEnter { cached_dest: true },
-            engine,
-            content,
-        )
     };
 
     let area = Rect::new(0, 0, 2880, 1800);
@@ -115,68 +103,15 @@ fn cached_chromium_arrival_keeps_its_layout_until_native_reveal() {
     let full = Rect::new(119, 32, 2729, 1736);
     let enter = LocalTransferPath::between(area, portrait, full);
     let leave = LocalTransferPath::between(area, full, portrait);
-    assert!(keep_arrival_preview(
-        enter,
-        ChromiumElectron,
-        CachedDestination
-    ));
+    let keep = |path, content| keep_arrival_preview(path, ChromiumElectron, content);
+    assert!(keep(enter, CachedDestination));
     // The outgoing image and a cold arrival still need their usual updates.
-    assert!(!keep_arrival_preview(
-        leave,
-        ChromiumElectron,
-        CachedDestination
-    ));
-    assert!(!keep_arrival_preview(
-        enter,
-        ChromiumElectron,
-        SourceSnapshot
-    ));
-    assert!(!keep_arrival_preview(
-        enter,
-        ChromiumElectron,
-        ValidatedDestination
-    ));
+    assert!(!keep(leave, CachedDestination));
+    assert!(!keep(enter, SourceSnapshot));
+    assert!(!keep(enter, ValidatedDestination));
     assert!(!keep_arrival_preview(enter, NativeFast, CachedDestination));
-    assert!(!keep_arrival_preview(
-        None,
-        ChromiumElectron,
-        CachedDestination
-    ));
-}
-
-#[test]
-fn cached_chromium_arrival_protects_workspace_split_and_return() {
-    use crate::render::compositor::handoff::TileTransitionShape::{Grow, Shrink};
-    use crate::render::compositor::validation::ClientEngineHint::{ChromiumElectron, NativeFast};
-    use crate::render::compositor::window_node::AuthoritativeContent::{
-        CachedDestination, LiveWindow, SourceSnapshot,
-    };
-    use crate::timeline::TransitionKind::{MoveAndFollow, ReflowOrSwap};
-
-    let keep =
-        |kind, shape, content| keep_arrival_preview(kind, None, shape, ChromiumElectron, content);
-    let grow = Grow {
-        cached_dest: true,
-        is_divider: false,
-    };
-    let divider = Grow {
-        cached_dest: true,
-        is_divider: true,
-    };
-    for shape in [grow, Shrink] {
-        assert!(keep(MoveAndFollow, shape, CachedDestination));
-        assert!(!keep(MoveAndFollow, shape, SourceSnapshot));
-        assert!(!keep(ReflowOrSwap, shape, CachedDestination));
-    }
-    assert!(!keep(MoveAndFollow, Shrink, LiveWindow));
-    assert!(!keep(MoveAndFollow, divider, CachedDestination));
-    assert!(!keep_arrival_preview(
-        MoveAndFollow,
-        None,
-        grow,
-        NativeFast,
-        CachedDestination
-    ));
+    // On one display, the page itself tells whether the app is done.
+    assert!(!keep(None, CachedDestination));
 }
 
 #[test]
@@ -283,12 +218,9 @@ fn arrival_requires_a_matching_retired_thumbnail() {
         thumbnail: None,
     };
     let dev = SharedCompositorDevice::new().unwrap();
-    let mut node = WindowNode::new(key.window, &dev.gpu, &dev.dcomp, 0.0, [0; 4]).unwrap();
+    let mut node = WindowNode::new(key.window, &dev.gpu, &dev.dcomp).unwrap();
     assert!(departure.take_return(key, &mut node).is_none());
-    departure.thumbnail = Some(StillSource::DwmFrozen {
-        visual: unsafe { dev.dcomp.CreateVisual() }.unwrap(),
-        _thumb: SharedThumbHandle(0),
-    });
+    departure.thumbnail = Some(StillSource::DwmFrozen(FrozenBands::blank(&dev.dcomp)));
     assert!(departure.matches(key));
     for other in [
         ReturnKey {
@@ -307,7 +239,7 @@ fn arrival_requires_a_matching_retired_thumbnail() {
     ] {
         assert!(!departure.matches(other));
     }
-    departure.captured_at -= SOURCE_MAX_AGE;
+    departure.captured_at -= DEPARTURE_MAX_AGE;
     assert!(!departure.matches(key));
 }
 
@@ -502,9 +434,7 @@ fn reshape_and_three_tile_layout_changes_animate_directly_and_retarget_from_curr
             stage.active_generation = 1;
             stage.nodes.clear();
             for &t in &targets {
-                let mut node =
-                    WindowNode::new(t.window, &comp.dev.gpu, &comp.dev.dcomp, 14.0, [0; 4])
-                        .unwrap();
+                let mut node = WindowNode::new(t.window, &comp.dev.gpu, &comp.dev.dcomp).unwrap();
                 node.attached_to_scene = true;
                 node.shape = TileTransitionShape::classify(
                     t.start.rect,
@@ -639,7 +569,7 @@ fn reshape_and_three_tile_layout_changes_animate_directly_and_retarget_from_curr
 }
 
 #[test]
-fn frame_ready_presents_reshape_grow_enter_immediately_and_defers_shrink_to_landing() {
+fn a_confirmed_frame_replaces_the_old_picture_during_the_motion_for_every_shape() {
     use crate::render::compositor::validation::SafeEdgeBands;
     use windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC;
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
@@ -744,8 +674,7 @@ fn frame_ready_presents_reshape_grow_enter_immediately_and_defers_shrink_to_land
         stage.visible = true;
         stage.active_generation = gen_id;
         for &(win, shape, from, to, is_shrink) in &cases {
-            let mut node =
-                WindowNode::new(win, &comp.dev.gpu, &comp.dev.dcomp, 0.0, [0; 4]).unwrap();
+            let mut node = WindowNode::new(win, &comp.dev.gpu, &comp.dev.dcomp).unwrap();
             node.attached_to_scene = true;
             node.shape = shape;
             node.authoritative = AuthoritativeContent::SourceSnapshot;
@@ -812,6 +741,7 @@ fn frame_ready_presents_reshape_grow_enter_immediately_and_defers_shrink_to_land
                 newest_received_seq: 2,
                 client_paint_ms: Some(10.0),
                 reason: HandoffReason::StaticQuiescence,
+                is_shown: false,
             },
             Some(stale_frame),
             70_000_000,
@@ -824,9 +754,9 @@ fn frame_ready_presents_reshape_grow_enter_immediately_and_defers_shrink_to_land
         assert_eq!(node.authoritative, AuthoritativeContent::SourceSnapshot);
     }
 
-    // Now verify matching sequences: Reshape, Grow (including StaticQuiescence via
-    // transient upload), and MonitorEnter cut immediately; Shrink holds in staged_shrink.
-    for (idx, &(win, shape, _, to, is_shrink)) in cases.iter().enumerate() {
+    // Matching sequences show at once in every shape. StaticQuiescence uses a
+    // transient upload that never enters the cache.
+    for (idx, &(win, shape, _, to, _)) in cases.iter().enumerate() {
         let mut frame = make_frame(&comp.dev.gpu, gen_id, to.width as u32, to.height as u32);
         frame.window = win;
         frame.frame_seq = 3;
@@ -854,48 +784,22 @@ fn frame_ready_presents_reshape_grow_enter_immediately_and_defers_shrink_to_land
                 newest_received_seq: 3,
                 client_paint_ms: Some(10.0),
                 reason,
+                is_shown: false,
             },
             Some(frame),
             80_000_000,
         );
 
         let node = &comp.stages[0].nodes[&win];
-        if is_shrink {
-            assert!(
-                !node.has_validated_gpu_surface,
-                "Shrink should hold validated cut until landing"
-            );
-            assert_eq!(node.authoritative, AuthoritativeContent::SourceSnapshot);
-            assert!(node.staged_shrink.is_some());
-        } else {
-            assert!(
-                node.has_validated_gpu_surface,
-                "{shape:?} must present validated surface immediately in-place"
-            );
-            assert_eq!(
-                node.authoritative,
-                AuthoritativeContent::ValidatedDestination
-            );
-            assert!(node.staged_shrink.is_none());
-        }
+        assert!(
+            node.has_validated_gpu_surface,
+            "{shape:?} must show its confirmed frame at once"
+        );
+        assert_eq!(
+            node.authoritative,
+            AuthoritativeContent::ValidatedDestination
+        );
     }
-
-    // At slide completion (t = 220ms), Shrink transitions to WaitingForNativeFrame
-    // and cuts cleanly to the destination surface (using staged_shrink when not cached).
-    comp.pool.clear();
-    comp.stages[0]
-        .nodes
-        .get_mut(&WindowId(4))
-        .unwrap()
-        .validated_ready_at_ns = Some(300_000_000);
-    comp.present_frame(&mut timeline, 220_000_000, None);
-    let shrink_node = &comp.stages[0].nodes[&WindowId(4)];
-    assert!(shrink_node.staged_shrink.is_none());
-    assert!(shrink_node.has_validated_gpu_surface);
-    assert_eq!(
-        shrink_node.authoritative,
-        AuthoritativeContent::ValidatedDestination
-    );
     comp.cancel_and_hide();
 }
 
@@ -949,8 +853,7 @@ fn sibling_stage_defers_handoff_commit_and_rearms_on_revoke_until_stage_hides() 
         stage.visible = true;
         stage.active_generation = gen_id;
         for w in [win_a, win_b] {
-            let mut node =
-                WindowNode::new(w, &comp.dev.gpu, &comp.dev.dcomp, 0.0, [0; 4]).expect("node");
+            let mut node = WindowNode::new(w, &comp.dev.gpu, &comp.dev.dcomp).expect("node");
             node.plan = Some(plan);
             node.sm.apply(NodeEvent::BeginPrepare {
                 generation: gen_id,
@@ -1028,13 +931,22 @@ fn sibling_stage_defers_handoff_commit_and_rearms_on_revoke_until_stage_hides() 
         node_a.validated_reason = Some(HandoffReason::ValidatedFrame);
     }
     comp.tick_post_slide_hold(300_000_000);
+    assert!(comp.stages[0].visible && comp.has_post_slide_hold());
+    assert!(comp.take_committed_handoffs().is_empty(), "still fading");
+    comp.tick_post_slide_hold(300_000_000 + stage::FADE_NS);
     assert!(!comp.stages[0].visible);
     let committed = comp.take_committed_handoffs();
     assert!(committed.contains(&(gen_id, win_a, 0)));
     assert!(committed.contains(&(gen_id, win_b, 0)));
 }
 
-fn make_frame(gpu: &D3d11Context, gen_id: u64, win: WindowId, w: u32, h: u32) -> ValidatedGpuFrame {
+pub(super) fn make_frame(
+    gpu: &D3d11Context,
+    gen_id: u64,
+    win: WindowId,
+    w: u32,
+    h: u32,
+) -> ValidatedGpuFrame {
     use windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC;
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
     let desc = D3D11_TEXTURE2D_DESC {
@@ -1107,12 +1019,18 @@ fn invalidation_rejects_inflight_warm_snapshot_and_accepts_fresh_capture() {
             0,
         );
     };
-    let old = comp.build_warm_cache_targets(&visible, 0).pop().unwrap();
+    let old = comp
+        .build_warm_cache_targets(&visible, 0, Occasion::Idle)
+        .pop()
+        .unwrap();
     comp.invalidate_user_content(window);
     finish(&mut comp, old);
     assert_eq!(comp.pool_stats().uploads, 0);
     assert!(comp.pool.window_appearance_hint(window).0.is_none());
-    let fresh = comp.build_warm_cache_targets(&visible, 1).pop().unwrap();
+    let fresh = comp
+        .build_warm_cache_targets(&visible, 1, Occasion::Idle)
+        .pop()
+        .unwrap();
     finish(&mut comp, fresh);
     assert_eq!(comp.pool_stats().uploads, 1);
     assert!(comp.pool.has_fresh_snapshot(
@@ -1204,8 +1122,7 @@ fn two_window_wait_with_first_frame() -> (HybridCompositor, MotionTimeline, u64)
                 to1,
             ),
         ] {
-            let mut node =
-                WindowNode::new(win, &comp.dev.gpu, &comp.dev.dcomp, 0.0, [0; 4]).unwrap();
+            let mut node = WindowNode::new(win, &comp.dev.gpu, &comp.dev.dcomp).unwrap();
             node.attached_to_scene = true;
             node.was_uncloaked = true;
             node.shape = shape;
@@ -1340,6 +1257,7 @@ fn cold_grow_enters_transaction_wait_stages_painted_frames_and_launches_atomical
             newest_received_seq: 1,
             client_paint_ms: Some(12.0),
             reason: HandoffReason::ValidatedFrame,
+            is_shown: false,
         },
         Some(f2),
         t2,
@@ -1424,7 +1342,7 @@ fn cold_growth_fixture(kind: TransitionKind) -> (HybridCompositor, MotionTimelin
         let stage = &mut comp.stages[0];
         stage.visible = true;
         stage.active_generation = gen_id;
-        let mut node = WindowNode::new(w1, &comp.dev.gpu, &comp.dev.dcomp, 0.0, [0; 4]).unwrap();
+        let mut node = WindowNode::new(w1, &comp.dev.gpu, &comp.dev.dcomp).unwrap();
         node.attached_to_scene = true;
         node.was_uncloaked = true;
         node.shape = TileTransitionShape::Grow {
@@ -1486,6 +1404,7 @@ fn wrong_monitor_and_stale_scale_frames_recycle_without_installing_a_surface() {
                 newest_received_seq: 1,
                 client_paint_ms: None,
                 reason: HandoffReason::ValidatedFrame,
+                is_shown: false,
             },
             Some(frame),
             now,
@@ -1523,7 +1442,7 @@ fn secondary_slide_keeps_primary_motion_and_uses_its_own_refresh() {
         let w = WindowId(i as u32 + 1);
         stage.active_generation = 2 - i as u64;
         stage.is_workspace_slide = true;
-        let mut node = WindowNode::new(w, &comp.dev.gpu, &comp.dev.dcomp, 0.0, [0; 4]).unwrap();
+        let mut node = WindowNode::new(w, &comp.dev.gpu, &comp.dev.dcomp).unwrap();
         node.start_pose = Pose::opaque(stage.area);
         node.end_pose = node.start_pose.shifted(300, 0);
         node.sm.apply(NodeEvent::BeginPrepare {
@@ -1547,16 +1466,12 @@ fn secondary_slide_keeps_primary_motion_and_uses_its_own_refresh() {
         stage.nodes.insert(w, node);
     }
     let other = comp.stages[1].nodes[&WindowId(2)].sm.state();
-    let expected = timeline.compositor_timing(Some(60)).unwrap();
-    assert_ne!(
-        expected.start_ns,
-        timeline.compositor_timing(Some(144)).unwrap().start_ns
-    );
     comp.commit_workspace_slide_animations(&mut timeline, left);
-    assert_eq!(
-        timeline.compositor_timing(None).unwrap().start_ns,
-        expected.start_ns
-    );
+    // The clock starts half a refresh of this display later, when the slide can be seen,
+    // and the whole duration is still to come.
+    let timing = timeline.compositor_timing(None).unwrap();
+    assert!(timing.start_ns >= now + 1_000_000_000 / 60 / 2);
+    assert_eq!(timing.duration_ns, 400_000_000);
     assert_eq!(comp.stages[1].nodes[&WindowId(2)].sm.state(), other);
     assert!(!comp.stages[1].static_fallback);
 }
@@ -1592,44 +1507,35 @@ fn late_workspace_frame_gets_the_full_configured_motion() {
 }
 
 #[test]
-fn cold_workspace_growth_never_animates_a_missing_frame() {
-    let (mut comp, mut timeline, start) = cold_growth_fixture(TransitionKind::MoveAndFollow);
-    comp.present_frame(&mut timeline, start + 250_000_000, None);
-    assert!(timeline.is_deferred());
-    assert!(comp.is_visible());
-    comp.present_frame(&mut timeline, start + 500_000_000, None);
-    assert!(!timeline.is_active());
-    assert!(!comp.is_visible());
-    assert_eq!(comp.diagnostics_summary().timeout_handoffs, 1);
-    assert_eq!(comp.take_committed_handoffs(), [(12, WindowId(1), 0)]);
+fn a_tile_without_any_picture_waits_briefly_then_moves_with_its_neighbors() {
+    for kind in [TransitionKind::MoveAndFollow, TransitionKind::ReflowOrSwap] {
+        let (mut comp, mut timeline, start) = cold_growth_fixture(kind);
+        let window = WindowId(1);
+        let deadline_ns = comp.pending_launch.as_ref().unwrap().deadline_ns;
+        assert!(deadline_ns - start <= MAX_TRANSACTION_WAIT_NS + 50_000_000);
+
+        comp.present_frame(&mut timeline, deadline_ns - 10_000_000, None);
+        assert!(timeline.is_deferred());
+        assert!(matches!(
+            comp.stages[0].nodes[&window].sm.state(),
+            WindowCompositorState::Preparing { .. }
+        ));
+
+        // The motion keeps its full duration instead of snapping to the end.
+        comp.present_frame(&mut timeline, deadline_ns, None);
+        assert!(!comp.has_pending_launch());
+        assert!(timeline.is_active() && !timeline.is_deferred());
+        assert!(comp.is_visible());
+        assert!(matches!(
+            comp.stages[0].nodes[&window].sm.state(),
+            WindowCompositorState::Compositing { started_ns, .. } if started_ns == deadline_ns
+        ));
+        comp.cancel_and_hide();
+    }
 }
 
 #[test]
-fn stalled_local_growth_reveals_native_at_deadline_without_animating_missing_pixels() {
-    let (mut comp, mut timeline, _) = cold_growth_fixture(TransitionKind::ReflowOrSwap);
-    let w1 = WindowId(1);
-    let deadline_ns = comp.pending_launch.as_ref().unwrap().deadline_ns;
-
-    // Before the 220ms deadline, present_frame keeps the tile frozen at start_pose.
-    comp.present_frame(&mut timeline, deadline_ns.saturating_sub(10_000_000), None);
-    assert!(comp.has_pending_launch());
-    assert!(timeline.is_deferred());
-    assert!(matches!(
-        comp.stages[0].nodes[&w1].sm.state(),
-        WindowCompositorState::Preparing { .. }
-    ));
-
-    // At the cap the preview must retire without expanding the narrow snapshot.
-    comp.present_frame(&mut timeline, deadline_ns, None);
-    assert!(!comp.has_pending_launch());
-    assert!(!timeline.is_deferred());
-    assert!(!timeline.is_active());
-    assert!(!comp.is_visible());
-    assert_eq!(comp.diagnostics_summary().timeout_handoffs, 1);
-}
-
-#[test]
-fn pending_launch_guards_revocation_bounds_fallback_and_undersized_painted_growth() {
+fn pending_launch_guards_revocation_and_bounds_fallback() {
     use crate::render::compositor::diagnostics::RejectReason;
     use crate::render::compositor::validation::SafeEdgeBands;
     use windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC;
@@ -1704,6 +1610,7 @@ fn pending_launch_guards_revocation_bounds_fallback_and_undersized_painted_growt
                 newest_received_seq: 1,
                 client_paint_ms: None,
                 reason: HandoffReason::BoundsFallback,
+                is_shown: false,
             },
             None,
             t1,
@@ -1716,37 +1623,12 @@ fn pending_launch_guards_revocation_bounds_fallback_and_undersized_painted_growt
         comp.cancel_and_hide();
     }
 
-    // 2. Undersized (127x64 for 128x64) surface must NOT release require_painted_growth!
+    // 2. A revoked frame must not launch.
     {
         let (mut comp, mut timeline, t0) = cold_growth_fixture(TransitionKind::MoveAndFollow);
         let w1 = WindowId(1);
         let t1 = t0 + 40_000_000;
-        let short_frame = make_frame(&comp.dev.gpu, 12, w1, 127, 64);
-        comp.on_capture_event(
-            CaptureEvent::ProvisionalFrame {
-                generation: 12,
-                window: w1,
-                monitor_id: 0,
-                dominant_bg_bgra: None,
-                edge_bands: None::<SafeEdgeBands>,
-                interior_edge_density: 1.0,
-                content_hash: 7,
-                frame_ns: Some(t1),
-                frame_seq: 1,
-                frame_token: 1,
-                exposed_cells: Some(0),
-                readback_slot: None,
-            },
-            Some(short_frame),
-            t1,
-        );
-        assert!(
-            !comp.try_launch_pending(&mut timeline, t1),
-            "127px frame for 128px destination must not release require_painted_growth"
-        );
-        assert!(comp.has_pending_launch());
 
-        // 3. Complete 128x64 frame stages, then ReadinessRevoked must discard it and re-arm wait!
         let full_frame = make_frame(&comp.dev.gpu, 12, w1, 128, 64);
         comp.on_capture_event(
             CaptureEvent::FrameReady {
@@ -1767,6 +1649,7 @@ fn pending_launch_guards_revocation_bounds_fallback_and_undersized_painted_growt
                 newest_received_seq: 2,
                 client_paint_ms: Some(10.0),
                 reason: HandoffReason::ValidatedFrame,
+                is_shown: false,
             },
             Some(full_frame),
             t1 + 10_000_000,
@@ -1832,7 +1715,7 @@ fn warm_growth_starts_immediately_and_cold_retarget_waits_for_its_own_pixels() {
         let stage = &mut comp.stages[0];
         stage.visible = true;
         stage.active_generation = 1;
-        let mut node = WindowNode::new(w1, &comp.dev.gpu, &comp.dev.dcomp, 0.0, [0; 4]).unwrap();
+        let mut node = WindowNode::new(w1, &comp.dev.gpu, &comp.dev.dcomp).unwrap();
         node.attached_to_scene = true;
         node.was_uncloaked = true;
         node.shape = TileTransitionShape::Grow {
@@ -1955,7 +1838,7 @@ fn stage_exit_fixture(comp: &mut HybridCompositor, window: WindowId, rect: Rect)
             )
             .unwrap()
     });
-    let mut node = WindowNode::new(window, &comp.dev.gpu, &comp.dev.dcomp, 0.0, [0; 4]).unwrap();
+    let mut node = WindowNode::new(window, &comp.dev.gpu, &comp.dev.dcomp).unwrap();
     node.hwnd = 123;
     node.pid = 42;
     node.shape = TileTransitionShape::ConstantSize;
@@ -1974,8 +1857,6 @@ fn stage_exit_fixture(comp: &mut HybridCompositor, window: WindowId, rect: Rect)
         None,
         None,
         None,
-        [0; 4],
-        false,
         comp.stages[0].area,
         Pose::opaque(rect),
         Pose::opaque(rect),
@@ -1986,10 +1867,7 @@ fn stage_exit_fixture(comp: &mut HybridCompositor, window: WindowId, rect: Rect)
 }
 
 #[test]
-fn cold_electron_close_runs_exit_once_and_waits_for_real_width() {
-    use windows::Win32::Graphics::Dxgi::Common::{
-        DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
-    };
+fn closing_a_neighbor_expands_an_app_without_waiting_for_its_first_picture() {
     let area = Rect::new(0, 0, 1280, 720);
     let left = Rect::new(0, 0, 640, 720);
     let right = Rect::new(640, 0, 640, 720);
@@ -2049,52 +1927,238 @@ fn cold_electron_close_runs_exit_once_and_waits_for_real_width() {
     assert_eq!(probes.len(), 1);
     assert_eq!(probes[0].window, survivor);
     assert_eq!(probes[0].not_before_ns, 0);
-    assert!(matches!(comp.stages[0].nodes[&exit].sm.state(),
-        WindowCompositorState::Compositing { started_ns, deadline_ns, .. }
-        if deadline_ns - started_ns == EXIT_DURATION_NS));
-    // A real Electron capture reset to a blank surface at 328 ms.
-    comp.present_frame(&mut timeline, start + 328_000_000, None);
-    assert!(timeline.is_deferred() && comp.is_visible());
-    assert!(!comp.stages[0].nodes.contains_key(&exit));
-    assert_eq!(comp.stages[0].nodes[&survivor].current_pose.rect, left);
-    let pending = comp.pending_launch.as_mut().unwrap();
-    assert_eq!(pending.deadline_ns, start + ELECTRON_CLOSE_WAIT_NS);
-    let surface = unsafe {
-        comp.dev.dcomp.CreateSurface(
-            1280,
-            720,
-            DXGI_FORMAT_B8G8R8A8_UNORM,
-            DXGI_ALPHA_MODE_PREMULTIPLIED,
-        )
+    // The survivor has not painted anything, but its old picture covers the tile.
+    assert!(!comp.has_pending_launch() && !timeline.is_deferred());
+    let state = |comp: &HybridCompositor, id| match comp.stages[0].nodes[&id].sm.state() {
+        WindowCompositorState::Compositing {
+            started_ns,
+            deadline_ns,
+            ..
+        } => (started_ns, deadline_ns - started_ns),
+        other => panic!("{id:?} is not moving: {other:?}"),
+    };
+    let (moving_ns, duration_ns) = state(&comp, survivor);
+    assert_eq!(duration_ns, 260_000_000);
+    assert_eq!(state(&comp, exit), (moving_ns, EXIT_DURATION_NS));
+    let end_ns = moving_ns + duration_ns;
+
+    // The app paints halfway. Its frame joins the motion without restarting it.
+    let painted_ns = moving_ns + 130_000_000;
+    let mut frame = make_frame(&comp.dev.gpu, 12, survivor, 1280, 720);
+    frame.capture_scale.dpi_x = 96;
+    comp.on_capture_event(
+        CaptureEvent::FrameReady {
+            generation: 12,
+            window: survivor,
+            monitor_id: 0,
+            dominant_bg_bgra: None,
+            edge_bands: None,
+            interior_edge_density: 1.0,
+            content_hash: 5,
+            frame_ns: Some(painted_ns),
+            capture_startup_us: Some(0),
+            saw_transient: false,
+            exposed_cells: Some(64),
+            readback_slot: None,
+            frame_seq: 1,
+            frame_token: 1,
+            newest_received_seq: 1,
+            client_paint_ms: Some(100.0),
+            reason: HandoffReason::ValidatedFrame,
+            is_shown: false,
+        },
+        Some(frame),
+        painted_ns,
+    );
+    let node = &comp.stages[0].nodes[&survivor];
+    assert_eq!(
+        node.authoritative,
+        AuthoritativeContent::ValidatedDestination
+    );
+    assert_eq!(state(&comp, survivor), (moving_ns, duration_ns));
+    assert_eq!(timeline.scheduled_end_ms(), Some(end_ns / 1_000_000));
+    comp.cancel_and_hide();
+}
+
+/// Grows an Electron tile from half to full width right after its app was resized.
+/// `prepare` can fill the picture cache and the learned paint times.
+fn grow_electron(
+    hwnd: isize,
+    prepare: impl FnOnce(&mut HybridCompositor),
+) -> (HybridCompositor, MotionTimeline) {
+    let area = Rect::new(0, 0, 1280, 720);
+    let half = Rect::new(640, 0, 640, 720);
+    let display = test_display("primary", true, area, 96, 120);
+    let origin = Instant::now();
+    let mut comp = HybridCompositor::new(&[display], origin, Default::default()).unwrap();
+    let window = WindowId(1);
+    stage_exit_fixture(&mut comp, window, half);
+    comp.last_transition_kind = TransitionKind::ReflowOrSwap;
+    let start = origin.elapsed().as_nanos() as u64;
+    let stage = &mut comp.stages[0];
+    stage.visible = true;
+    stage.active_generation = 12;
+    let node = stage.nodes.get_mut(&window).unwrap();
+    node.hwnd = hwnd;
+    node.was_uncloaked = true;
+    node.source_dpi = 96;
+    node.engine_hint = ClientEngineHint::ChromiumElectron;
+    node.shape = TileTransitionShape::Grow {
+        cached_dest: false,
+        is_divider: false,
+    };
+    node.end_pose = Pose::opaque(area);
+    node.sm.apply(NodeEvent::BeginPrepare {
+        generation: 12,
+        now_ns: start,
+    });
+    let target = TrackTarget {
+        window,
+        start: node.start_pose,
+        end: node.end_pose,
+        native_scale: true,
+    };
+    prepare(&mut comp);
+    let mut timeline = MotionTimeline::with_capacity(1);
+    timeline.set_motion(crate::config::MotionSection {
+        compositor_slides: true,
+        reflow_or_swap_ms: 145,
+        ..Default::default()
+    });
+    timeline.start_or_retarget(12, start, TransitionKind::ReflowOrSwap, &[target]);
+    let probes = comp.after_placement(
+        &mut timeline,
+        &HashMap::from([(window, hwnd)]),
+        &[],
+        |_, _, _, base| base,
+    );
+    assert_eq!(probes.len(), 1, "the live window is always checked");
+    (comp, timeline)
+}
+
+fn painted_growth(comp: &HybridCompositor) -> (CaptureEvent, Option<ValidatedGpuFrame>) {
+    let mut frame = make_frame(&comp.dev.gpu, 12, WindowId(1), 1280, 720);
+    frame.capture_scale.dpi_x = 96;
+    let event = CaptureEvent::ProvisionalFrame {
+        generation: 12,
+        window: WindowId(1),
+        monitor_id: 0,
+        dominant_bg_bgra: None,
+        edge_bands: None,
+        interior_edge_density: 1.0,
+        content_hash: 5,
+        frame_ns: None,
+        frame_seq: 1,
+        frame_token: 1,
+        exposed_cells: Some(64),
+        readback_slot: None,
+    };
+    (event, Some(frame))
+}
+
+fn duration_ms(comp: &HybridCompositor) -> u64 {
+    match comp.stages[0].nodes[&WindowId(1)].sm.state() {
+        WindowCompositorState::Compositing {
+            started_ns,
+            deadline_ns,
+            ..
+        } => (deadline_ns - started_ns) / 1_000_000,
+        other => panic!("the tile is not moving: {other:?}"),
     }
-    .unwrap();
-    pending.entries.get_mut(&(0, survivor)).unwrap().content =
-        LaunchContent::Staged((Rc::new(surface), (1280, 720)));
-    let ready = pending.deadline_ns + 1_000_000;
+}
+
+/// The motion is the same for every app. Only the moment of its first picture differs.
+#[test]
+fn quick_and_slow_apps_move_alike_and_the_layout_joins_the_motion() {
+    let window = WindowId(1);
+    for known_paint_ns in [None, Some(30_000_000), Some(220_000_000)] {
+        let (mut comp, timeline) = grow_electron(123, |comp| {
+            if let Some(ns) = known_paint_ns {
+                comp.paint_ns.insert(window, ns);
+            }
+        });
+        assert_eq!(duration_ms(&comp), 145);
+        let end = timeline.scheduled_end_ms().unwrap();
+        let shown = |comp: &HybridCompositor| comp.stages[0].nodes[&window].authoritative;
+        assert_eq!(shown(&comp), AuthoritativeContent::SourceSnapshot);
+
+        let (event, frame) = painted_growth(&comp);
+        comp.on_capture_event(event, frame, (end - 125) * 1_000_000);
+        assert_eq!(shown(&comp), AuthoritativeContent::ValidatedDestination);
+        assert_eq!(timeline.scheduled_end_ms(), Some(end));
+        assert!(comp.paint_ns.contains_key(&window));
+        comp.cancel_and_hide();
+    }
+}
+
+#[test]
+fn an_old_layout_of_the_new_size_shows_until_the_app_paints() {
+    let window = WindowId(1);
+    let hwnd = unsafe {
+        windows::Win32::UI::WindowsAndMessaging::CreateWindowExW(
+            Default::default(),
+            w!("STATIC"),
+            w!("an unchanged document"),
+            Default::default(),
+            0,
+            0,
+            10,
+            10,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    let raw = hwnd.0 as isize;
+    let (mut comp, _) = grow_electron(raw, |comp| {
+        let full = Rect::new(0, 0, 1280, 720);
+        let frame = make_frame(&comp.dev.gpu, 0, window, 1280, 720);
+        let scale = comp.stages[0].scale;
+        comp.pool
+            .upload_validated(
+                &comp.dev.gpu,
+                &comp.dev.dcomp,
+                window,
+                raw,
+                42,
+                0,
+                scale,
+                full,
+                full,
+                &frame.texture,
+                1280,
+                720,
+                1,
+                0,
+                None,
+                None,
+                None,
+                None,
+                1,
+                query_window_title_hash(raw),
+            )
+            .unwrap();
+        // The user has typed since, so the picture proves nothing any more.
+        comp.pool.invalidate_user_content(window);
+    });
+    assert_eq!(duration_ms(&comp), 145);
+    let node = &comp.stages[0].nodes[&window];
+    assert_eq!(node.authoritative, AuthoritativeContent::CachedDestination);
+    assert!(node.shows_old_layout && !node.has_validated_gpu_surface);
+    assert_eq!(node.validated_ready_at_ns, None, "it proves nothing");
+    let now_ns = node.blend_until_ns.unwrap();
+
+    let (event, frame) = painted_growth(&comp);
+    comp.on_capture_event(event, frame, now_ns);
+    let node = &comp.stages[0].nodes[&window];
     assert_eq!(
-        timeline.scheduled_end_ms(),
-        Some(pending.deadline_ns / 1_000_000)
-    );
-    assert!(comp.try_launch_pending(&mut timeline, ready));
-    assert!(!comp.stages[0].nodes.contains_key(&exit));
-    assert!(
-        comp.stages[0].nodes[&survivor]
-            .validated_ready_at_ns
-            .is_none()
-    );
-    let expected_duration = crate::timeline::compressed_cold_close_duration_ns(
-        260_000_000,
-        ready.saturating_sub(start),
-    );
-    assert_eq!(
-        timeline.resize_timing().unwrap().duration_ns,
-        expected_duration
-    );
-    assert_eq!(
-        timeline.scheduled_end_ms(),
-        Some((ready + expected_duration) / 1_000_000)
+        node.authoritative,
+        AuthoritativeContent::ValidatedDestination
     );
     comp.cancel_and_hide();
+    unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd).unwrap() };
 }
 
 #[test]
@@ -2192,8 +2256,10 @@ fn staged_exit_attaches_a_dead_hwnd_popout_and_purges_it_cleanly() {
         comp.stages[0].nodes[&window].sm.state(),
         WindowCompositorState::Compositing { .. }
     ));
-    comp.present_frame(&mut timeline, t0 + 300_000_000, None);
+    let end_ms = timeline.scheduled_end_ms().unwrap();
+    comp.present_frame(&mut timeline, (end_ms + 1) * 1_000_000, None);
     assert!(!comp.stages[0].nodes.contains_key(&window));
+    comp.tick_post_slide_hold((end_ms + 1) * 1_000_000 + stage::FADE_NS);
     assert!(!comp.stages[0].visible);
     assert!(comp.pending_exits.is_empty());
     comp.cancel_and_hide();
@@ -2410,7 +2476,7 @@ fn workspace_slide_enrolls_resized_and_hidden_paint_windows_and_holds_until_vali
         comp.stages[0].nodes[&win_b].sm.state(),
         WindowCompositorState::WaitingForNativeFrame { .. }
     ));
-    assert!(comp.pending_hidden_paint.contains(&win_b));
+    assert!(comp.pending_hidden_paint.contains_key(&win_b));
 
     // Stale FrameReady from an older generation must NOT clear pending_hidden_paint.
     comp.on_capture_event(
@@ -2432,11 +2498,12 @@ fn workspace_slide_enrolls_resized_and_hidden_paint_windows_and_holds_until_vali
             newest_received_seq: 1,
             client_paint_ms: Some(120.0),
             reason: HandoffReason::ValidatedFrame,
+            is_shown: false,
         },
         None,
         end_ns,
     );
-    assert!(comp.pending_hidden_paint.contains(&win_b));
+    assert!(comp.pending_hidden_paint.contains_key(&win_b));
 
     // Validating win_a and win_b clears pending_hidden_paint and allows retirement.
     let ready_ns = end_ns + 40_000_000;
@@ -2460,13 +2527,15 @@ fn workspace_slide_enrolls_resized_and_hidden_paint_windows_and_holds_until_vali
                 newest_received_seq: 1,
                 client_paint_ms: Some(120.0),
                 reason: HandoffReason::ValidatedFrame,
+                is_shown: false,
             },
             None,
             ready_ns,
         );
     }
-    assert!(!comp.pending_hidden_paint.contains(&win_b));
+    assert!(!comp.pending_hidden_paint.contains_key(&win_b));
     comp.tick_post_slide_hold(ready_ns + 20_000_000);
+    comp.tick_post_slide_hold(ready_ns + 20_000_000 + stage::FADE_NS);
     assert!(!comp.has_post_slide_hold());
     assert!(!comp.stages[0].visible);
     comp.cancel_and_hide();
@@ -2493,9 +2562,9 @@ fn on_windows_hidden_tracks_unvalidated_growing_windows_for_next_reveal() {
         });
     }
     comp.on_windows_hidden(&[win]);
-    assert!(comp.pending_hidden_paint.contains(&win));
+    assert!(comp.pending_hidden_paint.contains_key(&win));
     comp.remove_source(win, |_| {});
-    assert!(!comp.pending_hidden_paint.contains(&win));
+    assert!(!comp.pending_hidden_paint.contains_key(&win));
     comp.cancel_and_hide();
 }
 
@@ -2567,4 +2636,516 @@ fn parse_hex_bgra_rejects_non_ascii_and_signed_inputs_without_panicking() {
     assert_eq!(parse_hex_bgra("#+1abcd", fallback), fallback);
     assert_eq!(parse_hex_bgra("ceb8f8", fallback), fallback);
     assert_eq!(parse_hex_bgra("#12345", fallback), fallback);
+}
+
+#[test]
+fn terminals_animate_without_waiting_for_a_verdict_on_dark_pixels() {
+    use super::planning::{ResizeKind, StageLaunch, TERMINAL_EXTRA_NS};
+    assert_eq!(
+        ClientEngineHint::from_window_class("CASCADIA_HOSTING_WINDOW_CLASS"),
+        ClientEngineHint::Terminal
+    );
+    let area = Rect::new(0, 0, 2880, 1800);
+    let display = test_display("primary", true, area, 168, 120);
+    let mut comp = HybridCompositor::new(&[display], Instant::now(), Default::default()).unwrap();
+    let launch = StageLaunch::new(&comp.stages[0], &comp.config, false, false);
+    let mut node = WindowNode::new(WindowId(1), &comp.dev.gpu, &comp.dev.dcomp).unwrap();
+    node.source_frame = Rect::new(119, 32, 1354, 1736);
+    node.end_pose = Pose::opaque(Rect::new(119, 32, 2729, 858));
+    node.shape = TileTransitionShape::Reshape { cached_dest: false };
+    let (start_ns, duration_ns) = (10_000_000, 260_000_000);
+    let mut hold_ns = |hint| {
+        node.engine_hint = hint;
+        let kind = ResizeKind::Placement {
+            large_shrink: false,
+        };
+        let resize = launch.profile(&mut node, kind, &mut comp.diag, &|_, _, _, base| base);
+        let plan = launch.handoff(&node, resize, start_ns, duration_ns);
+        assert!(plan.wait_reason.is_some());
+        plan.hard_deadline_ns - plan.slide_end_ns
+    };
+    assert_eq!(hold_ns(ClientEngineHint::Terminal), TERMINAL_EXTRA_NS);
+    let native = hold_ns(ClientEngineHint::NativeFast);
+    let electron = hold_ns(ClientEngineHint::ChromiumElectron);
+    assert!(TERMINAL_EXTRA_NS < native && native < electron);
+}
+
+/// A plain window outside every display. The test decides what is on "screen".
+fn far_window(rect: Rect) -> HWND {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, SW_SHOWNOACTIVATE, ShowWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_POPUP,
+    };
+    unsafe {
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            w!("STATIC"),
+            w!("a window that slides in"),
+            WS_POPUP,
+            rect.x,
+            rect.y,
+            rect.width,
+            rect.height,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        hwnd
+    }
+}
+
+#[test]
+fn a_workspace_that_slides_in_stays_on_its_display() {
+    // The window comes from where the neighbor display is.
+    let here = Rect::new(20_000, 20_000, 640, 360);
+    let neighbor = Rect::new(20_640, 20_000, 640, 360);
+    let displays = [
+        test_display("here", true, here, 96, 60),
+        test_display("neighbor", false, neighbor, 96, 60),
+    ];
+    let origin = Instant::now();
+    let mut comp = HybridCompositor::new(&displays, origin, Default::default()).unwrap();
+    let hwnd = far_window(here);
+    let window = WindowId(1);
+    let target = TrackTarget {
+        window,
+        start: Pose::opaque(here).shifted(here.width, 0),
+        end: Pose::opaque(here),
+        native_scale: false,
+    };
+    let kind = TransitionKind::MoveAndFollow;
+    let mut timeline = MotionTimeline::with_capacity(1);
+    timeline.set_motion(crate::config::MotionSection {
+        compositor_slides: true,
+        ..Default::default()
+    });
+    let now = origin.elapsed().as_nanos() as u64;
+    timeline.start_or_retarget(1, now, kind, &[target]);
+    timeline.set_home(here);
+    assert!(comp.prepare_transition(
+        &mut timeline,
+        now,
+        None,
+        &[target],
+        &HashMap::from([(window, hwnd.0 as isize)]),
+        Some(window),
+        kind,
+        false,
+    ));
+    let node = &comp.stages[0].nodes[&window];
+    assert!(node.local_path.is_none(), "it is no monitor transfer");
+    assert_eq!(node.start_pose.rect, neighbor);
+    assert!(!comp.stages[1].visible);
+    assert!(comp.stages[1].nodes.is_empty());
+
+    // Nobody waits for a window that slides out.
+    let leaver = TrackTarget {
+        start: target.end,
+        end: Pose::opaque(here).shifted(-here.width, 0),
+        ..target
+    };
+    let now = origin.elapsed().as_nanos() as u64;
+    timeline.cancel();
+    timeline.start_or_retarget(2, now, kind, &[leaver]);
+    timeline.set_home(here);
+    let handles = HashMap::from([(window, hwnd.0 as isize)]);
+    assert!(comp.prepare_transition(
+        &mut timeline,
+        now,
+        None,
+        &[leaver],
+        &handles,
+        None,
+        kind,
+        false,
+    ));
+    let watched = comp.after_placement(&mut timeline, &handles, &[window], |_, _, _, b| b);
+    assert!(watched.is_empty());
+    let plan = comp.stages[0].nodes[&window].plan.unwrap();
+    assert!(plan.wait_reason.is_none());
+    comp.cancel_and_hide();
+    let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd) };
+}
+
+#[test]
+fn every_display_ends_its_own_motion() {
+    let areas = [20_000, 20_640].map(|x| Rect::new(x, 20_000, 640, 360));
+    let displays = [
+        test_display("one", true, areas[0], 96, 60),
+        test_display("two", false, areas[1], 96, 60),
+    ];
+    let origin = Instant::now();
+    let mut comp = HybridCompositor::new(&displays, origin, Default::default()).unwrap();
+    let mut timeline = MotionTimeline::with_capacity(1);
+    timeline.set_motion(crate::config::MotionSection {
+        compositor_slides: true,
+        reflow_or_swap_ms: 180,
+        ..Default::default()
+    });
+    let kind = TransitionKind::ReflowOrSwap;
+    let windows = areas.map(|area| far_window(Rect::new(area.x, area.y, 200, 200)));
+    let handles: HashMap<_, _> = (1..)
+        .map(WindowId)
+        .zip(windows.map(|h| h.0 as isize))
+        .collect();
+    // The second display gets a command while a tile still moves on the first.
+    for (i, area) in areas.into_iter().enumerate() {
+        let start = Pose::opaque(Rect::new(area.x, area.y, 200, 200));
+        let target = TrackTarget {
+            window: WindowId(i as u32 + 1),
+            start,
+            end: start.shifted(300, 0),
+            native_scale: false,
+        };
+        let now = origin.elapsed().as_nanos() as u64;
+        timeline.cancel();
+        timeline.start_or_retarget(i as u64 + 1, now, kind, &[target]);
+        assert!(comp.prepare_transition(
+            &mut timeline,
+            now,
+            None,
+            &[target],
+            &handles,
+            None,
+            kind,
+            false,
+        ));
+        comp.after_placement(&mut timeline, &handles, &[], |_, _, _, b| b);
+    }
+    let end_of = |comp: &HybridCompositor, i: usize| {
+        let mut nodes = comp.stages[i].nodes.values();
+        nodes.find_map(WindowNode::motion_end_ns).unwrap()
+    };
+    let (first, second) = (end_of(&comp, 0), end_of(&comp, 1));
+    assert!(first < second);
+    assert!(comp.stages[0].visible && comp.stages[1].visible);
+    assert!(comp.runs_elsewhere(2) && !comp.stages[0].runs(2));
+
+    // Landed tiles may still wait for their app.
+    let ends = |comp: &HybridCompositor| [0, 1].map(|i| comp.stages[i].has_post_slide_hold());
+    comp.present_frame(&mut timeline, first - 1, None);
+    assert_eq!(ends(&comp), [false, false]);
+    comp.present_frame(&mut timeline, first, None);
+    assert_eq!(ends(&comp), [true, false]);
+
+    // Even a motion without a timeline comes to its end.
+    timeline.cancel();
+    comp.tick_post_slide_hold(second - 1);
+    assert!(!ends(&comp)[1] && !comp.has_landed_tiles(second - 1));
+    assert!(comp.has_landed_tiles(second));
+    comp.tick_post_slide_hold(second);
+    assert!(ends(&comp)[1]);
+    for late_ms in [400, 500] {
+        comp.tick_post_slide_hold(second + late_ms * 1_000_000);
+    }
+    assert!(!comp.is_visible());
+    for hwnd in windows {
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd) };
+    }
+}
+
+#[test]
+fn a_hidden_resize_counts_as_painted_after_a_while_but_is_still_checked() {
+    let area = Rect::new(0, 0, 640, 360);
+    let display = test_display("primary", true, area, 96, 60);
+    let mut comp = HybridCompositor::new(&[display], Instant::now(), Default::default()).unwrap();
+    let (quick, slow, covered) = (WindowId(1), WindowId(2), WindowId(3));
+    comp.paint_ns.insert(slow, 400_000_000);
+    comp.mark_hidden_resize(&[quick, slow]);
+    comp.mark_pending_hidden_paint(&[covered]);
+    let now = comp.origin.elapsed().as_nanos() as u64;
+    let left = |w| comp.pending_hidden_paint[&w].saturating_sub(now) / 1_000_000;
+    assert!((400..=450).contains(&left(quick)));
+    assert!((750..=800).contains(&left(slow)), "twice its usual time");
+    assert_eq!(comp.pending_hidden_paint[&covered], NEVER_NS);
+}
+
+/// A hidden overlay that lost its tiles at once would flash the wallpaper.
+#[test]
+fn a_hidden_stage_keeps_its_tiles_until_it_has_left_the_screen() {
+    let area = Rect::new(0, 0, 640, 360);
+    let display = test_display("primary", true, area, 96, 60);
+    let mut comp = HybridCompositor::new(&[display], Instant::now(), Default::default()).unwrap();
+    let window = WindowId(1);
+    stage_exit_fixture(&mut comp, window, area);
+    let begin = |comp: &mut HybridCompositor| {
+        let stage = &mut comp.stages[0];
+        stage.visible = true;
+        let node = stage.nodes.get_mut(&window).unwrap();
+        node.attached_to_scene = true;
+        node.sm.apply(NodeEvent::BeginPrepare {
+            generation: 1,
+            now_ns: 0,
+        });
+    };
+    let keeps = |comp: &HybridCompositor| {
+        let node = &comp.stages[0].nodes[&window];
+        (node.attached_to_scene, node.has_source_backing())
+    };
+    begin(&mut comp);
+
+    // The user clicked: the stage fades, and nothing jumps back meanwhile.
+    comp.fade_out(1_000_000);
+    assert!(comp.is_visible() && !comp.stages[0].has_active_nodes());
+    comp.fade_out(20_000_000);
+    comp.tick_post_slide_hold(1_000_000 + stage::FADE_NS - 1);
+    assert!(comp.is_visible());
+    let gone_ns = 1_000_000 + stage::FADE_NS;
+    comp.tick_post_slide_hold(gone_ns);
+    assert!(!comp.is_visible() && comp.is_leaving());
+    assert_eq!(keeps(&comp), (true, true));
+
+    comp.empty_hidden_stages(gone_ns + 30_000_000);
+    assert_eq!(keeps(&comp), (true, true), "DWM may still show it");
+    comp.empty_hidden_stages(gone_ns + 60_000_000);
+    assert!(!comp.is_leaving());
+    assert_eq!(keeps(&comp), (false, false));
+
+    // A command that comes sooner clears the stage itself, with its own tiles.
+    begin(&mut comp);
+    comp.cancel_and_hide();
+    assert!(comp.is_leaving() && !comp.is_visible());
+    let mut timeline = MotionTimeline::with_capacity(1);
+    comp.stages[0].begin_transition(&mut timeline, false);
+    assert!(!comp.is_leaving());
+    assert!(!keeps(&comp).0);
+}
+
+/// Its captures end once it is done, but the app may still change.
+#[test]
+fn a_finished_tile_follows_its_window_while_a_neighbor_waits() {
+    let area = Rect::new(0, 0, 640, 360);
+    let display = test_display("primary", true, area, 96, 60);
+    let mut comp = HybridCompositor::new(&[display], Instant::now(), Default::default()).unwrap();
+    let (done, waits) = (WindowId(1), WindowId(2));
+    stage_exit_fixture(&mut comp, done, Rect::new(0, 0, 320, 360));
+    stage_exit_fixture(&mut comp, waits, Rect::new(320, 0, 320, 360));
+    let app = unsafe {
+        windows::Win32::UI::WindowsAndMessaging::CreateWindowExW(
+            Default::default(),
+            w!("STATIC"),
+            w!("a finished app"),
+            Default::default(),
+            0,
+            0,
+            320,
+            360,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    let stage = &mut comp.stages[0];
+    stage.visible = true;
+    stage
+        .nodes
+        .get_mut(&waits)
+        .unwrap()
+        .sm
+        .apply(NodeEvent::BeginPrepare {
+            generation: 1,
+            now_ns: 0,
+        });
+    let node = stage.nodes.get_mut(&done).unwrap();
+    node.hwnd = app.0 as isize;
+    for event in [
+        NodeEvent::BeginPrepare {
+            generation: 1,
+            now_ns: 0,
+        },
+        NodeEvent::Recover {
+            reason: RecoveryReason::EmergencyStop,
+        },
+        NodeEvent::RecoveryComplete,
+    ] {
+        node.sm.apply(event);
+    }
+    stage.active_generation = 1;
+    stage.pending_reveal_handoffs.push((1, done));
+
+    comp.retire_idle_stages(1);
+    assert!(
+        !comp.stages[0].nodes[&done].follows_window,
+        "the app never proved that it has painted"
+    );
+    let node = comp.stages[0].nodes.get_mut(&done).unwrap();
+    node.validated_reason = Some(HandoffReason::ValidatedFrame);
+    comp.retire_idle_stages(2);
+    let stage = &comp.stages[0];
+    assert!(stage.visible && stage.dissolve_until_ns.is_none());
+    assert!(stage.nodes[&done].follows_window);
+    assert!(!stage.nodes[&waits].follows_window);
+
+    // Its window turns out to be half painted. The good picture is still there.
+    comp.on_capture_event(
+        CaptureEvent::ReadinessRevoked {
+            generation: 1,
+            window: done,
+            monitor_id: 0,
+            frame_seq: 2,
+            reason: crate::render::compositor::diagnostics::RejectReason::DarkBlankFill,
+        },
+        None,
+        3,
+    );
+    let node = &comp.stages[0].nodes[&done];
+    assert!(!node.follows_window && node.live.is_none());
+    assert!(node.sm.is_active(), "it waits again");
+    comp.cancel_and_hide();
+    unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app).unwrap() };
+}
+
+/// The session stops calling `present_frame` once the tiles have landed.
+#[test]
+fn a_late_layout_arrives_after_the_landing_and_the_end_waits_for_it() {
+    const MS: u64 = 1_000_000;
+    let window = WindowId(1);
+    let (mut comp, mut timeline) = grow_electron(123, |_| {});
+    let landed_ns = timeline.scheduled_end_ms().unwrap() * MS;
+    comp.present_frame(&mut timeline, landed_ns + MS, None);
+    assert!(!timeline.is_active() && comp.has_post_slide_hold());
+
+    let (event, frame) = painted_growth(&comp);
+    let came_ns = landed_ns + 40 * MS;
+    comp.on_capture_event(event, frame, came_ns);
+    let shown = |comp: &HybridCompositor| comp.stages[0].nodes[&window].authoritative;
+    comp.tick_post_slide_hold(came_ns + 63 * MS);
+    assert_eq!(shown(&comp), AuthoritativeContent::SourceSnapshot);
+    comp.tick_post_slide_hold(came_ns + 65 * MS);
+    assert_eq!(shown(&comp), AuthoritativeContent::ValidatedDestination);
+
+    // The app confirms it meanwhile. The end does not cut the dissolve short.
+    let node = comp.stages[0].nodes.get_mut(&window).unwrap();
+    node.validated_ready_at_ns = Some(came_ns);
+    node.validated_reason = Some(HandoffReason::ValidatedFrame);
+    comp.tick_post_slide_hold(came_ns + 84 * MS);
+    assert!(comp.stages[0].has_active_nodes());
+    comp.tick_post_slide_hold(came_ns + 100 * MS);
+    assert!(!comp.stages[0].has_active_nodes());
+    comp.cancel_and_hide();
+}
+
+/// The end of the overlay is a dissolve itself. One more before it would double the wait.
+#[test]
+fn a_layout_confirmed_after_the_landing_appears_with_the_end_of_the_overlay() {
+    const MS: u64 = 1_000_000;
+    let window = WindowId(1);
+    let (mut comp, mut timeline) = grow_electron(123, |_| {});
+    let landed_ns = timeline.scheduled_end_ms().unwrap() * MS;
+    comp.present_frame(&mut timeline, landed_ns + MS, None);
+    let (_, mut frame) = painted_growth(&comp);
+    frame.as_mut().unwrap().frame_seq = 1;
+    let came_ns = landed_ns + 40 * MS;
+    comp.on_capture_event(
+        CaptureEvent::FrameReady {
+            generation: 12,
+            window,
+            monitor_id: 0,
+            dominant_bg_bgra: None,
+            edge_bands: None,
+            interior_edge_density: 1.0,
+            content_hash: 5,
+            frame_ns: Some(came_ns),
+            capture_startup_us: None,
+            saw_transient: false,
+            exposed_cells: Some(64),
+            readback_slot: None,
+            frame_seq: 1,
+            frame_token: 1,
+            newest_received_seq: 1,
+            client_paint_ms: None,
+            reason: HandoffReason::ValidatedFrame,
+            is_shown: false,
+        },
+        frame,
+        came_ns,
+    );
+    let node = &comp.stages[0].nodes[&window];
+    assert_eq!(node.authoritative, AuthoritativeContent::SourceSnapshot);
+    comp.tick_post_slide_hold(came_ns + 17 * MS);
+    let stage = &comp.stages[0];
+    assert!(!stage.has_active_nodes());
+    assert!(stage.dissolve_until_ns.is_some(), "it leaves already");
+    comp.cancel_and_hide();
+}
+
+/// A stream of new pictures may delay the end a little, but not forever.
+#[test]
+fn an_app_that_never_stops_painting_cannot_hold_the_overlay() {
+    let window = WindowId(1);
+    let (mut comp, _) = grow_electron(123, |_| {});
+    let node = comp.stages[0].nodes.get_mut(&window).unwrap();
+    let limit_ns = node.plan.unwrap().hard_deadline_ns;
+    for i in 0..200 {
+        node.blend_until_ns = Some(limit_ns.saturating_sub(1_000_000_000) + i * 33_000_000);
+        node.keep_until_blended(12);
+    }
+    assert_eq!(node.plan.unwrap().hard_deadline_ns, limit_ns + 120_000_000);
+    comp.cancel_and_hide();
+}
+
+#[test]
+fn a_window_that_closes_while_the_overlay_leaves_goes_with_it() {
+    let area = Rect::new(0, 0, 640, 360);
+    let display = test_display("primary", true, area, 96, 60);
+    let mut comp = HybridCompositor::new(&[display], Instant::now(), Default::default()).unwrap();
+    let window = WindowId(1);
+    let fixture = |comp: &mut HybridCompositor| {
+        stage_exit_fixture(comp, window, area);
+        let stage = &mut comp.stages[0];
+        stage.visible = true;
+        stage.nodes.get_mut(&window).unwrap().attached_to_scene = true;
+    };
+    let drawn = |comp: &HybridCompositor| {
+        let node = comp.stages[0].nodes.get(&window);
+        node.is_some_and(|n| n.attached_to_scene && n.has_source_backing())
+    };
+    // It closes during the fade, just after it, or in the middle of its own motion.
+    for phase in 0..3 {
+        fixture(&mut comp);
+        match phase {
+            0 => assert!(comp.fade_out(1)),
+            1 => comp.cancel_and_hide(),
+            _ => {
+                let node = comp.stages[0].nodes.get_mut(&window).unwrap();
+                node.sm.apply(NodeEvent::BeginPrepare {
+                    generation: 1,
+                    now_ns: 0,
+                });
+            }
+        }
+        comp.remove_source(window, |_| {});
+        assert!(drawn(&comp), "phase {phase}");
+        comp.cancel_and_hide();
+        assert!(comp.is_leaving());
+        comp.empty_hidden_stages(u64::MAX);
+        assert!(comp.stages[0].nodes.is_empty(), "phase {phase}");
+    }
+    // A stage at rest has nothing to hide.
+    fixture(&mut comp);
+    comp.stages[0].visible = false;
+    comp.remove_source(window, |_| {});
+    assert!(comp.stages[0].nodes.is_empty());
+}
+
+#[test]
+fn only_a_fullscreen_window_loses_its_frame() {
+    let area = Rect::new(0, 40, 1920, 1040);
+    let full = Rect::new(0, 0, 1920, 1080);
+    let tile = Rect::new(8, 48, 1904, 1024);
+    let away = |r: Rect| Rect::new(r.x - 1920, r.y, r.width, r.height);
+    let mut known = EdgeFills::default();
+    let mut framed = |rects| {
+        let config = HybridCompositorConfig::default();
+        let window = (WindowId(1), None, rects);
+        prepare::frame_look(&mut known, &config, (120, area), window, true).framed
+    };
+    assert!(framed([tile, tile]) && framed([away(tile), tile]) && framed([area, area]));
+    // Its workspace slides in or out.
+    assert!(!framed([full, away(full)]) && !framed([away(full), full]));
 }

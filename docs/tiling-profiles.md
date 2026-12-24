@@ -4,7 +4,7 @@ Use the **left Windows key** for MotionWM shortcuts. Each workspace on each moni
 
 | Shortcut | Effect |
 | --- | --- |
-| Left Win alone | Toggle Wincast. |
+| Left Win alone | Open Start, or toggle Wincast while it runs. |
 | Win + V | Open Windows Clipboard History. |
 | Win + Tab | Open Windows Task View. |
 | Win + Ctrl + Left or Right | Switch Windows virtual desktops. |
@@ -16,7 +16,7 @@ Use the **left Windows key** for MotionWM shortcuts. Each workspace on each moni
 | Alt + X | Switch columns and rows, or rotate a stack. Grid and Dwindle switch to rows. |
 | Alt + Tab | Use the Windows switcher. MotionWM follows the selected managed app to its workspace. |
 
-Left Win passes through to Windows. MotionWM handles its assigned shortcuts and suppresses the Start menu for a bare Wincast tap or a managed shortcut. Unassigned Win combinations stay available to Windows, including in resize mode. Right Win retains its native behavior.
+Left Win passes through to Windows. MotionWM handles its assigned shortcuts and suppresses the Start menu for a managed shortcut, and for a lone tap while Wincast runs. Unassigned Win combinations stay available to Windows, including in resize mode. Right Win retains its native behavior.
 
 ## Move a tile with the keyboard
 

@@ -1,4 +1,4 @@
-use crate::config::{Easing, MotionSection};
+use crate::config::{Easing, MotionSection, RendererMode};
 use crate::layout::{Rect, WindowId};
 
 /// Trial-validated motion durations from docs/EXPERIMENTS.md (in milliseconds).
@@ -341,7 +341,6 @@ pub enum FrameStatus {
 enum SlideCurve {
     Preset(Easing),
     Expansion,
-    Reflow,
     Continuation(f64),
 }
 
@@ -366,8 +365,6 @@ impl SlideCurve {
 
     fn sample(self, t: f64) -> f64 {
         match self {
-            // Keep most of the travel linear, with a softer start and finish.
-            Self::Reflow => 0.65 * t + 0.35 * t * t * (3. - 2. * t),
             Self::Preset(easing) => easing.sample(t),
             // Reveal the first few pixels slowly while the new client surface
             // paints, then settle at the original deadline.
@@ -379,7 +376,6 @@ impl SlideCurve {
 
     fn derivative(self, t: f64) -> f64 {
         match self {
-            Self::Reflow => 0.65 + 2.1 * t * (1. - t),
             Self::Preset(easing) => easing.derivative(t),
             Self::Expansion => 2. * t * Easing::Balanced.derivative(t * t),
             Self::Continuation(m) => (1.0 - t) * (m + t * (4.0 - 3.0 * m + t * (1.0 + 5.0 * t))),
@@ -404,21 +400,6 @@ impl SlideTiming {
     pub fn derivative(self, t: f64) -> f64 {
         self.curve.derivative(t)
     }
-    /// Switch layouts halfway across the screen. With a fast easing the
-    /// clip can already be almost fully open halfway through the duration.
-    pub(crate) fn reshape_cut_delay_ns(self) -> u64 {
-        let (mut lo, mut hi) = (0.0, 1.0);
-        for _ in 0..16 {
-            let mid = (lo + hi) * 0.5;
-            if self.sample(mid) < 0.5 {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        (hi * self.duration_ns as f64) as u64
-    }
-
     pub(crate) fn with_reshape_axis(self, shrinking: bool) -> Self {
         if self.shared_axes {
             return self;
@@ -454,20 +435,8 @@ pub struct MotionTimeline {
     motion: MotionSection,
     started_ns: u64,
     duration_ns: u64,
+    home: Option<Rect>,
     tracks: Vec<MotionTrack>,
-}
-
-pub(crate) fn compressed_cold_close_duration_ns(configured_ns: u64, wait_ns: u64) -> u64 {
-    const START_NS: u64 = 120_000_000;
-    const SPAN_NS: u64 = 450_000_000 - START_NS;
-    if configured_ns == 0 || wait_ns <= START_NS {
-        return configured_ns;
-    }
-    let two_thirds = (u128::from(configured_ns) * 2 / 3) as u64;
-    let min_visible = two_thirds.max(150_000_000).min(configured_ns);
-    let elapsed = (wait_ns - START_NS).min(SPAN_NS);
-    let reduction = u128::from(configured_ns - min_visible) * u128::from(elapsed);
-    configured_ns - (reduction / u128::from(SPAN_NS)) as u64
 }
 
 impl MotionTimeline {
@@ -484,11 +453,16 @@ impl MotionTimeline {
             motion: MotionSection::default(),
             started_ns: 0,
             duration_ns: 0,
+            home: None,
             tracks: Vec::with_capacity(max_tracks),
         }
     }
 
     /// Changing timing invalidates the current interpolation and its pending samples.
+    pub(crate) fn motion(&self) -> MotionSection {
+        self.motion
+    }
+
     pub fn set_motion(&mut self, motion: MotionSection) {
         if self.motion != motion {
             self.cancel();
@@ -514,26 +488,13 @@ impl MotionTimeline {
         self.phase != Phase::Idle
     }
 
-    pub(crate) fn defer_launch(&mut self, paint_deadline_ns: Option<u64>) {
+    pub(crate) fn defer_launch(&mut self) {
         if self.is_active() {
-            // Keep a fixed watchdog bound while paint is pending. Launch
+            // Keep a fixed watchdog bound while the first image is pending. Launch
             // replaces it with the end of the actual animation.
             self.phase = Phase::Deferred {
-                deadline_ns: paint_deadline_ns
-                    .unwrap_or_else(|| self.started_ns.saturating_add(self.duration_ns)),
+                deadline_ns: self.started_ns.saturating_add(self.duration_ns),
             };
-        }
-    }
-
-    #[cfg(windows)]
-    pub(crate) fn use_native_reflow(&mut self) {
-        // A shrink may share a moving edge with a reshape. Use the same
-        // continuation slope and easing for every track in the transaction.
-        if matches!(self.slide_curve, SlideCurve::Preset(Easing::EaseOut)) {
-            self.slide_curve = SlideCurve::Reflow;
-        }
-        for track in &mut self.tracks {
-            track.curve = self.slide_curve;
         }
     }
 
@@ -545,31 +506,40 @@ impl MotionTimeline {
             .map(|t| t.current)
     }
 
+    /// Moves the start of a fresh motion to the first frame the user can see.
     #[cfg(windows)]
-    pub(crate) fn start_ready_swap(&mut self, now_ns: u64) {
+    pub(crate) fn start_when_visible(&mut self, visible_ns: u64) {
         if self.is_fresh_start() && !self.is_deferred() {
-            self.started_ns = self.started_ns.max(now_ns);
+            self.started_ns = self.started_ns.max(visible_ns);
+            self.slide_lead_ns = None;
+        }
+    }
+
+    /// Lets a redirected motion begin later, from where it stands on screen.
+    #[cfg(windows)]
+    pub(crate) fn advance_start_to(&mut self, frame_ns: u64) {
+        if self.is_active() && !self.is_deferred() {
+            self.started_ns = self.started_ns.max(frame_ns);
+            self.slide_lead_ns = None;
+        }
+    }
+
+    /// The interrupted motion went on while the new one was prepared.
+    #[cfg(windows)]
+    pub(crate) fn move_start(&mut self, window: WindowId, pose: Pose) {
+        if let Some(track) = self.tracks.iter_mut().find(|t| t.window == window) {
+            track.start = pose;
+            track.current = pose;
         }
     }
 
     pub(crate) fn launch_deferred(&mut self, launch_ns: u64) {
-        self.launch_deferred_with_duration(launch_ns, self.duration_ns);
-    }
-
-    pub(crate) fn launch_deferred_with_duration(&mut self, launch_ns: u64, duration_ns: u64) {
         if self.is_deferred() {
-            if duration_ns > 0 {
-                self.duration_ns = duration_ns;
-            }
             self.started_ns = launch_ns;
             self.sampled_t = 0.0;
             self.composed_ns = None;
             self.phase = Phase::Running;
         }
-    }
-
-    pub(crate) fn deferred_started_ns(&self) -> Option<u64> {
-        self.is_deferred().then_some(self.started_ns)
     }
 
     pub(crate) fn is_deferred(&self) -> bool {
@@ -611,6 +581,34 @@ impl MotionTimeline {
     #[cfg(windows)]
     pub(crate) fn uses_glide(&self) -> bool {
         self.motion.window_easing == Easing::Glide
+    }
+
+    /// Whether both workspaces move when an app takes the user to another one.
+    pub(crate) fn moves_workspaces(&self) -> bool {
+        self.motion.effective_renderer() == RendererMode::Hybrid
+    }
+
+    /// The display that all windows of this motion belong to. A workspace that slides
+    /// passes over the neighbor display's coordinates without being seen there.
+    #[cfg(windows)]
+    pub(crate) fn home(&self) -> Option<Rect> {
+        self.home
+    }
+
+    pub(crate) fn set_home(&mut self, area: Rect) {
+        self.home = Some(area);
+    }
+
+    /// Where the windows of an unfinished motion are now, and where they are going.
+    pub(crate) fn unfinished(
+        &self,
+        now_ns: u64,
+    ) -> impl Iterator<Item = (WindowId, Pose, Pose)> + '_ {
+        let moving = self.is_before_deadline(now_ns);
+        self.tracks
+            .iter()
+            .filter(move |_| moving)
+            .map(|t| (t.window, t.current, t.end))
     }
 
     pub(crate) fn fades_workspaces(&self) -> bool {
@@ -825,6 +823,7 @@ impl MotionTimeline {
         self.generation = generation;
         self.started_ns = now_ns;
         self.duration_ns = duration_ns;
+        self.home = None;
 
         if targets.is_empty() || self.duration_ns == 0 {
             self.cancel();

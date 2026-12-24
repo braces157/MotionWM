@@ -1,4 +1,4 @@
-use super::launch::attach_cloaked_live_thumbnail;
+use super::launch::{MAX_START_LEAD_NS, attach_cloaked_live_thumbnail};
 use super::planning::{ResizeKind, StageLaunch};
 use super::*;
 
@@ -18,6 +18,20 @@ impl HybridCompositor {
         }) else {
             return;
         };
+        // Like every other motion, a slide starts with the first frame the user can see.
+        // Otherwise it would begin in the middle of the way.
+        if timeline.is_fresh_start() && !self.interrupts {
+            let refresh_ns = stage
+                .refresh_hz
+                .filter(|&hz| hz > 1)
+                .map_or(0, |hz| 1_000_000_000 / u64::from(hz));
+            let lead_ns = refresh_ns.min(MAX_START_LEAD_NS);
+            let now_ns = self.origin.elapsed().as_nanos() as u64;
+            let shown_ns = self.stage_shown_ns.saturating_add(lead_ns);
+            timeline.start_when_visible(shown_ns.max(now_ns.saturating_add(lead_ns / 2)));
+        } else if let Some(frame_ns) = win_sched::last_composed_ns(&self.dev.dcomp, self.origin) {
+            timeline.advance_start_to(frame_ns);
+        }
         let Some(timing) = timeline.compositor_timing(stage.refresh_hz) else {
             stage.static_fallback = true;
             return;
@@ -81,10 +95,13 @@ impl HybridCompositor {
         let mut stage_max_hard_deadline_ns = 0u64;
 
         for node in stage.nodes.values_mut() {
-            if !node.sm.is_active() || hidden_windows.contains(&node.window) {
+            if !node.sm.is_active()
+                || hidden_windows.contains(&node.window)
+                || !workspace_area.overlaps(node.end_pose.rect)
+            {
                 continue;
             }
-            let pending_paint = self.pending_hidden_paint.contains(&node.window);
+            let pending_paint = self.pending_hidden_paint.contains_key(&node.window);
             if !node.shape.exposes_new_pixels() && !pending_paint {
                 continue;
             }
@@ -116,6 +133,7 @@ impl HybridCompositor {
             node.plan = Some(plan);
             stage_max_hard_deadline_ns = stage_max_hard_deadline_ns.max(plan.hard_deadline_ns);
             if plan.wait_reason.is_some() {
+                node.page_is_old = node.engine_hint == ClientEngineHint::ChromiumElectron;
                 capture_targets.push(launch.capture_target(
                     node,
                     hwnd,

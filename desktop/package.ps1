@@ -16,14 +16,15 @@ $version = & (Join-Path $PSScriptRoot 'version.ps1') -Out (Join-Path $root 'targ
 # this PC stay out.
 $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
 $sysroot = rustc --print sysroot
+$target = 'x86_64-pc-windows-msvc'
 $flags = @('-Ctarget-feature=+crt-static', "--remap-path-prefix=$cargoHome=cargo", "--remap-path-prefix=$sysroot=rust",
     "--remap-path-prefix=$root=motionwm", '-Clink-arg=/PDBALTPATH:motionwm.pdb')
 $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]0x1f
 try {
-    cargo build --release --locked --bin motionwm --manifest-path (Join-Path $root 'Cargo.toml') --target-dir (Join-Path $dist 'build')
+    cargo build --release --locked --bin motionwm --target $target --manifest-path (Join-Path $root 'Cargo.toml') --target-dir (Join-Path $dist 'build')
     if ($LASTEXITCODE) { throw 'The engine did not build.' }
 } finally { $env:CARGO_ENCODED_RUSTFLAGS = $null }
-Copy-Item -LiteralPath (Join-Path $dist 'build\release\motionwm.exe') -Destination $app
+Copy-Item -LiteralPath (Join-Path $dist "build\$target\release\motionwm.exe") -Destination $app
 & (Join-Path $PSScriptRoot 'build-tray.ps1') -Destination (Join-Path $app 'MotionWMTray.exe')
 & (Join-Path $PSScriptRoot 'build-settings.ps1') -Destination (Join-Path $app 'MotionWMSettings.exe')
 foreach ($file in 'config.example.toml', 'LICENSE-MIT', 'LICENSE-APACHE') {

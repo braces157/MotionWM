@@ -155,7 +155,8 @@ sealed class MotionWMTray : ApplicationContext
         if (failure != null)
         {
             // A crash leaves the windows of other workspaces hidden. Its journal knows them.
-            try { await RunEngine("recover"); }
+            // If another session runs, they are its own.
+            try { await RunEngine("recover --unless-running"); }
             catch (Exception) { /* The next start tries again. */ }
         }
         session = null;

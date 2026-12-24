@@ -5,9 +5,12 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $target = 'x86_64-pc-windows-msvc'
 $manifest = Join-Path $root 'Cargo.toml'
-$used = cargo tree --locked --manifest-path $manifest -e normal --target $target --prefix none --format '{p}' |
-    ForEach-Object { ($_ -split ' ')[0..1] -join ' ' } | Sort-Object -Unique
-$packages = (cargo metadata --locked --manifest-path $manifest --format-version 1 --filter-platform $target | ConvertFrom-Json).packages |
+$tree = cargo tree --locked --manifest-path $manifest -e normal --target $target --prefix none --format '{p}'
+if ($LASTEXITCODE) { throw 'cargo tree failed.' }
+$metadata = cargo metadata --locked --manifest-path $manifest --format-version 1 --filter-platform $target
+if ($LASTEXITCODE) { throw 'cargo metadata failed.' }
+$used = $tree | ForEach-Object { ($_ -split ' ')[0..1] -join ' ' } | Sort-Object -Unique
+$packages = ($metadata | ConvertFrom-Json).packages |
     Where-Object { $_.source -and $used -contains "$($_.name) v$($_.version)" } | Sort-Object name, version
 $texts = [ordered]@{}
 foreach ($package in $packages) {

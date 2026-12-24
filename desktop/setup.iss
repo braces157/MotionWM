@@ -61,13 +61,22 @@ begin
   end;
 end;
 
+{ Trays from before 0.1.0 have no version, and --exit would start their tiling. }
+function CanExit: Boolean;
+var
+  Version: String;
+begin
+  Result := GetVersionNumbersString(ExpandConstant('{app}\MotionWMTray.exe'), Version)
+    and (Version <> '0.0.0.0');
+end;
+
 { Asks a running copy to restore all windows and exit. Returns what still runs. }
 function CloseRunning: String;
 var
   Code, I: Integer;
 begin
   Result := '';
-  if InUse('MotionWMTray.exe') then
+  if InUse('MotionWMTray.exe') and CanExit then
     Exec(ExpandConstant('{app}\MotionWMTray.exe'), '--exit', '', SW_HIDE, ewWaitUntilTerminated, Code);
   for I := 1 to 20 do
   begin
@@ -88,8 +97,18 @@ end;
 function InitializeUninstall: Boolean;
 var
   Problem: String;
+  Code: Integer;
 begin
   Problem := CloseRunning;
   Result := Problem = '';
-  if not Result then SuppressibleMsgBox(Problem, mbError, MB_OK, IDOK);
+  if not Result then
+  begin
+    SuppressibleMsgBox(Problem, mbError, MB_OK, IDOK);
+    exit;
+  end;
+  { Afterwards nothing is left that could show a window that did not answer before. }
+  if Exec(ExpandConstant('{app}\motionwm.exe'), 'recover', '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code <> 0) then
+    Result := SuppressibleMsgBox('{#Name} could not show all of its hidden windows again. ' +
+      'If one of your apps is missing, choose No, close that app and try again.' + #13#10#13#10 +
+      'Uninstall anyway?', mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDYES) = IDYES;
 end;

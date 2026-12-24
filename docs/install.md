@@ -6,7 +6,7 @@ The [installer](https://github.com/braces157/MotionWM/releases/latest) is the ea
 
 It copies MotionWM to `%LOCALAPPDATA%\Programs\MotionWM`, adds a Start menu entry, and starts it at sign-in if you leave that box checked. The first start creates `%APPDATA%\MotionWM\config.toml` from the example. Updates keep this file, and so does removing MotionWM.
 
-An update or removal first asks the running copy to restore your windows and exit. If MotionWM runs as administrator, Windows does not allow that. Choose **Exit** in the tray yourself, then run the installer again.
+An update or removal first asks the running copy to restore your windows and exit. If MotionWM runs as administrator or was built before 0.1.0, that is not possible. Choose **Exit** in the tray yourself, then run the installer again.
 
 ## Install from source
 
@@ -25,6 +25,8 @@ Windows hides key presses from normal programs while an elevated app, such as Ta
 ```powershell
 .\desktop\install.ps1 -StartWithWindows -RunAsAdmin
 ```
+
+The installer and the uninstaller leave this task alone, because only an administrator can remove it. If you want to get rid of it, [delete it yourself](rollback.md#disable-automatic-startup).
 
 ## The tray icon
 

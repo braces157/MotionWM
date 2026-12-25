@@ -105,7 +105,7 @@ impl HybridCompositor {
                 let look = super::prepare::frame_look(
                     &mut self.edge_fills,
                     &self.config,
-                    (stage.scale.dpi_x, stage.area),
+                    (stage.scale, stage.area),
                     (window, Some(hwnd), [ext; 2]),
                     active,
                 );
@@ -152,6 +152,8 @@ impl HybridCompositor {
                 engine_hint: query_client_engine_hint(hwnd),
                 shows_layout: false,
                 layout_is_old: false,
+                is_new: false,
+                had_page: false,
             });
         }
         self.edge_fills.read_screen(unread);

@@ -198,6 +198,8 @@ struct WindowPoolState<T> {
     edge_bands: Option<SafeEdgeBands>,
     baseline_edge_density: f32,
     variants: Vec<WindowSlot<T>>,
+    /// Sizes whose picture had to go, newest last. Only the diagnostics want to know.
+    lost: Vec<((u32, u32), CacheEvictReason)>,
 }
 
 impl<T> Default for WindowPoolState<T> {
@@ -212,8 +214,23 @@ impl<T> Default for WindowPoolState<T> {
             edge_bands: None,
             baseline_edge_density: 0.0,
             variants: Vec::new(),
+            lost: Vec::new(),
         }
     }
+}
+
+fn note_lost(
+    lost: &mut Vec<((u32, u32), CacheEvictReason)>,
+    meta: &GpuTextureMeta,
+    reason: CacheEvictReason,
+) {
+    const MOST: usize = 8;
+    let size = (meta.content_width, meta.content_height);
+    lost.retain(|(other, _)| *other != size);
+    if lost.len() >= MOST {
+        lost.remove(0);
+    }
+    lost.push((size, reason));
 }
 
 impl<T> WindowPoolState<T> {
@@ -234,6 +251,7 @@ impl<T> WindowPoolState<T> {
             let Some((idx, _)) = victim else { break };
             let removed = self.variants.remove(idx);
             stats.record_eviction(removed.meta.byte_size);
+            note_lost(&mut self.lost, &removed.meta, CacheEvictReason::VariantCap);
             *last_evict_reason = Some(CacheEvictReason::VariantCap);
         }
     }
@@ -451,6 +469,7 @@ impl<T> TexturePoolCore<T> {
                 let expired = now.saturating_duration_since(slot.meta.captured_at) > ttl;
                 if expired && can_evict(&slot.payload) {
                     self.stats.record_eviction(slot.meta.byte_size);
+                    note_lost(&mut st.lost, &slot.meta, CacheEvictReason::ExpiredTtl);
                     self.last_evict_reason = Some(CacheEvictReason::ExpiredTtl);
                     false
                 } else {
@@ -617,6 +636,26 @@ impl<T> TexturePoolCore<T> {
     ) -> Option<(&GpuTextureMeta, &T)> {
         let fits = |m: &GpuTextureMeta| m.matches_size_and_scale(width, height, scale);
         self.newest(window, title_hash, now, fits)
+    }
+
+    /// Why [`Self::lookup_layout`] has found nothing.
+    pub fn why_unknown(
+        &self,
+        window: WindowId,
+        (width, height): (i32, i32),
+        scale: SnapshotScale,
+    ) -> &'static str {
+        let Some(st) = self.windows.get(&window) else {
+            return "NeverSeen";
+        };
+        let fits = |m: &GpuTextureMeta| m.matches_size_and_scale(width, height, scale);
+        if st.variants.iter().any(|slot| fits(&slot.meta)) {
+            return "OtherTitle";
+        }
+        let near = |a: u32, b: i32| (a as i32).abs_diff(b) <= POOL_SIZE_TOLERANCE_PX as u32;
+        let mut lost = st.lost.iter().rev();
+        lost.find(|((w, h), _)| near(*w, width) && near(*h, height))
+            .map_or("NewSize", |(_, reason)| reason.as_str())
     }
 
     /// The newest picture of `window` at any size, for a window that has resized
@@ -905,6 +944,7 @@ impl<T> TexturePoolCore<T> {
             if let Some(st) = self.windows.get_mut(&victim_win) {
                 let removed = st.variants.remove(victim_idx);
                 self.stats.record_eviction(removed.meta.byte_size);
+                note_lost(&mut st.lost, &removed.meta, reason);
                 self.last_evict_reason = Some(reason);
                 st.last_known_good_idx = newest_valid_index(&st.variants);
             }

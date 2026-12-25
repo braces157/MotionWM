@@ -18,8 +18,10 @@
 
 use super::handoff::TileTransitionShape;
 
+pub mod content;
 pub mod fitted;
 pub mod frame;
+pub mod glass;
 #[cfg(windows)]
 mod layers;
 #[cfg(test)]
@@ -70,7 +72,14 @@ impl AuthoritativeLayerPlan {
     ) -> Self {
         Self {
             content,
-            show_backdrop_bands: shape.exposes_new_pixels() || shape == TileTransitionShape::Shrink,
+            // A new live picture is empty in its first frames, and shows a color until then.
+            show_backdrop_bands: shape.exposes_new_pixels()
+                || shape == TileTransitionShape::Shrink
+                || (shape == TileTransitionShape::PopIn
+                    && matches!(
+                        content,
+                        AuthoritativeContent::None | AuthoritativeContent::LiveWindow
+                    )),
             source_covers_end,
         }
     }
@@ -151,8 +160,9 @@ use {
     },
     crate::render::d3d11::D3d11Context,
     crate::timeline::{Pose, SlideTiming},
-    fitted::{Fitted, FrozenBands},
+    fitted::{Fitted, FrozenBands, Picture},
     frame::{FrameLook, FrameSkins, WindowFrame},
+    glass::{Backing, Glass, Hides, Passing, Veil},
     layers::WaitingFrame,
     std::rc::Rc,
     windows::Win32::Foundation::{E_FAIL, POINT},
@@ -191,7 +201,7 @@ impl Drop for SharedThumbHandle {
 /// Backing storage for a frozen or cached still layer.
 pub enum StillSource {
     /// Immutable-while-displayed DirectComposition GPU surface from `GpuTexturePool`.
-    GpuSurface(Rc<IDCompositionSurface>),
+    GpuSurface(Rc<Picture>),
     /// The window as DWM last composed it, for tiles without a fresh GPU snapshot.
     DwmFrozen(FrozenBands),
 }
@@ -199,7 +209,7 @@ pub enum StillSource {
 #[cfg(windows)]
 /// A picture of the app at the tile's new size.
 pub struct SizedFrame {
-    pub surface: Rc<IDCompositionSurface>,
+    pub surface: Rc<Picture>,
     pub size: (i32, i32),
     /// Set for an earlier picture of this size, which never authorizes the handoff.
     pub earlier: Option<Earlier>,
@@ -255,6 +265,16 @@ pub struct LiveThumbVisual {
 }
 
 #[cfg(windows)]
+/// What is known about a window that has just opened.
+#[derive(Copy, Clone, Default)]
+pub struct Opening {
+    /// The app had time to paint the size that the window opened with.
+    pub had_page: bool,
+    /// Until then, Windows zooms the window in, and a live picture of it would do that too.
+    pub zoomed_ns: u64,
+}
+
+#[cfg(windows)]
 /// Persistent per-window DirectComposition scene node reused across transitions.
 pub struct WindowNode {
     pub window: WindowId,
@@ -274,11 +294,15 @@ pub struct WindowNode {
     pub engine_hint: ClientEngineHint,
     pub category: TransitionCategory,
     pub was_uncloaked: bool,
+    pub opening: Opening,
     pub needs_snapshot_sync: bool,
     pub validated_ready_at_ns: Option<u64>,
     /// A picture of the new size has to wait until then, see [`Self::show_frame`].
     pub swap_after_ns: u64,
     waiting_frame: Option<WaitingFrame>,
+    /// What the app has painted for a size that the tile only passes. See
+    /// [`Self::show_passing_size`].
+    passing: Option<(Rc<Picture>, (i32, i32))>,
     /// Shows an old picture of the new size, which the app replaces once it paints.
     pub shows_old_layout: bool,
     /// The newest frame of the app still shows its old page at the new size.
@@ -292,7 +316,7 @@ pub struct WindowNode {
     /// commit of the new one.
     interrupted: Option<NodeMotion>,
     /// Height of the app's status bar, once its edges are known.
-    pub(crate) edge_bars: Option<fitted::EdgeBars>,
+    pub(crate) edge_bars: fitted::SeenBars,
     /// When the image on screen finishes dissolving into a newer one.
     pub blend_until_ns: Option<u64>,
     pub validated_reason: Option<HandoffReason>,
@@ -329,7 +353,10 @@ pub struct WindowNode {
     source_backing: Option<StillSource>,
     // Keeps replaced pixels alive while they are still fading out.
     detached_source: Option<StillSource>,
-    fading_surface: Option<Rc<IDCompositionSurface>>,
+    fading_surface: Option<Rc<Picture>>,
+    /// How the content moved in the picture that another command interrupts.
+    carried: Option<fitted::Margins>,
+    ways: content::Ways,
     pub source_content_size: (i32, i32),
     source_covers_end: bool,
 
@@ -345,12 +372,22 @@ pub struct WindowNode {
     // over `source_layer`.
     validated_layer: IDCompositionVisual2,
     validated_image: Option<Fitted>,
-    validated_surface: Option<Rc<IDCompositionSurface>>,
+    validated_surface: Option<Rc<Picture>>,
 
     /// The shadow below the content and the border above it.
     frame: WindowFrame,
     /// How far the content stays inside the tile, below the border.
     clip_inset: f32,
+    clip_radius: f32,
+    /// Lies right below this tile while it passes over others.
+    glass: Option<Glass>,
+    needs_glass: bool,
+    /// How much of them it hides, from the start to the end of the motion.
+    hides_below: (f32, f32),
+    /// Where it lies over them on the way.
+    veil: Veil,
+    /// How strong its border and its shadow are, from the start to the end of the motion.
+    framed: (f32, f32),
 }
 
 #[cfg(windows)]
@@ -442,6 +479,7 @@ impl WindowNode {
             body.AddVisual(&source_layer, false, None)?;
             body.AddVisual(&live_slot, false, None)?;
             body.AddVisual(&validated_layer, false, None)?;
+            body.AddVisual(frame.shared(), false, None)?;
             body.AddVisual(&follow_slot, false, None)?;
             // The shadow would shine through a window that fades layer by layer.
             group.SetOpacityMode(DCOMPOSITION_OPACITY_MODE_LAYER)?;
@@ -468,16 +506,18 @@ impl WindowNode {
             engine_hint: ClientEngineHint::Unknown,
             category: TransitionCategory::SmallAdjustment,
             was_uncloaked: false,
+            opening: Opening::default(),
             needs_snapshot_sync: false,
             validated_ready_at_ns: None,
             swap_after_ns: 0,
             waiting_frame: None,
+            passing: None,
             shows_old_layout: false,
             page_is_old: false,
             placed_ns: None,
             motion: None,
             interrupted: None,
-            edge_bars: None,
+            edge_bars: fitted::SeenBars::default(),
             blend_until_ns: None,
             validated_reason: None,
             has_validated_gpu_surface: false,
@@ -503,6 +543,8 @@ impl WindowNode {
             source_backing: None,
             detached_source: None,
             fading_surface: None,
+            carried: None,
+            ways: content::Ways::default(),
             source_content_size: (0, 0),
             source_covers_end: false,
             live_slot,
@@ -515,6 +557,12 @@ impl WindowNode {
             validated_surface: None,
             frame,
             clip_inset: 0.0,
+            clip_radius: 0.0,
+            glass: None,
+            needs_glass: false,
+            hides_below: (1.0, 1.0),
+            veil: Veil::default(),
+            framed: (1.0, 1.0),
         })
     }
 
@@ -534,7 +582,8 @@ impl WindowNode {
             self.clip.SetLeft2(self.clip_inset)?;
             self.clip.SetTop2(self.clip_inset)?;
         }
-        apply_clip_radii(&self.clip, look.radius_px() - self.clip_inset)
+        self.clip_radius = look.radius_px() - self.clip_inset;
+        apply_clip_radii(&self.clip, self.clip_radius)
     }
 
     pub fn set_backdrop_color(&mut self, gpu: &D3d11Context, bgra: [u8; 4]) -> Result<bool> {
@@ -602,6 +651,7 @@ impl WindowNode {
         self.validated_ready_at_ns = None;
         self.swap_after_ns = 0;
         self.waiting_frame = None;
+        self.passing = None;
         self.shows_old_layout = false;
         self.page_is_old = false;
         self.placed_ns = None;
@@ -619,6 +669,13 @@ impl WindowNode {
         self.engine_hint = ClientEngineHint::Unknown;
         self.category = TransitionCategory::SmallAdjustment;
         self.was_uncloaked = false;
+        self.opening = Opening::default();
+    }
+
+    /// The tile of a new window that shows only the app's color, because the app has not
+    /// painted this size yet.
+    pub fn is_bare(&self) -> bool {
+        self.shape == TileTransitionShape::PopIn && self.authoritative == AuthoritativeContent::None
     }
 
     pub fn has_source_backing(&self) -> bool {
@@ -685,6 +742,8 @@ impl WindowNode {
     /// Takes the image on screen. The window behind it may not have painted the
     /// interrupted size yet, so a new picture of it could be half black.
     pub fn take_visible_still(&mut self) -> Option<CarriedStill> {
+        let shown = self.validated_image.as_ref().or(self.source_image.as_ref());
+        self.carried = shown.map(Fitted::margins);
         let (still, dpi) = match self.authoritative {
             AuthoritativeContent::SourceSnapshot => {
                 (self.source_backing.take()?, self.source_backing_dpi)

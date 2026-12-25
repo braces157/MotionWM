@@ -1,7 +1,7 @@
 {
   "name": "move-and-follow",
   "description": "Atomic move-and-follow across local workspaces and across both monitors (including negative X portrait coordinates) with zero intermediate blank layout.",
-  "source_note": "fixture-only geometry matching docs/DESKTOP.md snapshot; no live handles or window titles",
+  "source_note": "made-up geometry of two displays, no real windows or titles",
   "initial_focused_monitor": "primary",
   "monitors": [
     {

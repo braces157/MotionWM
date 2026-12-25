@@ -7,7 +7,7 @@ pub use bindings::ModeChange;
 pub use sequence::KeyboardInput;
 use std::time::{Duration, Instant};
 
-/// Win32 virtual key codes used by the native keyboard router (matching docs/DESKTOP.md).
+/// Win32 virtual key codes used by the native keyboard router.
 pub mod vk {
     pub const LWIN: u16 = 0x5B;
     pub const RWIN: u16 = 0x5C;
@@ -80,6 +80,10 @@ pub enum InputAction {
     ToggleWincast,
     /// Dispatch a workspace/window manager command.
     Command(ManagerCommand),
+    /// The same command once more from a key that stays down.
+    Repeat(ManagerCommand),
+    /// A key that repeats its command is up again.
+    Release,
     /// Request redraw (Alt + Shift + R).
     Redraw,
     /// Reload TOML configuration (Alt + Shift + O).
@@ -309,10 +313,10 @@ impl HotkeyRouter {
         if !ev.is_key_down {
             self.keys[index] = KeyState::Up;
             return match state {
-                KeyState::Consumed
-                | KeyState::Resize
-                | KeyState::WorkspaceDigit
-                | KeyState::PreviousGesture => KeyDecision::plain(InputAction::Consume),
+                KeyState::Resize => KeyDecision::plain(InputAction::Release),
+                KeyState::Consumed | KeyState::WorkspaceDigit | KeyState::PreviousGesture => {
+                    KeyDecision::plain(InputAction::Consume)
+                }
                 _ => pass,
             };
         }
@@ -332,14 +336,12 @@ impl HotkeyRouter {
                 return KeyDecision::plain(InputAction::Consume);
             }
             KeyState::Resize => {
-                let action = self.binding(ev.vk);
-                return KeyDecision::plain(
-                    if matches!(action, InputAction::Command(ManagerCommand::Resize { .. })) {
-                        action
-                    } else {
-                        InputAction::Consume
-                    },
-                );
+                return KeyDecision::plain(match self.binding(ev.vk) {
+                    InputAction::Command(command @ ManagerCommand::Resize { .. }) => {
+                        InputAction::Repeat(command)
+                    }
+                    _ => InputAction::Consume,
+                });
             }
             KeyState::WorkspaceDigit => return KeyDecision::plain(InputAction::Consume),
             KeyState::PreviousGesture
@@ -723,6 +725,36 @@ mod tests {
             assert_eq!(send(key, true, 700).action, InputAction::Consume);
             assert_eq!(send(key, false, 720).action, InputAction::Consume);
         }
+    }
+
+    #[test]
+    fn a_resize_key_that_stays_down_repeats_and_a_second_tap_does_not() {
+        let mut router = HotkeyRouter::default();
+        let mut key = |vk, is_key_down| router.on_key(KeyEvent { vk, is_key_down });
+        let wider = ManagerCommand::Resize {
+            axis: ResizeAxis::Width,
+            delta_percent: 2,
+        };
+        key(vk::LALT, true);
+        for _ in 0..2 {
+            assert_eq!(key(vk::OEM_PLUS, true), InputAction::Command(wider));
+            assert_eq!(key(vk::OEM_PLUS, true), InputAction::Repeat(wider));
+            assert_eq!(key(vk::OEM_PLUS, true), InputAction::Repeat(wider));
+            assert_eq!(key(vk::OEM_PLUS, false), InputAction::Release);
+        }
+        key(vk::OEM_PLUS, true);
+        key(vk::LALT, false);
+        assert_eq!(key(vk::OEM_PLUS, true), InputAction::Consume);
+        assert_eq!(key(vk::OEM_PLUS, false), InputAction::Release);
+        assert_eq!(
+            key(vk::OEM_PLUS, false),
+            InputAction::PassThrough,
+            "only once"
+        );
+        assert_eq!(
+            KeyboardInput::single(InputAction::Repeat(wider)).single_command(),
+            Some(wider)
+        );
     }
 
     #[test]

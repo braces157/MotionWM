@@ -188,6 +188,29 @@ pub(crate) mod win_sched {
         Ok(anim)
     }
 
+    /// Follows any `value` of the progress in straight pieces that take less than a frame.
+    pub(crate) fn create_animation_along(
+        device: &IDCompositionDesktopDevice,
+        timing: SlideTiming,
+        begin_qpc: i64,
+        value: impl Fn(f64) -> f32,
+    ) -> Result<IDCompositionAnimation> {
+        let seconds = timing.duration_ns.max(1) as f64 / 1e9;
+        let step = seconds / ANIMATION_SEGMENTS as f64;
+        let knot = |i: usize| value(timing.sample(i as f64 / ANIMATION_SEGMENTS as f64));
+        unsafe {
+            let anim = device.CreateAnimation()?;
+            anim.SetAbsoluteBeginTime(begin_qpc)?;
+            for i in 0..ANIMATION_SEGMENTS {
+                let (from, to) = (knot(i), knot(i + 1));
+                let slope = (f64::from(to - from) / step) as f32;
+                anim.AddCubic(i as f64 * step, from, slope, 0.0, 0.0)?;
+            }
+            anim.End(seconds, value(1.0))?;
+            Ok(anim)
+        }
+    }
+
     pub(crate) fn apply_linear_opacity_ramp(
         device: &IDCompositionDesktopDevice,
         origin: Instant,

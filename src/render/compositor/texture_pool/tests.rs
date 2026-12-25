@@ -182,6 +182,34 @@ fn never_evicts_actively_displayed_textures_and_prioritizes_visible_windows() {
 }
 
 #[test]
+fn the_pool_knows_why_it_has_no_picture_of_a_size() {
+    let config = TexturePoolConfig {
+        max_variants_per_window: 2,
+        ttl: Duration::from_secs(60),
+        ..Default::default()
+    };
+    let mut pool: TexturePoolCore<Rc<&'static str>> = TexturePoolCore::new(config);
+    let t0 = Instant::now();
+    let is_free = |p: &Rc<_>| Rc::strong_count(p) == 1;
+    let why = |pool: &TexturePoolCore<_>, size| pool.why_unknown(WindowId(1), size, sdr(168));
+    assert_eq!(why(&pool, (1354, 1736)), "NeverSeen");
+
+    for (at, width) in [(0, 1354), (1, 2729), (2, 900)] {
+        let at = t0 + Duration::from_secs(at);
+        let meta = mk_meta(1, width, 1736, 168, 1, TextureValidity::Valid, at, 10);
+        assert!(pool.insert_validated(meta, Rc::new("page"), is_free));
+    }
+    assert_eq!(why(&pool, (1354, 1736)), "VariantCap");
+    assert_eq!(why(&pool, (2728, 1736)), "OtherTitle");
+    assert_eq!(why(&pool, (1354, 858)), "NewSize");
+    pool.expire(
+        t0 + Duration::from_secs(61) + Duration::from_millis(500),
+        is_free,
+    );
+    assert_eq!(why(&pool, (2729, 1736)), "ExpiredTtl");
+}
+
+#[test]
 fn lookup_detailed_reports_exact_miss_reasons_and_stale_user_content_invalidation() {
     let mut pool: TexturePoolCore<Rc<&'static str>> = TexturePoolCore::default();
     let t0 = Instant::now();
@@ -668,7 +696,7 @@ fn pinned_window_passes_global_preflight_and_rejected_upload_remains_presentable
     assert_eq!(pool.stats(), before);
     assert_eq!(Rc::strong_count(&active), 1);
     let visual = unsafe { dcomp.CreateVisual() }.unwrap();
-    unsafe { visual.SetContent(active.as_ref()) }.unwrap();
+    unsafe { visual.SetContent(&**active) }.unwrap();
     let (_, cached) = pool
         .lookup(window, 64, 64, sdr(96), DESTINATION_CACHE_MAX_AGE)
         .unwrap();

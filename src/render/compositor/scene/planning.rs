@@ -53,8 +53,8 @@ impl StageLaunch {
                         node.end_pose.rect,
                         node.local_path.is_none() && node.source_dpi == self.scale.dpi_x,
                     );
-                let covered_popin =
-                    node.shape == TileTransitionShape::PopIn && node.has_source_backing();
+                let covered_popin = node.shape == TileTransitionShape::PopIn
+                    && (node.has_source_backing() || node.is_bare());
                 // A live view already follows the native surface.
                 (restored, restored || large_shrink || covered_popin)
             }
@@ -180,6 +180,8 @@ impl StageLaunch {
             engine_hint: node.engine_hint,
             shows_layout: node.is_showing_cached_destination(),
             layout_is_old: node.shows_old_layout,
+            is_new: node.is_bare(),
+            had_page: node.opening.had_page,
         }
     }
 }

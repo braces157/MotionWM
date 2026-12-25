@@ -1,9 +1,13 @@
 use super::presentation::{RevealSource, queue_native_reveal};
+use super::stage::live_thumbnail;
 use super::*;
 use crate::render::compositor::diagnostics::RejectReason;
+use crate::render::compositor::validation::SafeEdgeBands;
 
 struct CaptureNode<'a> {
     node: &'a mut WindowNode,
+    /// The overlay that shows the tile.
+    dest: HWND,
     reveals: &'a mut Vec<(u64, WindowId)>,
     was_pending_reveal: bool,
     scale: SnapshotScale,
@@ -11,8 +15,8 @@ struct CaptureNode<'a> {
 
 /// Puts the page's background behind the edges of the app's new picture, for a tile that
 /// is still larger than it. The next motion starts from a `confirmed` picture, so its
-/// edges are read again, which takes a moment.
-fn learn_and_fill(
+/// edges are read again, which takes a moment. Those of another size stand in until then.
+pub(super) fn learn_and_fill(
     dev: &SharedCompositorDevice,
     fills: &mut EdgeFills,
     node: &WindowNode,
@@ -21,13 +25,20 @@ fn learn_and_fill(
 ) {
     let size = (frame.width as i32, frame.height as i32);
     let title = query_window_title_hash(node.hwnd);
-    let larger = node.start_pose.rect.width > size.0 || node.start_pose.rect.height > size.1;
-    let known = larger
-        && fills
-            .find(&dev.gpu, &dev.dcomp, node.window, title, size, (true, true))
-            .is_some_and(|fill| node.fill_gaps(&dev.dcomp, size, &fill).is_ok());
+    // A picture of a size that the tile only passes is smaller than its end, too.
+    let (start, end) = (node.start_pose.rect, node.end_pose.rect);
+    let larger =
+        start.width.max(end.width - 2) > size.0 || start.height.max(end.height - 2) > size.1;
+    let from = captured_edges(node.window, node.hwnd, title, size, node.target_dpi);
+    let known = fills.knows(&from);
+    if larger {
+        let looks = (&dev.gpu, &dev.dcomp);
+        let fill = fills.find_or_guess(looks, node.window, title, size, (true, true));
+        if let Some(fill) = fill {
+            let _ = node.fill_gaps(&dev.dcomp, size, &fill);
+        }
+    }
     if confirmed || (larger && !known) {
-        let from = captured_edges(node.window, node.hwnd, title, size, node.target_dpi);
         fills.send(&dev.gpu, &frame.texture, from);
     }
 }
@@ -74,6 +85,7 @@ impl MonitorStage {
         }
         Some(CaptureNode {
             node,
+            dest: HWND(self.surface.raw_handle() as *mut _),
             reveals: &mut self.pending_reveal_handoffs,
             was_pending_reveal,
             scale: self.scale,
@@ -81,8 +93,49 @@ impl MonitorStage {
     }
 }
 
+/// The app has painted its new window, so the window itself fades in. From then on the tile
+/// shows what the app does without any delay. False if a picture has to do instead.
+pub(super) fn reveal_new_window(
+    dev: &SharedCompositorDevice,
+    dest: HWND,
+    node: &mut WindowNode,
+    origin: Instant,
+    generation: u64,
+    now_ns: u64,
+) -> bool {
+    let Some(live) = live_thumbnail(dev, dest, node) else {
+        return false;
+    };
+    let revealed = node.follow_window(&dev.dcomp, live, origin, now_ns).is_ok();
+    if revealed {
+        node.keep_until_blended(generation);
+    }
+    revealed
+}
+
 impl HybridCompositor {
-    /// Processes an asynchronous event from [`HybridCaptureManager`].
+    /// Gives the area around a picture its colors. Returns whether anything changed.
+    fn note_colors(
+        dev: &SharedCompositorDevice,
+        app_colors: &mut app_color::AppColors,
+        node: &mut WindowNode,
+        background: Option<[u8; 4]>,
+        bands: Option<SafeEdgeBands>,
+    ) -> bool {
+        let mut changed = false;
+        if let Some(bgra) = background {
+            app_colors.learn(node, bgra, node.is_bare());
+            // The first look of a new app fades in over the color that is there.
+            changed |=
+                !node.is_bare() && matches!(node.set_backdrop_color(&dev.gpu, bgra), Ok(true));
+        }
+        if let Some(bands) = bands {
+            changed |= matches!(node.set_edge_bands(&dev.gpu, bands), Ok(true));
+        }
+        changed
+    }
+
+    /// Processes an asynchronous event from the `HybridCaptureManager`.
     /// Returns the captured D3D11 texture for recycling if this frame was its
     /// sole remaining owner.
     pub fn on_capture_event(
@@ -123,6 +176,34 @@ impl HybridCompositor {
             CaptureEvent::FrameRejected { monitor_id, .. }
             | CaptureEvent::CacheSnapshotReady { monitor_id, .. } => (monitor_id, None),
         };
+        let (picture_hash, painted_ns) = match event {
+            CaptureEvent::ProvisionalFrame {
+                content_hash,
+                frame_ns,
+                ..
+            } => (Some(content_hash), frame_ns),
+            CaptureEvent::FrameReady {
+                content_hash,
+                frame_ns,
+                reason,
+                ..
+            } => {
+                // All others only say that nothing new has come for a while.
+                let is_new = reason == HandoffReason::ValidatedFrame;
+                (Some(content_hash), frame_ns.filter(|_| is_new))
+            }
+            _ => (None, None),
+        };
+        if let (Some(hash), Some((generation, window))) = (picture_hash, owner)
+            && self.repaints.note(window, generation, painted_ns)
+            && self.is_passed(monitor_id, generation)
+        {
+            // The tile is on its way to another size by now.
+            if let Some(frame) = captured.filter(|frame| frame.monitor_id == monitor_id) {
+                self.offer_passing_size(window, frame, hash, now_ns);
+            }
+            return;
+        }
         // build_all enumerates displays in stage order. Cache snapshots have
         // no active node, and only revocation can reach an idle pending reveal.
         let stage = self.stages.get_mut(monitor_id as usize);
@@ -213,9 +294,25 @@ impl HybridCompositor {
                     needs_dest
                         // A confirmed tile at rest is about to show the window itself.
                         && !(n.validated_reason.is_some() && n.rests(now_ns))
+                        && !n.follows_window
                         && (!n.has_validated_gpu_surface
                             || n.last_content_hash != Some(content_hash))
                 });
+                let mut target = target;
+                if wants_provisional_surface
+                    && let Some(target) = target.as_mut()
+                    && target.node.is_bare()
+                    && now_ns >= target.node.opening.zoomed_ns
+                {
+                    let bg = dominant_bg_bgra;
+                    Self::note_colors(&self.dev, &mut self.app_colors, target.node, bg, None);
+                    let (dest, node) = (target.dest, &mut *target.node);
+                    if reveal_new_window(&self.dev, dest, node, self.origin, generation, now_ns) {
+                        node.page_is_old = false;
+                        let _ = unsafe { self.dev.dcomp.Commit() };
+                        return;
+                    }
+                }
                 let mut uploaded_surface = None;
                 let mut prov_tex_size = (0i32, 0i32);
                 let mut upload_ok: Option<bool> = None;
@@ -233,6 +330,7 @@ impl HybridCompositor {
                         frame.width,
                         frame.height,
                     ) {
+                        surf.set_layout(frame.layout.clone());
                         prov_tex_size = (frame.width as i32, frame.height as i32);
                         uploaded_surface = Some(surf);
                         upload_ok = Some(true);
@@ -255,12 +353,13 @@ impl HybridCompositor {
                         node.last_content_hash = Some(content_hash);
                         Self::note_paint(&mut self.paint_ns, node, now_ns);
                     }
-                    if let Some(bg) = dominant_bg_bgra {
-                        dirty |= matches!(node.set_backdrop_color(&self.dev.gpu, bg), Ok(true));
-                    }
-                    if let Some(bands) = edge_bands {
-                        dirty |= matches!(node.set_edge_bands(&self.dev.gpu, bands), Ok(true));
-                    }
+                    dirty |= Self::note_colors(
+                        &self.dev,
+                        &mut self.app_colors,
+                        node,
+                        dominant_bg_bgra,
+                        edge_bands,
+                    );
                     if let Some(pending) = self
                         .pending_launch
                         .as_mut()
@@ -402,7 +501,7 @@ impl HybridCompositor {
                 content_hash,
             } => {
                 if !self.config.gpu_surface_cache
-                    || self.is_visible()
+                    || self.is_busy()
                     || content_epoch != self.pool.content_epoch(window)
                 {
                     return;
@@ -445,32 +544,30 @@ impl HybridCompositor {
                 }
                 let raw_bounds = Win32Backend::raw_window_rect(hwnd).unwrap_or(ext);
                 let min_gen = self.pool.min_generation(window);
-                if self
-                    .pool
-                    .upload_validated(
-                        &self.dev.gpu,
-                        &self.dev.dcomp,
-                        window,
-                        hwnd,
-                        pid,
-                        monitor_id,
-                        scale,
-                        raw_bounds,
-                        ext,
-                        &frame.texture,
-                        frame.width,
-                        frame.height,
-                        frame.frame_qpc_100ns,
-                        min_gen,
-                        dominant_bg_bgra,
-                        edge_bands,
-                        Some(interior_edge_density),
-                        Some(frame.dark_band_mask),
-                        content_hash,
-                        title_hash,
-                    )
-                    .is_ok()
-                {
+                let uploaded = self.pool.upload_validated(
+                    &self.dev.gpu,
+                    &self.dev.dcomp,
+                    window,
+                    hwnd,
+                    pid,
+                    monitor_id,
+                    scale,
+                    raw_bounds,
+                    ext,
+                    &frame.texture,
+                    frame.width,
+                    frame.height,
+                    frame.frame_qpc_100ns,
+                    min_gen,
+                    dominant_bg_bgra,
+                    edge_bands,
+                    Some(interior_edge_density),
+                    Some(frame.dark_band_mask),
+                    content_hash,
+                    title_hash,
+                );
+                if let Ok(picture) = uploaded {
+                    picture.set_layout(frame.layout.clone());
                     let size = (frame.width as i32, frame.height as i32);
                     let from = captured_edges(window, hwnd, title_hash, size, dpi_x);
                     self.edge_fills.send(&self.dev.gpu, &frame.texture, from);
@@ -566,6 +663,7 @@ impl HybridCompositor {
                         title_hash,
                     ) {
                         Ok(surf) => {
+                            surf.set_layout(frame.layout.clone());
                             uploaded_tex_size = (frame.width as i32, frame.height as i32);
                             uploaded_surface = Some(surf);
                             upload_ok = Some(true);
@@ -613,6 +711,7 @@ impl HybridCompositor {
                         frame.height,
                     ) {
                         Ok(surf) => {
+                            surf.set_layout(frame.layout.clone());
                             uploaded_tex_size = (frame.width as i32, frame.height as i32);
                             uploaded_surface = Some(surf);
                             upload_ok = Some(true);
@@ -648,7 +747,13 @@ impl HybridCompositor {
                 let mut dirty = false;
                 let backend = Win32Backend::new();
 
-                if let Some(CaptureNode { node, reveals, .. }) = target {
+                if let Some(CaptureNode {
+                    node,
+                    dest,
+                    reveals,
+                    ..
+                }) = target
+                {
                     node.page_is_old = false;
                     let keep_preview = !node.shows_old_layout
                         && keep_arrival_preview(
@@ -656,22 +761,39 @@ impl HybridCompositor {
                             node.engine_hint,
                             node.authoritative,
                         );
+                    // The app is done, whatever it shows. Without a picture there is no other
+                    // way to get it onto the tile.
+                    if node.is_bare() && now_ns >= node.opening.zoomed_ns {
+                        if let Some(bgra) = dominant_bg_bgra {
+                            self.app_colors.learn(node, bgra, true);
+                        }
+                        dirty |= reveal_new_window(
+                            &self.dev,
+                            dest,
+                            node,
+                            self.origin,
+                            generation,
+                            now_ns,
+                        );
+                    }
                     // The same picture again would only make the end wait for a dissolve.
-                    let shown = node.has_validated_gpu_surface
-                        && !node.has_waiting_frame()
-                        && (is_shown || node.last_content_hash == Some(content_hash));
+                    let shown = node.follows_window
+                        || node.has_validated_gpu_surface
+                            && !node.has_waiting_frame()
+                            && (is_shown || node.last_content_hash == Some(content_hash));
                     if !is_bounds_fallback {
                         self.pending_hidden_paint.remove(&window);
                         Self::note_paint(&mut self.paint_ns, node, now_ns);
                         node.last_content_hash = Some(content_hash);
                     }
                     if !is_bounds_fallback && !keep_preview {
-                        if let Some(bg) = dominant_bg_bgra {
-                            dirty |= matches!(node.set_backdrop_color(&self.dev.gpu, bg), Ok(true));
-                        }
-                        if let Some(bands) = edge_bands {
-                            dirty |= matches!(node.set_edge_bands(&self.dev.gpu, bands), Ok(true));
-                        }
+                        dirty |= Self::note_colors(
+                            &self.dev,
+                            &mut self.app_colors,
+                            node,
+                            dominant_bg_bgra,
+                            edge_bands,
+                        );
                     }
 
                     // Cache and validate the new frame even when the existing

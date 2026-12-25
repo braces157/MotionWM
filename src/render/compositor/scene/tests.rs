@@ -20,6 +20,23 @@ fn test_display(id: &str, primary: bool, work: Rect, dpi: u32, hz: u32) -> Displ
 }
 
 #[test]
+fn a_counter_or_mark_in_the_title_does_not_make_another_page() {
+    let hash = |title: &str| title_hash(&title.encode_utf16().collect::<Vec<_>>());
+    for same in [
+        "(3) Chat - general",
+        "• Chat - general",
+        "Chat – general 🔔 (12)",
+    ] {
+        assert_eq!(hash(same), hash("Chat - general"), "{same}");
+    }
+    assert_ne!(hash("Chat - random"), hash("Chat - general"));
+    assert_ne!(hash("общий"), hash("случайный"));
+    // Nothing but numbers.
+    assert_ne!(hash("2048"), hash("1024"));
+    assert_eq!(hash(""), 0);
+}
+
+#[test]
 fn hybrid_compositor_initializes_multi_monitor_stages_and_reconfigures_cleanly() {
     let displays = vec![
         test_display(
@@ -348,7 +365,7 @@ fn interrupted_move_keeps_the_live_visual_and_composed_pose() {
             .unwrap();
         }
         assert!(
-            comp.after_placement(&mut timeline, &handles, &[], |_, _, _, base| base)
+            comp.after_placement(&mut timeline, &handles, &[], &[], |_, _, _, base| base)
                 .is_empty()
         );
         assert!(!comp.has_pending_launch());
@@ -614,6 +631,7 @@ fn a_confirmed_frame_replaces_the_old_picture_during_the_motion_for_every_shape(
             interior_edge_density: 1.0,
             dark_band_mask: (0, 0),
             content_hash: 1,
+            layout: None,
         }
     };
 
@@ -982,7 +1000,36 @@ pub(super) fn make_frame(
         interior_edge_density: 1.0,
         dark_band_mask: (0, 0),
         content_hash: u64::from(win.0),
+        layout: None,
     }
+}
+
+/// The capture worker has taken the picture of a resting window.
+fn finish_warm_capture(comp: &mut HybridCompositor, target: CaptureTarget) {
+    let (window, scale) = (target.window, comp.stages[0].scale);
+    let (width, height) = (target.target_width as u32, target.target_height as u32);
+    let mut frame = make_frame(&comp.dev.gpu, 0, window, width, height);
+    frame.capture_scale = scale;
+    comp.on_capture_event(
+        CaptureEvent::CacheSnapshotReady {
+            window,
+            content_epoch: target.content_epoch,
+            hwnd: target.hwnd,
+            pid: target.pid,
+            monitor_id: target.monitor_id,
+            dpi_x: target.target_dpi,
+            width,
+            height,
+            frame_seq: frame.frame_seq,
+            frame_token: frame.frame_token,
+            dominant_bg_bgra: Some([45, 46, 47, 255]),
+            edge_bands: None,
+            interior_edge_density: 1.0,
+            content_hash: frame.content_hash,
+        },
+        Some(frame),
+        0,
+    );
 }
 
 #[test]
@@ -993,45 +1040,19 @@ fn invalidation_rejects_inflight_warm_snapshot_and_accepts_fresh_capture() {
     let source = DisposableSurface::create(area, true).unwrap();
     let window = WindowId(1);
     let visible = [(window, source.raw_handle(), area)];
-    let finish = |comp: &mut HybridCompositor, target: CaptureTarget| {
-        let width = target.target_width as u32;
-        let height = target.target_height as u32;
-        let mut frame = make_frame(&comp.dev.gpu, 0, window, width, height);
-        frame.capture_scale = comp.stages[0].scale;
-        comp.on_capture_event(
-            CaptureEvent::CacheSnapshotReady {
-                window,
-                content_epoch: target.content_epoch,
-                hwnd: target.hwnd,
-                pid: target.pid,
-                monitor_id: target.monitor_id,
-                dpi_x: target.target_dpi,
-                width,
-                height,
-                frame_seq: frame.frame_seq,
-                frame_token: frame.frame_token,
-                dominant_bg_bgra: Some([45, 46, 47, 255]),
-                edge_bands: None,
-                interior_edge_density: 1.0,
-                content_hash: frame.content_hash,
-            },
-            Some(frame),
-            0,
-        );
-    };
     let old = comp
         .build_warm_cache_targets(&visible, 0, Occasion::Idle)
         .pop()
         .unwrap();
     comp.invalidate_user_content(window);
-    finish(&mut comp, old);
+    finish_warm_capture(&mut comp, old);
     assert_eq!(comp.pool_stats().uploads, 0);
     assert!(comp.pool.window_appearance_hint(window).0.is_none());
     let fresh = comp
         .build_warm_cache_targets(&visible, 1, Occasion::Idle)
         .pop()
         .unwrap();
-    finish(&mut comp, fresh);
+    finish_warm_capture(&mut comp, fresh);
     assert_eq!(comp.pool_stats().uploads, 1);
     assert!(comp.pool.has_fresh_snapshot(
         window,
@@ -1144,7 +1165,9 @@ fn two_window_wait_with_first_frame() -> (HybridCompositor, MotionTimeline, u64)
     hwnds.insert(w2, 102);
     hwnds.insert(w_hidden, 103);
 
-    let targets = comp.after_placement(&mut timeline, &hwnds, &[w_hidden], |_, _, _, base| base);
+    let targets = comp.after_placement(&mut timeline, &hwnds, &[w_hidden], &[], |_, _, _, base| {
+        base
+    });
     assert!(comp.has_pending_launch());
     assert!(timeline.is_deferred());
     assert_eq!(targets.len(), 2);
@@ -1363,7 +1386,7 @@ fn cold_growth_fixture(kind: TransitionKind) -> (HybridCompositor, MotionTimelin
 
     let mut hwnds = HashMap::new();
     hwnds.insert(w1, 201);
-    let _ = comp.after_placement(&mut timeline, &hwnds, &[], |_, _, _, base| base);
+    let _ = comp.after_placement(&mut timeline, &hwnds, &[], &[], |_, _, _, base| base);
     assert!(comp.has_pending_launch());
     (comp, timeline, t0)
 }
@@ -1495,7 +1518,7 @@ fn late_workspace_frame_gets_the_full_configured_motion() {
     .unwrap();
     let pending = comp.pending_launch.as_mut().unwrap();
     pending.entries.get_mut(&(0, WindowId(1))).unwrap().content =
-        LaunchContent::Staged((Rc::new(surface), (128, 64)));
+        LaunchContent::Staged((Rc::new(Picture::new(surface)), (128, 64)));
     assert!(comp.try_launch_pending(&mut timeline, ready));
     let mut tracks = Vec::new();
     timeline.evaluate_frame(ready + 90_000_000, &mut tracks);
@@ -1583,6 +1606,7 @@ fn pending_launch_guards_revocation_and_bounds_fallback() {
             interior_edge_density: 1.0,
             dark_band_mask: (0, 0),
             content_hash: 1,
+            layout: None,
         }
     };
 
@@ -1733,7 +1757,7 @@ fn warm_growth_starts_immediately_and_cold_retarget_waits_for_its_own_pixels() {
         });
         stage.nodes.insert(w1, node);
     }
-    let _ = comp.after_placement(&mut timeline, &hwnds, &[], |_, _, _, base| base);
+    let _ = comp.after_placement(&mut timeline, &hwnds, &[], &[], |_, _, _, base| base);
     assert!(!comp.has_pending_launch());
     assert!(!timeline.is_deferred());
     // Warm cached_dest hits must not pay a redundant 1-refresh wait_for_resize_frame delay.
@@ -1783,7 +1807,7 @@ fn warm_growth_starts_immediately_and_cold_retarget_waits_for_its_own_pixels() {
             now_ns: t1,
         });
     }
-    let _ = comp.after_placement(&mut timeline, &hwnds, &[], |_, _, _, base| base);
+    let _ = comp.after_placement(&mut timeline, &hwnds, &[], &[], |_, _, _, base| base);
     assert!(comp.has_pending_launch());
     assert!(timeline.is_deferred());
 
@@ -1812,7 +1836,7 @@ fn warm_growth_starts_immediately_and_cold_retarget_waits_for_its_own_pixels() {
             current_pose: Pose::opaque(from),
         });
     }
-    let _ = comp.after_placement(&mut timeline, &hwnds, &[], |_, _, _, base| base);
+    let _ = comp.after_placement(&mut timeline, &hwnds, &[], &[], |_, _, _, base| base);
     assert!(comp.has_pending_launch());
     assert!(timeline.is_deferred());
     assert!(matches!(
@@ -1827,17 +1851,15 @@ fn stage_exit_fixture(comp: &mut HybridCompositor, window: WindowId, rect: Rect)
         DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
     };
 
-    let surface = Rc::new(unsafe {
-        comp.dev
-            .dcomp
-            .CreateSurface(
-                1,
-                1,
-                DXGI_FORMAT_B8G8R8A8_UNORM,
-                DXGI_ALPHA_MODE_PREMULTIPLIED,
-            )
-            .unwrap()
-    });
+    let surface = unsafe {
+        comp.dev.dcomp.CreateSurface(
+            1,
+            1,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_ALPHA_MODE_PREMULTIPLIED,
+        )
+    }
+    .unwrap();
     let mut node = WindowNode::new(window, &comp.dev.gpu, &comp.dev.dcomp).unwrap();
     node.hwnd = 123;
     node.pid = 42;
@@ -1849,7 +1871,7 @@ fn stage_exit_fixture(comp: &mut HybridCompositor, window: WindowId, rect: Rect)
         &comp.dev.gpu,
         &comp.dev.dcomp,
         AuthoritativeContent::SourceSnapshot,
-        Some(StillSource::GpuSurface(surface)),
+        Some(StillSource::GpuSurface(Rc::new(Picture::new(surface)))),
         (rect.width, rect.height),
         96,
         96,
@@ -1921,6 +1943,7 @@ fn closing_a_neighbor_expands_an_app_without_waiting_for_its_first_picture() {
     let probes = comp.after_placement(
         &mut timeline,
         &HashMap::from([(survivor, 123)]),
+        &[],
         &[],
         |_, _, _, base| base,
     );
@@ -2030,6 +2053,7 @@ fn grow_electron(
         &mut timeline,
         &HashMap::from([(window, hwnd)]),
         &[],
+        &[],
         |_, _, _, base| base,
     );
     assert_eq!(probes.len(), 1, "the live window is always checked");
@@ -2089,6 +2113,191 @@ fn quick_and_slow_apps_move_alike_and_the_layout_joins_the_motion() {
         assert!(comp.paint_ns.contains_key(&window));
         comp.cancel_and_hide();
     }
+}
+
+/// Another press of a key that resizes the window. The tile goes on to `end`. The app is not
+/// done with its last size, so the window keeps that.
+fn press_again(
+    comp: &mut HybridCompositor,
+    timeline: &mut MotionTimeline,
+    generation: u64,
+    end: Rect,
+) -> Vec<CaptureTarget> {
+    let window = WindowId(1);
+    let now_ns = comp.origin.elapsed().as_nanos() as u64;
+    let stage = &mut comp.stages[0];
+    stage.active_generation = generation;
+    let node = stage.nodes.get_mut(&window).unwrap();
+    let start = node.current_pose;
+    (node.start_pose, node.end_pose) = (start, Pose::opaque(end));
+    node.sm.apply(NodeEvent::Retarget {
+        new_generation: generation,
+        now_ns,
+        current_pose: start,
+    });
+    let target = TrackTarget {
+        window,
+        start,
+        end: node.end_pose,
+        native_scale: true,
+    };
+    timeline.start_or_retarget(generation, now_ns, TransitionKind::ReflowOrSwap, &[target]);
+    comp.after_placement(
+        timeline,
+        &HashMap::from([(window, node_hwnd(comp))]),
+        &[],
+        &[window],
+        |_, _, _, base| base,
+    )
+}
+
+fn node_hwnd(comp: &HybridCompositor) -> isize {
+    comp.stages[0].nodes[&WindowId(1)].hwnd
+}
+
+/// The app paints one size at a time, and the tile shows each of them on its way.
+#[test]
+fn while_a_resize_key_is_down_an_app_gets_its_next_size_after_the_last_one() {
+    let window = WindowId(1);
+    let (mut comp, mut timeline) = grow_electron(123, |_| {});
+    let now_ns = comp.origin.elapsed().as_nanos() as u64;
+    assert_eq!(comp.busy_windows(now_ns), [window]);
+
+    let end = Rect::new(80, 0, 1200, 720);
+    let targets = press_again(&mut comp, &mut timeline, 13, end);
+    assert!(targets.is_empty(), "the window has not moved");
+    assert!(comp.busy_windows(now_ns).contains(&window));
+
+    // The size that it got from the first press is a picture on the way by now.
+    let (event, frame) = painted_growth(&comp);
+    comp.on_capture_event(event, frame, now_ns + 20_000_000);
+    let node = &comp.stages[0].nodes[&window];
+    assert_eq!(node.authoritative, AuthoritativeContent::SourceSnapshot);
+    assert_eq!(node.source_content_size, (1280, 720));
+    assert_eq!(node.end_pose.rect, end);
+    assert!(
+        !comp.busy_windows(now_ns).contains(&window),
+        "it has painted"
+    );
+
+    // So the window gets the newest size.
+    let hwnds = HashMap::from([(window, node_hwnd(&comp))]);
+    let targets = comp.after_late_placement(13, &hwnds, &[window]);
+    let sizes: Vec<_> = targets
+        .iter()
+        .map(|t| (t.generation, t.target_width, t.target_height))
+        .collect();
+    assert_eq!(sizes, [(13, 1200, 720)]);
+    let now_ns = comp.origin.elapsed().as_nanos() as u64;
+    assert!(comp.busy_windows(now_ns).contains(&window));
+    // An app that does not paint, or not visibly, cannot hold it back for long.
+    assert!(!comp.busy_windows(now_ns + 150_000_000).contains(&window));
+
+    // A picture of the last size ends the motion like any other.
+    let (event, frame) = painted_growth(&comp);
+    comp.on_capture_event(event, frame, now_ns);
+    assert!(
+        comp.busy_windows(now_ns).contains(&window),
+        "that is an older size"
+    );
+    comp.cancel_and_hide();
+    assert!(comp.busy_windows(now_ns).is_empty());
+}
+
+/// A new size costs a picture of the moving tiles, however many apps get one.
+#[test]
+fn while_a_resize_key_is_down_all_apps_get_their_next_size_together() {
+    const MS: u64 = 1_000_000;
+    let mut repaints = pace::Repaints::default();
+    let both = |generation| [1, 2].map(|id| (WindowId(id), generation)).into_iter();
+    assert!(!repaints.is_too_early(1000 * MS), "nobody has got one");
+    repaints.press(1000 * MS);
+    repaints.begin(both(1), 1000 * MS);
+    assert!(repaints.is_too_early(1010 * MS));
+
+    // One is done quickly and waits for the other one.
+    repaints.press(1033 * MS);
+    repaints.note(WindowId(1), 1, Some(1030 * MS));
+    assert!(repaints.is_too_early(1040 * MS));
+    repaints.press(1066 * MS);
+    repaints.note(WindowId(2), 1, Some(1060 * MS));
+    assert!(repaints.is_too_early(1070 * MS), "that would be too often");
+    repaints.press(1100 * MS);
+    assert!(!repaints.is_too_early(1100 * MS));
+
+    // The key is up. The last size does not have to wait for its time.
+    repaints.begin(both(4), 1100 * MS);
+    repaints.note(WindowId(1), 4, Some(1130 * MS));
+    repaints.note(WindowId(2), 4, Some(1140 * MS));
+    assert!(repaints.is_too_early(1149 * MS));
+    assert!(!repaints.is_too_early(1150 * MS));
+    // Usually somebody sees that.
+    repaints.release();
+    assert!(!repaints.is_too_early(1141 * MS));
+}
+
+/// A terminal has nothing new to show if a few more pixels fit no other letter.
+#[test]
+fn an_app_with_nothing_new_to_show_holds_the_others_back_as_long_as_it_usually_takes() {
+    const MS: u64 = 1_000_000;
+    let window = WindowId(1);
+    let give = |repaints: &mut pace::Repaints, generation, ms| {
+        repaints.begin([(window, generation)].into_iter(), ms * MS);
+    };
+    let waits_ms = |repaints: &pace::Repaints, from: u64| {
+        (0..200).find(|ms| !repaints.is_too_early((from + ms) * MS))
+    };
+    let mut repaints = pace::Repaints::default();
+    give(&mut repaints, 1, 1000);
+    assert_eq!(waits_ms(&repaints, 1000), Some(150), "nobody knows it yet");
+    // It took 20 ms, and somebody saw that later.
+    repaints.note(window, 1, Some(1020 * MS));
+    assert_eq!(waits_ms(&repaints, 1068), Some(0));
+    give(&mut repaints, 2, 2000);
+    assert_eq!(waits_ms(&repaints, 2000), Some(60));
+    // The end of a motion without a picture says nothing about that.
+    repaints.note(window, 2, None);
+    give(&mut repaints, 3, 3000);
+    assert_eq!(waits_ms(&repaints, 3000), Some(60));
+    // The PC has other things to do. The app gets more time at once, and less only later.
+    repaints.note(window, 3, Some(3055 * MS));
+    give(&mut repaints, 4, 4000);
+    assert_eq!(waits_ms(&repaints, 4000), Some(80));
+    repaints.note(window, 4, Some(4015 * MS));
+    give(&mut repaints, 5, 5000);
+    assert_eq!(waits_ms(&repaints, 5000), Some(70));
+    repaints.note(window, 5, Some(5300 * MS));
+    give(&mut repaints, 6, 6000);
+    assert_eq!(waits_ms(&repaints, 6000), Some(150));
+    // Another place without another size.
+    repaints.remove(window);
+    assert_eq!(waits_ms(&repaints, 6000), Some(0));
+}
+
+/// A picture that is wider than the tile will be hides what the app has not cut yet.
+#[test]
+fn a_tile_that_gets_smaller_shows_a_size_once_it_has_come_down_to_it() {
+    let (mut comp, mut timeline) = grow_electron(123, |_| {});
+    let window = WindowId(1);
+    let full = Rect::new(0, 0, 1280, 720);
+    let node = comp.stages[0].nodes.get_mut(&window).unwrap();
+    node.current_pose = Pose::opaque(full);
+    let _ = press_again(&mut comp, &mut timeline, 13, Rect::new(0, 0, 640, 720));
+    let start_ns = comp.stages[0].nodes[&window].motion_start_ns().unwrap();
+
+    let (event, frame) = painted_growth(&comp);
+    let mut frame = frame.unwrap();
+    let small = make_frame(&comp.dev.gpu, 12, window, 1000, 720);
+    (frame.texture, frame.width) = (small.texture, small.width);
+    let shown = |comp: &HybridCompositor| comp.stages[0].nodes[&window].source_content_size.0;
+    let before = shown(&comp);
+    comp.on_capture_event(event, Some(frame), start_ns);
+    assert_eq!(shown(&comp), before, "the tile is still wider");
+    comp.show_waiting_frames(start_ns + 1_000_000);
+    assert_eq!(shown(&comp), before);
+    comp.show_waiting_frames(start_ns + 140_000_000);
+    assert_eq!(shown(&comp), 1000);
+    comp.cancel_and_hide();
 }
 
 #[test]
@@ -2250,7 +2459,10 @@ fn staged_exit_attaches_a_dead_hwnd_popout_and_purges_it_cleanly() {
     assert!(node.attached_to_scene);
     assert!(comp.stages[0].visible);
 
-    let captures = comp.after_placement(&mut timeline, &HashMap::new(), &[], |_, _, _, base| base);
+    let captures =
+        comp.after_placement(&mut timeline, &HashMap::new(), &[], &[], |_, _, _, base| {
+            base
+        });
     assert!(captures.is_empty());
     assert!(matches!(
         comp.stages[0].nodes[&window].sm.state(),
@@ -2698,6 +2910,82 @@ fn far_window(rect: Rect) -> HWND {
 }
 
 #[test]
+fn a_tile_that_keeps_its_size_stays_in_sight_while_a_key_resizes_the_others() {
+    use windows::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+    };
+    // Otherwise the windows would be larger than asked for.
+    let _ = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let area = Rect::new(20_000, 20_000, 640, 400);
+    let origin = Instant::now();
+    let display = test_display("primary", true, area, 96, 60);
+    let mut comp = HybridCompositor::new(&[display], origin, Default::default()).unwrap();
+    let upper = |height| Rect::new(20_000, 20_000, 320, height);
+    let lower = |top| Rect::new(20_000, 20_000 + top, 320, 400 - top);
+    let beside = Rect::new(20_320, 20_000, 320, 400);
+    let rests = WindowId(3);
+    let handles: HashMap<_, _> = [
+        (WindowId(1), upper(200)),
+        (WindowId(2), lower(200)),
+        (rests, beside),
+    ]
+    .map(|(window, rect)| (window, far_window(rect).0 as isize))
+    .into();
+    let kind = TransitionKind::SmallAdjustment;
+    let mut timeline = MotionTimeline::with_capacity(3);
+    timeline.set_motion(crate::config::MotionSection {
+        compositor_slides: true,
+        ..Default::default()
+    });
+    let mut last = None;
+    // The key stays down, so the next step interrupts this one.
+    for (generation, from) in [(1, 200), (2, 210)] {
+        let to = from + 10;
+        let targets = [
+            (WindowId(1), upper(from), upper(to)),
+            (WindowId(2), lower(from), lower(to)),
+            (rests, beside, beside),
+        ]
+        .map(|(window, start, end)| TrackTarget {
+            window,
+            start: Pose::opaque(start),
+            end: Pose::opaque(end),
+            native_scale: true,
+        });
+        let now = origin.elapsed().as_nanos() as u64;
+        comp.sync_composed(None, &mut timeline, now);
+        timeline.start_or_retarget(generation, now, kind, &targets);
+        assert!(comp.prepare_transition(
+            &mut timeline,
+            now,
+            None,
+            &targets,
+            &handles,
+            Some(WindowId(1)),
+            kind,
+            true,
+        ));
+        let nodes = &comp.stages[0].nodes;
+        assert!(nodes.values().all(|node| node.attached_to_scene));
+        assert_eq!(
+            nodes[&rests].authoritative,
+            AuthoritativeContent::LiveWindow
+        );
+        // A new live picture would be empty at first.
+        let live = nodes[&rests].live.as_ref().unwrap().visual.clone();
+        assert!(last.is_none_or(|last| last == live));
+        last = Some(live);
+        comp.after_placement(&mut timeline, &handles, &[], &[], |_, _, _, base| base);
+        assert!(comp.stages[0].nodes[&rests].attached_to_scene);
+    }
+    comp.cancel_and_hide();
+    for hwnd in handles.into_values() {
+        let _ =
+            unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(HWND(hwnd as *mut _)) };
+    }
+}
+
+#[test]
 fn a_workspace_that_slides_in_stays_on_its_display() {
     // The window comes from where the neighbor display is.
     let here = Rect::new(20_000, 20_000, 640, 360);
@@ -2762,10 +3050,73 @@ fn a_workspace_that_slides_in_stays_on_its_display() {
         kind,
         false,
     ));
-    let watched = comp.after_placement(&mut timeline, &handles, &[window], |_, _, _, b| b);
+    let watched = comp.after_placement(&mut timeline, &handles, &[window], &[], |_, _, _, b| b);
     assert!(watched.is_empty());
     let plan = comp.stages[0].nodes[&window].plan.unwrap();
     assert!(plan.wait_reason.is_none());
+    comp.cancel_and_hide();
+    let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd) };
+}
+
+/// Windows draws the old motion until it has the new one, so both have to agree on where the
+/// tile is and when.
+#[test]
+fn an_interrupted_tile_goes_on_from_where_it_is_at_that_time() {
+    let area = Rect::new(20_000, 20_000, 1280, 360);
+    let origin = Instant::now();
+    let display = test_display("one", true, area, 96, 60);
+    let mut comp = HybridCompositor::new(&[display], origin, Default::default()).unwrap();
+    let window = WindowId(1);
+    let first = Pose::opaque(Rect::new(area.x, area.y, 200, 200));
+    let hwnd = far_window(first.rect);
+    let handles = HashMap::from([(window, hwnd.0 as isize)]);
+    let kind = TransitionKind::ReflowOrSwap;
+    let mut timeline = MotionTimeline::with_capacity(1);
+    timeline.set_motion(crate::config::MotionSection {
+        compositor_slides: true,
+        reflow_or_swap_ms: 400,
+        ..Default::default()
+    });
+    let mut from = first;
+    let mut old: Option<(Pose, Pose, crate::timeline::SlideTiming)> = None;
+    for step in 1..=6 {
+        let now = origin.elapsed().as_nanos() as u64;
+        comp.sync_composed(None, &mut timeline, now);
+        let target = TrackTarget {
+            window,
+            start: from,
+            end: first.shifted(step * 150, 0),
+            native_scale: false,
+        };
+        timeline.start_or_retarget(step as u64, now, kind, &[target]);
+        assert!(comp.prepare_transition(
+            &mut timeline,
+            now,
+            None,
+            &[target],
+            &handles,
+            Some(window),
+            kind,
+            false,
+        ));
+        assert!(comp.launched.is_some(), "it moves before the window does");
+        assert!(comp.goes_on_from_ns.is_none(), "Windows has the tiles");
+        comp.after_placement(&mut timeline, &handles, &[], &[], |_, _, _, b| b);
+        let start = comp.stages[0].nodes[&window].start_pose;
+        let timing = timeline.track_resize_timing(window).unwrap();
+        if let Some((a, b, old)) = old {
+            let at = |ns: u64| {
+                let t = ns.saturating_sub(old.start_ns) as f64 / old.duration_ns as f64;
+                Pose::interpolate(a, b, old.sample(t.min(1.0))).rect.x
+            };
+            let place = at(timing.start_ns);
+            assert!((start.rect.x - place).abs() <= 1, "{start:?} not {place}");
+            assert!(place > a.rect.x, "it has moved meanwhile");
+        }
+        old = Some((start, target.end, timing));
+        from = target.end;
+        std::thread::sleep(Duration::from_millis(70));
+    }
     comp.cancel_and_hide();
     let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd) };
 }
@@ -2820,7 +3171,7 @@ fn two_displays_move(
             kind,
             false,
         ));
-        comp.after_placement(&mut timeline, &handles, &[], |_, _, _, b| b);
+        comp.after_placement(&mut timeline, &handles, &[], &[], |_, _, _, b| b);
     }
     let ends = [0, 1].map(|i| {
         let mut nodes = comp.stages[i].nodes.values();
@@ -3051,9 +3402,9 @@ fn a_late_layout_arrives_after_the_landing_and_the_end_waits_for_it() {
     let node = comp.stages[0].nodes.get_mut(&window).unwrap();
     node.validated_ready_at_ns = Some(came_ns);
     node.validated_reason = Some(HandoffReason::ValidatedFrame);
-    comp.tick_post_slide_hold(came_ns + 84 * MS);
+    comp.tick_post_slide_hold(came_ns + 170 * MS);
     assert!(comp.stages[0].has_active_nodes());
-    comp.tick_post_slide_hold(came_ns + 100 * MS);
+    comp.tick_post_slide_hold(came_ns + 180 * MS);
     assert!(!comp.stages[0].has_active_nodes());
     comp.cancel_and_hide();
 }
@@ -3171,9 +3522,80 @@ fn only_a_fullscreen_window_loses_its_frame() {
     let mut framed = |rects| {
         let config = HybridCompositorConfig::default();
         let window = (WindowId(1), None, rects);
-        prepare::frame_look(&mut known, &config, (120, area), window, true).framed
+        let scale = SnapshotScale {
+            dpi_x: 120,
+            hdr_white_level: None,
+        };
+        prepare::frame_look(&mut known, &config, (scale, area), window, true).framed
     };
     assert!(framed([tile, tile]) && framed([away(tile), tile]) && framed([area, area]));
     // Its workspace slides in or out.
     assert!(!framed([full, away(full)]) && !framed([away(full), full]));
+}
+
+/// One tile has moved, and the picture of another window is in the store.
+fn compositor_after_a_motion() -> HybridCompositor {
+    let (mut comp, timeline) = grow_electron(123, |_| {});
+    let (event, frame) = painted_growth(&comp);
+    let now_ns = (timeline.scheduled_end_ms().unwrap() - 125) * 1_000_000;
+    comp.on_capture_event(event, frame, now_ns);
+    comp.cancel_and_hide();
+    assert_eq!(comp.stages[0].nodes.len(), 1);
+    let area = Rect::new(0, 0, 320, 192);
+    let source = DisposableSurface::create(area, true).unwrap();
+    let visible = [(WindowId(2), source.raw_handle(), area)];
+    let target = comp.build_warm_cache_targets(&visible, 0, Occasion::Idle);
+    finish_warm_capture(&mut comp, target[0]);
+    assert_eq!(comp.pool_stats().active_entries, 1);
+    comp
+}
+
+/// A bar that starts again takes its room on the display, and gives it back.
+#[test]
+fn other_room_for_windows_keeps_the_device_and_the_pictures() {
+    let mut comp = compositor_after_a_motion();
+    let (gpu, stored) = (comp.gpu_context(), comp.pool_stats());
+    for left in [60, 0, 60] {
+        let area = Rect::new(left, 0, 1280 - left, 720);
+        let display = test_display("primary", true, area, 96, 120);
+        let renewed = comp.rebuild(&[display]).unwrap();
+        assert_eq!(comp.stages.len(), 1);
+        assert_eq!(comp.stages[0].area, area);
+        assert!(!comp.is_visible());
+        // Without a graphics card, Windows can name another device than the one in use.
+        if gpu.backend() == crate::render::d3d11::DriverBackend::Hardware {
+            assert!(!renewed);
+            assert_eq!(comp.gpu_context().device(), gpu.device());
+            assert_eq!(comp.pool_stats(), stored);
+        }
+    }
+}
+
+/// Windows would keep 17 threads and 45 MB of every device that is not given back.
+#[test]
+fn a_device_that_is_given_up_leaves_nothing_behind() {
+    let display = test_display("primary", true, Rect::new(0, 0, 1280, 720), 96, 120);
+    let mut comp = compositor_after_a_motion();
+    let old = comp.gpu_context();
+    comp.renew_device(std::slice::from_ref(&display)).unwrap();
+    assert_eq!(old.owners_left(), 0, "a new device was made");
+    let last = comp.gpu_context();
+    drop(comp);
+    assert_eq!(last.owners_left(), 0, "the renderer has ended");
+}
+
+#[test]
+fn the_wallpaper_follows_the_window_that_explorer_draws_it_in() {
+    let display = test_display("primary", true, Rect::new(0, 0, 640, 480), 96, 60);
+    let mut comp = HybridCompositor::new(&[display], Instant::now(), Default::default()).unwrap();
+    let source = |comp: &HybridCompositor| comp.stages[0].wallpaper.as_ref().map(|w| w.source);
+    let Some(now) = source(&comp) else {
+        return; // Explorer does not run here.
+    };
+    // As if Explorer had started again, or a display was added on the left.
+    for old in [(now.0 + 8, now.1), (now.0, now.1.inset(100))] {
+        comp.stages[0].wallpaper.as_mut().unwrap().source = old;
+        comp.renew_wallpapers();
+        assert_eq!(source(&comp), Some(now));
+    }
 }

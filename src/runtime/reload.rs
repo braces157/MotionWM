@@ -218,7 +218,52 @@ pub(super) fn refreshed_model(
     }
 }
 
+/// A bar that quits gives its room back edge by edge, with breaks shorter than this.
+const BAR_LEAVES_MS: u64 = 700;
+/// A bar that starts again has its room back within this time.
+const BAR_RETURNS_MS: u64 = 4000;
+
+/// Whether the displays are the same, and windows have at least the room they had.
+fn only_gives_room(before: &[DisplayInfo], now: &[DisplayInfo]) -> bool {
+    let gives = |(before, now): (&DisplayInfo, &DisplayInfo)| {
+        let same = DisplayInfo {
+            work_rect: now.work_rect,
+            usable_rect_from_work_area: now.usable_rect_from_work_area,
+            ..before.clone()
+        };
+        let kept = crate::timeline::intersect_rect(before.work_rect, now.work_rect);
+        same == *now && kept == Some(before.work_rect)
+    };
+    before.len() == now.len() && before.iter().zip(now).all(gives)
+}
+
 impl DesktopState {
+    /// The room of a bar is free from when it quits until it has started again, and Explorer
+    /// takes the room of all bars away when it starts. All windows would jump into that room
+    /// and back, several times. Returns until when they wait before they use it.
+    pub(super) fn bar_returns_by(
+        &mut self,
+        displays: &[DisplayInfo],
+        bar_left_ms: Option<u64>,
+        now_ms: u64,
+    ) -> Option<u64> {
+        let free_ms = self.free_since_ms.take().unwrap_or(now_ms);
+        let gone_ms = bar_left_ms.max(self.shell_changed_ms);
+        let returns_ms = gone_ms.map_or(0, |ms| ms.saturating_add(BAR_RETURNS_MS));
+        let until_ms = returns_ms
+            .max(self.noticed_ms.saturating_add(BAR_LEAVES_MS))
+            // A script can connect and leave every second, and is no bar.
+            .min(free_ms.saturating_add(BAR_LEAVES_MS + BAR_RETURNS_MS));
+        if now_ms >= until_ms
+            || self.displays == displays
+            || !only_gives_room(&self.displays, displays)
+        {
+            return None;
+        }
+        self.free_since_ms = Some(free_ms);
+        Some(until_ms)
+    }
+
     pub(super) fn supersede_reload(&mut self) {
         if let Some(previous) = self.pending_reload.take() {
             let _ = previous
@@ -290,8 +335,34 @@ impl DesktopState {
 }
 
 impl LiveSession {
+    /// Explorer starts again after a crash, and some tools restart it. While it does, it can
+    /// show windows of hidden workspaces.
+    pub(super) fn follow_explorer(&mut self, shell: isize, now_ms: u64) {
+        if self.desktop.shell != shell {
+            self.desktop.shell = shell;
+            self.desktop.shell_changed_ms = Some(now_ms);
+        }
+        if let Some(changed_ms) = self.desktop.shell_changed_ms {
+            self.renderer.renew_wallpapers();
+            // Without Explorer, no window can be hidden like that.
+            if shell != 0 {
+                self.controller.check_hidden(now_ms);
+            }
+            let until_ms = changed_ms.saturating_add(BAR_RETURNS_MS);
+            if now_ms < until_ms {
+                self.desktop.refresh_at = Some(until_ms);
+            } else {
+                self.desktop.shell_changed_ms = None;
+            }
+        }
+    }
+
     pub(super) fn refresh_displays(&mut self, now_ns: u64) {
         let now_ms = now_ns / 1_000_000;
+        // Windows does not always tell when the graphics driver has started again.
+        if self.desktop.refresh_at.is_none() && self.renderer.has_lost_device() {
+            self.desktop.refresh_at = Some(now_ms.saturating_add(500));
+        }
         if !self
             .desktop
             .take_due_refresh(now_ms, self.controller.model())
@@ -302,15 +373,37 @@ impl LiveSession {
             self.desktop.retry(now_ms);
             return;
         };
-        if report.displays == self.desktop.displays && !self.desktop.placement_pending {
+        self.follow_explorer(Win32Backend::shell_window(), now_ms);
+        self.follow_displays(report.displays, now_ns);
+    }
+
+    /// Brings the windows, the overlays and the bars in line with the displays.
+    pub(super) fn follow_displays(&mut self, displays: Vec<DisplayInfo>, now_ns: u64) {
+        let now_ms = now_ns / 1_000_000;
+        let bar_left = self.bars.server.as_ref().and_then(|s| s.last_client_left());
+        let bar_left_ms =
+            bar_left.map(|at| at.saturating_duration_since(self.origin).as_millis() as u64);
+        let bar_returns = self.desktop.bar_returns_by(&displays, bar_left_ms, now_ms);
+        if bar_returns.is_some() {
+            self.desktop.refresh_at = bar_returns;
             return;
         }
-        let Some(mut model) = desktop_model(&report.displays, &self.config).and_then(|next| {
+        if displays == self.desktop.displays && !self.desktop.placement_pending {
+            if !self.renderer.is_current(&self.config) {
+                self.renderer.cancel_and_hide();
+                self.controller.cancel_previews();
+                self.pacer.set_active(false);
+                self.renderer.rebuild(&self.desktop.displays, &self.config);
+                sync_visible_windows(self.controller.model(), &mut self.renderer);
+            }
+            return;
+        }
+        let Some(mut model) = desktop_model(&displays, &self.config).and_then(|next| {
             refreshed_model(
                 self.controller.model(),
                 &self.desktop.displays,
                 next,
-                &report.displays,
+                &displays,
                 &mut self.desktop.disconnected,
             )
         }) else {
@@ -343,8 +436,8 @@ impl LiveSession {
         if let Err(err) = placement {
             eprintln!("Display placement failed: {err}");
         }
-        if self.desktop.displays != report.displays {
-            self.desktop.displays = report.displays;
+        if self.desktop.displays != displays {
+            self.desktop.displays = displays;
             self.renderer.rebuild(&self.desktop.displays, &self.config);
         }
         sync_visible_windows(self.controller.model(), &mut self.renderer);

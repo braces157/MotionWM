@@ -1,7 +1,7 @@
 {
   "name": "four-terminals",
-  "description": "Sanitized four-terminal open/close replay derived from reference/probe/finalFour.csv on the primary display usable area (119, 32, 2729, 1736) with 21 px physical inner gaps.",
-  "source_note": "fixture-only geometry matching docs/DESKTOP.md snapshot; no live handles or window titles",
+  "description": "Four terminals open and close on the primary display with a usable area of (119, 32, 2729, 1736) and inner gaps of 21 physical pixels.",
+  "source_note": "made-up geometry of two displays, no real windows or titles",
   "initial_focused_monitor": "primary",
   "monitors": [
     {

@@ -78,25 +78,27 @@ fn main() -> ExitCode {
     }
 }
 
+const USAGE: &str = "\
+A tiling window manager for Windows 11.
+
+Usage: motionwm <command>
+
+  session --opt-in [--config <file>]  Start tiling. The tray icon does this for you
+  status                              Show whether a session runs, and its state
+  reload                              Read the configuration file again
+  pause                               Pause or resume tiling
+  stop                                Stop tiling and bring all windows back
+  recover [--unless-running]          Show windows that a crashed session left hidden
+  explain [<window handle>]           Show the rule and the place of the focused window
+  config-check <file>                 Check a configuration file
+  inspect [--json]                    Show the displays and their free room
+  replay <file>                       Replay a recorded layout without touching windows
+
+Guides: https://github.com/braces157/MotionWM#documentation";
+
 fn print_usage() {
-    println!("motionwm — standalone Windows 11 tiling window manager (P01–P07)");
-    println!("  motionwm explain [HWND]                       Inspect live rules and placement");
-    println!();
-    println!("Usage:");
-    println!(
-        "  motionwm inspect [--json]                      Read-only Win32 display & workspace report"
-    );
-    println!("  motionwm replay <fixture.json>                 Deterministic pure-layout replay");
-    println!("  motionwm config-check <file.toml>              Validate TOML configuration");
-    println!(
-        "  motionwm session --opt-in [--config file.toml] Start opt-in native Rust session (see docs/rollback.md)"
-    );
-    println!(
-        "  motionwm status | reload | pause | stop        Control a running MotionWM session over local IPC"
-    );
-    println!(
-        "  motionwm recover [--unless-running]            Idempotently uncloak windows in recovery journal"
-    );
+    println!("motionwm {}", env!("CARGO_PKG_VERSION"));
+    println!("{USAGE}");
 }
 
 fn cmd_inspect(args: &[String]) -> ExitCode {
@@ -419,7 +421,7 @@ fn cmd_session(args: &[String]) -> ExitCode {
 
     if !opt_in {
         eprintln!(
-            "Refusing to start session without --opt-in. Review docs/rollback.md and stop GlazeWM/WorkspaceHotkeys first."
+            "To start tiling, add --opt-in. Exit other tiling window managers first, such as GlazeWM or komorebi."
         );
         return ExitCode::FAILURE;
     }

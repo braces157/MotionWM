@@ -240,6 +240,143 @@ fn fresh_slide_predicts_refresh_midpoints_without_advancing_completion_or_redire
 }
 
 #[test]
+fn an_interrupted_motion_keeps_its_speed_and_lands_like_the_preset() {
+    let slopes = (0..=80).map(|i| f64::from(i) / 10.0);
+    for m in slopes.chain([2.499_999, 2.500_001, 3.999_999, 4.000_001]) {
+        let curve = SlideCurve::Continuation(m);
+        assert_eq!((curve.sample(0.0), curve.derivative(0.0)), (0.0, m));
+        assert!((curve.sample(1.0) - 1.0).abs() < 1e-12);
+        assert_eq!(curve.derivative(1.0), 0.0);
+        let mut last = 0.0;
+        for tick in 1..1000 {
+            let t = f64::from(tick) / 1000.0;
+            let value = curve.sample(t);
+            assert!(value >= last, "{m} turns back at {t}");
+            last = value;
+            let slope = (curve.sample(t + 1e-6) - curve.sample(t - 1e-6)) / 2e-6;
+            assert!((curve.derivative(t) - slope).abs() < 1e-7, "{m} at {t}");
+            // Slopes that are close to each other give curves that are.
+            let next = SlideCurve::Continuation(m + 1e-6).sample(t);
+            assert!((next - value).abs() < 1e-6, "{m} at {t}");
+        }
+        // Not much is left to go in the last tenth, and it ends without a jolt.
+        assert!(1.0 - curve.sample(0.9) < 0.012, "{m}");
+        assert!(curve.derivative(0.95) < 0.08, "{m}");
+    }
+    for tick in 0..=100 {
+        let t = f64::from(tick) / 100.0;
+        let same = SlideCurve::Continuation(4.0).sample(t) - Easing::Hyprland.sample(t);
+        assert!(same.abs() < 1e-12);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_motion_that_goes_on_a_picture_later_keeps_its_speed() {
+    for kind in [
+        TransitionKind::ReflowOrSwap,
+        TransitionKind::WorkspaceSwitch,
+    ] {
+        let mut timeline = MotionTimeline::with_capacity(1);
+        timeline.set_motion(MotionSection {
+            compositor_slides: true,
+            ..Default::default()
+        });
+        let place = |x: i32| Pose::opaque(Rect::new(x, 0, 900, 700));
+        let to = |start: i32, end: i32| TrackTarget {
+            window: WindowId(1),
+            start: place(start),
+            end: place(end),
+            native_scale: true,
+        };
+        let speed = |tl: &MotionTimeline, target: i32| {
+            let timing = match kind {
+                TransitionKind::WorkspaceSwitch => tl.compositor_timing(Some(120)),
+                _ => tl.track_resize_timing(WindowId(1)),
+            }
+            .unwrap();
+            let from = tl.track_pose(WindowId(1)).unwrap().rect.x;
+            timing.derivative(0.0) * f64::from(target - from) / timing.duration_ns as f64
+        };
+        timeline.start_or_retarget(1, 0, kind, &[to(0, 10_000)]);
+        timeline.sync_composed_pose(60_000_000, 60_000_000);
+        timeline.start_or_retarget(2, 60_000_000, kind, &[to(0, 20_000)]);
+        let before = speed(&timeline, 20_000);
+        assert!(before > 0.0);
+        // By the time that the new tiles are ready, the old motion has shown another picture.
+        let x = timeline.track_pose(WindowId(1)).unwrap().rect.x;
+        timeline.move_start(WindowId(1), place(x + 700));
+        timeline.advance_start_to(68_333_333);
+        let after = speed(&timeline, 20_000);
+        assert!((after / before - 1.0).abs() < 0.001, "{before} {after}");
+    }
+}
+
+/// How far a tile's edge gets in every 120 Hz picture while a key moves it by 28 pixels
+/// again and again.
+fn steps_of_a_held_key(interval_ms: u64, softly: bool) -> Vec<f64> {
+    const PRESSES: i32 = 14;
+    // Hundredths of a pixel, so that rounding does not hide anything.
+    let tile = |presses: i32| Pose::opaque(Rect::new(0, 0, 100_000 + 2_800 * presses, 900));
+    let mut timeline = MotionTimeline::with_capacity(1);
+    let mut frame = Vec::new();
+    let mut last = tile(0).rect.width;
+    let mut presses = 0;
+    let mut steps = Vec::new();
+    for picture in 1..=60 {
+        let shown = picture * 1_000_000_000 / 120;
+        let mut press = presses as u64 * interval_ms * 1_000_000;
+        while presses < PRESSES && press <= shown {
+            timeline.evaluate_frame(press, &mut frame);
+            timeline.start_timed(
+                press + 1,
+                press,
+                TransitionKind::SmallAdjustment,
+                &[TrackTarget {
+                    window: WindowId(1),
+                    start: tile(presses),
+                    end: tile(presses + 1),
+                    native_scale: true,
+                }],
+                if softly { 110 } else { 75 },
+            );
+            if softly {
+                timeline.start_softly();
+            }
+            presses += 1;
+            press += interval_ms * 1_000_000;
+        }
+        timeline.evaluate_frame(shown, &mut frame);
+        let edge = frame.first().map_or(tile(presses), |t| t.pose).rect.width;
+        steps.push(f64::from(edge - last) / 100.0);
+        last = edge;
+    }
+    steps
+}
+
+#[test]
+fn a_held_resize_key_gains_speed_once_and_then_keeps_it() {
+    // Windows repeats a key every 33 ms unless the user chose something slower.
+    let steps = steps_of_a_held_key(33, true);
+    let steady = 28.0 * 25.0 / 3.0 / 33.0;
+    let mut fastest: f64 = 0.0;
+    for (i, &step) in steps[..52].iter().enumerate() {
+        assert!(step > fastest - 0.6, "slows down at {i}: {steps:.1?}");
+        assert!(step < steady * 1.08, "leaps at {i}: {steps:.1?}");
+        fastest = fastest.max(step);
+    }
+    for &step in &steps[16..52] {
+        assert!((step - steady).abs() < 0.6, "uneven: {steps:.1?}");
+    }
+    // The curve for a single press leaps and almost stops before the second one.
+    let hard = steps_of_a_held_key(33, false);
+    assert!(
+        hard[0] > steady * 1.2 && hard[4] < steady / 2.0,
+        "{hard:.1?}"
+    );
+}
+
+#[test]
 fn balanced_growth_reveals_pixels_gradually_without_delaying_equal_size_swaps() {
     let motion = MotionSection {
         compositor_slides: true,

@@ -67,6 +67,21 @@ impl Misplaced {
 }
 
 impl<B: PlatformBackend> Controller<B> {
+    /// Looks after all windows of hidden workspaces. A new Explorer can show windows that
+    /// the last one has hidden for the manager.
+    pub fn check_hidden(&mut self, now_ms: u64) {
+        let mut visible = Vec::new();
+        self.model.collect_visible_placements(&mut visible);
+        for managed in self.model.all_windows() {
+            if let Some(fp) = managed.handle
+                && !matches!(managed.mode, WindowMode::Minimized { .. })
+                && !visible.iter().any(|p| p.window == managed.id)
+            {
+                self.misplaced.note(managed.id, fp, now_ms);
+            }
+        }
+    }
+
     pub(super) fn poll_misplaced(&mut self, now_ms: u64) {
         let due = self.misplaced.due(now_ms);
         if due.is_empty() {

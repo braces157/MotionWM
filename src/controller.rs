@@ -2,6 +2,8 @@ use std::collections::HashMap;
 use std::fmt;
 
 mod hidden;
+mod late;
+mod pace;
 mod policy;
 mod visibility;
 pub(crate) use policy::{FocusPolicy, MotionIntent};
@@ -15,7 +17,7 @@ use crate::recovery::{RecoveryJournal, RecoveryReport};
 use crate::timeline::{MotionTimeline, Pose, TrackTarget, TransitionKind};
 use crate::win32::{PlatformBackend, PlatformError};
 
-/// Normal settle delay (ms) before rechecking extended frame bounds (from docs/EXPERIMENTS.md).
+/// Normal settle delay (ms) before rechecking extended frame bounds.
 pub const NORMAL_SETTLE_DELAY_MS: u64 = 250;
 
 /// Faster settle delay (ms) after cross-monitor DPI transfers so WM_DPICHANGED
@@ -162,6 +164,8 @@ pub struct Controller<B: PlatformBackend> {
     hidden_resized_windows: Vec<WindowId>,
     hidden_work: hidden::HiddenWork,
     misplaced: visibility::Misplaced,
+    late: late::LateWindows,
+    pace: pace::Pace,
     drag_start: Option<Rect>,
     last_command_generation: u64,
 }
@@ -179,6 +183,8 @@ impl<B: PlatformBackend> Controller<B> {
             hidden_resized_windows: Vec::new(),
             hidden_work: hidden::HiddenWork::default(),
             misplaced: visibility::Misplaced::default(),
+            late: late::LateWindows::default(),
+            pace: pace::Pace::default(),
             drag_start: None,
             last_command_generation: 0,
         }
@@ -354,6 +360,24 @@ impl<B: PlatformBackend> Controller<B> {
         self.hidden_by_app(fp) && !foreign_shell_cloak
     }
 
+    /// The tile that a window would get if this command opened it now. Nothing if it would
+    /// not be a tile that the user sees.
+    #[cfg(any(windows, test))]
+    pub(crate) fn tile_for_new(&self, command: ManagerCommand) -> Option<Rect> {
+        let (ManagerCommand::OpenWindow { window, .. }
+        | ManagerCommand::RouteWindow { window, .. }) = command
+        else {
+            return None;
+        };
+        let mut model = self.model.clone();
+        let after = CommandDispatcher::dispatch(&mut model, command, 0)
+            .ok()?
+            .after;
+        let tiled = model.window(window)?.mode == WindowMode::Tiling;
+        let tile = after.iter().find(|p| p.window == window)?;
+        tiled.then_some(tile.rect)
+    }
+
     /// Executes a manager-initiated command:
     /// 1. Computes authoritative transition with monotonic generation.
     /// 2. Prepares previews from old -> new rectangles BEFORE mutating real windows.
@@ -404,6 +428,25 @@ impl<B: PlatformBackend> Controller<B> {
             scroll,
             slide,
         } = intent;
+        let busy = self.pace.take_busy();
+        let repeats = self.pace.take_repeats();
+        let resizes = matches!(command, ManagerCommand::Resize { .. });
+        if !resizes {
+            // This one starts from places that all windows have.
+            if let ManagerCommand::CloseWindow {
+                window: Some(window),
+            }
+            | ManagerCommand::MinimizeWindow { window }
+            | ManagerCommand::BeginUserDrag { window }
+            | ManagerCommand::SetNativeFullscreen {
+                window,
+                active: true,
+            } = command
+            {
+                self.pace.forget(window);
+            }
+            self.place_waiting(|_| true, now_ns / 1_000_000);
+        }
         let closing = match command {
             ManagerCommand::CloseWindow { window } => window
                 .or_else(|| self.model.focused_window())
@@ -442,6 +485,11 @@ impl<B: PlatformBackend> Controller<B> {
             self.model.collect_visible_placements(&mut transition.after);
         }
         self.last_command_generation = transition.generation;
+        self.late.forget(|id| {
+            let mut changes = transition.visibility_changes.iter();
+            changes.any(|c| c.window == id && c.after == Visibility::Hidden)
+                || self.model.window(id).is_none()
+        });
         self.show_hidden_tiles(&transition);
         if self.model.dragging_window().is_none() {
             self.drag_start = None;
@@ -536,10 +584,8 @@ impl<B: PlatformBackend> Controller<B> {
         let duration_ms = if native_float {
             0
         } else {
-            self.timeline().duration_ms(
-                kind,
-                kind == TransitionKind::ReflowOrSwap && is_position_swap(&transition),
-            )
+            let is_swap = kind == TransitionKind::ReflowOrSwap && is_position_swap(&transition);
+            pace::step_ms(self.timeline().duration_ms(kind, is_swap), repeats)
         };
         // A stack switch replaces the occupant of a stationary slot. A captured
         // preview would show the hidden window at its old size and delay focus.
@@ -604,12 +650,15 @@ impl<B: PlatformBackend> Controller<B> {
             tracks
         } else {
             let mut tracks = reflow_tracks(&transition, kind, closing.map(|w| w.id));
+            let follows = kind == TransitionKind::MoveAndFollow;
             if matches!(command, ManagerCommand::ToggleFullscreen) {
                 stay_below_fullscreen(&mut tracks, &transition);
-            }
-            if kind == TransitionKind::MoveAndFollow && self.previews[0].timeline.moves_workspaces()
-            {
-                home = self.move_workspaces(&mut tracks, &transition);
+            } else if self.previews[0].timeline.moves_workspaces() {
+                if follows {
+                    home = self.move_workspaces(&mut tracks, &transition);
+                } else {
+                    self.keep_hidden_windows(&mut tracks, &transition);
+                }
             }
             tracks
         };
@@ -638,6 +687,8 @@ impl<B: PlatformBackend> Controller<B> {
                 .and_then(|w| w.handle)
                 .is_some_and(|fp| self.hidden_by_app(fp))
         });
+        // A new motion takes such a window from where it is on screen.
+        self.show_now(|id| tracks.iter().any(|t| t.window == id), now_ms);
         if !tracks.is_empty() {
             self.current = slide.map_or(0, |(monitor, _)| monitor + 1);
             // Each display finishes its own motion.
@@ -657,6 +708,9 @@ impl<B: PlatformBackend> Controller<B> {
             preview
                 .timeline
                 .start_timed(transition.generation, now_ns, kind, &tracks, duration_ms);
+            if repeats {
+                preview.timeline.start_softly();
+            }
             if let Some(area) = home.and_then(|m| Some(self.model.monitor_spec(m)?.work_rect)) {
                 preview.timeline.set_home(area);
             }
@@ -676,7 +730,11 @@ impl<B: PlatformBackend> Controller<B> {
 
         let (should_focus, desktop) = FocusPolicy::after(command, &transition)
             .placement(kind, || self.backend.foreground_hwnd());
+        if resizes {
+            self.pace.set_busy(busy);
+        }
         let placement = self.apply_placement(&transition, kind, now_ms, should_focus, desktop);
+        self.pace.take_busy();
         if let Err(ControllerError::Journal(err)) = placement {
             return Err(ControllerError::Journal(err));
         }
@@ -690,6 +748,7 @@ impl<B: PlatformBackend> Controller<B> {
             }
         }
         placement?;
+        self.show_late_windows(now_ns);
         self.queue_hidden_tiles(&transition, now_ms, duration_ms);
         Ok(transition)
     }
@@ -792,6 +851,8 @@ impl<B: PlatformBackend> Controller<B> {
         self.cancel_previews();
         self.settle_queue.clear();
         self.misplaced.clear();
+        self.late.clear();
+        self.pace.clear();
         self.drop_hidden_work();
         if model.dragging_window().is_none()
             || model.dragging_window() != self.model.dragging_window()
@@ -851,6 +912,16 @@ impl<B: PlatformBackend> Controller<B> {
         let mut released = Vec::new();
         let mut placement_error = None;
 
+        for change in &transition.visibility_changes {
+            if change.after == Visibility::Visible
+                && let Some(tile) = transition.after.iter().find(|p| p.window == change.window)
+                && let Some(fp) = self.model.window(change.window).and_then(|w| w.handle)
+                && self.can_wait(change.window, fp, tile.rect, transition.generation)
+            {
+                self.late.add(change.window, fp, transition.generation);
+            }
+        }
+
         // Keep the old painted size until preview capture, then resize the
         // incoming workspace under the overlay before revealing any tile.
         let incoming_resize = kind == TransitionKind::WorkspaceSwitch
@@ -896,6 +967,7 @@ impl<B: PlatformBackend> Controller<B> {
         // so Windows never falls back foreground to an unrelated monitor.
         for change in &transition.visibility_changes {
             if change.after == Visibility::Visible
+                && !self.late.contains(change.window)
                 && let Some(fp) = self.model.window(change.window).and_then(|w| w.handle)
                 && self.backend.is_window_valid(fp)
                 && !self.hidden_by_app(fp)
@@ -918,7 +990,7 @@ impl<B: PlatformBackend> Controller<B> {
                     && let Some(fp) = managed.handle
                     && self.backend.foreground_hwnd() != Some(fp.hwnd)
                     && self.backend.is_window_valid(fp)
-                    && let Err(err) = self.backend.focus_window(fp)
+                    && let Err(err) = self.request_focus(fw, now_ms)
                 {
                     // The workspace transition already happened. Keep preview and bar state in sync.
                     eprintln!("MotionWM focus request failed: {err}");
@@ -971,7 +1043,9 @@ impl<B: PlatformBackend> Controller<B> {
             }
             let before_p = before.iter().find(|b| b.window == after_p.window);
             let transferred = before_p.is_some_and(|b| b.monitor != after_p.monitor);
-            let bounds_changed = transferred || before_p.is_none_or(|b| b.rect != after_p.rect);
+            let bounds_changed = transferred
+                || before_p.is_none_or(|b| b.rect != after_p.rect)
+                || self.pace.is_waiting(after_p.window);
 
             if !bounds_changed {
                 continue;
@@ -981,6 +1055,9 @@ impl<B: PlatformBackend> Controller<B> {
                 && let Some(fp) = managed.handle
             {
                 if !self.backend.is_window_valid(fp) || self.hidden_by_app(fp) {
+                    continue;
+                }
+                if self.pace.holds_back(after_p.window) {
                     continue;
                 }
                 // A freshly revealed window may already occupy its slot. A
@@ -1131,7 +1208,7 @@ impl<B: PlatformBackend> Controller<B> {
         };
         let (from, to) = (on(&transition.before)?, on(&transition.after)?);
         if self.previews[0].timeline.fades_workspaces() {
-            add_leavers(tracks, transition);
+            add_leavers(tracks, transition, |_| true);
             return Some(monitor);
         }
         let offset = (i32::from(to) - i32::from(from)).signum() * area.width;
@@ -1144,6 +1221,16 @@ impl<B: PlatformBackend> Controller<B> {
         };
         slide_workspaces(tracks, transition, monitor, offset, resting);
         Some(monitor)
+    }
+
+    /// A layout may have no room for some windows. Without them, there would be a hole until
+    /// the others have grown over their places.
+    fn keep_hidden_windows(&self, tracks: &mut Vec<TrackTarget>, transition: &ModelTransition) {
+        // Windows moves a minimized window to the taskbar.
+        add_leavers(tracks, transition, |id| {
+            let window = self.model.window(id);
+            window.is_some_and(|w| !matches!(w.mode, WindowMode::Minimized { .. }))
+        });
     }
 
     fn only_monitor(&self, tracks: &[TrackTarget]) -> Option<usize> {
@@ -1347,6 +1434,7 @@ impl<B: PlatformBackend> Controller<B> {
                 }
             }
             ExternalWindowEvent::Minimized { window } => {
+                self.pace.forget(window);
                 self.settle_queue.remove(&window);
                 self.remove_source(window);
             }
@@ -1638,6 +1726,8 @@ impl<B: PlatformBackend> Controller<B> {
         self.cancel_previews();
         self.settle_queue.clear();
         self.misplaced.clear();
+        self.late.clear();
+        self.pace.clear();
         self.drop_hidden_work();
         self.recovery.restore_all(&mut self.backend)
     }
@@ -1867,9 +1957,12 @@ fn slide_workspaces(
     }
 }
 
-/// The windows an app leaves behind when it moves to another workspace fade out
-/// in place, below everything that moves.
-fn add_leavers(tracks: &mut Vec<TrackTarget>, transition: &ModelTransition) {
+/// Windows that are gone afterwards fade out in place, below everything that moves.
+fn add_leavers(
+    tracks: &mut Vec<TrackTarget>,
+    transition: &ModelTransition,
+    is_seen: impl Fn(WindowId) -> bool,
+) {
     let moves_on = |monitor| {
         let stays = |p: &TilePlacement| tracks.iter().any(|t| t.window == p.window);
         transition
@@ -1881,7 +1974,8 @@ fn add_leavers(tracks: &mut Vec<TrackTarget>, transition: &ModelTransition) {
         .before
         .iter()
         .filter(|b| !transition.after.iter().any(|a| a.window == b.window))
-        .filter(|b| moves_on(b.monitor))
+        .filter(|b| !tracks.iter().any(|t| t.window == b.window))
+        .filter(|b| moves_on(b.monitor) && is_seen(b.window))
         .map(|b| TrackTarget {
             window: b.window,
             start: Pose::opaque(b.rect),
@@ -1957,7 +2051,7 @@ mod tests {
         };
         let mut tracks = reflow_tracks(&transition, TransitionKind::MoveAndFollow, None);
         assert_eq!(tracks.len(), 1);
-        add_leavers(&mut tracks, &transition);
+        add_leavers(&mut tracks, &transition, |_| true);
         let ids: Vec<_> = tracks.iter().map(|t| t.window).collect();
         assert_eq!(ids, [WindowId(1), WindowId(2)]);
         assert_eq!(

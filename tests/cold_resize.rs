@@ -149,7 +149,7 @@ fn workspace_switch_interrupts_unpainted_growth_without_inheriting_its_timeout()
         .unwrap();
     }
     paint(hwnd, full, split.width);
-    let probes = scene.after_placement(&mut timeline, &handles, &[], |_, _, _, base| base);
+    let probes = scene.after_placement(&mut timeline, &handles, &[], &[], |_, _, _, base| base);
     assert_eq!(probes.len(), 1);
     // The app has not painted its new size, and the tile is already moving.
     assert!(scene.is_visible() && !scene.has_pending_launch());
@@ -184,11 +184,20 @@ fn workspace_switch_interrupts_unpainted_growth_without_inheriting_its_timeout()
         kind,
         false
     ));
-    scene.present_frame(&mut slide, start + 220_000_000, Some(full));
-    assert!(!slide.is_active());
-    assert!(!scene.has_pending_launch());
+    // The resize alone would have kept the overlay for almost a second.
+    let ms = || (now() - start) / 1_000_000;
+    while scene.is_visible() && ms() < 2000 {
+        if slide.is_active() {
+            scene.present_frame(&mut slide, now(), Some(full));
+        } else {
+            scene.tick_post_slide_hold(now());
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    eprintln!("the overlay was gone after {} ms", ms());
+    assert!(!slide.is_active() && !scene.has_pending_launch());
     assert!(
-        !scene.is_visible(),
+        (195..450).contains(&ms()),
         "a cancelled resize kept the workspace overlay visible"
     );
     assert_eq!(scene.diagnostics_summary().timeout_handoffs, 0);
@@ -329,7 +338,7 @@ fn warm_wgc_session_retargets_after_cache_warm_with_zero_startup() {
     }
     // Paint completely BEFORE capture.track() to verify retarget + Recreate never stalls fast apps.
     paint(hwnd, full, full.width);
-    let probes = scene.after_placement(&mut timeline, &handles, &[], |_, _, _, base| base);
+    let probes = scene.after_placement(&mut timeline, &handles, &[], &[], |_, _, _, base| base);
     assert_eq!(probes.len(), 1);
     let start = Instant::now();
     capture.track(1, probes);

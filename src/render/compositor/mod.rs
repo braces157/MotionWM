@@ -46,12 +46,17 @@ mod active {
             || std::env::var_os("MOTIONWM_DIAGNOSTICS").is_some_and(|v| v != "0" && !v.is_empty())
     }
 
+    fn data_file(name: &str) -> Option<PathBuf> {
+        let data = std::env::var_os("LOCALAPPDATA")?;
+        Some(PathBuf::from(data).join("MotionWM").join(name))
+    }
+
     /// The tray starts the engine without a console, so the numbers also go to a file.
     fn log_diagnostics(compositor: &mut HybridCompositor, config: &MotionConfig) {
         if diagnostics_enabled(config)
-            && let Some(data) = std::env::var_os("LOCALAPPDATA")
+            && let Some(file) = data_file("motion.log")
         {
-            compositor.log_diagnostics(&PathBuf::from(data).join("MotionWM").join("motion.log"));
+            compositor.log_diagnostics(&file);
         }
     }
 
@@ -188,6 +193,12 @@ mod active {
             let comp_cfg = hybrid_compositor_config(config);
             let mut compositor = HybridCompositor::new(displays, origin, comp_cfg)?;
             log_diagnostics(&mut compositor, config);
+            // A test must not touch the user's file.
+            if !cfg!(test)
+                && let Some(file) = data_file("app-colors.json")
+            {
+                compositor.keep_app_colors(&file);
+            }
             let (event_tx, event_rx) = mpsc::channel::<CaptureEvent>();
             let wake_cb = Arc::clone(&wake);
             let capture = HybridCaptureManager::spawn(
@@ -252,18 +263,10 @@ mod active {
         pub fn rebuild(&mut self, displays: &[DisplayInfo], config: &MotionConfig) {
             match self {
                 Self::Native { .. } => {}
-                Self::Legacy {
-                    overlays,
-                    redraw_probe,
-                    ..
-                } => {
-                    redraw_probe.clear();
-                    overlays.rebuild(
-                        displays,
-                        config.motion.uses_compositor_slides(),
-                        config.motion.gpu_surface_cache,
-                        config.appearance.rounded_corners,
-                    );
+                // It can stand in for the other one, which may work again.
+                Self::Legacy { origin, wake, .. } => {
+                    let (origin, wake) = (*origin, Arc::clone(wake));
+                    *self = Self::new(displays, origin, config, wake);
                 }
                 Self::Hybrid {
                     origin,
@@ -273,31 +276,56 @@ mod active {
                     event_rx,
                 } => {
                     capture.clear();
-                    if let Err(err) = compositor.rebuild(displays) {
-                        eprintln!(
-                            "MotionWM hybrid rebuild failed ({err}); falling back to legacy renderer"
-                        );
-                        let (orig, wk) = (*origin, Arc::clone(wake));
-                        *self = Self::build_legacy(displays, orig, config, wk);
-                    } else {
-                        // Recreate the capture worker and event channel on the replacement D3D11
-                        // device so capture textures and compositor surfaces never span devices
-                        // and queued frames from the retired device are discarded cleanly.
-                        let (new_tx, new_rx) = mpsc::channel::<CaptureEvent>();
-                        let wake_cb = Arc::clone(wake);
-                        *capture = HybridCaptureManager::spawn(
-                            *origin,
-                            Some(compositor.gpu_context()),
-                            capture_pool_config(config),
-                            move |event| {
-                                let _ = new_tx.send(event);
-                                wake_cb();
-                            },
-                        );
-                        *event_rx = new_rx;
+                    match compositor.rebuild(displays) {
+                        Ok(false) => {}
+                        Ok(true) => {
+                            // Recreate the capture worker and event channel on the replacement D3D11
+                            // device so capture textures and compositor surfaces never span devices
+                            // and queued frames from the retired device are discarded cleanly.
+                            let (new_tx, new_rx) = mpsc::channel::<CaptureEvent>();
+                            let wake_cb = Arc::clone(wake);
+                            *capture = HybridCaptureManager::spawn(
+                                *origin,
+                                Some(compositor.gpu_context()),
+                                capture_pool_config(config),
+                                move |event| {
+                                    let _ = new_tx.send(event);
+                                    wake_cb();
+                                },
+                            );
+                            *event_rx = new_rx;
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "MotionWM hybrid rebuild failed ({err}); falling back to legacy renderer"
+                            );
+                            let (orig, wk) = (*origin, Arc::clone(wake));
+                            *self = Self::build_legacy(displays, orig, config, wk);
+                        }
                     }
                 }
             }
+        }
+
+        /// See [`HybridCompositor::has_lost_device`].
+        pub fn has_lost_device(&self) -> bool {
+            matches!(self, Self::Hybrid { compositor, .. } if compositor.has_lost_device())
+        }
+
+        /// See [`HybridCompositor::renew_wallpapers`].
+        pub fn renew_wallpapers(&mut self) {
+            if let Self::Hybrid { compositor, .. } = self {
+                compositor.renew_wallpapers();
+            }
+        }
+
+        /// Whether this is the renderer that the user wants, on the graphics card in use.
+        pub fn is_current(&self, config: &MotionConfig) -> bool {
+            self.mode() == config.motion.effective_renderer()
+                && match self {
+                    Self::Hybrid { compositor, .. } => compositor.has_current_device(),
+                    Self::Native { .. } | Self::Legacy { .. } => true,
+                }
         }
 
         pub fn is_visible(&self) -> bool {
@@ -331,6 +359,42 @@ mod active {
                 Self::Native { .. } => false,
                 Self::Legacy { overlays, .. } => overlays.has_post_slide_hold(),
                 Self::Hybrid { compositor, .. } => compositor.has_active_validation_plans(),
+            }
+        }
+
+        /// Puts an overlay above a display that shows the windows there as they are, so that
+        /// a new one can open behind it. Returns false if that is not possible.
+        pub fn stand_by(
+            &mut self,
+            area: Rect,
+            windows: &[(WindowId, isize, Rect)],
+            focused: Option<WindowId>,
+            now_ns: u64,
+            until_ns: u64,
+        ) -> bool {
+            let Self::Hybrid { compositor, .. } = self else {
+                return false;
+            };
+            compositor.stand_by(area, windows, focused, now_ns)
+                && compositor.raise_stand_by(area, focused, until_ns)
+        }
+
+        /// Keeps that overlay for longer.
+        pub fn extend_stand_by(&mut self, area: Rect, focused: Option<WindowId>, until_ns: u64) {
+            if let Self::Hybrid { compositor, .. } = self {
+                compositor.raise_stand_by(area, focused, until_ns);
+            }
+        }
+
+        /// Whether the overlay lies above this display.
+        pub fn covers(&self, area: Rect) -> bool {
+            matches!(self, Self::Hybrid { compositor, .. } if compositor.covers(area))
+        }
+
+        /// An app has made this window. Windows will zoom it in when it shows up, or not.
+        pub fn expect_window(&mut self, hwnd: isize, zooms: bool, now_ns: u64) {
+            if let Self::Hybrid { compositor, .. } = self {
+                compositor.expect_window(hwnd, zooms, now_ns);
             }
         }
 
@@ -420,6 +484,7 @@ mod active {
             workspace_area: Option<Rect>,
             hwnd_by_window: &HashMap<WindowId, isize>,
             hidden_windows: &[WindowId],
+            waiting: &[WindowId],
         ) {
             match self {
                 Self::Native { .. } => {}
@@ -461,6 +526,7 @@ mod active {
                             timeline,
                             hwnd_by_window,
                             hidden_windows,
+                            waiting,
                             |pid, category, engine_hint, base| {
                                 capture.set_client_engine_hint(pid, engine_hint);
                                 capture.category_adaptive_extra_ns(pid, category, base)
@@ -468,7 +534,10 @@ mod active {
                         )
                     };
                     capture_targets.retain(|t| !hidden_windows.contains(&t.window));
-                    if !capture_targets.is_empty() {
+                    if !waiting.is_empty() {
+                        // Their apps still paint what they got before.
+                        capture.track_windows(generation, capture_targets);
+                    } else if !capture_targets.is_empty() {
                         if workspace_area.is_some() {
                             capture.track_monitor(
                                 generation,
@@ -492,6 +561,40 @@ mod active {
                     }
                     compositor.update_capture_session_count(capture.active_session_count());
                 }
+            }
+        }
+
+        /// See [`HybridCompositor::release_key`].
+        pub fn release_key(&mut self) {
+            if let Self::Hybrid { compositor, .. } = self {
+                compositor.release_key();
+            }
+        }
+
+        /// See [`HybridCompositor::busy_windows`].
+        pub fn busy_windows(&self, now_ns: u64) -> Vec<WindowId> {
+            match self {
+                Self::Hybrid { compositor, .. } => compositor.busy_windows(now_ns),
+                Self::Native { .. } | Self::Legacy { .. } => Vec::new(),
+            }
+        }
+
+        /// See [`HybridCompositor::after_late_placement`].
+        pub fn after_late_placement(
+            &mut self,
+            generation: u64,
+            hwnd_by_window: &HashMap<WindowId, isize>,
+            placed: &[WindowId],
+        ) {
+            if let Self::Hybrid {
+                compositor,
+                capture,
+                ..
+            } = self
+            {
+                let targets = compositor.after_late_placement(generation, hwnd_by_window, placed);
+                capture.track_windows(generation, targets);
+                compositor.update_capture_session_count(capture.active_session_count());
             }
         }
 
@@ -834,6 +937,39 @@ mod active {
                 renderer.present_frame(&mut timeline, 0, None);
                 renderer.tick_post_slide_hold(0);
                 assert!(NOTIFIED.take().is_empty());
+            }
+        }
+
+        #[test]
+        fn a_renderer_that_ends_leaves_no_device_behind() {
+            let displays = crate::displays::inspect_displays(Default::default())
+                .unwrap()
+                .displays;
+            let mut config = MotionConfig::default();
+            config.motion.renderer = Some(RendererMode::Hybrid);
+            for legacy in [false, true] {
+                let (origin, wake) = (Instant::now(), Arc::new(|| {}));
+                let mut renderer = if legacy {
+                    ActiveRenderer::build_legacy(&displays, origin, &config, wake)
+                } else {
+                    ActiveRenderer::try_build_hybrid(&displays, origin, &config, wake).unwrap()
+                };
+                let device = |renderer: &ActiveRenderer| match renderer {
+                    ActiveRenderer::Hybrid { compositor, .. } => compositor.gpu_context(),
+                    ActiveRenderer::Legacy { overlays, .. } => overlays.gpu_context().unwrap(),
+                    ActiveRenderer::Native { .. } => unreachable!(),
+                };
+                let first = device(&renderer);
+                renderer.rebuild(&displays, &config);
+                let last = device(&renderer);
+                assert_eq!(renderer.mode(), RendererMode::Hybrid);
+                if first.device() != last.device() {
+                    assert_eq!(first.owners_left(), 0, "a new device, legacy: {legacy}");
+                } else {
+                    drop(first);
+                }
+                drop(renderer);
+                assert_eq!(last.owners_left(), 0, "the end, legacy: {legacy}");
             }
         }
     }

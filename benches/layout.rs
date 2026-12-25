@@ -200,7 +200,7 @@ fn main() -> ExitCode {
     }
 
     // 7. Print environment & structured benchmark report (after timing completes).
-    println!("MotionWM P01 Layout Benchmark (Eight-Window Workload)");
+    println!("MotionWM layout benchmark (eight windows)");
     println!("=====================================================");
     println!("Command        : cargo bench --bench layout");
     println!(

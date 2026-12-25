@@ -348,6 +348,21 @@ impl DiagnosticsRecorder {
         }
     }
 
+    /// A tile has to wait for its app, because no picture of its next size is there.
+    pub fn note_unknown_look(
+        &mut self,
+        generation: u64,
+        window: WindowId,
+        monitor_id: u32,
+        why: &'static str,
+    ) {
+        if self.enabled
+            && let Some(rec) = self.find_mut_mon(generation, window, monitor_id)
+        {
+            rec.cache_lookup = Some(why);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn set_render_strategy(
         &mut self,

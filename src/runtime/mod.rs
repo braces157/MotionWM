@@ -100,7 +100,9 @@ pub mod live {
     use crate::render::compositor::ActiveRenderer;
     use crate::render::compositor::scene::Occasion;
     use crate::rules::{RuleEngine, WindowIdentity, WindowRuleAction};
-    use crate::win32::events::{SystemEvent, SystemEventWindow, WinEventWatcher, take_mouse_moved};
+    use crate::win32::events::{
+        NewWindowWatcher, SystemEvent, SystemEventWindow, WinEventWatcher, take_mouse_moved,
+    };
     use crate::win32::hooks::KeyboardHookGuard;
     use crate::win32::launcher_border::LauncherBorder;
     use crate::win32::{PlatformBackend, Win32Backend};
@@ -116,6 +118,7 @@ pub mod live {
     };
 
     mod events;
+    mod openings;
     mod reload;
     mod session;
 
@@ -164,9 +167,14 @@ pub mod live {
         }
 
         fn allocate(&mut self) -> WindowId {
-            let id = WindowId(self.next_win_id);
+            let id = self.next_id();
             self.next_win_id += 1;
             id
+        }
+
+        /// The number of the next new window.
+        fn next_id(&self) -> WindowId {
+            WindowId(self.next_win_id)
         }
 
         fn register(
@@ -222,6 +230,14 @@ pub mod live {
         displays: Vec<DisplayInfo>,
         disconnected: Disconnected,
         refresh_at: Option<u64>,
+        /// When Windows last told that something about the displays has changed.
+        noticed_ms: u64,
+        /// The window that Explorer draws the desktop in.
+        shell: isize,
+        /// When Explorer has quit or started, while that is not long ago.
+        shell_changed_ms: Option<u64>,
+        /// Since when there is room that windows do not use yet.
+        free_since_ms: Option<u64>,
         placement_pending: bool,
         pending_reload: Option<PendingReload>,
     }
@@ -258,6 +274,7 @@ pub mod live {
         focus: FocusTracker,
         activity: Activity,
         pending_hides: PendingHides,
+        openings: openings::Openings,
         last_settle_poll: Instant,
         wincast_message: Option<(String, u32)>,
         pacer: CompositorPacer,
@@ -526,11 +543,8 @@ pub mod live {
                     FocusPollAction::Retry => {
                         self.focus.pending = Some(pf);
                         if let Some(id) = pf.expected_window {
-                            if self.controller.model().focused_window() == Some(id)
-                                && let Some(fp) =
-                                    self.controller.model().window(id).and_then(|w| w.handle)
-                            {
-                                let _ = self.controller.backend_mut().focus_window(fp);
+                            if self.controller.model().focused_window() == Some(id) {
+                                let _ = self.controller.request_focus(id, now_ms);
                                 let highlighted = self.focus.hover.highlighted(
                                     self.controller.model().focused_window(),
                                     self.config.appearance.hover_highlight,

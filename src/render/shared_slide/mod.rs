@@ -1689,6 +1689,14 @@ impl Drop for CompositionTarget {
     }
 }
 
+impl Drop for SlideDevice {
+    /// DirectComposition keeps a visual that had content, and the whole device with it,
+    /// until the next commit after the visual is gone.
+    fn drop(&mut self) {
+        let _ = unsafe { self.device.Commit() };
+    }
+}
+
 impl SlideDevice {
     fn new_target(&self, dest: HWND) -> Result<Rc<CompositionTarget>> {
         Ok(Rc::new(CompositionTarget {

@@ -1,5 +1,9 @@
 use super::*;
-use crate::render::compositor::window_node::fill_1x1_surface;
+use crate::render::compositor::window_node::{
+    fill_1x1_surface,
+    fitted::show_part,
+    glass::{Glass, Passing, Veil},
+};
 use windows::Win32::Graphics::DirectComposition::{
     DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, DCOMPOSITION_OPACITY_MODE_LAYER,
 };
@@ -29,6 +33,15 @@ pub(super) struct SharedCompositorDevice {
     pub(super) gpu: D3d11Context,
     pub(super) dcomp: IDCompositionDesktopDevice,
     create_shared: Option<CreateSharedFn>,
+}
+
+impl Drop for SharedCompositorDevice {
+    /// DirectComposition keeps a visual that had content, and the whole device with it,
+    /// until the next commit after the visual is gone. So everything that was made with the
+    /// device has to go first.
+    fn drop(&mut self) {
+        let _ = unsafe { self.dcomp.Commit() };
+    }
 }
 
 impl SharedCompositorDevice {
@@ -143,8 +156,10 @@ impl SharedCompositorDevice {
             return None;
         }
         let mut frozen = Some((live.visual, live._thumb));
-        FrozenBands::capture(&self.dcomp, size, margins, known, |_| {
-            frozen.take().ok_or_else(|| E_FAIL.into())
+        FrozenBands::capture(&self.dcomp, size, margins, known, |part| {
+            let (visual, thumb) = frozen.take().ok_or(E_FAIL)?;
+            show_part(&self.dcomp, &visual, part)?;
+            Ok((visual, thumb))
         })
         .ok()
     }
@@ -164,6 +179,22 @@ fn load_shared_thumbnail_fn() -> Option<CreateSharedFn> {
     Some(unsafe {
         std::mem::transmute::<unsafe extern "system" fn() -> isize, CreateSharedFn>(proc)
     })
+}
+
+/// The desktop behind the tiles.
+pub(super) struct Wallpaper {
+    /// The window that Explorer draws it in, and its place.
+    pub(super) source: (isize, Rect),
+    floor: IDCompositionVisual2,
+    picture: IDCompositionVisual2,
+    _thumb: SharedThumbHandle,
+}
+
+/// Explorer's window for the wallpaper, and its place.
+fn desktop_window() -> Option<(isize, Rect)> {
+    let shell = Win32Backend::shell_window();
+    let bounds = (shell != 0).then(|| Win32Backend::new().extended_frame_bounds(shell));
+    Some((shell, bounds??))
 }
 
 impl MonitorStage {
@@ -197,20 +228,14 @@ impl MonitorStage {
         let target = unsafe { dev.dcomp.CreateTargetForHwnd(dest_hwnd, true)? };
         let root_visual = unsafe { dev.dcomp.CreateVisual()? };
         let tiles_layer = unsafe { dev.dcomp.CreateVisual()? };
-
-        let wallpaper = Self::register_wallpaper(dev, dest_hwnd, area);
         unsafe {
-            if let Some((ref wp_vis, _)) = wallpaper {
-                root_visual.AddVisual(&Self::floor(dev, area)?, false, None)?;
-                root_visual.AddVisual(wp_vis, false, None)?;
-            }
             root_visual.AddVisual(&tiles_layer, false, None)?;
             // Fade the wallpaper and the tiles as one picture.
             root_visual.SetOpacityMode(DCOMPOSITION_OPACITY_MODE_LAYER)?;
             target.SetRoot(&root_visual)?;
         }
 
-        Ok(Self {
+        let mut stage = Self {
             monitor_id,
             device_name: display.device_name.clone(),
             area,
@@ -219,7 +244,7 @@ impl MonitorStage {
             surface,
             _target: target,
             root_visual,
-            _wallpaper: wallpaper,
+            wallpaper: None,
             tiles_layer,
             nodes: HashMap::with_capacity(8),
             departure: None,
@@ -230,7 +255,39 @@ impl MonitorStage {
             static_fallback: false,
             dissolve_until_ns: None,
             empty_at_ns: None,
-        })
+            stand_by: None,
+        };
+        stage.renew_wallpaper(dev);
+        Ok(stage)
+    }
+
+    /// Explorer draws the desktop in a new window when it has started again, and in a larger
+    /// one after a display was added. The old picture would be empty, or in the wrong place.
+    pub(super) fn renew_wallpaper(&mut self, dev: &SharedCompositorDevice) {
+        let source = desktop_window();
+        if self.wallpaper.as_ref().map(|w| w.source) == source {
+            return;
+        }
+        if let Some(old) = self.wallpaper.take() {
+            for visual in [&old.floor, &old.picture] {
+                let _ = unsafe { self.root_visual.RemoveVisual(visual) };
+            }
+        }
+        let dest = HWND(self.surface.raw_handle() as *mut _);
+        self.wallpaper = source.and_then(|source| {
+            let (picture, thumb) = Self::register_wallpaper(dev, dest, source, self.area)?;
+            let floor = Self::floor(dev, self.area).ok()?;
+            // Each goes below all others.
+            for visual in [&picture, &floor] {
+                unsafe { self.root_visual.AddVisual(visual, true, None) }.ok()?;
+            }
+            Some(Wallpaper {
+                source,
+                floor,
+                picture,
+                _thumb: thumb,
+            })
+        });
     }
 
     /// An opaque layer below the wallpaper. DWM cannot tell that the wallpaper hides the
@@ -260,17 +317,13 @@ impl MonitorStage {
     fn register_wallpaper(
         dev: &SharedCompositorDevice,
         dest_hwnd: HWND,
+        (shell, bounds): (isize, Rect),
         area: Rect,
     ) -> Option<(IDCompositionVisual2, SharedThumbHandle)> {
-        let shell = unsafe { GetShellWindow() };
-        if shell.0.is_null() {
-            return None;
-        }
-        let bounds = Win32Backend::new().extended_frame_bounds(shell.0 as isize)?;
         let crop = compute_desktop_background_crop(bounds, area)?;
         dev.create_shared_thumbnail(
             dest_hwnd,
-            shell,
+            HWND(shell as *mut _),
             crop.source_crop,
             area.width,
             area.height,
@@ -286,15 +339,19 @@ impl MonitorStage {
     ) {
         self.is_workspace_slide = is_workspace_slide;
         self.active_generation = timeline.generation();
-        self.static_fallback = false;
-        self.empty();
-        self.end_dissolve();
         if self.is_workspace_slide {
             timeline.set_slide_refresh(self.refresh_hz);
         }
+        self.clear_tiles();
+    }
 
-        // Clear tile container child order so we re-attach active tiles in exact z-order
-        // (focused window last = on top). Existing WindowNodes stay alive & warm!
+    /// Makes room for the tiles of the next motion, which come in exact z-order (focused
+    /// window last = on top). Existing WindowNodes stay alive & warm!
+    pub(super) fn clear_tiles(&mut self) {
+        self.static_fallback = false;
+        self.stand_by = None;
+        self.empty();
+        self.end_dissolve();
         let _ = unsafe { self.tiles_layer.RemoveAllVisuals() };
         for node in self.nodes.values_mut() {
             node.attached_to_scene = false;
@@ -355,20 +412,48 @@ impl MonitorStage {
         Ok(())
     }
 
-    pub(super) fn finish_attachment(&mut self, focused_window: Option<WindowId>) {
+    pub(super) fn finish_attachment(
+        &mut self,
+        dev: &SharedCompositorDevice,
+        focused_window: Option<WindowId>,
+        now_ns: u64,
+    ) {
         // Windows cast their shadows on the ones below them. In the wrong order the
-        // shading would jump when the overlay goes away. The focused app passes in front.
-        let mut tiles: Vec<&WindowNode> = self
+        // shading would jump when the overlay goes away. The focused app passes in front, and
+        // the others uncover what the new layout has room for.
+        let mut tiles: Vec<&mut WindowNode> = self
             .nodes
-            .values()
+            .values_mut()
             .filter(|node| node.attached_to_scene)
             .collect();
         Win32Backend::sort_by_depth(&mut tiles, |node| node.hwnd);
-        tiles.sort_by_key(|node| focused_window == Some(node.window));
-        if tiles.len() > 1 {
-            for node in tiles {
-                let _ = unsafe { self.tiles_layer.RemoveVisual(&node.group) };
-                let _ = unsafe { self.tiles_layer.AddVisual(&node.group, false, None) };
+        tiles.sort_by_key(|node| match focused_window == Some(node.window) {
+            true => 3,
+            false if is_dead_popout_node(node) => 0,
+            false if node.arrives() => 1,
+            false => 2,
+        });
+        let ways: Vec<Passing> = tiles.iter().map(|node| node.passing()).collect();
+        let (area, layer) = (self.area, &self.tiles_layer);
+        let dest = HWND(self.surface.raw_handle() as *mut _);
+        for (i, node) in tiles.into_iter().enumerate() {
+            let glass = || {
+                let wallpaper = Self::register_wallpaper(dev, dest, desktop_window()?, area)?;
+                Glass::new(&dev.dcomp, wallpaper).ok()
+            };
+            let (way, below) = (ways[i], &ways[..i]);
+            let hidden = (way.hides(below), Veil::new(way, below));
+            let _ = node.hide_below(&dev.dcomp, area, hidden, now_ns, glass);
+            let _ = node.show_frame_around(&dev.dcomp, now_ns);
+            if ways.len() == 1 {
+                continue;
+            }
+            unsafe {
+                let _ = layer.RemoveVisual(&node.group);
+                if let Some(glass) = node.glass_below() {
+                    let _ = layer.AddVisual(&glass.root, false, None);
+                }
+                let _ = layer.AddVisual(&node.group, false, None);
             }
         }
 
@@ -398,7 +483,11 @@ impl MonitorStage {
 
     pub(super) fn has_post_slide_hold(&self) -> bool {
         self.dissolve_until_ns.is_some()
-            || self.nodes.values().any(|n| n.sm.is_holding_post_slide())
+            || self.stands_by()
+            || self.nodes.values().any(|n| {
+                n.sm.is_holding_post_slide()
+                    || self.visible && n.attached_to_scene && n.opening.zoomed_ns > 0
+            })
     }
 
     /// Fades the stage out over the native windows, which look the same by now.
@@ -476,6 +565,7 @@ impl MonitorStage {
     /// [`Self::empty`].
     pub(super) fn hide_and_idle_all(&mut self, now_ns: u64) {
         self.departure = None;
+        self.stand_by = None;
         self.pending_reveal_handoffs.clear();
         self.surface.hide();
         self.visible = false;
@@ -495,6 +585,18 @@ impl MonitorStage {
         }
     }
 
+    /// Whether Windows still zooms in a new window behind its tile.
+    pub(super) fn zooms(&mut self, now_ns: u64) -> bool {
+        let mut zooms = false;
+        for node in self.nodes.values_mut().filter(|n| n.attached_to_scene) {
+            if now_ns >= node.opening.zoomed_ns {
+                node.opening.zoomed_ns = 0;
+            }
+            zooms |= node.opening.zoomed_ns > 0;
+        }
+        zooms
+    }
+
     /// Lets tiles that are done follow their windows while a slower neighbor keeps the
     /// stage on screen. Their captures end here, and the app may still change.
     pub(super) fn follow_finished(
@@ -509,7 +611,11 @@ impl MonitorStage {
             let Some(node) = self.nodes.get_mut(&window) else {
                 continue;
             };
-            if node.sm.is_active() || node.follows_window || node.validated_reason.is_none() {
+            if node.sm.is_active()
+                || node.follows_window
+                || node.validated_reason.is_none()
+                || now_ns < node.opening.zoomed_ns
+            {
                 continue;
             }
             if let Some(live) = live_thumbnail(dev, dest, node) {
@@ -555,14 +661,13 @@ impl HybridCompositor {
     ) -> bool {
         let generation = timeline.generation();
         let kind = self.last_transition_kind;
-        let divider = self.last_transition_was_divider;
-        self.continue_from_place_on_screen(timeline);
-        // Single atomic device-wide commit for initial poses across ALL monitors!
-        if unsafe { self.dev.dcomp.Commit() }.is_err() {
-            self.diag.record_device_error();
-            self.cancel_and_hide();
-            return false;
-        }
+        let seen_ns = self.continue_from_place_on_screen(timeline);
+        let replaces_live = self.stages.iter().any(|s| {
+            let mut tiles = s.nodes.values().filter(|n| n.sm.is_active());
+            s.active_generation == generation
+                && s.visible
+                && tiles.any(|n| n.replaces_live_window())
+        });
 
         // The hidden stage's last commit has wallpaper but no tiles, and a new live
         // picture is empty in its first frame. So the new tree is latched before
@@ -575,16 +680,32 @@ impl HybridCompositor {
                         n.attached_to_scene && (!s.visible || n.shape.exposes_new_pixels())
                     })
             });
-        let first_shown = matches!(
-            kind,
-            TransitionKind::ReflowOrSwap
-                | TransitionKind::MonitorTransfer
-                | TransitionKind::MoveAndFollow
-        ) && !divider
-            && self
-                .stages
-                .iter()
-                .any(|s| !s.visible && s.nodes.values().any(|n| n.attached_to_scene));
+        let first_shown = kind != TransitionKind::WorkspaceSwitch
+            && self.stages.iter().any(|s| {
+                s.active_generation == generation
+                    && !s.visible
+                    && s.nodes.values().any(|n| n.attached_to_scene)
+            });
+        let is_on_screen = self
+            .stages
+            .iter()
+            .filter(|s| s.active_generation == generation && s.has_active_nodes())
+            .all(|s| s.visible);
+        // Windows can draw a picture between two commits. A tile in motion would stand still
+        // in it and leap after that, so it gets its new place together with the motion.
+        // Whatever shows up first needs the tree before that.
+        let at_once = self.interrupts
+            && is_on_screen
+            && !first_shown
+            && !workspace_needs_latch
+            && (workspace_area.is_some() || self.can_launch(timeline, hwnd_by_window));
+        self.goes_on_from_ns = seen_ns.filter(|_| at_once);
+        // Single atomic device-wide commit for initial poses across ALL monitors!
+        if self.goes_on_from_ns.is_none() && unsafe { self.dev.dcomp.Commit() }.is_err() {
+            self.diag.record_device_error();
+            self.cancel_and_hide();
+            return false;
+        }
         if (first_shown || workspace_needs_latch)
             && unsafe { self.dev.dcomp.WaitForCommitCompletion() }.is_err()
         {
@@ -596,8 +717,10 @@ impl HybridCompositor {
         self.step("latched");
 
         // Show all affected overlay surfaces (below Caelestia Shell) BEFORE SetWindowPos.
+        self.appears = false;
         for stage in &mut self.stages {
             if stage.active_generation == generation && stage.has_active_nodes() {
+                self.appears |= !stage.visible;
                 stage.show_below_caelestia();
                 for node in stage.nodes.values() {
                     if node.sm.is_active() {
@@ -611,27 +734,41 @@ impl HybridCompositor {
         self.stage_shown_ns = self.origin.elapsed().as_nanos() as u64;
         self.step("shown");
 
-        // DWM takes a frozen picture when it first draws it, not when asked. An app
-        // that resizes before that ends up in the picture with its next frame.
-        if any_needs_snapshot_sync && workspace_area.is_none() && unsafe { DwmFlush() }.is_err() {
-            let _ = unsafe { self.dev.dcomp.WaitForCommitCompletion() };
-        }
-        self.step("frozen");
-
-        match workspace_area {
-            Some(area) => self.commit_workspace_slide_animations(timeline, area),
-            None => self.launch_before_placement(timeline, hwnd_by_window),
-        }
-
+        let Some(area) = workspace_area else {
+            // The tiles set off now, because every picture that Windows freezes costs a
+            // refresh.
+            self.launch_before_placement(timeline, hwnd_by_window);
+            self.commit_if_left_out();
+            // DWM takes a frozen picture when it first draws it, not when asked. An app
+            // that resizes before that ends up in the picture with its next frame.
+            let is_frozen = any_needs_snapshot_sync && unsafe { DwmFlush() }.is_ok();
+            // Windows places a window at once, but takes over new tiles only when the GPU has
+            // finished their pictures. In between, a live tile would show the new size.
+            if replaces_live || any_needs_snapshot_sync && !is_frozen {
+                let _ = unsafe { self.dev.dcomp.WaitForCommitCompletion() };
+            }
+            self.step("frozen");
+            return true;
+        };
+        self.commit_workspace_slide_animations(timeline, area);
+        self.commit_if_left_out();
         true
+    }
+
+    /// Hands in tiles whose motion could not start with them after all.
+    fn commit_if_left_out(&mut self) {
+        if self.goes_on_from_ns.take().is_some() {
+            let _ = unsafe { self.dev.dcomp.Commit() };
+        }
     }
 }
 
 impl HybridCompositor {
     /// The command took the place of every tile, but building the new tree can last
     /// longer than a frame, and the interrupted motion goes on in the meantime. Without
-    /// this, the tiles would jump back by that time.
-    fn continue_from_place_on_screen(&mut self, timeline: &mut MotionTimeline) {
+    /// this, the tiles would jump back by that time. Returns the time of the frame that
+    /// they go on from.
+    fn continue_from_place_on_screen(&mut self, timeline: &mut MotionTimeline) -> Option<u64> {
         let generation = timeline.generation();
         // A tile that moves already must not wait for one that appears elsewhere.
         self.interrupts = self
@@ -639,9 +776,7 @@ impl HybridCompositor {
             .iter()
             .filter(|s| s.active_generation == generation && s.visible)
             .any(|s| s.nodes.values().any(WindowNode::interrupts_motion));
-        let Some(frame_ns) = win_sched::last_composed_ns(&self.dev.dcomp, self.origin) else {
-            return;
-        };
+        let frame_ns = win_sched::last_composed_ns(&self.dev.dcomp, self.origin)?;
         for stage in &mut self.stages {
             if stage.active_generation != generation || !stage.visible {
                 continue;
@@ -672,6 +807,7 @@ impl HybridCompositor {
                 }
             }
         }
+        Some(frame_ns)
     }
 }
 

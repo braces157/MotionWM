@@ -278,6 +278,8 @@ fn rapid_reversal_never_bypasses_mixed_dpi_stability_and_keeps_fast_native_path(
         engine_hint: ClientEngineHint::NativeFast,
         shows_layout: false,
         layout_is_old: false,
+        is_new: false,
+        had_page: false,
     };
     assert!(!should_monitor_until_handoff(&target, false));
     target.engine_hint = ClientEngineHint::ChromiumElectron;
@@ -316,6 +318,8 @@ fn resting_reshape_recaptures_only_the_final_size_in_the_same_content_epoch() {
         engine_hint: ClientEngineHint::ChromiumElectron,
         shows_layout: false,
         layout_is_old: false,
+        is_new: false,
+        had_page: false,
     };
     let now = 700_000_000;
     let idle = target.resting_after_reshape(now).unwrap();
@@ -356,6 +360,8 @@ fn monitor_deadline_honors_paired_reveal_tail_with_bounded_fallback() {
         engine_hint: ClientEngineHint::ChromiumElectron,
         shows_layout: false,
         layout_is_old: false,
+        is_new: false,
+        had_page: false,
     };
     assert_eq!(target.effective_monitor_deadline_ns(), 790_000_000);
     target.monitor_deadline_ns = 1_240_000_000;
@@ -396,6 +402,7 @@ fn same_frame_seq_provisional_and_ready_each_receive_own_texture() {
             interior_edge_density: 1.5,
             dark_band_mask: (0, 0),
             content_hash: 0xBB,
+            layout: None,
         });
     }
 
@@ -476,6 +483,8 @@ fn mixed_dpi_target() -> CaptureTarget {
         engine_hint: ClientEngineHint::NativeFast,
         shows_layout: false,
         layout_is_old: false,
+        is_new: false,
+        had_page: false,
     };
 
     target.target_dpi = 192;
@@ -696,6 +705,7 @@ fn snapshot(gpu: &crate::render::d3d11::D3d11Context) -> ValidatedGpuFrame {
         interior_edge_density: 1.0,
         dark_band_mask: (0, 0),
         content_hash: 0xAA,
+        layout: None,
     }
 }
 
@@ -1057,6 +1067,60 @@ fn evict_windows_pruning_last_target_still_replaces_superseded_active_entries() 
     assert!(guard.replace_monitors.is_empty());
 }
 
+#[cfg(windows)]
+#[test]
+fn an_app_that_still_paints_keeps_its_capture_when_another_one_gets_its_next_size() {
+    use super::worker::{ActiveEntry, EntryPhase, Tracker, Worker};
+
+    let shared = test_shared();
+    let mut sink = |_| {};
+    let mut worker = Worker::new(Arc::clone(&shared), Instant::now(), None, &mut sink);
+    let mgr = HybridCaptureManager {
+        shared: Arc::clone(&shared),
+        worker: None,
+    };
+    // Nobody waits for such a target any more, so none of them opens a capture.
+    let target = |id| CaptureTarget {
+        window: WindowId(id),
+        generation: 1,
+        deadline_ns: 0,
+        ..mixed_dpi_target()
+    };
+    let active = |worker: &Worker<'_, _>| -> Vec<_> {
+        let entries = worker.active.iter();
+        entries.map(|e| e.target.window.0).collect()
+    };
+    for id in [1, 2, 3] {
+        worker.active.push(ActiveEntry {
+            target: target(id),
+            started_at: Instant::now(),
+            phase: EntryPhase::Validating,
+            tracker: Tracker::Fallback {
+                ticks_remaining: None,
+            },
+        });
+    }
+    let seq = shared.commands().batch_seq;
+    mgr.track_windows(2, vec![target(1)]);
+    assert!(worker::is_target_superseded(&shared, seq, 0, WindowId(1)));
+    assert!(!worker::is_target_superseded(&shared, seq, 0, WindowId(2)));
+    // Another one follows before the worker has seen the first.
+    mgr.track_windows(2, vec![target(3)]);
+    let batch = std::mem::take(&mut *shared.commands());
+    let ids: Vec<_> = batch.targets.iter().map(|t| t.window.0).collect();
+    assert_eq!(ids, [1, 3]);
+    worker.apply_batch(batch);
+    assert_eq!(active(&worker), [2]);
+
+    // A command that gives all of them new sizes ends the rest.
+    mgr.track(3, vec![target(1)]);
+    mgr.track_windows(3, vec![target(3)]);
+    let batch = std::mem::take(&mut *shared.commands());
+    assert_eq!(batch.targets.len(), 2);
+    worker.apply_batch(batch);
+    assert!(worker.active.is_empty());
+}
+
 /// A painted frame of a dark page at the new size. Its margins are as dark as an
 /// unpainted window, so the strict verdict never accepts it.
 #[cfg(windows)]
@@ -1400,7 +1464,7 @@ fn a_window_that_returns_before_it_has_painted_is_recognized() {
     resize.target.source_dpi = 96;
     resize.target.target_dpi = 96;
     let (painted, last_page) = page(&resize.target, 1354, 1354);
-    resize.shared.pages().remember(&painted, last_page);
+    resize.shared.pages().remember(&painted, last_page, true);
     resize.target.old_width = 2729;
     let tracker = resize.shared.pages().tracker(&resize.target);
     resize.paint = confirm::PaintState::following(tracker);
@@ -1408,6 +1472,121 @@ fn a_window_that_returns_before_it_has_painted_is_recognized() {
     assert!(matches!(old, PollResult::Rejected(RejectReason::OldPage)));
     let new = resize.frame(90, dark_page(2, laid_out(2729, 2729)));
     assert!(!matches!(new, PollResult::Rejected(RejectReason::OldPage)));
+}
+
+/// A key stays down, and every size replaces the last one before the app is quiet.
+#[cfg(windows)]
+#[test]
+fn a_page_that_was_only_passed_is_old_at_the_next_size() {
+    use crate::render::compositor::validation::PageState;
+    use confirm::PollResult;
+    let mut resize = Resize::new(1354, 2000);
+    resize.target.source_dpi = 96;
+    resize.target.target_dpi = 96;
+    let passed = laid_out(2000, 2000).unwrap();
+    let target = resize.target;
+    resize
+        .shared
+        .pages()
+        .remember(&target, passed.clone(), false);
+    let known = |resize: &Resize| resize.shared.pages().tracker(&resize.target);
+    let mut again = known(&resize);
+    assert_ne!(
+        again.judge(&passed, (1354, 960)),
+        PageState::Known,
+        "it could still have moved"
+    );
+
+    resize.target.old_width = 2000;
+    resize.target.target_width = 2729;
+    resize.paint = confirm::PaintState::following(known(&resize));
+    let old = resize.frame(20, dark_page(1, laid_out(2729, 2000)));
+    assert!(matches!(old, PollResult::Rejected(RejectReason::OldPage)));
+    let new = resize.frame(60, dark_page(2, laid_out(2729, 2729)));
+    assert!(matches!(new, PollResult::Provisional(_)));
+
+    // Only the last of these pages counts. Every settled one stays.
+    let sized = |width| CaptureTarget {
+        target_width: width,
+        ..target
+    };
+    let page = |width| laid_out(width, width).unwrap();
+    let mut pages = resize.shared.pages();
+    pages.remember(&sized(900), page(900), true);
+    pages.remember(&sized(1000), page(1000), false);
+    pages.remember(&sized(1100), page(1100), false);
+    pages.remember(&sized(900), page(900), false);
+    let sizes: Vec<_> = pages.0[&target.window]
+        .iter()
+        .map(|k| (k.size.0, k.settled))
+        .collect();
+    assert_eq!(sizes, [(900, false), (900, true)]);
+    pages.remember(&sized(900), page(900), true);
+    assert_eq!(pages.0[&target.window].len(), 1);
+}
+
+/// Most of a chat looks the same at every size, and only its narrow column wraps again.
+#[cfg(windows)]
+#[test]
+fn a_part_that_has_changed_is_shown_once_it_is_quiet() {
+    use crate::render::compositor::validation::page_tests::chat;
+    use confirm::PollResult;
+    let begin = || {
+        let mut resize = Resize::new(512, 544);
+        resize.target.source_dpi = 96;
+        resize.target.target_dpi = 96;
+        resize.target.old_height = 960;
+        resize.target.target_height = 960;
+        let last = CaptureTarget {
+            target_width: 512,
+            ..resize.target
+        };
+        let mut pages = resize.shared.pages();
+        pages.remember(&last, chat(32, 32, |_, _| None), true);
+        let tracker = pages.tracker(&resize.target);
+        drop(pages);
+        resize.paint = confirm::PaintState::following(tracker);
+        resize
+    };
+    let shown_ms = |resize: &mut Resize, from: i64| {
+        let mut paint = std::mem::take(&mut resize.paint);
+        let shown = (from..240).find(|ms| {
+            let next = paint.on_timer(&resize.check(), &completed_frame(), ms * 10_000);
+            matches!(next, Some(PollResult::Provisional(_)))
+        });
+        resize.paint = paint;
+        shown
+    };
+    let is_old =
+        |result: &PollResult| matches!(result, PollResult::Rejected(RejectReason::OldPage));
+
+    // The old page, and then the new one.
+    let mut resize = begin();
+    let old = resize.frame(10, dark_page(1, Some(chat(34, 32, |_, _| None))));
+    assert!(is_old(&old));
+    let new = resize.frame(30, dark_page(2, Some(chat(34, 34, |_, _| None))));
+    assert!(is_old(&new), "it could be an animation");
+    assert_eq!(shown_ms(&mut resize, 31), Some(78));
+    assert_eq!(shown_ms(&mut resize, 79), None, "only once");
+    assert_eq!(resize.done_ms(80), Some(600), "the app still has its time");
+
+    // A picture in the old page that moves.
+    let mut resize = begin();
+    for n in 0..12 {
+        let moves = move |x: u32, y: u32| {
+            let inside = (8..16).contains(&x) && (20..28).contains(&y);
+            inside.then_some((0, 60 + ((x + y * n) * 41 % 190) as u8))
+        };
+        let ms = 10 + i64::from(n) * 33;
+        let frame = resize.frame(ms, dark_page(3 + u64::from(n), Some(chat(34, 32, moves))));
+        assert!(is_old(&frame), "{n}");
+        let mut paint = std::mem::take(&mut resize.paint);
+        for later in ms..ms + 33 {
+            let next = paint.on_timer(&resize.check(), &completed_frame(), later * 10_000);
+            assert!(next.is_none(), "{n}");
+        }
+        resize.paint = paint;
+    }
 }
 
 #[cfg(windows)]

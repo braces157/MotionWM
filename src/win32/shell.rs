@@ -39,6 +39,8 @@ impl Drop for Apartment {
 }
 
 pub(super) struct Shell {
+    /// The desktop window of the Explorer that this is a connection to.
+    desktop: isize,
     views: Views,
     // Release the apartment-bound interface before balancing CoInitializeEx.
     _apartment: Apartment,
@@ -52,6 +54,7 @@ impl Shell {
             let provider: IServiceProvider = CoCreateInstance(&SHELL, None, CLSCTX_ALL)?;
             let views = provider.QueryService(&Views::IID)?;
             Ok(Self {
+                desktop: Win32Backend::shell_window(),
                 views,
                 _apartment: apartment,
             })
@@ -96,6 +99,9 @@ impl Win32Backend {
             api: "Explorer SetCloak",
             code: e.code().0,
         };
+        // The first call to an Explorer that has quit would fail.
+        self.shell
+            .take_if(|shell| shell.desktop != Self::shell_window());
         let shell = match &self.shell {
             Some(shell) => shell,
             None => self.shell.insert(Shell::connect().map_err(error)?),

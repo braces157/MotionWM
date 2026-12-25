@@ -182,6 +182,42 @@ impl D3d11Context {
         }
     }
 
+    /// Whether the device works, on the graphics card that a new one would get. A dock can
+    /// bring another card.
+    pub fn is_current(&self) -> bool {
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1};
+
+        let card = |adapter: IDXGIAdapter| unsafe { adapter.GetDesc() }.map(|d| d.AdapterLuid);
+        let used = unsafe { self.dxgi_device.GetAdapter() }.and_then(card);
+        let first = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }
+            .and_then(|factory| unsafe { factory.EnumAdapters(0) })
+            .and_then(card);
+        self.check_device_healthy().is_ok()
+            && matches!((used, first), (Ok(used), Ok(first)) if used == first)
+    }
+
+    /// How many others hold on to the device. Windows takes a moment to let go of it.
+    #[cfg(test)]
+    pub(crate) fn owners_left(self) -> u32 {
+        use windows::core::{IUnknown_Vtbl, Interface};
+
+        let device = self.device.clone();
+        drop(self);
+        let mut left = u32::MAX;
+        for _ in 0..300 {
+            unsafe {
+                let table = *device.as_raw().cast::<*const IUnknown_Vtbl>();
+                ((*table).AddRef)(device.as_raw());
+                left = ((*table).Release)(device.as_raw()) - 1;
+            }
+            if left == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        left
+    }
+
     /// Checks whether the GPU adapter was reset or removed (display sleep / TDR).
     pub fn check_device_healthy(&self) -> Result<(), D3d11Error> {
         match unsafe { self.device.GetDeviceRemovedReason() } {

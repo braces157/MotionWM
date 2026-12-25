@@ -53,7 +53,7 @@ pub fn run_live_session(config_path: Option<PathBuf>) -> Result<(), String> {
 
     // Install Win32 system window, WinEvent hooks, and low-level keyboard hook.
     let _sys_window = SystemEventWindow::create()?;
-    let _win_events = WinEventWatcher::install(sys_tx)?;
+    let _win_events = WinEventWatcher::install(sys_tx.clone())?;
     let mut router = crate::input::HotkeyRouter::new(config.input.resize_step_percent);
     router.install_bindings(&config, bindings);
     let kb_hook = KeyboardHookGuard::start(router, input_tx)?;
@@ -142,9 +142,11 @@ pub fn run_live_session(config_path: Option<PathBuf>) -> Result<(), String> {
         },
         wincast_message: None,
         pending_hides: PendingHides::default(),
+        openings: Default::default(),
         desktop: DesktopState {
             displays: last_displays,
             disconnected,
+            shell: Win32Backend::shell_window(),
             ..Default::default()
         },
         windows,
@@ -157,6 +159,9 @@ pub fn run_live_session(config_path: Option<PathBuf>) -> Result<(), String> {
         config_path,
         rules,
     };
+    // New windows still get their tiles without it, only a moment later.
+    let _new_windows = NewWindowWatcher::install(sys_tx, wake_fn)
+        .inspect_err(|err| eprintln!("MotionWM cannot see new windows early: {err}"));
     let inbox = Inbox {
         input: input_rx,
         bar: compat_rx,
@@ -205,8 +210,11 @@ impl LiveSession {
             let reset_previews =
                 self.process_ipc(&inbox.ipc, keyboard_reload || bar_reload, kb_hook, now_ns);
             let mouse_moved = self.pointer(foreground, now_ns);
+            self.controller
+                .show_late_windows(self.origin.elapsed().as_nanos() as u64);
             self.render(&inbox.ticks);
             self.settle(foreground, mouse_moved, now_ns, kb_hook);
+            self.poll_openings(now_ns);
             self.look_ahead(foreground, mouse_moved, now_ns);
             // Keyboard, window events and compositor ticks wake us immediately.
             if self.shutdown_flag.load(Ordering::Acquire) {
@@ -276,6 +284,7 @@ impl LiveSession {
     fn shutdown(&mut self, session_path: &Path) {
         // Guaranteed clean teardown: stop pacer, hide overlays, uncloak all hidden windows.
         self.pacer.set_active(false);
+        self.openings.release();
         self.renderer.clear_capture();
         self.renderer.cancel_and_hide();
         drop(self.bars.server.take());
@@ -554,8 +563,30 @@ impl LiveSession {
         );
     }
 
+    /// Gives windows the size of their tiles once all apps have painted the last one, or as
+    /// soon as no tile stands in for them any more.
+    fn place_waiting_windows(&mut self, everyone: bool) {
+        if self.controller.waiting_windows().is_empty() {
+            return;
+        }
+        let now_ns = self.origin.elapsed().as_nanos() as u64;
+        let busy = if everyone {
+            Vec::new()
+        } else {
+            self.renderer.busy_windows(now_ns)
+        };
+        let ready = |window| !busy.contains(&window);
+        let placed = self.controller.place_waiting(ready, now_ns / 1_000_000);
+        if !placed.is_empty() {
+            let generation = self.controller.timeline().generation();
+            self.renderer
+                .after_late_placement(generation, &self.windows.hwnd_by_win, &placed);
+        }
+    }
+
     fn render(&mut self, tick_rx: &Receiver<()>) {
         let got_ready = self.renderer.drain_capture_events();
+        self.place_waiting_windows(false);
         if got_ready
             && self.renderer.try_launch_pending(
                 self.controller.timeline_mut(),
@@ -762,7 +793,12 @@ impl LiveSession {
         );
     }
 
-    fn note_user_input(&mut self, foreground: Option<isize>, mouse_moved: bool, now_ns: u64) {
+    pub(super) fn note_user_input(
+        &mut self,
+        foreground: Option<isize>,
+        mouse_moved: bool,
+        now_ns: u64,
+    ) {
         // Detect in-app tab/document/scroll changes while idle so cached destination
         // textures from earlier tabs/scroll positions never flash on the next resize.
         let now_tick = unsafe { GetTickCount64() };
@@ -856,6 +892,14 @@ impl LiveSession {
                     self.renderer.sync_composed(preview_area, timeline, now_ns);
                 }
             });
+        }
+        if matches!(command, ManagerCommand::Resize { .. }) {
+            // A key that stays down brings sizes faster than apps can paint them.
+            let now_ns = self.origin.elapsed().as_nanos() as u64;
+            let busy = self.renderer.busy_windows(now_ns);
+            self.controller.let_paint(busy);
+        } else {
+            self.place_waiting_windows(true);
         }
         let previous_layout = active_layout(self.controller.model());
         let dragged = self.controller.model().dragging_window();
@@ -958,12 +1002,14 @@ impl LiveSession {
             self.renderer.evict_hidden_windows(&hidden_windows);
         }
         if self.controller.timeline().generation() == transition.generation {
+            let waiting = self.controller.waiting_windows().to_vec();
             self.renderer.after_placement(
                 transition.generation,
                 self.controller.timeline_mut(),
                 workspace_area,
                 &self.windows.hwnd_by_win,
                 &hidden_windows,
+                &waiting,
             );
         } else if workspace_area.is_some() && !self.renderer.has_active_validation_plans() {
             self.renderer.finish_capture();

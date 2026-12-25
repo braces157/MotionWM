@@ -38,6 +38,9 @@ fn show_cached_destination(
         return;
     }
     let Some(held) = HybridCompositor::earlier_layout(pool, node, scale) else {
+        let end = node.end_pose.rect;
+        let why = pool.why_unknown(node.window, (end.width, end.height), scale);
+        diag.note_unknown_look(generation, node.window, monitor_id, why);
         return;
     };
     let size = held.size;
@@ -46,8 +49,8 @@ fn show_cached_destination(
         .show_frame(&dev.dcomp, held, true, origin, layout_ns)
         .is_ok()
     {
-        if let Some(fill) =
-            edge_fills.find(&dev.gpu, &dev.dcomp, node.window, title, size, (true, true))
+        let looks = (&dev.gpu, &dev.dcomp);
+        if let Some(fill) = edge_fills.find_or_guess(looks, node.window, title, size, (true, true))
         {
             let _ = node.fill_gaps(&dev.dcomp, size, &fill);
         }
@@ -99,12 +102,14 @@ impl HybridCompositor {
     /// Commits GPU animations across all monitors in ONE atomic `Commit()` and returns the
     /// `CaptureTarget`s for asynchronous WGC + GPU compute validation. The motion never
     /// waits for an app that has an image on screen. Only a tile with nothing to show
-    /// holds the commit, for at most [`MAX_TRANSACTION_WAIT_NS`].
+    /// holds the commit, for at most [`MAX_TRANSACTION_WAIT_NS`]. The `waiting` windows still
+    /// have their old places, see [`Self::after_late_placement`].
     pub fn after_placement(
         &mut self,
         timeline: &mut MotionTimeline,
         hwnd_by_window: &HashMap<WindowId, isize>,
         hidden_windows: &[WindowId],
+        waiting: &[WindowId],
         adaptive_extra_fn: impl Fn(u32, TransitionCategory, ClientEngineHint, u64) -> u64,
     ) -> Vec<CaptureTarget> {
         let now_ns = self.origin.elapsed().as_nanos() as u64;
@@ -154,9 +159,13 @@ impl HybridCompositor {
                 if !node.sm.is_active() {
                     continue;
                 }
-                self.diag
-                    .mark_native_placed(stage.active_generation, node.window, now_ns);
-                node.placed_ns = Some(now_ns);
+                let waits = waiting.contains(&node.window);
+                if !waits {
+                    self.diag
+                        .mark_native_placed(stage.active_generation, node.window, now_ns);
+                    node.placed_ns = Some(now_ns);
+                    self.repaints.remove(node.window);
+                }
                 attach_cloaked_live_thumbnail(&self.dev, dest_hwnd, node);
 
                 let tile_timing = tile_timing(timeline, node, base_timing);
@@ -243,6 +252,9 @@ impl HybridCompositor {
                 {
                     // Until its first frame arrives, too.
                     node.page_is_old = node.engine_hint == ClientEngineHint::ChromiumElectron;
+                    if waits {
+                        continue;
+                    }
                     capture_targets.push(launch.capture_target(
                         node,
                         hwnd,
@@ -257,6 +269,8 @@ impl HybridCompositor {
                 target.monitor_deadline_ns = stage_monitor_deadline;
             }
         }
+        let resized = capture_targets.iter().map(|t| (t.window, t.generation));
+        self.repaints.begin(resized, now_ns);
         if let Placement::Deferred { deadline_ns } = placement {
             timeline.defer_launch(deadline_ns);
             self.pending_launch = Some(PendingLaunch {
@@ -288,17 +302,23 @@ impl HybridCompositor {
         hwnd_by_window: &HashMap<WindowId, isize>,
     ) {
         self.launched = None;
-        let generation = timeline.generation();
-        if self.stages.iter().any(|s| s.runs(generation))
+        if self.can_launch(timeline, hwnd_by_window) {
+            self.launched = self
+                .launch_tiles(timeline)
+                .map(|timing| (timeline.generation(), timing));
+        }
+    }
+
+    pub(super) fn can_launch(
+        &self,
+        timeline: &MotionTimeline,
+        hwnd_by_window: &HashMap<WindowId, isize>,
+    ) -> bool {
+        self.stages.iter().any(|s| s.runs(timeline.generation()))
             && timeline.resize_timing().is_some()
             && self
                 .missing_images(timeline, hwnd_by_window, &[])
                 .is_empty()
-        {
-            self.launched = self
-                .launch_tiles(timeline)
-                .map(|timing| (generation, timing));
-        }
     }
 
     /// Commits the animations of every tile on all displays at once.
@@ -402,7 +422,11 @@ impl HybridCompositor {
                 .min();
             let refresh_ns = slowest_hz.map_or(0, |hz| 1_000_000_000 / u64::from(hz));
             let lead_ns = refresh_ns.min(MAX_START_LEAD_NS);
-            let shown_ns = self.stage_shown_ns.saturating_add(lead_ns);
+            let shown_ns = if self.appears {
+                self.stage_shown_ns.saturating_add(lead_ns)
+            } else {
+                0
+            };
             // The commit below takes effect with the next frame, half a refresh from now on
             // average.
             timeline.start_when_visible(shown_ns.max(now_ns.saturating_add(lead_ns / 2)));
@@ -415,10 +439,12 @@ impl HybridCompositor {
         Some((base_timing, begin_qpc))
     }
 
-    /// A redirected motion stands still from the moment its new tree is on screen until
-    /// its curve is there. Without this, it would jump ahead by that time.
-    pub(super) fn continue_from_screen(&self, timeline: &mut MotionTimeline) {
-        if let Some(frame_ns) = win_sched::last_composed_ns(&self.dev.dcomp, self.origin) {
+    /// The new motion begins where the old one is in that frame, and Windows gets it with
+    /// the tiles. If they have come alone, they stand still from the moment they are on
+    /// screen until their curve is there, and would jump ahead by that time without this.
+    pub(super) fn continue_from_screen(&mut self, timeline: &mut MotionTimeline) {
+        let on_screen = || win_sched::last_composed_ns(&self.dev.dcomp, self.origin);
+        if let Some(frame_ns) = self.goes_on_from_ns.take().or_else(on_screen) {
             timeline.advance_start_to(frame_ns);
         }
     }

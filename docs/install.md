@@ -6,6 +6,8 @@ The [installer](https://github.com/braces157/MotionWM/releases/latest) is the ea
 
 It copies MotionWM to `%LOCALAPPDATA%\Programs\MotionWM`, adds a Start menu entry, and starts it at sign-in if you leave that box checked. The first start creates `%APPDATA%\MotionWM\config.toml` from the example. Updates keep this file, and so does removing MotionWM.
 
+MotionWM also keeps the colors of your apps in `%LOCALAPPDATA%\MotionWM`, and the [motion log](motion.md#see-what-happens) if you turn it on. You can delete that folder at any time.
+
 An update or removal first asks the running copy to restore your windows and exit. If MotionWM runs as administrator or was built before 0.1.0, that is not possible. Choose **Exit** in the tray yourself, then run the installer again.
 
 ## Install from source
@@ -55,6 +57,8 @@ trusted_clients = ['C:\Program Files\MyBar\MyBar.exe']
 ```
 
 Only add programs you trust. They can read window titles, move windows, overwrite saved layouts and exit MotionWM. Set `enabled = false` to turn the listener off.
+
+You can restart the bar at any time. The windows wait for it and [stay in place](motion.md#when-a-bar-explorer-or-the-graphics-driver-starts-again). If it does not come back, they use its room after about 4 seconds.
 
 ## Without the tray
 

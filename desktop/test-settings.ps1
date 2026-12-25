@@ -1,7 +1,8 @@
 param([string]$Target = 'release')
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$directory = (Resolve-Path (Join-Path $root "target\$Target")).Path
+$directory = Join-Path $root "target\$Target"
+if (!(Test-Path -LiteralPath (Join-Path $directory 'motionwm.exe'))) { throw 'Build the engine first: cargo build --release' }
 $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $sources = (Get-ChildItem -Path (Join-Path $PSScriptRoot 'ui/*.cs') -File).FullName
 $test = Join-Path $directory 'MotionWMSettingsSmoke.exe'

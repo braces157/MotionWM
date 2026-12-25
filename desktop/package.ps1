@@ -44,10 +44,21 @@ foreach ($exe in Get-ChildItem -LiteralPath $app -Filter *.exe) {
 if ($LASTEXITCODE) { throw 'The example configuration is not valid.' }
 
 $name = "MotionWM-$version-x64"
-Compress-Archive -LiteralPath $app -DestinationPath (Join-Path $dist "$name.zip") -Force
+# Compress-Archive of Windows PowerShell writes paths that only Windows understands.
+Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+$zip = Join-Path $dist "$name.zip"
+if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip }
+$archive = [IO.Compression.ZipFile]::Open($zip, 'Create')
+try {
+    foreach ($file in Get-ChildItem -LiteralPath $app -File) {
+        [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $file.FullName, "MotionWM/$($file.Name)", 'Optimal')
+    }
+} finally { $archive.Dispose() }
 & $Iscc /Qp "/DVersion=$version" "/DSource=$app" "/O$dist" "/F$name-setup" (Join-Path $PSScriptRoot 'setup.iss')
 if ($LASTEXITCODE) { throw 'The installer did not build.' }
-Get-ChildItem -LiteralPath $dist -File | Where-Object { $_.Name -in "$name.zip", "$name-setup.exe" } | ForEach-Object {
-    "$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
-} | Set-Content -LiteralPath (Join-Path $dist 'SHA256SUMS.txt') -Encoding ASCII
+# sha256sum -c takes a carriage return for a part of the name.
+$sums = Get-ChildItem -LiteralPath $dist -File | Where-Object { $_.Name -in "$name.zip", "$name-setup.exe" } | ForEach-Object {
+    "$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)`n"
+}
+[IO.File]::WriteAllText((Join-Path $dist 'SHA256SUMS.txt'), -join $sums)
 Get-ChildItem -LiteralPath $dist -File | Select-Object Name, @{ n = 'MB'; e = { [math]::Round($_.Length / 1MB, 1) } } | Format-Table

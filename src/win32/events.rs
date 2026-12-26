@@ -201,6 +201,11 @@ impl NewWindowWatcher {
         }
 
         *NEW_WINDOWS.lock().expect("new window lock") = Some((tx, wake));
+        // If anything fails from here on, it takes that back.
+        let mut watcher = Self {
+            thread_id: 0,
+            thread: None,
+        };
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("motionwm-new-windows".to_owned())
@@ -223,11 +228,9 @@ impl NewWindowWatcher {
                 let _ = unsafe { UnhookWinEvent(hook) };
             })
             .map_err(|e| e.to_string())?;
+        watcher.thread = Some(thread);
         let (thread_id, hooked) = ready_rx.recv().map_err(|e| e.to_string())?;
-        let watcher = Self {
-            thread_id,
-            thread: Some(thread),
-        };
+        watcher.thread_id = thread_id;
         if hooked {
             Ok(watcher)
         } else {

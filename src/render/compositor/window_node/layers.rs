@@ -397,7 +397,9 @@ impl WindowNode {
         };
         let shift = before.shift_to(&after);
         let stays = |s: Shift| s.by == 0 && s.hold == Hold::Top;
-        if image.size() == size && can_cut && shift.is_none_or(stays) {
+        // A video or new messages do not make another page of it.
+        let is_same_page = || !after.page.is_other_page(&before.page);
+        if image.size() == size && can_cut && shift.map_or_else(is_same_page, stays) {
             return (image.margins(), None);
         }
         let Some(shift) = shift else {
@@ -631,6 +633,14 @@ impl WindowNode {
         self.framed = (before.unwrap_or(start), if covered { 0.0 } else { 1.0 });
         self.frame
             .fade(device, (self.framed.0, self.framed.0), None)
+    }
+
+    /// The wallpaper that its glass shows is gone. The next motion that needs one makes it.
+    pub fn drop_glass(&mut self, tiles: &IDCompositionVisual2) {
+        if let Some(glass) = self.glass.take() {
+            // It is only there while the tile passes others.
+            let _ = unsafe { tiles.RemoveVisual(&glass.root) };
+        }
     }
 
     /// The glass right below this tile, if it needs one now.
@@ -1129,6 +1139,8 @@ impl WindowNode {
             self.live_slot.RemoveAllVisuals()?;
             self.live_slot.SetEffect(None)?;
         }
+        // A new window that shows itself already goes on with that above its first picture. It
+        // is always up to date, and the picture is there if it turns out to be incomplete.
         self.unfollow_window();
         self.passing = None;
         self.frame.set_shares(true)?;

@@ -239,6 +239,8 @@ pub mod live {
         /// Since when there is room that windows do not use yet.
         free_since_ms: Option<u64>,
         placement_pending: bool,
+        /// How often the renderer that the user wants may still be tried again.
+        renderer_tries: u32,
         pending_reload: Option<PendingReload>,
     }
 

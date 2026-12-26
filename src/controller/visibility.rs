@@ -117,6 +117,9 @@ impl<B: PlatformBackend> Controller<B> {
         });
         if hides {
             self.hide_again(fp)
+        } else if self.late.contains(window) {
+            // A motion stands in for it, and shows it at its end.
+            true
         } else {
             self.show_again(window, fp)
         }

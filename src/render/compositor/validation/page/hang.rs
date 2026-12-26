@@ -624,6 +624,9 @@ impl PageMap {
     /// same size: a field or a terminal has to begin at the same line, and text below a title
     /// bar has to reach down to the lower edge.
     pub(super) fn hangs_like(&self, other: &Self, part: &Hanging) -> bool {
+        if !self.has_cells_of(other) {
+            return false;
+        }
         let (rows, cols) = self.cells_of(part);
         match part.above {
             Above::Page(_) => {
@@ -650,6 +653,9 @@ impl PageMap {
     /// Whether the last rows of `part` show the same as in `other`, which has the same size.
     /// The messages of a chat change, but the field below them does not.
     pub(super) fn ends_like(&self, other: &Self, part: &Hanging) -> bool {
+        if !self.has_cells_of(other) {
+            return false;
+        }
         let Some((low, old)) = self.low().zip(other.low()) else {
             return false;
         };
@@ -854,8 +860,15 @@ pub(super) mod tests {
         }
 
         pub fn page(self, size: (i32, i32)) -> PageMap {
-            drawn((size.0 as u32, size.1 as u32), 96, |x, y| {
-                self.luma(size, x as i32, y as i32)
+            self.scaled(size, 96)
+        }
+
+        /// The same on a display with this scale. The size is in physical pixels.
+        fn scaled(self, size: (i32, i32), dpi: u32) -> PageMap {
+            let logical = |px: i32| px * 96 / dpi as i32;
+            let all = (logical(size.0), logical(size.1));
+            drawn((size.0 as u32, size.1 as u32), dpi, |x, y| {
+                self.luma(all, logical(x as i32), logical(y as i32))
             })
         }
 
@@ -872,6 +885,11 @@ pub(super) mod tests {
         pub(in crate::render::compositor) fn chat(size: (i32, i32), topic: i32) -> Self {
             let chat = App::new(Body::Chat);
             App { topic, ..chat }.page(size)
+        }
+
+        /// The same on a display with this scale.
+        pub(in crate::render::compositor) fn scaled_chat(size: (i32, i32), dpi: u32) -> Self {
+            App::new(Body::Chat).scaled(size, dpi)
         }
 
         /// The same with its messages in the middle.

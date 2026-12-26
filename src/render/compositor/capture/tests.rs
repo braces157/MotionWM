@@ -722,6 +722,70 @@ mod worker_tests {
         ActiveEntry, EntryPhase, Tracker, WarmPool, Worker, frame_pool_bytes,
     };
     use super::*;
+
+    fn replace_everything(shared: &CaptureShared) {
+        let mut state = shared.commands();
+        state.batch_seq = 2;
+        state.replace_all = true;
+    }
+
+    /// Its app paints nothing else, so the result would not come again.
+    #[test]
+    fn a_window_that_is_done_does_not_wait_for_a_request_about_another_one() {
+        let shared = test_shared();
+        let mut events = Vec::new();
+        let mut sink = |event| events.push(event);
+        let mut worker = Worker::new(Arc::clone(&shared), Instant::now(), None, &mut sink);
+        worker.active_batch_seq = 1;
+        let window = mixed_dpi_target().window;
+        worker.active.push(ActiveEntry {
+            target: mixed_dpi_target(),
+            started_at: Instant::now(),
+            phase: EntryPhase::Validating,
+            tracker: Tracker::Fallback {
+                ticks_remaining: None,
+            },
+        });
+        let frame = |content_hash| Frame {
+            content_hash,
+            ..Default::default()
+        };
+        let ready = || PollResult::Ready {
+            frame: frame(3),
+            capture_startup_us: None,
+            saw_transient: false,
+            saw_blank_pane: false,
+            newest_received_seq: 1,
+            reason: HandoffReason::ValidatedFrame,
+        };
+        {
+            let mut state = shared.commands();
+            state.batch_seq = 2;
+            state.replace_windows.push(WindowId(window.0 + 1));
+        }
+        let mut handle = |result| worker.handle_poll_result(0, 0, 0.0, result);
+        assert!(matches!(
+            handle(PollResult::Rejected(RejectReason::AwaitingStabilityDwell)),
+            Step::Next
+        ));
+        assert!(matches!(
+            handle(PollResult::Provisional(frame(2))),
+            Step::Next
+        ));
+        shared.commands().replace_windows.push(window);
+        assert!(matches!(handle(ready()), Step::Superseded));
+        shared.commands().replace_windows.pop();
+        assert!(matches!(handle(ready()), Step::Removed));
+        assert!(matches!(
+            events.as_slice(),
+            [
+                CaptureEvent::FrameRejected { .. },
+                CaptureEvent::ProvisionalFrame { .. },
+                CaptureEvent::FrameReady { .. },
+            ]
+        ));
+    }
+
     #[test]
     fn batch_replaced_immediately_before_cache_publication_consumes_refresh_without_publishing() {
         let shared = test_shared();
@@ -745,7 +809,7 @@ mod worker_tests {
             ..Default::default()
         };
         assert!(worker.active[0].phase.needs_snapshot_copy());
-        shared.state.lock().unwrap().batch_seq = 2;
+        replace_everything(&shared);
         worker.handle_poll_result(0, 0, 0.0, PollResult::Provisional(frame()));
         assert!(!worker.active[0].phase.needs_snapshot_copy());
         assert_eq!(worker.next_cache_seq, 2);
@@ -803,7 +867,7 @@ mod worker_tests {
             newest_received_seq: 1,
             reason: HandoffReason::ValidatedFrame,
         };
-        shared.commands().batch_seq = 2;
+        replace_everything(&shared);
         assert!(matches!(
             worker.handle_poll_result(0, 0, 0.0, ready()),
             Step::Superseded

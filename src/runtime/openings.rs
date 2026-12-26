@@ -44,13 +44,33 @@ pub(super) struct Openings {
     odd: HashSet<(String, String)>,
 }
 
+impl Opening {
+    /// Puts a window back that nobody has seen so far. Its app may show it much later, and
+    /// then it opens where the app has put it.
+    fn give_back(&self, backend: &mut Win32Backend) {
+        let fingerprint = self.fingerprint;
+        let hwnd = fingerprint.hwnd;
+        if self.still {
+            Win32Backend::allow_transitions(hwnd, true);
+        }
+        if let Some((from, tile)) = self.moved
+            && self.shown.is_none()
+            && backend.is_window_valid(fingerprint)
+            && backend.is_window_hidden(hwnd)
+            // Its app can have moved it since. A busy one has not even followed so far.
+            && let Some(place) = backend.extended_frame_bounds(hwnd)
+            && (place == tile || place == from)
+        {
+            let _ = backend.set_bounds(fingerprint, from);
+        }
+    }
+}
+
 impl Openings {
-    /// Windows may fade and zoom all of them again.
-    pub(super) fn release(&mut self) {
-        for (hwnd, opening) in self.windows.drain() {
-            if opening.still {
-                Win32Backend::allow_transitions(hwnd, true);
-            }
+    /// Leaves all of them to Windows and their apps.
+    pub(super) fn release(&mut self, backend: &mut Win32Backend) {
+        for (_, opening) in self.windows.drain() {
+            opening.give_back(backend);
         }
     }
 }
@@ -125,6 +145,11 @@ impl LiveSession {
         let Some(win) = backend.describe_window(hwnd) else {
             return;
         };
+        // A game that fills the display belongs there, and not into a tile.
+        let focused = self.controller.model().focused_monitor();
+        if is_managed_window_fullscreen(&self.controller, hwnd, focused) {
+            return;
+        }
         let Some(command) = self.opening_command(self.windows.next_id(), &win) else {
             return;
         };
@@ -219,18 +244,31 @@ impl LiveSession {
             self.renderer.extend_stand_by(area, focused, until_ns);
         }
         let (from, tile) = opening.moved?;
+        let is_paused = self.controller.model().is_paused();
         let action = self.rules.evaluate(&win.identity);
         let belongs = matches!(
             action,
             WindowRuleAction::Tile | WindowRuleAction::Route { .. }
         );
-        if belongs || win.rect != tile {
+        if belongs && !is_paused || win.rect != tile {
             return None;
         }
-        self.openings.odd.insert(app_of(win));
+        if !belongs {
+            self.openings.odd.insert(app_of(win));
+        }
         let backend = self.controller.backend_mut();
         let _ = backend.set_bounds(win.fingerprint, from);
         Some(from)
+    }
+
+    /// Whether a window that shows up is as large as the tile that it got before. If that
+    /// fills the display, the window does it only for this reason.
+    pub(super) fn fills_its_tile(&self, win: &DiscoveredWindow) -> bool {
+        let opening = self.openings.windows.get(&win.fingerprint.hwnd);
+        opening
+            .filter(|o| o.fingerprint == win.fingerprint)
+            .and_then(|o| o.moved)
+            .is_some_and(|(_, tile)| win.rect == tile)
     }
 
     /// Runs the command that opens a window, with what is known about it already.
@@ -297,11 +335,15 @@ impl LiveSession {
                     self.renderer.expect_window(hwnd, true, now_ns);
                     opening.still = false;
                 }
-                return now_ms < opening.made_ms.saturating_add(GIVE_UP_MS);
+                let waits = now_ms < opening.made_ms.saturating_add(GIVE_UP_MS);
+                if !waits {
+                    opening.give_back(self.controller.backend_mut());
+                }
+                return waits;
             };
             if let Some(answer) = opening.minimum.as_ref().and_then(|a| a.try_recv().ok()) {
                 opening.minimum = None;
-                answers.extend(answer.map(|size| (window, size)));
+                answers.extend(answer.map(|size| (window, opening.monitor, size)));
             }
             let open = now_ms >= shown_ms.saturating_add(OPEN_MS);
             if open && opening.still {
@@ -309,8 +351,12 @@ impl LiveSession {
             }
             !open
         });
-        for (window, size) in answers {
-            self.learn_minimum(window, size, now_ns);
+        for (window, monitor, size) in answers {
+            // The answer is in pixels of the display where it was asked.
+            let lives_on = self.controller.model().window(window).map(|w| w.monitor);
+            if lives_on == monitor {
+                self.learn_minimum(window, size, now_ns);
+            }
         }
     }
 
@@ -336,8 +382,8 @@ mod tests {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SW_SHOWNOACTIVATE,
-        ShowWindow, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-        WS_OVERLAPPEDWINDOW,
+        ShowWindow, WINDOW_STYLE, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME,
     };
     use windows::core::w;
 
@@ -347,6 +393,15 @@ mod tests {
 
     impl App {
         fn new(rect: Rect) -> Self {
+            Self::styled(rect, WS_OVERLAPPEDWINDOW)
+        }
+
+        /// One that draws its own title bar, or has none.
+        fn without_caption(rect: Rect) -> Self {
+            Self::styled(rect, WS_POPUP | WS_THICKFRAME)
+        }
+
+        fn styled(rect: Rect, style: WINDOW_STYLE) -> Self {
             unsafe extern "system" fn proc(
                 hwnd: HWND,
                 msg: u32,
@@ -369,7 +424,7 @@ mod tests {
                         WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
                         class,
                         w!("opening"),
-                        WS_OVERLAPPEDWINDOW,
+                        style,
                         rect.x,
                         rect.y,
                         rect.width,
@@ -406,7 +461,18 @@ mod tests {
 
     /// A session without hooks for a small part of the main display.
     fn session(action: &str) -> LiveSession {
+        session_with(action, MotionConfig::default())
+    }
+
+    /// The same without any space around the tiles.
+    fn session_without_gaps() -> LiveSession {
         let mut config = MotionConfig::default();
+        config.gaps.inner_logical_px = 0;
+        config.gaps.outer_logical_px = 0;
+        session_with("tile", config)
+    }
+
+    fn session_with(action: &str, mut config: MotionConfig) -> LiveSession {
         config.motion.compositor_slides = true;
         let config = Arc::new(config);
         let gaps = config.gap_config();
@@ -474,6 +540,14 @@ mod tests {
             self.controller.model().monitor_spec(0).unwrap().work_rect
         }
 
+        /// Shows a window that its app has made before, and what the session makes of it.
+        fn opens(&mut self, app: &App) -> WindowMode {
+            app.show();
+            self.window_shown(app.id(), false, self.now());
+            let id = self.windows.by_hwnd[&app.id()].window_id;
+            self.controller.model().window(id).unwrap().mode
+        }
+
         /// What the loop does about an overlay that is up.
         fn turn_for(&mut self, ms: u64) {
             let begun = Instant::now();
@@ -539,6 +613,144 @@ mod tests {
         drop(hidden);
         session.poll_openings(session.now());
         assert!(session.openings.windows.is_empty());
+    }
+
+    #[test]
+    fn a_window_that_fills_the_display_by_itself_gets_no_tile() {
+        let mut session = session_without_gaps();
+        let area = session.area();
+        let game = App::without_caption(area);
+        let before = game.rect();
+        session.window_created(game.id(), session.now());
+        assert!(session.openings.windows.is_empty() && !session.renderer.covers(area));
+        assert_eq!(game.rect(), before);
+        assert!(matches!(
+            session.opens(&game),
+            WindowMode::NativeFullscreen { .. }
+        ));
+    }
+
+    #[test]
+    fn a_window_that_fills_the_display_with_its_tile_is_a_tile() {
+        let mut session = session_without_gaps();
+        let area = session.area();
+        let app = App::without_caption(Rect::new(area.x + 200, area.y + 100, 420, 260));
+        session.window_created(app.id(), session.now());
+        assert_eq!(app.rect(), area, "there is nothing next to it");
+        assert_eq!(session.opens(&app), WindowMode::Tiling);
+        // So the next one gets a part of its room.
+        let next = App::without_caption(Rect::new(area.x + 200, area.y + 100, 420, 260));
+        session.window_created(next.id(), session.now());
+        assert_eq!(session.opens(&next), WindowMode::Tiling);
+        assert!(app.rect().right() <= next.rect().x);
+    }
+
+    #[test]
+    fn a_window_that_nobody_gets_to_see_goes_back() {
+        let mut session = session("tile");
+        let area = session.area();
+        let place = Rect::new(area.x + 200, area.y + 100, 420, 260);
+        let hidden = App::new(place);
+        let before = hidden.rect();
+        let moved = |session: &mut LiveSession| {
+            session.window_created(hidden.id(), session.now());
+            assert_ne!(hidden.rect(), before);
+        };
+        moved(&mut session);
+        let later =
+            |ms: u64| session.openings.windows[&hidden.id()].made_ms * 1_000_000 + ms * 1_000_000;
+        let (almost, over) = (later(GIVE_UP_MS - 1), later(GIVE_UP_MS));
+        session.poll_openings(almost);
+        assert_ne!(hidden.rect(), before);
+        session.poll_openings(over);
+        assert_eq!(hidden.rect(), before, "its app has other plans");
+
+        moved(&mut session);
+        session.openings.release(session.controller.backend_mut());
+        assert_eq!(hidden.rect(), before, "the session ends");
+
+        // It has gone somewhere else since.
+        moved(&mut session);
+        let own = Rect::new(place.x + 30, place.y, 500, 200);
+        let fingerprint = session.openings.windows[&hidden.id()].fingerprint;
+        let backend = session.controller.backend_mut();
+        backend.set_bounds(fingerprint, own).unwrap();
+        session.openings.release(session.controller.backend_mut());
+        assert_eq!(hidden.rect(), own);
+    }
+
+    #[test]
+    fn a_window_that_shows_up_during_a_pause_opens_where_its_app_wants() {
+        let mut session = session("tile");
+        let area = session.area();
+        let place = Rect::new(area.x + 200, area.y + 100, 420, 260);
+        let app = App::new(place);
+        let before = app.rect();
+        session.window_created(app.id(), session.now());
+        assert_ne!(app.rect(), before);
+        session.execute_and_animate(ManagerCommand::TogglePause, session.now());
+        app.show();
+        session.window_shown(app.id(), false, session.now());
+        assert_eq!(app.rect(), before);
+        // That does not make it one that never belongs into a tile.
+        assert!(session.openings.odd.is_empty());
+    }
+
+    #[test]
+    fn how_small_a_window_can_get_only_counts_on_the_display_where_it_was_asked() {
+        let mut session = session("tile");
+        let area = session.area();
+        let app = App::new(Rect::new(area.x + 200, area.y + 100, 420, 260));
+        session.window_created(app.id(), session.now());
+        assert_eq!(session.opens(&app), WindowMode::Tiling);
+        let id = session.windows.by_hwnd[&app.id()].window_id;
+        let mut answer = |monitor, size| {
+            let (tx, rx) = mpsc::channel();
+            tx.send(Some(size)).unwrap();
+            let opening = session.openings.windows.get_mut(&app.id()).unwrap();
+            (opening.monitor, opening.minimum) = (Some(monitor), Some(rx));
+            session.poll_openings(session.now());
+            session.controller.model().window(id).unwrap().min_size
+        };
+        assert_eq!(answer(0, (300, 200)), Some((300, 200)));
+        assert_eq!(answer(1, (500, 400)), Some((300, 200)));
+    }
+
+    /// A key that resizes tiles was down, and the app has not painted the last size yet.
+    #[test]
+    fn a_window_that_leaves_its_tile_does_not_get_the_size_it_waits_for() {
+        let leaves: [fn(WindowId) -> ManagerCommand; 2] = [
+            |window| ManagerCommand::MinimizeWindow { window },
+            |window| ManagerCommand::CloseWindow {
+                window: Some(window),
+            },
+        ];
+        for leaves in leaves {
+            let mut session = session("tile");
+            let area = session.area();
+            let place = Rect::new(area.x + 200, area.y + 100, 420, 260);
+            let apps = [App::new(place), App::new(place)];
+            for app in &apps {
+                session.opens(app);
+            }
+            session.turn_for(400);
+            let ids = apps
+                .each_ref()
+                .map(|app| session.windows.by_hwnd[&app.id()].window_id);
+            let before = apps.each_ref().map(App::rect);
+            session.controller.let_paint(ids.to_vec());
+            let wider = ManagerCommand::Resize {
+                axis: crate::layout::ResizeAxis::Width,
+                delta_percent: 10,
+            };
+            let now = session.now();
+            session.controller.execute_command(wider, now).unwrap();
+            assert_eq!(session.controller.waiting_windows().len(), 2);
+            assert_eq!(apps.each_ref().map(App::rect), before);
+            session.execute_and_animate(leaves(ids[1]), session.now());
+            assert_eq!(apps[1].rect(), before[1], "nobody has asked it to change");
+            assert!(apps[0].rect().width > before[0].width + before[1].width);
+        }
     }
 
     #[test]

@@ -140,6 +140,34 @@ impl Passing {
         )
     }
 
+    /// Whether both lie over each other anywhere on their way. Narrow tiles do that for so
+    /// short that single moments do not tell.
+    fn passes(&self, other: &Self) -> bool {
+        let (mut from, mut to) = (0.0f32, 1.0f32);
+        // Edges move steadily, so one lies beyond another before or after a certain moment.
+        let mut beyond = |a: (i32, i32), b: (i32, i32)| {
+            let start = (a.0 - b.0 - TOUCH_PX) as f32;
+            let end = (a.1 - b.1 - TOUCH_PX) as f32;
+            let meet = start / (start - end);
+            match (start > 0.0, end > 0.0) {
+                (true, true) => {}
+                (false, true) => from = from.max(meet),
+                (true, false) => to = to.min(meet),
+                (false, false) => to = -1.0,
+            }
+        };
+        let (a, b) = ((self.start, self.end), (other.start, other.end));
+        let left = |(s, e): (Rect, Rect)| (s.left(), e.left());
+        let right = |(s, e): (Rect, Rect)| (s.right(), e.right());
+        let top = |(s, e): (Rect, Rect)| (s.top(), e.top());
+        let bottom = |(s, e): (Rect, Rect)| (s.bottom(), e.bottom());
+        beyond(right(a), left(b));
+        beyond(right(b), left(a));
+        beyond(bottom(a), top(b));
+        beyond(bottom(b), top(a));
+        from < to
+    }
+
     fn covers(&self, other: &Self, sixteenths: i32) -> bool {
         let (a, b) = (self.at(sixteenths), other.at(sixteenths));
         a.right().min(b.right()) - a.left().max(b.left()) > TOUCH_PX
@@ -155,7 +183,7 @@ impl Passing {
         Hides {
             start: if self.appears { end } else { hides(0) },
             end,
-            passes: (0..=16).any(covers),
+            passes: below.iter().any(|b| self.passes(b)),
         }
     }
 }
@@ -283,6 +311,26 @@ mod tests {
         let right = way((510, 0, 490, 800), (710, 0, 290, 800));
         assert!(!right.hides(&[left]).passes);
         assert!(!left.hides(&[right]).passes);
+    }
+
+    #[test]
+    fn narrow_tiles_that_meet_only_for_a_moment_pass_too() {
+        // Both go to where the other one was, so they are close for a tenth of the way.
+        let below = way((0, 0, 50, 800), (2000, 0, 50, 800));
+        let above = way((2000, 0, 60, 800), (0, 0, 60, 800));
+        let moments = (0..=16).filter(|&at| above.covers(&below, at)).count();
+        assert_eq!(moments, 1);
+        for gap in 0..125 {
+            // Wherever they meet, also between two of those moments.
+            let above = way((2000 - gap, 0, 60, 800), (-gap, 0, 60, 800));
+            assert!(above.hides(&[below]).passes, "{gap}");
+        }
+        // One above the other, they go by.
+        let lower = way((2000, 810, 60, 800), (0, 810, 60, 800));
+        assert!(!lower.hides(&[below]).passes);
+        // One comes up from below where the other one was a moment ago.
+        let late = way((300, 1700, 60, 800), (300, 0, 60, 800));
+        assert!(!late.hides(&[below]).passes);
     }
 
     /// A tile that lies over another one all the time.

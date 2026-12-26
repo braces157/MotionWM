@@ -328,6 +328,18 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
             && self.shared.commands().batch_seq == self.active_batch_seq
     }
 
+    /// Whether a newer request has replaced this target or taken its window away. One for
+    /// other windows leaves everything as it is that is known about this one.
+    fn is_over(&self, target: &CaptureTarget) -> bool {
+        self.shared.shutdown.load(Ordering::Acquire)
+            || is_target_superseded(
+                &self.shared,
+                self.active_batch_seq,
+                target.monitor_id,
+                target.window,
+            )
+    }
+
     fn run(&mut self) {
         loop {
             self.maintain_pool();
@@ -785,7 +797,10 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
         match result {
             PollResult::Pending => {}
             PollResult::Rejected(reason) => {
-                if matches!(phase, EntryPhase::Validating) && !target.cache_only && self.current() {
+                if matches!(phase, EntryPhase::Validating)
+                    && !target.cache_only
+                    && !self.is_over(&target)
+                {
                     (self.on_event)(CaptureEvent::FrameRejected {
                         generation: target.generation,
                         window: target.window,
@@ -798,7 +813,7 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
             PollResult::Revoked { frame_seq, reason } => match phase {
                 EntryPhase::MonitoringUntilHandoff { .. } => {
                     self.active[i].phase = EntryPhase::Validating;
-                    if !target.cache_only && self.current() {
+                    if !target.cache_only && !self.is_over(&target) {
                         (self.on_event)(CaptureEvent::ReadinessRevoked {
                             generation: target.generation,
                             window: target.window,
@@ -874,7 +889,7 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
                 };
                 // A replacement during polling leaves the entry validating. Never
                 // advance it to monitoring or parking without delivering readiness.
-                if !self.current() {
+                if self.is_over(&target) {
                     return Step::Superseded;
                 }
                 if reason == HandoffReason::ValidatedFrame
@@ -954,7 +969,7 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
             }
             EntryPhase::Validating => {}
         }
-        if self.current() {
+        if !self.is_over(&target) {
             if let Some(page) = frame.page {
                 // The next resize can come before the app is quiet.
                 self.shared.pages().remember(&target, page, false);
@@ -988,7 +1003,7 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
         snapshot.frame_seq = frame_seq;
         // Watch refreshes consume their sequence even on cancellation. Ready
         // checks the batch before allocating a sequence or changing the entry.
-        if matches!(source, CacheSource::Watch) && !self.current() {
+        if matches!(source, CacheSource::Watch) && self.is_over(&target) {
             return;
         }
         if let Some(page) = frame.page {

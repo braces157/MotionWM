@@ -76,6 +76,12 @@ impl Layout {
             page,
         }
     }
+
+    /// Whether both have the same size on displays of the same scale. A window that moves to
+    /// another display can have a size there that it had on the first one.
+    pub(in crate::render::compositor) fn fits(&self, other: &Self) -> bool {
+        self.page.size() == other.page.size() && self.page.dpi() == other.page.dpi()
+    }
 }
 
 /// Lengths across the page are counted in parts of a cell, which are logical pixels.
@@ -444,13 +450,17 @@ impl PageMap {
 
     /// The columns at which something ends that reaches from top to bottom, like a side bar.
     pub(super) fn edges(&self, caption: u32) -> Vec<u32> {
-        let rows = caption..self.grid.rows - 1;
+        let rows = caption..self.grid.rows.saturating_sub(1);
+        if rows.is_empty() {
+            return Vec::new();
+        }
         let needed = (rows.len() as f32 * BAR_SHARE).ceil() as usize;
         let is_edge = |x: &u32| {
             let differs = |y: &u32| self.at(*x, *y).stands_out(self.at(*x - 1, *y), BAR_STEP);
             rows.clone().filter(differs).count() >= needed
         };
-        let mut edges: Vec<u32> = (1..self.grid.cols - 2).filter(is_edge).collect();
+        let last = self.grid.cols.saturating_sub(2);
+        let mut edges: Vec<u32> = (1..last).filter(is_edge).collect();
         // One that ends inside of a cell makes that differ from both neighbors.
         let mut before = 0;
         edges.retain(|&x| std::mem::replace(&mut before, x) + 1 != x || x == 1);

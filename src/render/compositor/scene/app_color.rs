@@ -56,6 +56,10 @@ impl AppColors {
             .map(|(app, [b, g, r, _])| (format!("{app:016x}"), format!("#{r:02x}{g:02x}{b:02x}")))
             .collect();
         if let Ok(json) = serde_json::to_vec_pretty(&colors) {
+            // It may be the first file of MotionWM on this PC.
+            if let Some(folder) = file.parent() {
+                let _ = std::fs::create_dir_all(folder);
+            }
             let _ = std::fs::write(file, json);
         }
     }
@@ -146,12 +150,13 @@ mod tests {
 
     #[test]
     fn colors_outlive_the_session() {
-        let file = std::env::temp_dir().join(format!("motionwm-colors-{}", std::process::id()));
-        let _ = std::fs::remove_file(&file);
+        let folder = std::env::temp_dir().join(format!("motionwm-colors-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let file = folder.join("app-colors.json");
         let mut colors = AppColors::default();
         colors.keep_in(&file);
         colors.save();
-        assert!(!file.exists());
+        assert!(!folder.exists());
         colors.first_looks.insert(7, [1, 2, 3, 255]);
         colors.changed = true;
         colors.save();
@@ -161,6 +166,6 @@ mod tests {
         std::fs::write(&file, "half a fi").unwrap();
         next.keep_in(&file);
         assert_eq!(next.first_looks.len(), 1);
-        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }

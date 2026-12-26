@@ -24,16 +24,47 @@ fn a_counter_or_mark_in_the_title_does_not_make_another_page() {
     let hash = |title: &str| title_hash(&title.encode_utf16().collect::<Vec<_>>());
     for same in [
         "(3) Chat - general",
+        "(99+) Chat - general",
         "• Chat - general",
-        "Chat – general 🔔 (12)",
+        "• (3) Chat - general",
+        "Chat - general 🔔",
+        "*Chat - general",
+        "Chat* - general",
+        "Chat ● - general",
     ] {
         assert_eq!(hash(same), hash("Chat - general"), "{same}");
     }
     assert_ne!(hash("Chat - random"), hash("Chat - general"));
     assert_ne!(hash("общий"), hash("случайный"));
-    // Nothing but numbers.
+    // Nothing but numbers or marks.
     assert_ne!(hash("2048"), hash("1024"));
+    assert_ne!(hash("(3)"), 0);
+    assert_ne!(hash("***"), 0);
     assert_eq!(hash(""), 0);
+}
+
+/// Someone may share the screen.
+#[test]
+fn a_title_with_another_number_is_another_page() {
+    let hash = |title: &str| title_hash(&title.encode_utf16().collect::<Vec<_>>());
+    let titles = [
+        "Invoice 101.pdf - Edge",
+        "Invoice 202.pdf - Edge",
+        "Invoice 10 1.pdf - Edge",
+        "Invoice (1).pdf - Edge",
+        "Invoice (2).pdf - Edge",
+        "Invoice.pdf - Edge",
+        "New folder (2)",
+        "New folder (3)",
+        "notes.c",
+        "notes.c++",
+        "(draft) notes.c",
+    ];
+    for (i, one) in titles.iter().enumerate() {
+        for other in &titles[i + 1..] {
+            assert_ne!(hash(one), hash(other), "{one} / {other}");
+        }
+    }
 }
 
 #[test]
@@ -348,7 +379,9 @@ fn interrupted_move_keeps_the_live_visual_and_composed_pose() {
         let visual = node.live.as_ref().unwrap().visual.clone();
         if let Some(first) = previous {
             assert_eq!(first, visual);
-            assert_eq!(Some(node.start_pose), visible);
+            // The screen can have moved on by a refresh since then.
+            let gone = node.start_pose.rect.x - visible.unwrap().rect.x;
+            assert!((0..60).contains(&gone), "{gone}");
             assert!(node.start_pose.rect.x > left.x && node.start_pose.rect.x < right.x);
         }
         previous = Some(visual);
@@ -3592,10 +3625,39 @@ fn the_wallpaper_follows_the_window_that_explorer_draws_it_in() {
     let Some(now) = source(&comp) else {
         return; // Explorer does not run here.
     };
+    let mut tile = WindowNode::new(WindowId(1), &comp.dev.gpu, &comp.dev.dcomp).unwrap();
+    tile.see_through = (0.8, 0.8);
+    comp.stages[0].nodes.insert(WindowId(1), tile);
+    // A tile that passes others needs a piece of it. Returns whether that had to be made.
+    let passes_others = |comp: &mut HybridCompositor| {
+        use crate::render::compositor::window_node::SharedThumbHandle;
+        use crate::render::compositor::window_node::glass::{Glass, Hides, Veil};
+        let (dcomp, stage) = (&comp.dev.dcomp, &mut comp.stages[0]);
+        let hides = Hides {
+            start: 1.0,
+            end: 1.0,
+            passes: true,
+        };
+        let mut is_new = false;
+        let glass = || {
+            is_new = true;
+            let picture = unsafe { dcomp.CreateVisual() }.unwrap();
+            Glass::new(dcomp, (picture, SharedThumbHandle(0))).ok()
+        };
+        let (area, tile) = (stage.area, stage.nodes.get_mut(&WindowId(1)).unwrap());
+        tile.hide_below(dcomp, area, (hides, Veil::default()), 0, glass)
+            .unwrap();
+        let glass = tile.glass_below().unwrap();
+        let _ = unsafe { stage.tiles_layer.AddVisual(&glass.root, false, None) };
+        is_new
+    };
+    assert!(passes_others(&mut comp));
+    assert!(!passes_others(&mut comp), "it can stay");
     // As if Explorer had started again, or a display was added on the left.
     for old in [(now.0 + 8, now.1), (now.0, now.1.inset(100))] {
         comp.stages[0].wallpaper.as_mut().unwrap().source = old;
         comp.renew_wallpapers();
         assert_eq!(source(&comp), Some(now));
+        assert!(passes_others(&mut comp), "the old one shows nothing");
     }
 }

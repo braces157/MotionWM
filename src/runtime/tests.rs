@@ -425,6 +425,50 @@ mod live {
     }
 
     #[test]
+    fn the_renderer_that_the_user_wants_gets_a_few_more_tries() {
+        use crate::config::RendererMode;
+        let config = MotionConfig::default();
+        let displays = room(LEFT, MAIN);
+        let model = desktop_model(&displays, &config).unwrap();
+        let state = BarStateSnapshot::from_model(&model, false, &|_| None);
+        let server = CompatWsServer::start("127.0.0.1:0", state, None).unwrap();
+        let mut session = quiet_session(displays.clone(), server);
+        let mut other = config.clone();
+        other.motion.renderer = Some(RendererMode::Legacy);
+        let stand_in = || ActiveRenderer::new(&displays, Instant::now(), &other, Arc::new(|| {}));
+        let waits = |session: &mut LiveSession, now_ms| {
+            session.desktop.refresh_at = None;
+            session.follow_graphics_driver(now_ms);
+            session.desktop.refresh_at.map(|at| at - now_ms)
+        };
+        // It never worked on this PC, so nobody waits for it.
+        let works = std::mem::replace(&mut session.renderer, stand_in());
+        assert_eq!(waits(&mut session, 5_000), None);
+        // It did, and then the driver took longer to start again.
+        session.renderer = works;
+        assert_eq!(waits(&mut session, 6_000), None);
+        for _ in 0..2 {
+            session.renderer = stand_in();
+            let all = [1_000, 2_000, 4_000, 8_000, 16_000].map(Some);
+            for wait in all.into_iter().chain([None, None]) {
+                assert_eq!(waits(&mut session, 7_000), wait);
+            }
+            // Something else is due before.
+            session.desktop.refresh_at = Some(9_000);
+            session.follow_graphics_driver(8_000);
+            assert_eq!(session.desktop.refresh_at, Some(9_000));
+            // One of the tries works, although nothing about the displays has changed.
+            session.follow_displays(displays.clone(), 9_000_000_000);
+            assert_eq!(session.renderer.mode(), RendererMode::Hybrid);
+            assert_eq!(waits(&mut session, 10_000), None);
+        }
+        // The user wants the other one.
+        session.config = Arc::new(other.clone());
+        session.renderer = stand_in();
+        assert_eq!(waits(&mut session, 11_000), None);
+    }
+
+    #[test]
     fn a_new_explorer_is_watched_for_a_while() {
         let config = MotionConfig::default();
         let model = desktop_model(&room(LEFT, MAIN), &config).unwrap();

@@ -273,6 +273,9 @@ impl MonitorStage {
                 let _ = unsafe { self.root_visual.RemoveVisual(visual) };
             }
         }
+        for node in self.nodes.values_mut() {
+            node.drop_glass(&self.tiles_layer);
+        }
         let dest = HWND(self.surface.raw_handle() as *mut _);
         self.wallpaper = source.and_then(|source| {
             let (picture, thumb) = Self::register_wallpaper(dev, dest, source, self.area)?;

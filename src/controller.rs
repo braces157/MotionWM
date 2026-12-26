@@ -433,18 +433,7 @@ impl<B: PlatformBackend> Controller<B> {
         let resizes = matches!(command, ManagerCommand::Resize { .. });
         if !resizes {
             // This one starts from places that all windows have.
-            if let ManagerCommand::CloseWindow {
-                window: Some(window),
-            }
-            | ManagerCommand::MinimizeWindow { window }
-            | ManagerCommand::BeginUserDrag { window }
-            | ManagerCommand::SetNativeFullscreen {
-                window,
-                active: true,
-            } = command
-            {
-                self.pace.forget(window);
-            }
+            self.forget_waiting(command);
             self.place_waiting(|_| true, now_ns / 1_000_000);
         }
         let closing = match command {

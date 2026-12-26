@@ -202,19 +202,34 @@ pub fn query_window_title_hash(hwnd: isize) -> u64 {
     title_hash(&buf[..len.max(0) as usize])
 }
 
-/// Only the letters of a title count, if it has any. "(3) Chat" is the page that was "Chat"
-/// a moment ago, and a star marks a file that is not saved yet.
+/// Marks and the counter in front of a title do not count. "(3) Chat" is the page that was
+/// "Chat" a moment ago, and a star marks a file that is not saved yet. Any other number does:
+/// "Invoice 12" and "Invoice 13" must never show each other's picture.
 fn title_hash(title: &[u16]) -> u64 {
-    let hash = |only_letters: bool| {
-        char::decode_utf16(title.iter().copied())
-            .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
-            .filter(|c| !only_letters || c.is_alphabetic())
-            .fold(None, |hash: Option<u64>, c| {
-                let hash = hash.unwrap_or(0xcbf2_9ce4_8422_2325) ^ u64::from(c);
-                Some(hash.wrapping_mul(0x0000_0100_0000_01b3))
-            })
+    if title.is_empty() {
+        return 0;
+    }
+    let title = String::from_utf16_lossy(title);
+    let is_mark = |c: char| {
+        c.is_whitespace() || matches!(c, '*' | '!') || !(c.is_ascii() || c.is_alphanumeric())
     };
-    hash(true).or_else(|| hash(false)).map_or(0, |h| h.max(1))
+    let is_count = |c: char| matches!(c, '0'..='9' | '+' | ',' | '.');
+    let page = title.trim_start_matches(is_mark);
+    let page = match page.strip_prefix('(').and_then(|t| t.split_once(')')) {
+        Some((count, page)) if !count.is_empty() && count.chars().all(is_count) => page,
+        _ => page,
+    };
+    let mut words: Vec<&str> = page.split(is_mark).filter(|w| !w.is_empty()).collect();
+    if words.is_empty() {
+        // A title of nothing but marks is one, too.
+        words.push(&title);
+    }
+    // Without the spaces, "1 23" would be the same as "12 3".
+    let letters = words.iter().flat_map(|word| word.chars().chain([' ']));
+    let hash = letters.fold(0xcbf2_9ce4_8422_2325, |hash: u64, c| {
+        (hash ^ u64::from(c)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    hash.max(1)
 }
 
 /// Classifies a tile transition into a dedicated repaint-profile category so small

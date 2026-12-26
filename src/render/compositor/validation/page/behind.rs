@@ -69,7 +69,11 @@ impl PageMap {
     /// picture, even if that is only the last letter of one line. Bars of a browser would be.
     pub(super) fn has_more_than(&self, old: &EarlierPage, top: Option<i32>) -> bool {
         let row = self.first_row(top);
+        // A window that is smaller than a cell shows nothing.
+        let has_cells = |page: &Self| page.grid.len() > 0;
         self.is_alone(top)
+            && has_cells(self)
+            && has_cells(&old.page)
             && (self.drawn_behind(old.size, row) > 0
                 || self.goes_right(old, old.size.0, row) > 0
                 || self.goes_down(old, old.size.1) > 0)

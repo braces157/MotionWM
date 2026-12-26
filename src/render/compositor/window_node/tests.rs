@@ -754,6 +754,46 @@ mod direct_composition {
         assert_eq!(known(&node), Some(true));
     }
 
+    /// The text of a page is on its way to the side when the next picture comes.
+    #[test]
+    fn only_a_picture_of_the_same_page_goes_on_like_the_one_before() {
+        use crate::render::compositor::validation::{Layout, PageMap};
+        use windows::Win32::Graphics::DirectComposition::DCompositionCreateDevice3;
+        let gpu = D3d11Context::new().unwrap();
+        let device: IDCompositionDesktopDevice =
+            unsafe { DCompositionCreateDevice3(gpu.dxgi_device()) }.unwrap();
+        let (wide, narrow) = ((1400, 900), (1000, 900));
+        let article = |size| Layout::new(PageMap::article(size, true));
+        let margins_after = |next: Layout| {
+            let mut node = WindowNode::new(WindowId(1), &gpu, &device).unwrap();
+            let rect = |(w, h)| Rect::new(0, 0, w, h);
+            node.shape = TileTransitionShape::Shrink;
+            node.start_pose = Pose::opaque(rect(wide));
+            node.current_pose = node.start_pose;
+            node.end_pose = Pose::opaque(rect(narrow));
+            node.target_dpi = 96;
+            node.foresee(&article(wide), &article(narrow));
+            let mut show = |layout| {
+                let picture = Picture::new(node.backdrop_surface.clone());
+                picture.set_layout(Some(layout));
+                let (picture, origin) = (Rc::new(picture), Instant::now());
+                node.present_validated_gpu_surface(&device, picture, narrow, origin, 0)
+                    .unwrap();
+                node.validated_image.as_ref().unwrap().margins()
+            };
+            (show(article(narrow)), show(next))
+        };
+        let (first, next) = margins_after(article(narrow));
+        assert_eq!(first, next);
+        let plain = fitted::Margins::new(narrow, 96, None);
+        assert_ne!(first, plain, "its text moves");
+        // A link leads to a page that starts at the left edge.
+        let columns = [(16, 180), (230, 900)];
+        let (before, other) = margins_after(Layout::new(PageMap::with_columns(narrow, &columns)));
+        assert_eq!(before, first);
+        assert_eq!(other, plain);
+    }
+
     /// DWM needs about 4 ms for every part, and the motion waits for all of them.
     #[test]
     fn a_window_with_known_edges_is_frozen_in_one_piece() {

@@ -7,6 +7,7 @@
 //! size that it has painted. Wayland compositors do the same.
 
 use super::Controller;
+use crate::commands::ManagerCommand;
 use crate::layout::WindowId;
 use crate::timeline::TransitionKind;
 use crate::win32::PlatformBackend;
@@ -86,6 +87,22 @@ impl<B: PlatformBackend> Controller<B> {
     /// The windows that do not have the size of their tiles yet.
     pub fn waiting_windows(&self) -> &[WindowId] {
         &self.pace.waiting
+    }
+
+    /// A window that this command takes out of its tile does not get the place there any more.
+    pub fn forget_waiting(&mut self, command: ManagerCommand) {
+        if let ManagerCommand::CloseWindow {
+            window: Some(window),
+        }
+        | ManagerCommand::MinimizeWindow { window }
+        | ManagerCommand::BeginUserDrag { window }
+        | ManagerCommand::SetNativeFullscreen {
+            window,
+            active: true,
+        } = command
+        {
+            self.pace.forget(window);
+        }
     }
 
     /// Gives those of them that are `ready` the places that they have in the layout now.

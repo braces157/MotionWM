@@ -207,6 +207,16 @@ fn the_pool_knows_why_it_has_no_picture_of_a_size() {
         is_free,
     );
     assert_eq!(why(&pool, (2729, 1736)), "ExpiredTtl");
+
+    // Nothing else is known about this one.
+    let mut meta = mk_meta(1, 1354, 1736, 168, 1, TextureValidity::Valid, t0, 10);
+    meta.dominant_bg_bgra = None;
+    let mut pool: TexturePoolCore<Rc<&'static str>> = TexturePoolCore::new(config);
+    assert!(pool.insert_validated(meta, Rc::new("page"), is_free));
+    pool.expire(t0 + Duration::from_secs(61), is_free);
+    assert_eq!(why(&pool, (1354, 1736)), "ExpiredTtl");
+    pool.remove_window(WindowId(1));
+    assert_eq!(why(&pool, (1354, 1736)), "NeverSeen");
 }
 
 #[test]

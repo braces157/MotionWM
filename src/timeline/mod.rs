@@ -320,6 +320,8 @@ struct MotionTrack {
     last_committed: Option<Pose>,
     native_scale: bool,
     curve: SlideCurve,
+    /// The overlay has a tile for it.
+    has_tile: bool,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -532,7 +534,14 @@ impl MotionTimeline {
     pub(crate) fn stands_in_for(&self, window: WindowId) -> bool {
         self.is_active()
             && self.motion.uses_compositor_slides()
-            && self.tracks.iter().any(|t| t.window == window)
+            && self.tracks.iter().any(|t| t.window == window && t.has_tile)
+    }
+
+    /// The overlay could not make a tile for this window, so nothing stands in for it.
+    pub fn leave_out(&mut self, window: WindowId) {
+        for track in self.tracks.iter_mut().filter(|t| t.window == window) {
+            track.has_tile = false;
+        }
     }
 
     /// Holds the motion until its first image is there, at the latest until `launch_by_ns`.
@@ -893,6 +902,7 @@ impl MotionTimeline {
             last_committed: None,
             native_scale: false,
             curve: SlideCurve::Preset(Easing::EaseOut),
+            has_tile: false,
         }; 32];
         let prev_len = if preserve_prev {
             self.tracks.len().min(prev_tracks.len())
@@ -938,6 +948,7 @@ impl MotionTimeline {
                 last_committed: None,
                 native_scale: target.native_scale,
                 curve,
+                has_tile: true,
             });
         }
         self.phase = Phase::Running;

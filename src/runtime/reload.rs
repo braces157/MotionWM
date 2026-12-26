@@ -223,6 +223,12 @@ const BAR_LEAVES_MS: u64 = 700;
 /// A bar that starts again has its room back within this time.
 const BAR_RETURNS_MS: u64 = 4000;
 
+/// The graphics driver can need a while until it works again.
+const LOST_DEVICE_MS: u64 = 500;
+/// After that, another renderer stands in, and this many attempts follow. The first one comes
+/// after a second, and every other one after twice the time.
+const RENDERER_TRIES: u32 = 5;
+
 /// Whether the displays are the same, and windows have at least the room they had.
 fn only_gives_room(before: &[DisplayInfo], now: &[DisplayInfo]) -> bool {
     let gives = |(before, now): (&DisplayInfo, &DisplayInfo)| {
@@ -262,6 +268,17 @@ impl DesktopState {
         }
         self.free_since_ms = Some(free_ms);
         Some(until_ms)
+    }
+
+    /// How long to wait before the renderer is tried again that the user wants. `None` if it
+    /// `works`, or if it never has.
+    pub(super) fn next_renderer_try(&mut self, works: bool) -> Option<u64> {
+        if works {
+            self.renderer_tries = RENDERER_TRIES;
+            return None;
+        }
+        self.renderer_tries = self.renderer_tries.checked_sub(1)?;
+        Some(1_000 << (RENDERER_TRIES - 1 - self.renderer_tries))
     }
 
     pub(super) fn supersede_reload(&mut self) {
@@ -357,12 +374,23 @@ impl LiveSession {
         }
     }
 
+    /// Windows does not always tell when the graphics driver has started again.
+    pub(super) fn follow_graphics_driver(&mut self, now_ms: u64) {
+        if self.desktop.refresh_at.is_some() {
+            return;
+        }
+        let wait_ms = if self.renderer.has_lost_device() {
+            Some(LOST_DEVICE_MS)
+        } else {
+            let works = self.renderer.mode() == self.config.motion.effective_renderer();
+            self.desktop.next_renderer_try(works)
+        };
+        self.desktop.refresh_at = wait_ms.map(|ms| now_ms.saturating_add(ms));
+    }
+
     pub(super) fn refresh_displays(&mut self, now_ns: u64) {
         let now_ms = now_ns / 1_000_000;
-        // Windows does not always tell when the graphics driver has started again.
-        if self.desktop.refresh_at.is_none() && self.renderer.has_lost_device() {
-            self.desktop.refresh_at = Some(now_ms.saturating_add(500));
-        }
+        self.follow_graphics_driver(now_ms);
         if !self
             .desktop
             .take_due_refresh(now_ms, self.controller.model())

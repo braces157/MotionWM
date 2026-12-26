@@ -319,8 +319,7 @@ impl Ways {
             self.learn(old, new, shift);
         }
         for page in [old, new] {
-            let size = page.page.size();
-            self.pages.retain(|p| p.page.size() != size);
+            self.pages.retain(|p| !p.fits(page));
             self.pages.push_front(page.clone());
         }
         self.pages.truncate(Self::MOST_PAGES);
@@ -331,18 +330,20 @@ impl Ways {
     /// goes in a wider or in a higher one.
     fn recall(&mut self, page: &Layout) {
         let (size, least) = (page.page.size(), 2 * page.page.cell_px());
-        let is_other = |w: &SeenWay| w.layout.page.size() == size && !w.is_of(page);
+        let is_other = |w: &SeenWay| w.layout.fits(page) && !w.is_of(page);
         self.seen.retain(|w| !is_other(w));
         for side in [Side::Height, Side::Width] {
-            let tells = |w: &SeenWay| w.layout.page.size() == size && w.tells(side);
+            let tells = |w: &SeenWay| w.layout.fits(page) && w.tells(side);
             let is_known = |other: (i32, i32)| {
-                let mut seen = self.seen.iter().filter(|w| w.layout.page.size() == size);
+                let mut seen = self.seen.iter().filter(|w| w.layout.fits(page));
                 seen.any(|w| w.next.tile == other)
             };
             let mut others: Vec<Layout> = self.pages.iter().cloned().collect();
             others.retain(|other| {
+                let is_comparable = other.page.dpi() == page.page.dpi();
                 let other = other.page.size();
-                (side.of(other) - side.of(size)).abs() >= least && !is_known(other)
+                let is_longer = (side.of(other) - side.of(size)).abs() >= least;
+                is_comparable && is_longer && !is_known(other)
             });
             // One that differs only in that is easier to compare.
             others.sort_by_key(|other| {
@@ -369,9 +370,9 @@ impl Ways {
             (new, old, (-by.0, -by.1), shift.back()),
             (old, new, by, shift),
         ] {
-            let (size, tile) = (from.page.size(), to.page.size());
+            let tile = to.page.size();
             self.seen
-                .retain(|w| w.layout.page.size() != size || w.next.tile != tile);
+                .retain(|w| !w.layout.fits(from) || w.next.tile != tile);
             self.seen.push_front(SeenWay {
                 layout: from.clone(),
                 next: Moment { tile, moved },
@@ -410,8 +411,7 @@ impl Ways {
 
     /// The last one with a page of this size, if this one is like that.
     fn known(&self, layout: &Layout, is: impl Fn(&SeenWay) -> bool) -> Option<&SeenWay> {
-        let size = layout.page.size();
-        let mut own = self.seen.iter().filter(|w| w.layout.page.size() == size);
+        let mut own = self.seen.iter().filter(|w| w.layout.fits(layout));
         own.find(|w| is(w)).filter(|w| w.is_of(layout))
     }
 
@@ -504,8 +504,10 @@ impl Ways {
 
 #[cfg(test)]
 mod tests {
+    use super::super::fitted::Margins;
     use super::*;
-    use crate::render::compositor::validation::PageMap;
+    use crate::render::compositor::validation::page_tests::drawn;
+    use crate::render::compositor::validation::{EarlierPage, PageMap, PageTracker};
 
     fn middle(across: Option<i32>, down: Option<i32>) -> Middle {
         Middle {
@@ -694,6 +696,288 @@ mod tests {
         // Another page of this size has another way.
         let other = layout((1000, 500), &[(16, 180), (260, 560)]);
         assert_eq!(ways.of(&other, (1000, 900)), None);
+    }
+
+    /// It hangs on both displays, and what is known from one does not get lost on the other.
+    #[test]
+    fn a_chat_can_have_the_same_size_on_displays_of_different_scale() {
+        let chat = |height, dpi| Layout::new(PageMap::scaled_chat((1000, height), dpi));
+        let mut ways = Ways::default();
+        let learn = |ways: &mut Ways, dpi| {
+            let (old, new) = (chat(500, dpi), chat(900, dpi));
+            ways.meet(&old, &new, old.shift_to(&new));
+        };
+        let moved = |ways: &Ways, dpi| {
+            let way = ways.of(&chat(500, dpi), (1000, 900))?;
+            Some(way.moved_in((1000, 500), (1000, 900)))
+        };
+        learn(&mut ways, 144);
+        assert_eq!(moved(&ways, 96), None, "its cells have another size");
+        assert_eq!(moved(&ways, 144), Some((0, 400)));
+        learn(&mut ways, 96);
+        for dpi in [96, 144] {
+            assert_eq!(moved(&ways, dpi), Some((0, 400)), "{dpi}");
+        }
+    }
+
+    /// Some apps have windows that are smaller than anything that a page consists of.
+    #[test]
+    fn pages_of_any_size_and_scale_can_be_compared() {
+        let sizes = [
+            (1000, 500),
+            (1000, 900),
+            (640, 360),
+            // Nothing smaller is compared. This is a single cell at 175%.
+            (31, 31),
+            (30, 400),
+            (900, 31),
+            (75, 60),
+        ];
+        let page = |dpi: u32| sizes.map(|size| Layout::new(PageMap::scaled_chat(size, dpi)));
+        let pages: Vec<_> = [96, 120, 168].into_iter().flat_map(page).collect();
+        let mut ways = Ways::default();
+        for old in &pages {
+            for new in &pages {
+                let shift = old.shift_to(new);
+                assert!(shift.is_none() || old.page.dpi() == new.page.dpi());
+                ways.meet(old, new, shift);
+                for next in sizes {
+                    ways.of(new, next);
+                }
+            }
+        }
+    }
+
+    /// Numbers that look random, but are the same in every run.
+    struct Dice(u32);
+
+    impl Dice {
+        fn upto(&mut self, sides: i32) -> i32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 17;
+            self.0 ^= self.0 << 5;
+            (self.0 % sides as u32) as i32
+        }
+
+        fn maybe(&mut self, least: i32, most: i32) -> i32 {
+            match self.upto(3) {
+                0 => 0,
+                _ => least + self.upto(most - least),
+            }
+        }
+    }
+
+    /// An app that looks like no other one. All lengths are physical pixels.
+    struct Strange {
+        list: i32,
+        panel: i32,
+        title: i32,
+        field: i32,
+        profile: i32,
+        /// The width of its text in the middle, or 0 if it starts at the left.
+        column: i32,
+        line: i32,
+        hangs: bool,
+        has_rules: bool,
+        seed: i32,
+        boxes: Vec<[i32; 5]>,
+    }
+
+    impl Strange {
+        fn new(dice: &mut Dice) -> Self {
+            Self {
+                list: dice.maybe(20, 900),
+                panel: dice.maybe(20, 700),
+                title: dice.maybe(4, 160),
+                field: dice.maybe(4, 500),
+                profile: dice.maybe(4, 200),
+                column: dice.maybe(30, 1600),
+                line: 12 + dice.upto(60),
+                hangs: dice.upto(2) == 0,
+                has_rules: dice.upto(2) == 0,
+                seed: dice.upto(1000),
+                boxes: (0..dice.upto(4))
+                    .map(|_| {
+                        let place = [dice.upto(2700), dice.upto(1700)];
+                        let size = [dice.upto(900), dice.upto(900)];
+                        [place[0], place[1], size[0], size[1], dice.upto(256)]
+                    })
+                    .collect(),
+            }
+        }
+
+        fn luma(&self, (width, height): (i32, i32), x: i32, y: i32) -> u8 {
+            let inside = |b: &&[i32; 5]| {
+                (b[0]..b[0] + b[2]).contains(&x) && (b[1]..b[1] + b[3]).contains(&y)
+            };
+            if let Some(found) = self.boxes.iter().find(inside) {
+                return found[4] as u8;
+            }
+            let ink = |x: i32, y: i32, end: i32| {
+                let (line, at) = (y.div_euclid(self.line), y.rem_euclid(self.line));
+                let long = end - (line * 37 + self.seed).rem_euclid(end.max(1) / 2 + 1);
+                let letter = (x / 9 * 73 + line * 151 + self.seed).wrapping_mul(2_654_357) >> 9;
+                let is_ink = letter % 6 != 0 && x % 9 < 6 && letter >> (at / 4) & 1 == 1;
+                let is_text = at * 2 < self.line && (0..long).contains(&x);
+                if is_text && is_ink { 200 } else { 24 }
+            };
+            if y < self.title {
+                return if self.has_rules && y + 2 >= self.title {
+                    90
+                } else {
+                    ink(x - 20, y - 12, 90)
+                };
+            }
+            if x < self.list {
+                let from_below = height - self.profile;
+                let is_rule = self.has_rules && (y == from_below || x + 2 >= self.list);
+                let y = if y >= from_below { y - height } else { y };
+                return if is_rule {
+                    90
+                } else {
+                    ink(x - 14, y, self.list - 40) + 9
+                };
+            }
+            if x >= width - self.panel {
+                return ink(x - width + self.panel - 12, y, self.panel - 30) + 5;
+            }
+            let from_below = height - self.field;
+            if self.has_rules && (from_below..from_below + 2).contains(&y) {
+                return 90;
+            }
+            let (left, all) = (self.list, width - self.list - self.panel);
+            let start = match self.column {
+                0 => left + 20,
+                column => left + (all - column).max(40) / 2,
+            };
+            let text = match self.column {
+                0 => all - 40,
+                column => column.min(all - 40),
+            };
+            let y = if self.hangs || y >= from_below {
+                y - height
+            } else {
+                y
+            };
+            ink(x - start, y, text)
+        }
+
+        fn page(&self, size: (i32, i32), dpi: u32) -> Layout {
+            let luma = |x: u32, y: u32| self.luma(size, x as i32, y as i32);
+            Layout::new(drawn((size.0 as u32, size.1 as u32), dpi, luma))
+        }
+    }
+
+    /// Whatever an app paints, and whatever size its window has. `ROUNDS` and `FIRST` are for
+    /// a longer run.
+    #[test]
+    fn no_page_is_too_strange_to_be_compared() {
+        const SIZES: [(i32, i32); 16] = [
+            (2729, 1736),
+            (2729, 857),
+            (2729, 565),
+            (1354, 1736),
+            (1354, 858),
+            (896, 1736),
+            (666, 858),
+            (992, 1880),
+            (992, 933),
+            (1012, 460),
+            (500, 300),
+            (270, 1736),
+            (2729, 120),
+            (120, 90),
+            (20, 700),
+            (900, 20),
+        ];
+        let rounds = std::env::var("ROUNDS").map_or(4, |rounds| rounds.parse().unwrap());
+        let first = std::env::var("FIRST").map_or(0, |first| first.parse().unwrap());
+        for round in first..first + rounds {
+            let mut dice = Dice(round * 7919 + 1);
+            let apps = [Strange::new(&mut dice), Strange::new(&mut dice)];
+            let kind = dice.upto(6);
+            let mut ways = Ways::default();
+            let mut before: Vec<EarlierPage> = Vec::new();
+            let mut old: Option<Layout> = None;
+            for _ in 0..9 {
+                let any = |dice: &mut Dice| match dice.upto(4) {
+                    0 => (1 + dice.upto(2800), 1 + dice.upto(1900)),
+                    _ => SIZES[dice.upto(16) as usize],
+                };
+                let (mut size, end) = (any(&mut dice), any(&mut dice));
+                // A tile often keeps its width or its height.
+                match (&old, dice.upto(5)) {
+                    (Some(old), 0 | 1) => size.0 = old.page.size().0,
+                    (Some(old), 2) => size.1 = old.page.size().1,
+                    _ => {}
+                }
+                // It is on the other display now and then, or shows something else.
+                let dpi = if dice.upto(9) == 0 { 120 } else { 168 };
+                let new = match kind {
+                    0 => Layout::new(PageMap::cover((1 + size.0 * 4 / 7, 1 + size.1 * 4 / 7))),
+                    1 => Layout::new(PageMap::chat_in_the_middle(size, 1)),
+                    _ => apps[usize::from(dice.upto(9) == 0)].page(size, dpi),
+                };
+                let size = new.page.size();
+
+                let top = Some(dice.upto(200)).filter(|top| *top < 150);
+                let known = before.first().map(|b| b.page.clone());
+                let known = known.filter(|_| dice.upto(2) == 0);
+                let mut tracker = PageTracker::new(before.clone(), known).with_page_at(top);
+                for old in before.iter().map(|b| b.size).chain([size, end]) {
+                    tracker.judge_new(&new.page, old, dice.upto(2) == 0);
+                    tracker.judge_at(&new.page, old, size.1 - dice.upto(40));
+                    tracker.recognizes(&new.page);
+                    tracker.shows_page_of(&new.page, old);
+                }
+                before.insert(
+                    0,
+                    EarlierPage {
+                        size,
+                        page: new.page.clone(),
+                        is_current: dice.upto(2) == 0,
+                        is_recent: dice.upto(2) == 0,
+                    },
+                );
+                before.truncate(3);
+
+                let mut cuts = Vec::new();
+                if let Some(old) = &old {
+                    let shift = old.shift_to(&new);
+                    ways.meet(old, &new, shift);
+                    let way = ways.of(&new, end);
+                    if let Some(shift) = shift {
+                        let now = Moment {
+                            tile: any(&mut dice),
+                            moved: (dice.upto(300) - 150, dice.upto(300) - 150),
+                        };
+                        let both = Together::new(old, &new, &shift, now);
+                        cuts.push((both.old, old.page.size()));
+                        cuts.push((both.new, size));
+                        let passing = Cut::passing((old, &new), &shift, now, way.as_ref(), end);
+                        cuts.push((passing, size));
+                    }
+                }
+                if let Some(way) = ways.of(&new, end) {
+                    cuts.push((Cut::between(&way, size, (size, end), None), size));
+                    let seen = Some((dice.upto(90), dice.upto(90)));
+                    cuts.push((Cut::between(&way, size, (any(&mut dice), end), seen), size));
+                }
+                for (cut, size) in cuts {
+                    let margins = Margins::new(size, dpi, None).around(cut.as_ref(), size);
+                    for cell in margins.cells() {
+                        let (x, y, w, h) = margins.sample(cell, size);
+                        let is_inside = x >= 0 && y >= 0 && x + w <= size.0 && y + h <= size.1;
+                        assert!(
+                            w > 0 && h > 0 && is_inside,
+                            "{round}: {cell:?} {margins:?} {size:?}"
+                        );
+                    }
+                    margins.moved_in((end.0 as f32, end.1 as f32));
+                }
+                old = Some(new);
+            }
+        }
     }
 
     /// The last change of the window says nothing about the next one then.

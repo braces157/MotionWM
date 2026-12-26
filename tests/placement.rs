@@ -2926,6 +2926,18 @@ fn a_window_shows_up_at_once_if_it_has_to_resize_or_cannot_have_the_keyboard_hid
 }
 
 #[test]
+fn a_window_shows_up_at_once_if_the_overlay_has_no_tile_for_it() {
+    for (left_out, still_hidden) in [(3, vec![1, 2]), (2, vec![1, 2, 3])] {
+        let mut ctrl = resting_workspaces();
+        ctrl.execute_with_preview(switch(4), 10_000_000_000, |timeline, _| {
+            timeline.leave_out(WindowId(left_out));
+        })
+        .unwrap();
+        assert_eq!(hidden(&ctrl), still_hidden, "without a tile for {left_out}");
+    }
+}
+
+#[test]
 fn a_window_that_a_layout_hides_stays_below_the_others_until_they_cover_it() {
     use motionwm::model::LayoutMode;
     let mut ctrl = hybrid_controller();
@@ -3786,4 +3798,298 @@ fn queued_swap_updates_only_the_final_changed_slots() {
         .map(|id| c.backend().windows[&id].set_bounds_calls - before[id as usize - 1])
         .collect();
     assert_eq!(delta, [0, 1, 1, 1]);
+}
+
+mod busy_day {
+    use super::*;
+    use motionwm::config::MotionSection;
+    use motionwm::layout::Direction;
+    use motionwm::model::{LayoutMode, WindowMode};
+
+    /// Numbers that look random, but are the same in every run.
+    struct Dice(u32);
+
+    impl Dice {
+        fn upto(&mut self, sides: u32) -> u32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 17;
+            self.0 ^= self.0 << 5;
+            self.0 % sides
+        }
+
+        fn of<T: Copy>(&mut self, all: &[T]) -> T {
+            all[self.upto(all.len() as u32) as usize]
+        }
+    }
+
+    /// A user in a hurry, with apps that open, close and paint whenever they like.
+    struct Day {
+        dice: Dice,
+        ctrl: Controller<MockBackend>,
+        now_ms: u64,
+        opened: u32,
+    }
+
+    impl Day {
+        fn new(seed: u32) -> Self {
+            let mut ctrl = controller();
+            let mut dice = Dice(seed * 7919 + 1);
+            ctrl.set_motion(MotionSection {
+                compositor_slides: dice.upto(4) > 0,
+                ..Default::default()
+            });
+            Self {
+                dice,
+                ctrl,
+                now_ms: 1_000,
+                opened: 0,
+            }
+        }
+
+        fn give(&mut self, command: ManagerCommand) {
+            // Many of them make no sense at the moment.
+            let _ = self.ctrl.execute_command(command, self.now_ms * 1_000_000);
+        }
+
+        fn windows(&self) -> Vec<WindowId> {
+            let mut windows: Vec<_> = self.ctrl.model().all_windows().map(|w| w.id).collect();
+            windows.sort_unstable_by_key(|id| id.0);
+            windows
+        }
+
+        fn app(&mut self, window: WindowId) -> &mut MockWindow {
+            let windows = &mut self.ctrl.backend_mut().windows;
+            windows.get_mut(&(window.0 as isize)).unwrap()
+        }
+
+        fn opens(&mut self) {
+            self.opened += 1;
+            let fp = HandleFingerprint {
+                hwnd: self.opened as isize,
+                pid: self.opened,
+            };
+            let own = Rect::new(self.dice.upto(900) as i32, 90, 640, 480);
+            self.ctrl.backend_mut().register(fp, own);
+            if self.dice.upto(4) == 0 {
+                let least = (self.dice.of(&[300, 900]), self.dice.of(&[200, 700]));
+                self.ctrl.backend_mut().minimums.insert(fp.hwnd, least);
+            }
+            let monitor = self.dice.of(&[None, Some(0), Some(1)]);
+            let floating = (self.dice.upto(8) == 0).then_some(own);
+            self.give(ManagerCommand::OpenWindow {
+                window: WindowId(self.opened),
+                handle: Some(fp),
+                monitor,
+                workspace: None,
+                floating,
+            });
+        }
+
+        /// What Windows and the apps do on their own.
+        fn happens_to(&mut self, window: WindowId) {
+            match self.dice.upto(7) {
+                0 | 1 => {
+                    self.ctrl.backend_mut().windows.remove(&(window.0 as isize));
+                    self.ctrl.handle_external_event(
+                        ExternalWindowEvent::Destroyed { window },
+                        self.now_ms,
+                    );
+                }
+                2 => {
+                    self.app(window).minimized = true;
+                    self.give(ManagerCommand::MinimizeWindow { window });
+                }
+                3 => {
+                    self.app(window).minimized = false;
+                    self.give(ManagerCommand::FocusWindow { window });
+                }
+                4 => {
+                    self.app(window).bounds.x += 30;
+                    self.ctrl.handle_external_event(
+                        ExternalWindowEvent::LateAppResize { window },
+                        self.now_ms,
+                    );
+                }
+                5 => {
+                    let active = self.dice.upto(2) == 0;
+                    self.give(ManagerCommand::SetNativeFullscreen { window, active });
+                }
+                _ => {
+                    if self.ctrl.model().dragging_window().is_some() {
+                        return;
+                    }
+                    self.give(ManagerCommand::BeginUserDrag { window });
+                    let by = self.dice.of(&[0, 200, -900]);
+                    if self.ctrl.model().dragging_window() == Some(window) {
+                        self.app(window).bounds.x += by;
+                    }
+                }
+            }
+        }
+
+        fn presses_a_key(&mut self) {
+            let direction = self.dice.of(&[
+                Direction::Left,
+                Direction::Right,
+                Direction::Up,
+                Direction::Down,
+            ]);
+            let monitor = self.dice.of(&[None, Some(0), Some(1)]);
+            let workspace = 1 + self.dice.upto(4) as u8;
+            let axis = self.dice.of(&[ResizeAxis::Width, ResizeAxis::Height]);
+            let delta_percent = self.dice.of(&[-10, -2, 2, 10]);
+            let reverse = self.dice.upto(2) == 0;
+            let mode = self.dice.of(&[
+                LayoutMode::EqualColumns,
+                LayoutMode::Rows,
+                LayoutMode::Grid,
+                LayoutMode::VerticalStack,
+                LayoutMode::RightMainVerticalStack,
+                LayoutMode::Dwindle,
+                LayoutMode::Scrolling,
+            ]);
+            let follow = ManagerCommand::MoveAndFollow {
+                window: None,
+                monitor,
+                workspace,
+            };
+            let command = self.dice.of(&[
+                ManagerCommand::FocusDirection { direction },
+                ManagerCommand::MoveDirection { direction },
+                ManagerCommand::SwapDirection { direction },
+                ManagerCommand::Resize {
+                    axis,
+                    delta_percent,
+                },
+                ManagerCommand::Resize {
+                    axis,
+                    delta_percent,
+                },
+                ManagerCommand::SwitchWorkspace { monitor, workspace },
+                ManagerCommand::SwitchWorkspace { monitor, workspace },
+                follow,
+                follow,
+                ManagerCommand::SendToWorkspace { monitor, workspace },
+                ManagerCommand::RecentWorkspace,
+                ManagerCommand::ToggleFloating,
+                ManagerCommand::ToggleFullscreen,
+                ManagerCommand::ToggleSplitAxis,
+                ManagerCommand::CycleLayout { reverse },
+                ManagerCommand::Layout(Some(mode)),
+                ManagerCommand::Stack(direction),
+                ManagerCommand::CycleStack { reverse },
+                ManagerCommand::Unstack,
+                ManagerCommand::Preselect(Some(direction)),
+                ManagerCommand::TogglePause,
+                ManagerCommand::MoveWorkspace {
+                    monitor: monitor.unwrap_or(0),
+                },
+            ]);
+            // A key that stays down.
+            let times = self.dice.of(&[1, 1, 1, 4]);
+            for _ in 0..times {
+                if times > 1 {
+                    self.ctrl.expect_more();
+                    let busy = self.windows().into_iter().filter(|w| w.0 % 2 == 0);
+                    self.ctrl.let_paint(busy.collect());
+                }
+                self.give(command);
+                self.now_ms += 16;
+            }
+        }
+
+        /// What the loop does in between.
+        fn turn(&mut self) {
+            let (now_ms, now_ns) = (self.now_ms, self.now_ms * 1_000_000);
+            let mut frame = Vec::new();
+            self.ctrl.for_each_preview(|_, timeline| {
+                timeline.evaluate_frame(now_ns, &mut frame);
+            });
+            self.ctrl
+                .place_waiting(|id| now_ms % 3 == u64::from(id.0 % 3), now_ms);
+            let refused = self.ctrl.poll_settle_checks(now_ms).into_iter();
+            let refused = refused.filter_map(|action| match action {
+                SettleAction::RefusedSize { window, observed } => Some((window, observed)),
+                _ => None,
+            });
+            for (window, actual) in refused.collect::<Vec<_>>() {
+                self.give(ManagerCommand::FloatRefusing { window, actual });
+            }
+            self.ctrl.poll_hidden_tiles(now_ms);
+            self.ctrl.check_hidden(now_ms);
+            self.ctrl.show_late_windows(now_ns);
+            self.ctrl.poll_watchdogs(now_ms, |_| {});
+        }
+
+        /// Everybody goes home, and all windows come to rest.
+        fn ends(&mut self) {
+            if self.ctrl.model().dragging_window().is_some() {
+                self.give(ManagerCommand::EndUserDrag);
+            }
+            if self.ctrl.model().is_paused() {
+                self.give(ManagerCommand::TogglePause);
+            }
+            for _ in 0..400 {
+                self.now_ms += 12;
+                self.turn();
+            }
+            self.ctrl.place_waiting(|_| true, self.now_ms);
+        }
+    }
+
+    /// `DAYS` and `FIRST` are for a longer run.
+    #[test]
+    fn a_busy_day_leaves_every_window_where_it_belongs() {
+        let days = std::env::var("DAYS").map_or(150, |days| days.parse().unwrap());
+        let first = std::env::var("FIRST").map_or(0, |first| first.parse().unwrap());
+        for seed in first..first + days {
+            let mut day = Day::new(seed);
+            for _ in 0..90 {
+                day.now_ms += day.dice.of(&[2, 8, 16, 33, 90, 250, 700]);
+                let windows = day.windows();
+                match day.dice.upto(10) {
+                    0..=2 if windows.len() < 9 => day.opens(),
+                    3 if !windows.is_empty() => {
+                        let window = day.dice.of(&windows);
+                        day.happens_to(window);
+                    }
+                    4 if day.ctrl.model().dragging_window().is_some() => {
+                        let (x, y) = (
+                            day.dice.upto(3900) as i32 - 1050,
+                            day.dice.upto(1800) as i32,
+                        );
+                        day.give(ManagerCommand::DropTile { x, y });
+                    }
+                    _ => day.presses_a_key(),
+                }
+                day.turn();
+            }
+            day.ends();
+
+            let mut places = Vec::new();
+            day.ctrl.model().collect_visible_placements(&mut places);
+            for window in day.windows() {
+                let managed = *day.ctrl.model().window(window).unwrap();
+                let app = day.ctrl.backend().windows[&(window.0 as isize)].clone();
+                let place = places.iter().find(|p| p.window == window);
+                let is_minimized = matches!(managed.mode, WindowMode::Minimized { .. });
+                if !is_minimized {
+                    assert_eq!(
+                        app.shell_cloaked,
+                        place.is_none(),
+                        "{seed}: {managed:?} {app:?}"
+                    );
+                }
+                if let Some(place) = place
+                    && managed.mode == WindowMode::Tiling
+                    && !app.minimized
+                {
+                    assert_eq!(app.bounds, place.rect, "{seed}: {managed:?}");
+                }
+            }
+            day.ctrl.emergency_stop_and_restore();
+            let mut apps = day.ctrl.backend().windows.values();
+            assert!(apps.all(|app| !app.shell_cloaked && !app.hidden), "{seed}");
+        }
+    }
 }

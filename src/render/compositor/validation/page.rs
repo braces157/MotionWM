@@ -198,6 +198,11 @@ impl PageMap {
         self.grid.cell as i32
     }
 
+    /// Whether the cells of both show the same places.
+    fn has_cells_of(&self, other: &Self) -> bool {
+        self.grid == other.grid && self.dpi == other.dpi
+    }
+
     fn toolbar_rows(&self) -> u32 {
         let px = TOOLBAR_LOGICAL_PX * self.dpi.max(96) / 96;
         // Leave most of a low window for the page.
@@ -571,12 +576,12 @@ impl PageTracker {
             return PageState::Empty;
         }
         let first = self.first.get_or_insert_with(|| page.clone());
-        if page.strip(old) == Some(Strip::Empty) {
-            PageState::Unfinished
-        } else if had_page && page.has_page_of(first, old).unwrap_or(true) {
-            PageState::Unchanged
-        } else {
-            PageState::New
+        match page.strip(old) {
+            Some(Strip::Empty) => PageState::Unfinished,
+            // The page has reached the new area.
+            Some(Strip::Painted) => PageState::New,
+            _ if had_page && page.has_page_of(first, old).unwrap_or(true) => PageState::Unchanged,
+            _ => PageState::New,
         }
     }
 
@@ -940,6 +945,11 @@ pub(in crate::render::compositor) mod tests {
                 PageState::New
             );
         }
+        // The app can be done before anyone looks.
+        assert_eq!(
+            PageTracker::default().judge_new(&page(100, 40, 100), opened, true),
+            PageState::New
+        );
         // A smaller tile cuts the old page off, and nothing in the frame tells.
         let large = (160 * 16, 40 * 16);
         let cut = page(100, 40, 160);

@@ -482,7 +482,10 @@ impl<T> TexturePoolCore<T> {
             }
         }
         self.windows.retain(|_, st| {
-            st.content_epoch != 0 || !st.variants.is_empty() || st.dominant_bg_bgra.is_some()
+            st.content_epoch != 0
+                || !st.variants.is_empty()
+                || !st.lost.is_empty()
+                || st.dominant_bg_bgra.is_some()
         });
         removed_total
     }

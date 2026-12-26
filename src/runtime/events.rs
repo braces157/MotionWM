@@ -402,8 +402,8 @@ impl LiveSession {
             }
             let mon_idx = monitor_for_rect(self.controller.model(), win.rect);
             let resolved_mon = mon_idx.unwrap_or_else(|| self.controller.model().focused_monitor());
-            let already_fullscreen =
-                is_managed_window_fullscreen(&self.controller, hwnd, resolved_mon);
+            let already_fullscreen = !self.fills_its_tile(&win)
+                && is_managed_window_fullscreen(&self.controller, hwnd, resolved_mon);
             let fingerprint = win.fingerprint;
             let float_options = self.rules.decide(&win.identity).float_options();
             self.windows.register(hwnd, win_id, win, float_options);

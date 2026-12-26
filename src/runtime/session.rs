@@ -284,7 +284,7 @@ impl LiveSession {
     fn shutdown(&mut self, session_path: &Path) {
         // Guaranteed clean teardown: stop pacer, hide overlays, uncloak all hidden windows.
         self.pacer.set_active(false);
-        self.openings.release();
+        self.openings.release(self.controller.backend_mut());
         self.renderer.clear_capture();
         self.renderer.cancel_and_hide();
         drop(self.bars.server.take());
@@ -899,6 +899,7 @@ impl LiveSession {
             let busy = self.renderer.busy_windows(now_ns);
             self.controller.let_paint(busy);
         } else {
+            self.controller.forget_waiting(command);
             self.place_waiting_windows(true);
         }
         let previous_layout = active_layout(self.controller.model());

@@ -1250,6 +1250,7 @@ impl HybridCompositor {
                         reason: RecoveryReason::EmergencyStop,
                     });
                     node.sm.apply(NodeEvent::RecoveryComplete);
+                    timeline.leave_out(target.window);
                     continue;
                 }
 
@@ -1297,6 +1298,7 @@ impl HybridCompositor {
                         .is_err()
                 {
                     node.reset_to_idle();
+                    timeline.leave_out(target.window);
                     continue;
                 }
 

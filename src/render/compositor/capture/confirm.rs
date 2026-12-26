@@ -241,6 +241,7 @@ mod state {
         PaintEvidence, RejectReason, ResizeFacts, SafeEdgeBands, ValidatedGpuFrame,
         compute_confirmation_requirements,
     };
+    use super::LAYOUT_QUIET_MS;
     use crate::render::compositor::validation::{
         ClientEngineHint, FrameAnalysis, FrameVerdict, PageMap, PageState, PageTracker,
         StructuralPeak, evaluate_frame_analysis,
@@ -362,16 +363,19 @@ mod state {
         OldPage(OldPage),
     }
 
-    #[derive(Copy, Clone)]
     struct OldPage {
         since_qpc_100ns: i64,
-        /// The app cannot be done: the new part of its window is empty, or it had another
-        /// layout at this size before.
-        unfinished: bool,
+        /// How long after the resize the app gets to change it.
+        limit_100ns: i64,
+        /// The last frame, if a part of it looks new, and when it came.
+        partly_new: Option<(i64, Frame)>,
     }
 
     /// The overlay gives up on an app after 900 ms. This leaves time for its last fade.
     const UNFINISHED_100NS: i64 = 850 * 10_000;
+    /// The tile of a new window has nothing to show meanwhile, so what the app has after
+    /// this time has to do.
+    const NEW_PAGE_100NS: i64 = 130 * 10_000;
 
     struct Quiescence {
         first_qpc_100ns: i64,
@@ -540,12 +544,15 @@ mod state {
             if !target.compares_pages() || !sample.exact_size {
                 return None;
             }
+            let old = (target.old_width, target.old_height);
+            if target.is_new {
+                return Some(self.page.judge_new(page, old, target.had_page));
+            }
             // Without a resize, only a page that is known from before tells anything. The
             // app may have finished long ago. The same goes for a page of another scale.
             if (!target.resizes() || target.dpi_changed()) && !self.page.recognizes(page) {
                 return None;
             }
-            let old = (target.old_width, target.old_height);
             // Less than one cell cannot change a layout, so the old page is the new one.
             if target.resizes()
                 && target.changes_less_than(page.cell_px())
@@ -562,7 +569,8 @@ mod state {
             &mut self,
             sample: &Sample,
             phase: EntryPhase,
-            unfinished: bool,
+            limit_100ns: i64,
+            partly_new: Option<Frame>,
         ) -> PollResult {
             let reason = RejectReason::OldPage;
             match phase {
@@ -582,7 +590,8 @@ mod state {
                     };
                     self.candidate = Candidate::OldPage(OldPage {
                         since_qpc_100ns,
-                        unfinished,
+                        limit_100ns,
+                        partly_new: partly_new.map(|frame| (sample.qpc, frame)),
                     });
                     PollResult::Rejected(reason)
                 }
@@ -659,15 +668,24 @@ mod state {
                     Some(check.ready(frame, self.evidence(), HandoffReason::StaticQuiescence))
                 }
                 Candidate::OldPage(old) => {
+                    let resized = check.origin_qpc.unwrap_or(old.since_qpc_100ns);
+                    let limit_100ns = old.limit_100ns;
+                    // An animation in the old page would have gone on by now. So this is what
+                    // the app has made of the new size, maybe not for the last time.
+                    let is_quiet = |new: &mut (i64, Frame)| {
+                        seq.is_quiescent_with_latest(new.1.frame_seq, false)
+                            && now.saturating_sub(new.0) >= LAYOUT_QUIET_MS * 10_000
+                    };
+                    if let Some((_, frame)) = old.partly_new.take_if(is_quiet)
+                        && !check.target.shows_layout
+                        && self.shown_hash != Some(frame.content_hash)
+                        && let Some(shown) = self.preview(frame)
+                    {
+                        return Some(shown);
+                    }
                     // Some pages look the same at every size. Then the tile looks like
                     // the window, and there is nothing to show.
-                    let resized = check.origin_qpc.unwrap_or(old.since_qpc_100ns);
-                    let limit = if old.unfinished {
-                        UNFINISHED_100NS
-                    } else {
-                        check.unpainted_100ns()
-                    };
-                    if now.saturating_sub(resized) < limit {
+                    if now.saturating_sub(resized) < limit_100ns {
                         return None;
                     }
                     self.candidate = Candidate::None;
@@ -732,10 +750,33 @@ mod state {
                 let st = prof.stats(target.pid);
                 (st.baseline_edge_density, st.is_transparent)
             };
+            // Later on, the tile or the window itself shows what the app has made of it.
+            let page = match page {
+                Some(PageState::PartlyNew) if monitoring => Some(PageState::New),
+                page => page,
+            };
             match page {
-                Some(state @ (PageState::Unfinished | PageState::Unchanged)) => {
+                Some(PageState::Empty) => return self.on_old_page(&sample, phase, i64::MAX, None),
+                Some(
+                    state @ (PageState::Unfinished | PageState::Unchanged | PageState::PartlyNew),
+                ) => {
+                    // The app cannot be done if the new part of its window is empty, or if
+                    // it had another layout at this size before.
                     let unfinished = state == PageState::Unfinished || target.shows_layout;
-                    return self.on_old_page(&sample, phase, unfinished);
+                    let limit_100ns = if target.is_new {
+                        NEW_PAGE_100NS
+                    } else if unfinished {
+                        UNFINISHED_100NS
+                    } else {
+                        check.unpainted_100ns()
+                    };
+                    let is_last = state == PageState::PartlyNew && !provisional_only;
+                    let partly_new = is_last.then(|| {
+                        let mut frame = sample.frame(copy());
+                        frame.client_paint_ms = check.paint_ms(sample.qpc);
+                        frame
+                    });
+                    return self.on_old_page(&sample, phase, limit_100ns, partly_new);
                 }
                 Some(_) if matches!(phase, EntryPhase::MonitoringUntilHandoff { .. }) => {
                     if !self.is_news(&sample) {
@@ -1278,7 +1319,7 @@ impl WgcSession {
                 if !phase.needs_snapshot_copy() {
                     return None;
                 }
-                ctx.copy_validated_snapshot(shared, target, inflight, &analysis, grid_buf.fits_sdr)
+                ctx.copy_validated_snapshot(shared, target, inflight, &analysis, grid_buf)
             })
     }
 

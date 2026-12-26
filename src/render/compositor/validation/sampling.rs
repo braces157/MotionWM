@@ -274,27 +274,106 @@ cbuffer Params : register(b0) {
     uint Cols;
     uint Rows;
     float ScRgbScale;
+    // Where the first row starts, and the first cell in the buffer.
+    uint Top;
+    uint Base;
+    // Whether the rows count from the lower edge.
+    uint IsLow;
+    uint Pad;
 };
+
+int Luma(uint2 at) {
+    float3 c = SrcTex.Load(int3(at, 0)).rgb;
+    if (ScRgbScale > 0.0) {
+        float3 l = saturate(c * ScRgbScale);
+        c = l <= 0.0031308 ? 12.92 * l : 1.055 * pow(l, 1.0 / 2.4) - 0.055;
+    }
+    uint3 v = (uint3)round(saturate(c) * 255.0);
+    return (int)((v.r * 77 + v.g * 150 + v.b * 29) >> 8);
+}
+
+int4 Lumas(uint4 columns, uint y) {
+    return int4(Luma(uint2(columns.x, y)), Luma(uint2(columns.y, y)),
+                Luma(uint2(columns.z, y)), Luma(uint2(columns.w, y)));
+}
+
+int Spread(int4 v) {
+    return max(max(v.x, v.y), max(v.z, v.w)) - min(min(v.x, v.y), min(v.z, v.w));
+}
+
+// The mean and the range of all rows of a cell, and the first row that differs all along from
+// the one above it, with plain space on one side, like the edge of a box. A thin line is more
+// than that. The highest bit says that it is only the lower end of a line, because something
+// hides where that begins.
+uint LowCell(uint4 columns, uint top) {
+    int4 sums = 0, lows = 255, highs = 0;
+    uint edge = 0, last = 0, at = 0;
+    int lastWay = 0;
+    bool isLine = false, isBusy = false;
+    int4 before = Lumas(columns, max(top, 1) - 1);
+    [loop]
+    for (uint i = 0; i < Cell; ++i) {
+        int4 here = Lumas(columns, top + i);
+        sums += here;
+        lows = min(lows, here);
+        highs = max(highs, here);
+        int4 by = here - before;
+        if (!isLine && all(abs(by) > PAGE_STEP)
+            && min(Spread(before), Spread(here)) <= PAGE_STEP) {
+            int way = all(by > 0) ? 1 : all(by < 0) ? -1 : 0;
+            bool isBack = last > 0 && way != 0 && way != lastWay;
+            isLine = isBack && i - at <= Cell / 8;
+            uint value = i + 1 + (isBusy && Spread(before) <= PAGE_STEP ? 128 : 0);
+            if (isLine) edge = last;
+            else if (edge == 0) edge = value;
+            // A smooth edge takes two rows.
+            if (last == 0 || isBack || i > at + 1) last = value;
+            at = i;
+            lastWay = way;
+        }
+        isBusy = any(abs(by) > PAGE_STEP);
+        before = here;
+    }
+    uint mean = (uint)(sums.x + sums.y + sums.z + sums.w) / (Cell * 4);
+    uint lo = min(min(lows.x, lows.y), min(lows.z, lows.w));
+    uint hi = max(max(highs.x, highs.y), max(highs.z, highs.w));
+    return mean | (lo << 8) | (hi << 16) | (edge << 24);
+}
 
 [numthreads(8, 8, 1)]
 void CSMain(uint3 tid : SV_DispatchThreadID) {
     if (tid.x >= Cols || tid.y >= Rows) return;
-    uint sum = 0, lo = 255, hi = 0;
-    [unroll]
-    for (uint i = 0; i < 16; ++i) {
-        uint2 at = tid.xy * Cell + (uint2(i % 4, i / 4) * 2 + 1) * Cell / 8;
-        float3 c = SrcTex.Load(int3(at, 0)).rgb;
-        if (ScRgbScale > 0.0) {
-            float3 l = saturate(c * ScRgbScale);
-            c = l <= 0.0031308 ? 12.92 * l : 1.055 * pow(l, 1.0 / 2.4) - 0.055;
-        }
-        uint3 v = (uint3)round(saturate(c) * 255.0);
-        uint luma = (v.r * 77 + v.g * 150 + v.b * 29) >> 8;
-        sum += luma;
-        lo = min(lo, luma);
-        hi = max(hi, luma);
+    uint2 corner = tid.xy * Cell + uint2(0, Top);
+    uint4 columns = corner.x + uint4(1, 3, 5, 7) * Cell / 8;
+    uint index = Base + tid.y * Cols + tid.x;
+    if (IsLow != 0) {
+        OutCells[index] = LowCell(columns, corner.y);
+        return;
     }
-    OutCells[tid.y * Cols + tid.x] = (sum / 16) | (lo << 8) | (hi << 16);
+    int sum = 0, lo = 255, hi = 0;
+    // Where the cell stops looking like the pixels next to it, from both sides. 15 and 0
+    // stand for nowhere.
+    int first = 15, last = 0;
+    [unroll]
+    for (uint row = 0; row < 4; ++row) {
+        uint y = corner.y + (row * 2 + 1) * Cell / 8;
+        int4 lumas = Lumas(columns, y);
+        sum += lumas.x + lumas.y + lumas.z + lumas.w;
+        lo = min(lo, min(min(lumas.x, lumas.y), min(lumas.z, lumas.w)));
+        hi = max(hi, max(max(lumas.x, lumas.y), max(lumas.z, lumas.w)));
+        // The window has a border.
+        int from = corner.x == 0 ? 3 : 0;
+        int before = Luma(uint2(max(corner.x + from * Cell / 16, 1) - 1, y));
+        int after = Luma(uint2(corner.x + Cell, y));
+        // The first and the last pixel have to be among them, or an edge gets lost.
+        [loop]
+        for (int part = from; part <= 16; ++part) {
+            int luma = Luma(uint2(corner.x + min(part * Cell / 16, Cell - 1), y));
+            if (abs(luma - before) > PAGE_STEP) first = min(first, min(part, 14));
+            if (abs(luma - after) > PAGE_STEP) last = max(last, clamp(part, 1, 15));
+        }
+    }
+    OutCells[index] = (sum / 16) | (lo << 8) | (hi << 16) | (first << 24) | (last << 28);
 }
 "#;
 
@@ -322,7 +401,10 @@ pub(super) fn compile_grid_cs_bytecode() -> Option<&'static [u8]> {
 pub(super) fn compile_page_cs_bytecode() -> Option<&'static [u8]> {
     static BYTECODE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
     BYTECODE
-        .get_or_init(|| compile_shader(HLSL_PAGE_SHADER, c"CSMain", c"cs_5_0"))
+        .get_or_init(|| {
+            let source = HLSL_PAGE_SHADER.replace("PAGE_STEP", &super::page::STEP.to_string());
+            compile_shader(&source, c"CSMain", c"cs_5_0")
+        })
         .as_deref()
 }
 

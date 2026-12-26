@@ -1,3 +1,5 @@
+use super::capture_events::reveal_new_window;
+use super::stand_by::StandBy;
 use super::*;
 use crate::render::compositor::state::WaitReason;
 
@@ -264,29 +266,39 @@ impl HybridCompositor {
         dirty
     }
 
-    /// Changes shrinking tiles to the layouts that waited for them to become small.
-    fn show_waiting_frames(&mut self, now_ns: u64) -> bool {
+    /// Changes shrinking tiles to the layouts that waited for them to become small. The
+    /// tile of a new window whose app takes too long gets the window itself.
+    pub(super) fn show_waiting_frames(&mut self, now_ns: u64) -> bool {
         let mut dirty = false;
-        for stage in &mut self.stages {
+        for stage in self.stages.iter_mut().filter(|s| s.visible) {
             let generation = stage.active_generation;
+            let dest = HWND(stage.surface.raw_handle() as *mut _);
             for node in stage.nodes.values_mut().filter(|n| n.sm.is_active()) {
-                let Some(size) = node.show_waiting_frame(&self.dev.dcomp, self.origin, now_ns)
-                else {
+                let limit = node.placed_ns.map(|at| at.saturating_add(BARE_LIMIT_NS));
+                let limit = limit.map(|limit| limit.max(node.opening.zoomed_ns));
+                if node.is_bare() && limit.is_some_and(|limit| now_ns >= limit) {
+                    dirty |=
+                        reveal_new_window(&self.dev, dest, node, self.origin, generation, now_ns);
                     continue;
-                };
-                node.keep_until_blended(generation);
-                let title = query_window_title_hash(node.hwnd);
-                if let Some(fill) = self.edge_fills.find(
-                    &self.dev.gpu,
-                    &self.dev.dcomp,
-                    node.window,
-                    title,
-                    size,
-                    (true, true),
-                ) {
-                    let _ = node.fill_gaps(&self.dev.dcomp, size, &fill);
                 }
-                dirty = true;
+                let passing = node.show_passing_size(&self.dev.dcomp, now_ns);
+                let waiting = node.show_waiting_frame(&self.dev.dcomp, self.origin, now_ns);
+                if waiting.is_some() {
+                    node.keep_until_blended(generation);
+                }
+                for size in [passing, waiting].into_iter().flatten() {
+                    let title = query_window_title_hash(node.hwnd);
+                    if let Some(fill) = self.edge_fills.find_or_guess(
+                        (&self.dev.gpu, &self.dev.dcomp),
+                        node.window,
+                        title,
+                        size,
+                        (true, true),
+                    ) {
+                        let _ = node.fill_gaps(&self.dev.dcomp, size, &fill);
+                    }
+                    dirty = true;
+                }
             }
         }
         dirty
@@ -445,8 +457,13 @@ impl HybridCompositor {
         let mut hidden = false;
         let mut revealed: Vec<(u64, WindowId, u32)> = Vec::new();
         for stage in self.stages.iter_mut().filter(|s| s.visible) {
-            if stage.has_active_nodes() {
+            if stage.zooms(now_ns) || stage.has_active_nodes() {
                 dirty |= stage.follow_finished(&self.dev, self.origin, now_ns);
+                continue;
+            }
+            if let Some(StandBy::Shown { until_ns }) = stage.stand_by
+                && now_ns < until_ns
+            {
                 continue;
             }
             let fading = stage.dissolve_until_ns.is_some();

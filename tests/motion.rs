@@ -563,50 +563,54 @@ fn interrupted_workspace_strip_redirects_smoothly_at_both_refresh_rates() {
 fn rapid_three_width_slide_never_exceeds_the_normal_launch_speed() {
     use motionwm::config::{Easing, MotionSection};
 
+    const WIDTH: i32 = 2757;
     let kind = TransitionKind::WorkspaceSwitch;
-    // The launch-speed bound was measured against the legacy ease-out curve
-    // over a 500 ms workspace switch; keep that curve explicit here.
-    let legacy = MotionSection {
+    let slow = MotionSection {
         workspace_easing: Easing::EaseOut,
         workspace_switch_ms: 500,
         ..MotionSection::DEFAULT
     };
     for hz in [60, 120] {
         let dt = 1_000_000_000 / hz;
-        let step_limit = (2757.0 * 3.5 * dt as f64 / 500_000_000.0).ceil() as i32;
-        let mut tl = MotionTimeline::with_capacity(1);
-        tl.set_motion(legacy);
-        let mut frame = Vec::with_capacity(1);
-        let pose = |x| Pose::opaque(Rect::new(x, 32, 2729, 1736));
-        let mut previous = 0;
-        for tick in 0..3 {
-            tl.start_or_retarget(
-                tick + 1,
-                tick * dt,
-                kind,
-                &[TrackTarget {
-                    window: WindowId(1),
-                    start: pose(previous),
-                    end: pose((tick + 1) as i32 * 2757),
-                    native_scale: false,
-                }],
-            );
-            tl.evaluate_frame((tick + 1) * dt, &mut frame);
-            let x = frame[0].pose.rect.x;
-            assert!((1..=step_limit).contains(&(x - previous)));
-            previous = x;
+        // The slope at which each curve starts, the frames between two presses, and how much
+        // of the launch speed is allowed. A slide that ends as softly as any other has to be
+        // faster on the way. That takes the slow curve above its launch if all presses come
+        // within 50 ms, which no hand can do.
+        for (motion, slope, gap, allowed) in [
+            (MotionSection::DEFAULT, 4.0, 1, 1.0),
+            (slow, 3.5, hz / 15, 1.0),
+            (slow, 3.5, 1, 1.25),
+        ] {
+            let duration_ns = motion.workspace_switch_ms * 1_000_000;
+            let launch = f64::from(WIDTH) * slope * dt as f64 / duration_ns as f64;
+            let step_limit = (launch * allowed).ceil() as i32;
+            let mut tl = MotionTimeline::with_capacity(1);
+            tl.set_motion(motion);
+            let mut frame = Vec::with_capacity(1);
+            let pose = |x| Pose::opaque(Rect::new(x, 32, 2729, 1736));
+            let mut previous = 0;
+            for tick in 0..2 * gap + duration_ns.div_ceil(dt) {
+                if tick % gap == 0 && tick / gap < 3 {
+                    let press = tick / gap + 1;
+                    let target = TrackTarget {
+                        window: WindowId(1),
+                        start: pose(previous),
+                        end: pose(press as i32 * WIDTH),
+                        native_scale: false,
+                    };
+                    tl.start_or_retarget(press, tick * dt, kind, &[target]);
+                }
+                tl.evaluate_frame((tick + 1) * dt, &mut frame);
+                let x = frame[0].pose.rect.x;
+                assert!(
+                    (0..=step_limit).contains(&(x - previous)),
+                    "{hz} Hz, {gap} frames between: step={} limit={step_limit}",
+                    x - previous
+                );
+                previous = x;
+            }
+            assert_eq!(previous, WIDTH * 3);
         }
-        for tick in 2..=500_000_000u64.div_ceil(dt) {
-            tl.evaluate_frame((tick + 2) * dt, &mut frame);
-            let x = frame[0].pose.rect.x;
-            assert!(
-                (0..=step_limit).contains(&(x - previous)),
-                "step={} limit={step_limit}",
-                x - previous
-            );
-            previous = x;
-        }
-        assert_eq!(previous, 2757 * 3);
     }
 }
 

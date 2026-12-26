@@ -20,6 +20,7 @@ use super::{
 };
 use crate::layout::{Rect, WindowId};
 use crate::render::compositor::validation::SafeEdgeBands;
+use crate::render::compositor::window_node::fitted::Picture;
 use crate::render::d3d11::D3d11Context;
 
 /// Immutable-while-displayed DirectComposition GPU surface handle.
@@ -30,7 +31,7 @@ use crate::render::d3d11::D3d11Context;
 #[derive(Clone)]
 pub struct GpuSnapshotHandle {
     format: DXGI_FORMAT,
-    pub surface: Rc<IDCompositionSurface>,
+    pub surface: Rc<Picture>,
 }
 
 impl GpuSnapshotHandle {
@@ -45,7 +46,7 @@ const MAX_FREE_BYTES: usize = 32 * 1024 * 1024;
 struct FreeSurface {
     key: (u32, u32, DXGI_FORMAT),
     bytes: usize,
-    surface: Rc<IDCompositionSurface>,
+    surface: Rc<Picture>,
 }
 
 /// Windows D3D11 + DirectComposition GPU texture manager.
@@ -232,7 +233,7 @@ impl GpuTexturePool {
         height: i32,
         scale: SnapshotScale,
         max_age: Duration,
-    ) -> Option<(GpuTextureMeta, Rc<IDCompositionSurface>)> {
+    ) -> Option<(GpuTextureMeta, Rc<Picture>)> {
         self.lookup_detailed(window, width, height, scale, max_age, 0)
             .ok()
     }
@@ -245,7 +246,7 @@ impl GpuTexturePool {
         scale: SnapshotScale,
         max_age: Duration,
         current_title_hash: u64,
-    ) -> std::result::Result<(GpuTextureMeta, Rc<IDCompositionSurface>), CacheMissReason> {
+    ) -> std::result::Result<(GpuTextureMeta, Rc<Picture>), CacheMissReason> {
         let (meta, handle) = self.core.lookup_detailed(
             window,
             width,
@@ -277,11 +278,21 @@ impl GpuTexturePool {
         size: (i32, i32),
         scale: SnapshotScale,
         title_hash: u64,
-    ) -> Option<(GpuTextureMeta, Rc<IDCompositionSurface>)> {
+    ) -> Option<(GpuTextureMeta, Rc<Picture>)> {
         let (meta, handle) =
             self.core
                 .lookup_layout(window, size, scale, title_hash, Instant::now())?;
         Some((*meta, Rc::clone(&handle.surface)))
+    }
+
+    /// See [`TexturePoolCore::why_unknown`].
+    pub fn why_unknown(
+        &self,
+        window: WindowId,
+        size: (i32, i32),
+        scale: SnapshotScale,
+    ) -> &'static str {
+        self.core.why_unknown(window, size, scale)
     }
 
     /// The best picture of a window that is still hidden, in this order: its layout at
@@ -294,7 +305,7 @@ impl GpuTexturePool {
         current: (i32, i32),
         scale: SnapshotScale,
         title_hash: u64,
-    ) -> Option<(GpuTextureMeta, Rc<IDCompositionSurface>)> {
+    ) -> Option<(GpuTextureMeta, Rc<Picture>)> {
         let sized = [next, current]
             .into_iter()
             .find_map(|size| self.lookup_layout(window, size, scale, title_hash));
@@ -325,7 +336,7 @@ impl GpuTexturePool {
         target_h: i32,
         preferred_scale: SnapshotScale,
         max_age: Duration,
-    ) -> Option<(GpuTextureMeta, Rc<IDCompositionSurface>)> {
+    ) -> Option<(GpuTextureMeta, Rc<Picture>)> {
         let (meta, handle) = self.core.best_aspect_match(
             window,
             target_w,
@@ -341,7 +352,7 @@ impl GpuTexturePool {
         &self,
         window: WindowId,
         scale: SnapshotScale,
-    ) -> Option<(GpuTextureMeta, Rc<IDCompositionSurface>)> {
+    ) -> Option<(GpuTextureMeta, Rc<Picture>)> {
         let (meta, handle) = self.core.last_known_good(window, scale)?;
         Some((*meta, Rc::clone(&handle.surface)))
     }
@@ -352,15 +363,15 @@ impl GpuTexturePool {
         width: u32,
         height: u32,
         format: DXGI_FORMAT,
-    ) -> Result<Rc<IDCompositionSurface>> {
+    ) -> Result<Rc<Picture>> {
         if let Some(idx) = self.free_surfaces.iter().position(|slot| {
             slot.key == (width, height, format) && Rc::strong_count(&slot.surface) == 1
         }) {
             return Ok(self.free_surfaces.swap_remove(idx).surface);
         }
-        Ok(Rc::new(unsafe {
-            dcomp.CreateSurface(width, height, format, DXGI_ALPHA_MODE_PREMULTIPLIED)?
-        }))
+        let surface =
+            unsafe { dcomp.CreateSurface(width, height, format, DXGI_ALPHA_MODE_PREMULTIPLIED)? };
+        Ok(Rc::new(Picture::new(surface)))
     }
 
     /// Creates a standalone transient `IDCompositionSurface` from a provisional GPU
@@ -374,7 +385,7 @@ impl GpuTexturePool {
         src_texture: &ID3D11Texture2D,
         valid_w: u32,
         valid_h: u32,
-    ) -> Result<Rc<IDCompositionSurface>> {
+    ) -> Result<Rc<Picture>> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { src_texture.GetDesc(&mut desc) };
         let copy_w = valid_w.min(desc.Width);
@@ -420,7 +431,7 @@ impl GpuTexturePool {
         dark_band_mask: Option<(u16, u16)>,
         content_hash: u64,
         title_hash: u64,
-    ) -> Result<Rc<IDCompositionSurface>> {
+    ) -> Result<Rc<Picture>> {
         if generation < self.core.min_generation(window) {
             self.core.stats.rejected_stale_gen =
                 self.core.stats.rejected_stale_gen.saturating_add(1);

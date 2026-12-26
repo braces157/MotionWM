@@ -1,7 +1,7 @@
 {
   "name": "eight-window-bench",
-  "description": "Repeatable eight-window dual-monitor layout transition workload (A-H) for P01 release benchmarking.",
-  "source_note": "fixture-only geometry matching docs/DESKTOP.md snapshot; no live handles or window titles",
+  "description": "Repeatable eight-window dual-monitor layout transition workload (A-H) for the layout benchmark.",
+  "source_note": "made-up geometry of two displays, no real windows or titles",
   "initial_focused_monitor": "primary",
   "monitors": [
     {

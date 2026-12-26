@@ -82,6 +82,26 @@ fn a_bar_without_header_support_needs_an_exact_executable_grant() {
     );
 }
 
+/// A bar that starts again loses its room on the display for a moment.
+#[test]
+fn the_server_knows_when_a_bar_has_quit() {
+    let model = WorkspaceModel::new(dual_specs(), 1).unwrap();
+    let snap = BarStateSnapshot::from_model(&model, false, &|_| None);
+    let server = CompatWsServer::start("127.0.0.1:0", snap, None).unwrap();
+    let url = format!("ws://{}", server.local_addr());
+    assert!(connect(&url).is_err(), "it is not trusted");
+    let (mut bar, _) = connect(bar_request(&url, server.session_token())).unwrap();
+    assert_eq!(ws_roundtrip(&mut bar, "query workspaces")["success"], true);
+    assert_eq!(server.last_client_left(), None);
+    // Its process ends without a word.
+    drop(bar);
+    let left = (0..200).find_map(|_| {
+        std::thread::sleep(Duration::from_millis(10));
+        server.last_client_left()
+    });
+    assert!(left.unwrap().elapsed() < Duration::from_secs(2));
+}
+
 #[test]
 fn websocket_server_serves_yasb_caelestia_queries_events_and_commands() {
     let mut model = WorkspaceModel::new(dual_specs(), 1).unwrap();

@@ -475,7 +475,7 @@ fn run(scenario: Scenario) -> Take {
             let prepared = now() - at;
             app.resize(a, b);
             let resized = now() - at;
-            scene.after_placement(timeline, &handles, &[], |_, _, _, base| base);
+            scene.after_placement(timeline, &handles, &[], &[], |_, _, _, base| base);
             assert!(
                 !timeline.is_deferred(),
                 "{}: the motion had to wait",
@@ -1030,11 +1030,10 @@ fn a_frozen_picture_never_shows_a_later_frame() {
     }
 }
 
-/// Moves one of two windows to an empty workspace. The other one is hidden, and
-/// has to fade out behind the first instead of vanishing.
-#[test]
-#[ignore = "films two small windows on a Windows 11 x64 desktop for about three seconds"]
-fn a_window_left_behind_fades_out() {
+/// Moves one of two windows to an empty workspace, where it ends `room` pixels from the left
+/// edge. The other one is hidden at once. Returns how red its left edge is on screen, and when
+/// that changes.
+fn film_left_behind(name: &str, room: i32) -> Vec<(f64, u32)> {
     const AREA_W: i32 = 780;
     const AREA_H: i32 = 340;
     use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
@@ -1054,7 +1053,7 @@ fn a_window_left_behind_fades_out() {
     let half = (AREA_W - 20) / 2;
     let left = Rect::new(area.x, area.y, half, 340);
     let right = Rect::new(area.x + half + 20, area.y, half, 340);
-    let full = Rect::new(area.x, area.y, AREA_W, 340);
+    let full = Rect::new(area.x + room, area.y, AREA_W - room, 340);
     let (stays, moves) = (
         FakeElectron::open(left, stage),
         FakeElectron::open(right, stage),
@@ -1096,7 +1095,7 @@ fn a_window_left_behind_fades_out() {
     }
     moves.resize(right, full);
     moves.paint(full.width, full.height);
-    let _ = scene.after_placement(&mut timeline, &handles, &[a], |_, _, _, base| base);
+    let _ = scene.after_placement(&mut timeline, &handles, &[a], &[], |_, _, _, base| base);
     while start.elapsed() < Duration::from_millis(700) {
         advance(&mut scene, &mut timeline, now());
         std::thread::sleep(Duration::from_millis(2));
@@ -1117,14 +1116,34 @@ fn a_window_left_behind_fades_out() {
     println!("red over time: {levels:.0?}");
     if let Some(dir) = std::env::var_os("MOTIONWM_FILM_DIR") {
         film(
-            &std::path::Path::new(&dir).join("left_behind.ppm"),
+            &std::path::Path::new(&dir).join(format!("{name}.ppm")),
             (AREA_W as usize, AREA_H as usize),
             &during.iter().map(|s| (ms(s), &s.px)).collect::<Vec<_>>(),
             &[20.0, 60.0, 90.0, 120.0, 150.0, 180.0, 240.0, 650.0],
         );
     }
+    levels
+}
+
+#[test]
+#[ignore = "films two small windows on a Windows 11 x64 desktop for about a second"]
+fn a_window_left_behind_fades_out() {
+    let levels = film_left_behind("fades", 20);
     let between = levels.iter().filter(|l| (40..185).contains(&l.1)).count();
     assert!(between >= 2, "the window vanished at once");
+}
+
+#[test]
+#[ignore = "films two small windows on a Windows 11 x64 desktop for about a second"]
+fn a_window_left_behind_stays_until_the_app_has_grown_over_it() {
+    let levels = film_left_behind("covered", 0);
+    let covered = levels.iter().position(|l| l.1 < 70).unwrap();
+    let (before, after) = levels.split_at(covered);
+    // The edge of the app can lie on that point for a frame.
+    let between = before.iter().filter(|l| l.1 <= 185).count();
+    assert!(between <= 1, "something else shows");
+    assert!(after.iter().all(|l| l.1 < 70), "the window came back");
+    assert!(after[0].0 > 100.0, "the window vanished at once");
 }
 
 /// Left half: a window that stays behind. Right half: the app that takes the user to
@@ -1248,7 +1267,7 @@ fn both_workspaces_slide_and_the_app_stays_on_top() {
     lives_there.resize(area, left);
     cloak(&lives_there, 0);
     cloak(&stays, 1);
-    let watched = scene.after_placement(&mut timeline, &handles, &[a], |_, _, _, base| base);
+    let watched = scene.after_placement(&mut timeline, &handles, &[a], &[], |_, _, _, base| base);
     assert!(!timeline.is_deferred());
     assert!(
         watched.iter().all(|t| t.window == c),
@@ -1334,6 +1353,30 @@ fn both_workspaces_slide_and_the_app_stays_on_top() {
     assert!(dark < 1.0, "{dark:.0}% was black");
 }
 
+/// The overlay takes the wallpaper from Explorer's window, and there is a new one after
+/// Explorer has started again.
+#[test]
+#[ignore = "films small nonactivating windows on a Windows 11 x64 desktop for about a second"]
+fn a_new_explorer_draws_the_same_wallpaper_behind_the_tiles() {
+    let mut display = film_display();
+    let area = Rect::new(display.work_rect.x + 60, display.work_rect.y + 60, 780, 340);
+    display.work_rect = area;
+    let origin = Instant::now();
+    let now = || origin.elapsed().as_nanos() as u64;
+    let mut scene =
+        HybridCompositor::new(&[display], origin, HybridCompositorConfig::default()).unwrap();
+    let panel = FakeElectron::open(area, scene.overlay_handles()[0]);
+    let first = bare_stage(&mut scene, &panel, area, now());
+    let source = scene.stages[0].wallpaper.as_ref().unwrap().source;
+    for _ in 0..2 {
+        scene.stages[0].wallpaper.as_mut().unwrap().source.0 += 8;
+        let next = bare_stage(&mut scene, &panel, area, now());
+        let same = next.iter().zip(&first).filter(|(a, b)| a == b).count();
+        assert_eq!(same, first.len(), "some of the wallpaper has changed");
+        assert_eq!(scene.stages[0].wallpaper.as_ref().unwrap().source, source);
+    }
+}
+
 /// Two apps share the display. The left one paints at once and changes again while the
 /// right one still works, so the overlay has to stay and must not freeze the left one.
 #[test]
@@ -1393,11 +1436,12 @@ fn a_quick_app_stays_live_while_its_slow_neighbor_paints() {
     for i in [0, 1] {
         apps[i].resize(moves[i].0, moves[i].1);
     }
-    let watched = scene.after_placement(&mut timeline, &handles, &[], |_, _, _, base| base);
+    let watched = scene.after_placement(&mut timeline, &handles, &[], &[], |_, _, _, base| base);
     assert_eq!(watched.len(), 2, "a shrinking app is watched too");
-    let mut paints = vec![(40, 0), (420, 1)];
-    let mut news = Some(Duration::from_millis(280));
-    while start.elapsed() < Duration::from_millis(900) {
+    let mut paints = vec![(40, 0), (650, 1)];
+    // The left tile has landed and shows its window, even if the start took long.
+    let mut news = Some(Duration::from_millis(420));
+    while start.elapsed() < Duration::from_millis(1100) {
         paints.retain(|&(ms, i)| {
             if start.elapsed() < Duration::from_millis(ms) {
                 return true;
@@ -1451,7 +1495,7 @@ fn a_quick_app_stays_live_while_its_slow_neighbor_paints() {
             &std::path::Path::new(&dir).join("neighbors.ppm"),
             (w as usize, h as usize),
             &during.iter().map(|s| (ms(s), &s.px)).collect::<Vec<_>>(),
-            &[40.0, 80.0, 120.0, 180.0, 300.0, 440.0, 480.0, 700.0],
+            &[40.0, 80.0, 120.0, 180.0, 300.0, 670.0, 710.0, 900.0],
         );
     }
     let spot = (150 * w + 200) as usize;
@@ -1459,8 +1503,8 @@ fn a_quick_app_stays_live_while_its_slow_neighbor_paints() {
         .iter()
         .find(|s| close(s.px[spot], NEWS.swap_bytes() >> 8, 12))
         .map(|s| ms(s));
-    println!("the change of the quick app at 280 ms shows after {seen:.0?} ms");
-    assert!(seen.is_some_and(|at| at < 340.0), "the tile was frozen");
+    println!("the change of the quick app at 420 ms shows after {seen:.0?} ms");
+    assert!(seen.is_some_and(|at| at < 550.0), "the tile was frozen");
     // Neither app may vanish for a frame once both have landed.
     let bare = |s: &Shot, x: i32| {
         (60..280).step_by(20).all(|y| {

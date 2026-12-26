@@ -14,13 +14,13 @@ pub const LAB_WINDOW_CLASS: &str = "MotionWM_Lab_OwnedSurface_V1";
 pub const LAB_STOP_EVENT_NAME: &str = "Local\\MotionWM_Lab_Stop_V1";
 
 /// Maximum overdue grace period (ms) before the independent watchdog forcibly hides
-/// a stalled preview (matches PLAN.md P02 / docs/EXPERIMENTS.md).
+/// a stalled preview.
 pub const WATCHDOG_OVERDUE_GRACE_MS: u64 = 350;
 
-/// Observation tolerance (ms) for external visibility checks (matches PLAN.md P02).
+/// Observation tolerance (ms) for external visibility checks.
 pub const OBSERVATION_TOLERANCE_MS: u64 = 50;
 
-/// Default lab transfer duration (ms) used for P02 timing budgets.
+/// Default lab transfer duration (ms).
 pub const LAB_TRANSFER_DURATION_MS: u64 = 240;
 
 /// Exit code emitted when the watchdog terminates a deliberately blocked UI lab drill.

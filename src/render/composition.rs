@@ -132,8 +132,7 @@ impl CompositionTree {
     }
 }
 
-/// Native DWM thumbnail handle wrapper with explicit Drop cleanup (P03 control path &
-/// stationary Explorer desktop wallpaper layer).
+/// A native DWM thumbnail that unregisters itself when it is dropped.
 #[cfg(windows)]
 pub struct DwmThumbnail {
     handle: isize,

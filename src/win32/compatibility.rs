@@ -93,9 +93,9 @@ impl Win32Backend {
         }
     }
 
-    /// Minimum visible frame in physical pixels on the HWND's current monitor.
-    /// Call at discovery or a DPI change, never in a frame callback.
-    pub fn minimum_size(&self, fp: HandleFingerprint) -> Option<(i32, i32)> {
+    /// Minimum visible frame in physical pixels on the HWND's current monitor. Waits for the
+    /// app to answer. Call at discovery or a DPI change, never in a frame callback.
+    pub fn ask_minimum_size(&self, fp: HandleFingerprint, timeout_ms: u32) -> Option<(i32, i32)> {
         // Foreign processes receive a marshalled copy of this system message.
         // An in-process WndProc could retain our pointer after timeout.
         if fp.pid == std::process::id()
@@ -135,7 +135,7 @@ impl Win32Backend {
                 WPARAM(0),
                 LPARAM(std::ptr::from_mut(&mut info) as isize),
                 SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT,
-                15,
+                timeout_ms,
                 None,
             )
         };

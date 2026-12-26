@@ -16,7 +16,7 @@ Edit the existing `[motion]` section in the [configuration](../config.example.to
 | `move_and_follow_ms` | 145 | Moving an app to another workspace on the same display |
 | `monitor_transfer_ms` | 220 | Moving an app to another display |
 | `open_ms` | 170 | Opening an app |
-| `small_adjustment_ms` | 75 | Keyboard resize and return after dragging a tiled app |
+| `small_adjustment_ms` | 75 | Keyboard resize and return after dragging a tiled app. The steps of a key that stays down take at least 110 ms, so that they [run into each other](#while-a-resize-key-stays-down). |
 | `swap_ms` | Inherits `reflow_or_swap_ms`; example sets 165 | Same-size tile exchanges on one workspace. A one-pixel rounding difference is allowed. |
 | `reflow_or_swap_ms` | 180 | Rearranging tiles, changing profiles, and expanding the remaining tiles after a close |
 
@@ -34,7 +34,7 @@ Durations accept whole milliseconds from 0 through 2000. Set an individual durat
 
 `workspace_easing` controls workspace slides. `window_easing` controls the other transitions. Both default to `"hyprland"`, matching the example configuration and the measured reference clip: easeOutQuart, `1 - (1 - t)^4`, for a fast start with a controlled settle. You can also select `"glide"` (which crosses tiles directly and fades workspaces in place), `"ease_out"`, `"balanced"`, `"smooth"` for a cubic curve, or `"linear"` for constant speed. Existing configurations that set an easing keep that curve.
 
-During a second switch, MotionWM starts at the last submitted position. It carries the previous speed into a continued slide and starts a reversal at low speed. The windows on that workspace use one curve to keep their spacing. Each display finishes its own motion, slides and rearranged tiles alike, whatever happens on the other one. A tile that is on its way to another display keeps leaving, even if a new command already moves it over there.
+During a second switch, MotionWM starts at the last submitted position. It carries the previous speed into a continued slide and starts a reversal at low speed. Either way, the slide comes to rest softly. The windows on that workspace use one curve to keep their spacing. Each display finishes its own motion, slides and rearranged tiles alike, whatever happens on the other one. A tile that is on its way to another display keeps leaving, even if a new command already moves it over there.
 
 ## Compositor slides
 
@@ -51,14 +51,24 @@ The motion is the same every time. It starts at once, at full speed, and takes t
 A Win32 app leaves the new part of its window blank until it repaints. An Electron app usually needs 30 to 100 milliseconds, and a busy one several hundred. The hybrid renderer covers that time with a picture. Every tile takes the same steps:
 
 1. **It starts from what was on screen.** Nothing jumps while the tile still stands.
-2. **It changes to the new layout while it is fastest.** 12 % into the motion, the app's last layout at the new size dissolves in within 33 ms. All tiles do this at the same moment, because one that grows and its neighbor that shrinks belong together. Some of the text can be out of date until the app has painted. MotionWM keeps these pictures in graphics memory for up to 30 minutes, within `gpu_memory_budget_mb`, and uses one only while the window has the same title.
+2. **It changes to the new layout while it is fastest.** 12 % into the motion, the app's last layout at the new size dissolves in within 33 ms. All tiles do this at the same moment, because one that grows and its neighbor that shrinks belong together. Some of the text can be out of date until the app has painted. MotionWM keeps these pictures in graphics memory for up to 30 minutes, within `gpu_memory_budget_mb`, and uses one only while the window has the same title. Only its letters count, so a number of unread messages or the star of an unsaved file makes no difference.
 3. **If the window never had this size**, the tile extends the edges of the app's last frame, as Hyprland does, and changes once the app has painted.
 
 This is how a tile extends a frame that is too small for it:
 
 - The image keeps its native size, so text never stretches.
-- The caption buttons, the scroll bar and the status bar stay attached to the moving edges, so they are already in place when the app paints them. The scroll bar is measured below the toolbar.
-- The rest shows the app's plain background. The title bar, the page and the status bar continue in their own colors. A photo behind the page continues as a soft blend of its colors. Text, chat bubbles and code blocks end where they end. MotionWM learns these colors from idle captures. For a window it has not captured yet, it reads a thin strip of the window from the screen just before the motion, which can delay the start by about 20 ms.
+- The caption buttons, the scroll bar and the status bar stay attached to the moving edges, so they are already in place when the app paints them. MotionWM measures all three in the picture, also the buttons that an app draws itself. The scroll bar has a thumb or a track of its own color. A strip at the bottom is a status bar only if something is written in it and the page does not go on beside it.
+- The rest shows the app's plain background. The title bar, the page and the status bar continue in their own colors, as they are right beside the edge. A photo behind the page continues as a soft blend of its colors. Text, chat bubbles and code blocks end where they end. MotionWM learns these colors from idle captures. For a window it has not captured yet, it reads a thin strip of the window from the screen just before the motion, which can delay the start by about 20 ms.
+
+### Content moves like in the app
+
+An app does not keep everything in its top left corner. An article or the cover of an album stays in the middle, so it moves by half of what the window grows. The messages of a chat move with the lower edge. A picture that kept all of that in place would jump once the app has painted. So the content of the picture moves the same way while the tile does:
+
+- **In the middle.** Content with the same space on both sides stays in the middle of the window, or of the part next to a side bar (`validation/page/middle.rs`). Text that fills a narrow window begins to move once the window is wide enough for it. In a low window, a cover can reach up into the title bar. It still moves in one piece.
+- **At the lower edge.** The messages of a chat, the field below them, a terminal below an editor and the bar of a player keep their distance from the lower edge. The title bar above them and the lists next to them stay (`validation/page/hang.rs`). When rows of tiles become columns, the width changes as well, and the text wraps elsewhere. The field is found by its height then, because nothing below its upper line changes (`validation/page/across.rs`). It moves down and across at once.
+- **Measured.** If pictures of both sizes are known, comparing them tells how far the content moves, whatever rule the app has for it (`validation/page/shift.rs`). MotionWM remembers that for the next time, and for other sizes of that window (`window_node/content.rs`).
+
+If a new picture takes over in the middle of a motion, both go on together, so you never see the same text at two places. In a tile that already stands, the change is all that moves. There it takes 110 ms, which looks like the page settles and not like a blink.
 
 ### When an app is done
 
@@ -69,6 +79,8 @@ Chromium and Electron draw a resized window in two steps. The browser process pu
 | New area is one flat color, or the page is still the old one | Nobody sees it. The tile keeps its picture, and the frame is never stored. |
 | Same layout as the last time at this size | The app is done. The overlay leaves right after the motion. |
 | Same page in a lower window, but a status bar or an input field has moved up to the new bottom edge | The app is done. A page that was only cut off still shows its old rows there. |
+| Same page, but lines that were cut off go on behind the old edge | The app is done. An editor or a terminal shows more of its long lines, and is the same otherwise. |
+| Same page, but a part of it looks different | That is the new layout if it stays like this, and an animation in the old page if it goes on. So the tile changes once nothing has moved for 48 ms. |
 | Another layout | It dissolves in as soon as it is there, even while the tile moves. A tile that already shows an earlier layout changes once, when the app has been quiet for 48 ms. Text that keeps coming in, or a video, delays that by 120 ms at most. After the landing, the overlay itself fades to the new layout. |
 | Two flat colors in the new area, or a page that is less than one text cell larger | Chromium fills a part of the new area first, so the tile keeps its picture. A page that hardly changes its size keeps its layout, so the app is done. |
 
@@ -76,7 +88,7 @@ The overlay stays above the app until then, for growing and shrinking windows al
 
 At the end, the whole overlay fades out over the real windows within 45 ms. Nothing changes on screen, for three reasons:
 
-- **Border and shadow.** Each tile draws the border, the round corners and the shadow that Windows draws around its window. Windows has four shadows, for dark and light title bars and for active and inactive windows. The numbers in `window_node/frame.rs` were fitted to all four at 125 % and 175 %. MotionWM looks at the corner of every window once while nothing moves, because an app that changed displays can keep the frame it was opened with.
+- **Border and shadow.** Each tile draws the border, the round corners and the shadow that Windows draws around its window. Windows has four shadows, for dark and light title bars and for active and inactive windows. The numbers in `window_node/frame.rs` were fitted to all four at 125 % and 175 %. Windows draws a shadow once, around a small window, and stretches it for larger ones. MotionWM does the same. It looks at the corner of every window once while nothing moves, because an app that changed displays can keep the frame it was opened with.
 - **Order.** The tiles lie in the same order as the real windows, so every shadow falls on the same neighbor.
 - **Two steps.** The overlay disappears first, and its pictures are freed 50 ms later. If both happened at once, Windows could show the bare wallpaper for one frame.
 
@@ -84,11 +96,36 @@ At the end, the whole overlay fades out over the real windows within 45 ms. Noth
 
 A tile needs a picture of what is on screen before its window may change. Without one, Windows has to freeze the window first. It freezes two pictures at once and then only one per refresh, so every window is frozen in one piece. Its title bar buttons and its scroll bar come from the last picture of the window at that size. So MotionWM takes fresh pictures of the visible windows when **Left Win** or **Left Alt** goes down, usually 100 to 300 ms before the command. A picture may be up to 700 ms old. If the key stays down, MotionWM takes new ones every half second, six times at most. Typing, clicking or scrolling in an app outdates its picture. The keys of a command do not.
 
-Filmed at 60 Hz, the first moving frame appears after about 30 ms with such a picture. Without one, it takes 20 to 50 ms for two windows and 80 ms at most for six. The motion starts as soon as the pictures are there. The windows get their new places and sizes behind it, and nothing waits for that. The clock of every motion, workspace slides included, starts with the first frame that the overlay can show, so no part of the motion is skipped.
+Filmed at 60 Hz, the first moving frame appears after 17 to 33 ms with such a picture. Without one, it takes 20 to 50 ms for two windows and 80 ms at most for six. The tiles set off at once, and the windows get their new places and sizes behind them. A window whose live picture was on screen until then waits a few milliseconds, until the graphics card has replaced that picture. Otherwise its new size would show for a frame. The overlay shows up once all of its tiles are built, and an overlay that is already there gets the new tiles and their motion in one piece. The clock of every motion, workspace slides included, starts with the first frame that the overlay can show, so no part of the motion is skipped.
 
-A new window that opens larger than its tile needs no colors around it, so MotionWM does not read any from the screen and the pop-in starts right away.
+A hidden window that shows up costs Windows a refresh when the graphics card is busy. The first four refreshes cover half of the way, so this would make the motion stand still and then jump. The overlay shows live pictures of hidden windows as well, so the real ones show up 40 ms before the end, when the tiles are almost at rest. They get the keyboard at once.
 
 An interrupted motion goes on until the new one is ready. Every tile then continues from the place where it is at that moment, even if you switch the workspace in the middle of a resize.
+
+### While a resize key stays down
+
+Windows repeats such a key about 30 times a second. An app cannot lay out and paint a new size that often. If it got all of them, it would be late with each, and its tile would show an old picture until you let go. So the tiles follow every press, and the apps follow as fast as they can:
+
+- **The tiles** start softly, and every step flows into the next one.
+- **The apps** get their next size together, and always the newest one. That happens at most every 100 ms, and only once all of them have painted the last one. MotionWM waits for an app 25 ms longer than it usually takes, but never longer than 150 ms.
+- **The pictures** of the sizes on the way take over at once, without a dissolve, because the next one follows soon.
+- **When you let go**, the apps get their last size as soon as they have painted the one before, with the same limit.
+
+A tile that keeps its size shows its live window all the time.
+
+### Opening an app
+
+Windows shows a new window where its app has put it, and zooms it in for a quarter of a second. If MotionWM only started then, you would see the window at two places. So it gets ready before:
+
+1. **The app makes its window**, usually 10 to 100 ms before it shows it. The hidden window gets the size of its tile, so its first page is already right. Then the overlay goes up. It shows the other windows as they are, so nothing changes on screen.
+2. **The app shows its window** behind the overlay, without the zoom of Windows. The tile appears in the color of the app, and the others make room for it at once. MotionWM remembers that color from the last time the app has opened, in `%LOCALAPPDATA%\MotionWM\app-colors.json`. The first time, it is dark or light like the title bar of the window or the setting of Windows.
+3. **The app paints its first page**, and the window itself fades in within 80 ms. If that takes longer than 300 ms, you see the window as it is.
+
+Some windows show up without a warning. Others open next to something that the overlay would hide, like a dialog or a video in the corner. Windows zooms these in as usual, and their tile shows only the color until that is over. If a window turns out to be none for a tile, it goes back to where its app has put it, and MotionWM leaves the next one of that app alone until it shows up.
+
+### See-through windows
+
+With an opacity below 100, you see the wallpaper through a window. While tiles pass each other, you would also read the text of the lower one through the text of the upper one. So the upper one brings its own piece of the wallpaper along, which stands still while the tile moves over it. It does that only while there is another tile below it. A floating window keeps showing what is below it.
 
 ### HDR displays
 
@@ -96,21 +133,29 @@ A capture on an HDR display holds half floats. MotionWM stores ordinary windows 
 
 ### See what happens
 
-Set `diagnostics = true` to write the timing of every motion to `%LOCALAPPDATA%\MotionWM\motion.log`: the steps before the first moving frame, which picture each tile started from, when its app was done, and why the overlay left. The file holds window sizes and times, but no titles, and starts over at 1 MB.
+Set `diagnostics = true` to write the timing of every motion to `%LOCALAPPDATA%\MotionWM\motion.log`: the steps before the first moving frame, which picture each tile started from, why there was none of its next size, when its app was done, and why the overlay left. The file holds window sizes and times, but no titles, and starts over at 1 MB.
 
 ### Other cases
 
-A new window that opens at a different size than its tile uses the same cover, so the pop-in never shows the unpainted part. Windows Terminal repaints quickly, but its dark background can look like a blank frame. MotionWM releases it 60 ms after the motion ends without waiting for the check.
+Windows Terminal repaints quickly, but its dark background can look like a blank frame. MotionWM releases it 60 ms after the motion ends without waiting for the check.
 
 When you interrupt a transition, the tile continues from the image and the speed on screen. When you switch between rows and columns on one display, all four edges follow the same progress curve. An edge shared by the old and new bounds stays fixed.
 
-When a tile closes, it can fade out if a fresh image of it exists, while the remaining tiles expand at once.
+When a tile closes, it can fade out if a fresh image of it exists, while the remaining tiles expand at once. Some layouts have no place for every window. One that has to go stays where it is, below the others, until they have grown over it. One that comes back is there from the start, and the others uncover it.
 
 When an app goes full screen, the other windows stay in place below it until it covers them.
 
+### When a bar, Explorer or the graphics driver starts again
+
+A bar that quits gives its room on the display back in several steps, and takes it again when it returns. The windows would jump into that room and out of it each time. They wait until nothing has changed for 700 ms, and for 4 seconds after a bar that was connected to MotionWM has quit, but never longer than 5 seconds in total. If the bar is back by then, no window moves. A bar that needs more room gets it at once.
+
+Explorer takes away the room of all bars when it starts, so the windows wait for them as well. The new Explorer can show windows of hidden workspaces. MotionWM hides them again, and takes the wallpaper behind the tiles from the new Explorer.
+
+The overlays follow every change of a display within a few milliseconds and keep the stored pictures of all windows. Only after the graphics driver has stopped or another graphics card has taken over does MotionWM start with a new graphics device, which takes about 50 ms. Until then, windows move without an animation.
+
 ### Moving an app to another workspace
 
-When you move an app to another workspace on the same display, both workspaces slide like they do in a normal switch, and the app goes straight to its new place on top of them. The windows that already live there arrive at the size you left them with and make room on the way. Everything uses `move_and_follow_ms`. With `workspace_easing = "glide"`, the windows left behind fade out in place instead. A second command during the motion starts from where every window is, and windows that are still leaving keep going.
+When you move an app to another workspace on the same display, both workspaces slide like they do in a normal switch, and the app goes straight to its new place on top of them. The windows that already live there arrive at the size you left them with and make room on the way. Everything uses `move_and_follow_ms`. With `workspace_easing = "glide"`, the windows left behind stay in place instead, and the app grows over them. If it does not cover one of them, that window fades out. A second command during the motion starts from where every window is, and windows that are still leaving keep going.
 
 The windows left behind take over the free space while they are hidden, so you come back to a finished layout:
 

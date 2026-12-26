@@ -435,6 +435,7 @@ mod direct_composition {
                 dark: true,
                 active: true,
                 border_bgra: DEFAULT_BACKDROP_BGRA,
+                hdr_page: Some([0; 3]),
             };
             node.set_frame(&gpu, &device, &mut frame::FrameSkins::default(), look)
                 .unwrap();
@@ -512,6 +513,61 @@ mod direct_composition {
     }
 
     #[test]
+    fn a_window_has_no_frame_while_it_lies_hidden_below_another_one() {
+        use crate::config::MotionSection;
+        use crate::timeline::{MotionTimeline, TrackTarget, TransitionKind};
+        use windows::Win32::Graphics::DirectComposition::DCompositionCreateDevice3;
+        let gpu = D3d11Context::new().unwrap();
+        let device: IDCompositionDesktopDevice =
+            unsafe { DCompositionCreateDevice3(gpu.dxgi_device()) }.unwrap();
+        let mut node = WindowNode::new(WindowId(1), &gpu, &device).unwrap();
+        let place = Pose::opaque(Rect::new(0, 0, 700, 848));
+        let gone = Pose::exit_popout(place.rect);
+        node.start_pose = place;
+        let mut framed = |shape, was_there, end, now_ns| {
+            node.shape = shape;
+            node.was_uncloaked = was_there;
+            node.end_pose = end;
+            node.show_frame_around(&device, now_ns).unwrap();
+            node.framed
+        };
+        let still = TileTransitionShape::ConstantSize;
+        let leaves = TileTransitionShape::PopOut;
+        assert_eq!(framed(still, true, place, 0), (1.0, 1.0));
+        assert_eq!(framed(leaves, true, gone, 0), (1.0, 1.0), "it fades itself");
+        assert_eq!(framed(still, false, place, 0), (0.0, 1.0), "it comes out");
+        assert_eq!(framed(leaves, true, place, 0), (1.0, 0.0), "it is covered");
+
+        // The next command goes on from what is on screen.
+        let mut timeline = MotionTimeline::with_capacity(1);
+        timeline.set_motion(MotionSection {
+            compositor_slides: true,
+            ..MotionSection::DEFAULT
+        });
+        let upper = TrackTarget {
+            window: WindowId(2),
+            start: Pose::opaque(Rect::new(0, 0, 700, 400)),
+            end: place,
+            native_scale: true,
+        };
+        timeline.start_or_retarget(1, 0, TransitionKind::ReflowOrSwap, &[upper]);
+        let timing = timeline.resize_timing().unwrap();
+        node.interrupted = Some(NodeMotion {
+            from: place.rect,
+            to: place.rect,
+            timing,
+            begin_qpc: 0,
+        });
+        node.shape = still;
+        let now_ns = timing.start_ns + timing.duration_ns / 8;
+        node.show_frame_around(&device, now_ns).unwrap();
+        let left = 1.0 - timing.sample(0.125) as f32;
+        assert!(left > 0.1 && left < 0.9, "{left}");
+        assert!((node.framed.0 - left).abs() < 0.01, "{:?}", node.framed);
+        assert_eq!(node.framed.1, 1.0);
+    }
+
+    #[test]
     fn configure_layers_keeps_live_in_reserve_while_frozen_or_cached_pixels_own_the_tile() {
         use windows::Win32::Graphics::DirectComposition::DCompositionCreateDevice3;
         let gpu = D3d11Context::new().unwrap();
@@ -520,7 +576,7 @@ mod direct_composition {
         let mut node = WindowNode::new(WindowId(1), &gpu, &device).unwrap();
         let rect = Rect::new(0, 0, 64, 64);
         let frozen = StillSource::DwmFrozen(FrozenBands::blank(&device));
-        let cached = StillSource::GpuSurface(Rc::new(node.backdrop_surface.clone()));
+        let cached = StillSource::GpuSurface(Rc::new(Picture::new(node.backdrop_surface.clone())));
         for (shape, content, backing, expected) in [
             (
                 TileTransitionShape::Shrink,
@@ -669,6 +725,75 @@ mod direct_composition {
         }
     }
 
+    #[test]
+    fn a_remembered_picture_tells_how_a_page_will_move() {
+        use crate::render::compositor::validation::{Layout, PageMap};
+        use windows::Win32::Graphics::DirectComposition::DCompositionCreateDevice3;
+        let gpu = D3d11Context::new().unwrap();
+        let device: IDCompositionDesktopDevice =
+            unsafe { DCompositionCreateDevice3(gpu.dxgi_device()) }.unwrap();
+        let mut node = WindowNode::new(WindowId(1), &gpu, &device).unwrap();
+        let layout = |height, topic| Layout::new(PageMap::chat((1000, height), topic));
+        let picture = Picture::new(node.backdrop_surface.clone());
+        picture.set_layout(Some(layout(500, 3)));
+        let tile = |height| Rect::new(0, 0, 1000, height);
+        let size = (1000, 500);
+        let cut = |node: &WindowNode| {
+            node.cut_between(&picture, size, (tile(500), tile(900)), (1.0, 1.0))
+        };
+        assert_eq!(cut(&node), None, "nothing is known yet");
+        // The user has written more since the window was that high.
+        node.foresee(&layout(500, 3), &layout(900, 1));
+        let path = cut(&node).and_then(|cut| cut.down).expect("it moves");
+        assert_eq!((path.from.1, path.to.1), (0, 400));
+        // What is known from another size does not tell all of it.
+        let wide = (1400, 700);
+        let known = |node: &WindowNode| Some(node.ways.of(&layout(500, 3), wide)?.is_seen);
+        assert_eq!(known(&node), Some(false));
+        node.foresee(&layout(500, 3), &Layout::new(PageMap::chat(wide, 1)));
+        assert_eq!(known(&node), Some(true));
+    }
+
+    /// The text of a page is on its way to the side when the next picture comes.
+    #[test]
+    fn only_a_picture_of_the_same_page_goes_on_like_the_one_before() {
+        use crate::render::compositor::validation::{Layout, PageMap};
+        use windows::Win32::Graphics::DirectComposition::DCompositionCreateDevice3;
+        let gpu = D3d11Context::new().unwrap();
+        let device: IDCompositionDesktopDevice =
+            unsafe { DCompositionCreateDevice3(gpu.dxgi_device()) }.unwrap();
+        let (wide, narrow) = ((1400, 900), (1000, 900));
+        let article = |size| Layout::new(PageMap::article(size, true));
+        let margins_after = |next: Layout| {
+            let mut node = WindowNode::new(WindowId(1), &gpu, &device).unwrap();
+            let rect = |(w, h)| Rect::new(0, 0, w, h);
+            node.shape = TileTransitionShape::Shrink;
+            node.start_pose = Pose::opaque(rect(wide));
+            node.current_pose = node.start_pose;
+            node.end_pose = Pose::opaque(rect(narrow));
+            node.target_dpi = 96;
+            node.foresee(&article(wide), &article(narrow));
+            let mut show = |layout| {
+                let picture = Picture::new(node.backdrop_surface.clone());
+                picture.set_layout(Some(layout));
+                let (picture, origin) = (Rc::new(picture), Instant::now());
+                node.present_validated_gpu_surface(&device, picture, narrow, origin, 0)
+                    .unwrap();
+                node.validated_image.as_ref().unwrap().margins()
+            };
+            (show(article(narrow)), show(next))
+        };
+        let (first, next) = margins_after(article(narrow));
+        assert_eq!(first, next);
+        let plain = fitted::Margins::new(narrow, 96, None);
+        assert_ne!(first, plain, "its text moves");
+        // A link leads to a page that starts at the left edge.
+        let columns = [(16, 180), (230, 900)];
+        let (before, other) = margins_after(Layout::new(PageMap::with_columns(narrow, &columns)));
+        assert_eq!(before, first);
+        assert_eq!(other, plain);
+    }
+
     /// DWM needs about 4 ms for every part, and the motion waits for all of them.
     #[test]
     fn a_window_with_known_edges_is_frozen_in_one_piece() {
@@ -687,7 +812,8 @@ mod direct_composition {
                         bottom: Some(surface()),
                     })
                 }),
-                bars: bars.then(|| Rc::new(surface())),
+                bars: bars.then(|| Rc::new(Picture::new(surface()))),
+                is_current: false,
             };
             let size = (900, 700);
             let margins = fitted::Margins::new(size, 120, None).only(axes);
@@ -724,7 +850,7 @@ mod direct_composition {
         node.swap_after_ns = 100;
         let origin = Instant::now();
         let frame = |node: &WindowNode| SizedFrame {
-            surface: Rc::new(node.backdrop_surface.clone()),
+            surface: Rc::new(Picture::new(node.backdrop_surface.clone())),
             size: (1, 1),
             earlier: None,
         };
@@ -785,7 +911,7 @@ mod direct_composition {
             unsafe { DCompositionCreateDevice3(gpu.dxgi_device()) }.unwrap();
         let mut node = WindowNode::new(WindowId(1), &gpu, &device).unwrap();
         node.source_backing = Some(StillSource::DwmFrozen(FrozenBands::blank(&device)));
-        let surface = Rc::new(node.backdrop_surface.clone());
+        let surface = Rc::new(Picture::new(node.backdrop_surface.clone()));
         let origin = Instant::now();
         for _ in 0..2 {
             node.present_validated_gpu_surface(&device, surface.clone(), (1, 1), origin, 0)
@@ -831,7 +957,7 @@ mod direct_composition {
         .unwrap();
         let origin = Instant::now();
         let show = |node: &mut WindowNode, settled, now_ns| {
-            let surface = Rc::new(node.backdrop_surface.clone());
+            let surface = Rc::new(Picture::new(node.backdrop_surface.clone()));
             let frame = SizedFrame {
                 surface: surface.clone(),
                 size: (wide.width, wide.height),
@@ -886,7 +1012,7 @@ mod direct_composition {
         };
         let show = |node: &mut WindowNode, settled, now_ns| {
             let frame = SizedFrame {
-                surface: Rc::new(node.backdrop_surface.clone()),
+                surface: Rc::new(Picture::new(node.backdrop_surface.clone())),
                 size: (1, 1),
                 earlier: None,
             };

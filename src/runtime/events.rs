@@ -80,6 +80,7 @@ impl LiveSession {
             .next_event(sys_rx, &self.windows.by_hwnd, now_ms)
         {
             if matches!(ev, SystemEvent::DisplayChanged | SystemEvent::PowerResume) {
+                self.desktop.noticed_ms = now_ms;
                 self.desktop.refresh_at = Some(now_ms.saturating_add(150));
                 if matches!(ev, SystemEvent::DisplayChanged) {
                     continue;
@@ -161,6 +162,7 @@ impl LiveSession {
             }
         }
         match ev {
+            SystemEvent::WindowCreated { hwnd } => self.window_created(hwnd, now_ns),
             SystemEvent::WindowShown { hwnd }
             | SystemEvent::WindowUncloaked { hwnd }
             | SystemEvent::Unminimized { hwnd } => {
@@ -360,7 +362,7 @@ impl LiveSession {
         }
     }
 
-    fn window_shown(&mut self, hwnd: isize, uncloaked: bool, now_ns: u64) {
+    pub(super) fn window_shown(&mut self, hwnd: isize, uncloaked: bool, now_ns: u64) {
         if let Some(meta) = self.windows.by_hwnd.get(&hwnd) {
             if self
                 .controller
@@ -387,31 +389,24 @@ impl LiveSession {
             }
             return;
         }
-        if let Some(win) = self.controller.backend().inspect_window(hwnd) {
-            let decision = self.rules.decide(&win.identity);
-            let action = decision.action;
-            if matches!(action, WindowRuleAction::Ignore) {
-                return;
+        if let Some(mut win) = self.controller.backend().inspect_window(hwnd) {
+            if let Some(rect) = self.opening_shows(&win, now_ns) {
+                win.rect = rect;
             }
+            let Some(command) = self.opening_command(self.windows.next_id(), &win) else {
+                return;
+            };
             let win_id = self.windows.allocate();
-            let mon_idx = monitor_for_rect(self.controller.model(), win.rect);
-            let floating = float_bounds(
-                action,
-                win.rect,
-                mon_idx
-                    .and_then(|i| self.controller.model().monitor_usable_rect(i))
-                    .unwrap_or(win.rect),
-                decision.float_options(),
-            );
             if win.is_minimized || self.controller.model().is_paused() {
                 return;
             }
+            let mon_idx = monitor_for_rect(self.controller.model(), win.rect);
             let resolved_mon = mon_idx.unwrap_or_else(|| self.controller.model().focused_monitor());
-            let already_fullscreen =
-                is_managed_window_fullscreen(&self.controller, hwnd, resolved_mon);
+            let already_fullscreen = !self.fills_its_tile(&win)
+                && is_managed_window_fullscreen(&self.controller, hwnd, resolved_mon);
             let fingerprint = win.fingerprint;
-            self.windows
-                .register(hwnd, win_id, win, decision.float_options());
+            let float_options = self.rules.decide(&win.identity).float_options();
+            self.windows.register(hwnd, win_id, win, float_options);
             if already_fullscreen {
                 self.renderer.hide_preview(None);
                 self.controller.cancel_preview(None);
@@ -428,6 +423,10 @@ impl LiveSession {
                     self.pacer.set_active(false);
                     self.renderer.clear_capture();
                 }
+                let floating = match command {
+                    ManagerCommand::OpenWindow { floating, .. } => floating,
+                    _ => None,
+                };
                 if self
                     .controller
                     .model_mut()
@@ -459,31 +458,15 @@ impl LiveSession {
                     }
                 }
             } else {
-                let command = if let Some((monitor, workspace)) =
-                    action.destination(resolved_mon, self.controller.model().monitor_count())
-                {
-                    ManagerCommand::RouteWindow {
-                        window: win_id,
-                        handle: fingerprint,
-                        monitor,
-                        workspace,
-                    }
-                } else {
-                    ManagerCommand::OpenWindow {
-                        window: win_id,
-                        handle: Some(fingerprint),
-                        monitor: mon_idx,
-                        workspace: None,
-                        floating,
-                    }
-                };
-                self.execute_and_animate(command, now_ns);
+                self.open_window(hwnd, command, now_ns);
             }
             if self.controller.model().window(win_id).is_none() {
                 self.windows.remove(hwnd);
             } else if let Some(ws) = self.bars.server.as_ref() {
                 ws.publish_event("window_managed", json!({ "handle": hwnd }));
             }
+        } else {
+            self.opening_has_owner(hwnd);
         }
     }
 }
@@ -566,7 +549,10 @@ impl LiveSession {
                 if !matches!(action, InputAction::PassThrough) {
                     self.activity.last_input = last_input_tick_ms();
                 }
-                if !matches!(action, InputAction::PassThrough | InputAction::Consume) {
+                if !matches!(
+                    action,
+                    InputAction::PassThrough | InputAction::Consume | InputAction::Release
+                ) {
                     self.activity.last_wm_tick = unsafe { GetTickCount64() };
                 }
                 match action {
@@ -620,7 +606,10 @@ impl LiveSession {
                         }
                     }
                     InputAction::FinishMode(change) => KeyboardHookGuard::finish_mode(change),
-                    InputAction::Command(cmd) => {
+                    InputAction::Command(cmd) | InputAction::Repeat(cmd) => {
+                        if matches!(action, InputAction::Repeat(_)) {
+                            self.controller.expect_more();
+                        }
                         if !single
                             && self.controller.model().is_paused()
                             && cmd != ManagerCommand::TogglePause
@@ -694,6 +683,7 @@ impl LiveSession {
                     InputAction::ExitManager => {
                         self.shutdown_flag.store(true, Ordering::Release);
                     }
+                    InputAction::Release => self.renderer.release_key(),
                     InputAction::PassThrough | InputAction::Consume => {}
                 }
             }

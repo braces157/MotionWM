@@ -10,16 +10,19 @@
 
 #![cfg(windows)]
 
+mod app_color;
 mod arrival;
 mod cache;
 mod capture_events;
 #[cfg(test)]
 mod film;
 mod launch;
+mod pace;
 mod planning;
 mod prepare;
 mod presentation;
 mod stage;
+mod stand_by;
 #[cfg(test)]
 mod tests;
 mod workspace;
@@ -28,15 +31,17 @@ pub use cache::Occasion;
 
 use stage::SharedCompositorDevice;
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
 use std::ffi::c_void;
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use windows::Wdk::System::SystemServices::RtlGetVersion;
 use windows::Win32::Foundation::{E_FAIL, HWND, RECT};
 use windows::Win32::Graphics::DirectComposition::{
-    DCompositionCreateDevice3, IDCompositionDesktopDevice, IDCompositionSurface,
-    IDCompositionTarget, IDCompositionVisual2,
+    DCompositionCreateDevice3, IDCompositionDesktopDevice, IDCompositionTarget,
+    IDCompositionVisual2,
 };
 use windows::Win32::Graphics::Dwm::{
     DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_RECTSOURCE,
@@ -50,9 +55,8 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, GetWindowDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, GWL_EXSTYLE, GetClassNameW, GetShellWindow, GetWindowLongW, GetWindowRect,
-    GetWindowTextW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos,
-    WS_EX_TOPMOST,
+    FindWindowExW, GWL_EXSTYLE, GetClassNameW, GetWindowLongW, GetWindowRect, GetWindowTextW,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos, WS_EX_TOPMOST,
 };
 use windows::core::{BOOL, HRESULT, IUnknown, Interface, PCSTR, Result, w};
 
@@ -75,9 +79,9 @@ use crate::render::compositor::texture_pool::{
 };
 use crate::render::compositor::validation::{ClientEngineHint, TransitionCategory};
 use crate::render::compositor::window_node::{
-    AuthoritativeContent, Earlier, LiveThumbVisual, SharedThumbHandle, SizedFrame, StillSource,
-    WindowNode, compute_source_content_scale,
-    fitted::{FrozenBands, Known, Margins},
+    AuthoritativeContent, Earlier, LiveThumbVisual, Opening, SharedThumbHandle, SizedFrame,
+    StillSource, WindowNode, compute_source_content_scale,
+    fitted::{FrozenBands, Known, Margins, Picture},
     frame::{Corner, FrameLook, FrameSkins},
 };
 use crate::render::d3d11::D3d11Context;
@@ -97,8 +101,13 @@ pub const MAX_TRANSACTION_WAIT_NS: u64 = 220 * 1_000_000;
 const EXIT_DURATION_NS: u64 = 180_000_000;
 /// A screen read waits for about one DWM frame.
 const EDGE_READ_LIMIT: Duration = Duration::from_millis(24);
-/// A new window rests where it opened during the read, so nothing seems to wait.
-const NEW_WINDOW_READ_LIMIT: Duration = Duration::from_millis(60);
+/// The tile of a new window shows only its color until the app has painted. After this
+/// time it shows the window itself, whatever that looks like.
+const BARE_LIMIT_NS: u64 = 300 * 1_000_000;
+/// The fastest browser window needs longer than this from its creation to its first page.
+const FIRST_PAGE_NS: u64 = 40 * 1_000_000;
+/// A window that stays hidden for so long is not about to open.
+const EXPECTED_NS: u64 = 60_000 * 1_000_000;
 
 /// How long the user waits for a page to be laid out before the overlay leaves anyway.
 /// With the last fade, it is gone after 400 ms.
@@ -190,14 +199,36 @@ pub fn query_window_title_hash(hwnd: isize) -> u64 {
     }
     let mut buf = [0u16; 256];
     let len = unsafe { GetWindowTextW(HWND(hwnd as *mut _), &mut buf) };
-    if len <= 0 {
+    title_hash(&buf[..len.max(0) as usize])
+}
+
+/// Marks and the counter in front of a title do not count. "(3) Chat" is the page that was
+/// "Chat" a moment ago, and a star marks a file that is not saved yet. Any other number does:
+/// "Invoice 12" and "Invoice 13" must never show each other's picture.
+fn title_hash(title: &[u16]) -> u64 {
+    if title.is_empty() {
         return 0;
     }
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for &unit in &buf[..len as usize] {
-        hash ^= u64::from(unit);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    let title = String::from_utf16_lossy(title);
+    let is_mark = |c: char| {
+        c.is_whitespace() || matches!(c, '*' | '!') || !(c.is_ascii() || c.is_alphanumeric())
+    };
+    let is_count = |c: char| matches!(c, '0'..='9' | '+' | ',' | '.');
+    let page = title.trim_start_matches(is_mark);
+    let page = match page.strip_prefix('(').and_then(|t| t.split_once(')')) {
+        Some((count, page)) if !count.is_empty() && count.chars().all(is_count) => page,
+        _ => page,
+    };
+    let mut words: Vec<&str> = page.split(is_mark).filter(|w| !w.is_empty()).collect();
+    if words.is_empty() {
+        // A title of nothing but marks is one, too.
+        words.push(&title);
     }
+    // Without the spaces, "1 23" would be the same as "12 3".
+    let letters = words.iter().flat_map(|word| word.chars().chain([' ']));
+    let hash = letters.fold(0xcbf2_9ce4_8422_2325, |hash: u64, c| {
+        (hash ^ u64::from(c)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
     hash.max(1)
 }
 
@@ -368,6 +399,14 @@ fn is_popout_target(target: &TrackTarget) -> bool {
     target.start.alpha > target.end.alpha && target.end.alpha == 0
 }
 
+/// Whether another tile lies over the place of one that leaves, before or after the motion.
+fn is_covered(leaver: &TrackTarget, targets: &[TrackTarget], at: fn(&TrackTarget) -> Pose) -> bool {
+    let place = leaver.start.rect;
+    let covers = |over: Pose| over.alpha == 255 && intersect_rect(over.rect, place) == Some(place);
+    let mut others = targets.iter().filter(|t| t.window != leaver.window);
+    others.any(|t| covers(at(t)))
+}
+
 fn is_dead_popout_node(node: &WindowNode) -> bool {
     node.shape == TileTransitionShape::PopOut && node.hwnd == 0
 }
@@ -394,7 +433,7 @@ fn restore_resizes_client(source: Rect, end: Rect, same_display_scale: bool) -> 
         && (!same_display_scale || source.width != end.width || source.height != end.height)
 }
 
-type StagedSurface = (Rc<IDCompositionSurface>, (i32, i32));
+type StagedSurface = (Rc<Picture>, (i32, i32));
 
 #[derive(Copy, Clone, Debug)]
 struct ResizePlan {
@@ -451,7 +490,7 @@ struct MonitorStage {
     surface: DisposableSurface,
     _target: IDCompositionTarget,
     root_visual: IDCompositionVisual2,
-    _wallpaper: Option<(IDCompositionVisual2, SharedThumbHandle)>,
+    wallpaper: Option<stage::Wallpaper>,
     tiles_layer: IDCompositionVisual2,
     nodes: HashMap<WindowId, WindowNode>,
     departure: Option<Departure>,
@@ -467,19 +506,29 @@ struct MonitorStage {
     dissolve_until_ns: Option<u64>,
     /// The stage is hidden, but keeps its tiles until this time.
     empty_at_ns: Option<u64>,
+    /// The stage waits for a new window.
+    stand_by: Option<stand_by::StandBy>,
 }
 
 /// Persistent multi-monitor Hybrid GPU Compositor.
 pub struct HybridCompositor {
-    dev: SharedCompositorDevice,
     stages: Vec<MonitorStage>,
     pool: GpuTexturePool,
     edge_fills: EdgeFills,
+    app_colors: app_color::AppColors,
     frame_skins: FrameSkins,
     /// When the latest transition put its first picture on screen.
     stage_shown_ns: u64,
     /// The current motion took over from another one, on overlays that were there.
     interrupts: bool,
+    /// The frame that it goes on from, until Windows has its tiles.
+    goes_on_from_ns: Option<u64>,
+    /// An overlay had to show up for the current motion.
+    appears: bool,
+    /// When the tiles for a new window were built.
+    stood_by_at_ns: u64,
+    /// Windows that apps have made and not shown yet, and when that was.
+    expected: HashMap<isize, stand_by::Made>,
     diag: DiagnosticsRecorder,
     config: HybridCompositorConfig,
     origin: Instant,
@@ -496,6 +545,7 @@ pub struct HybridCompositor {
     launched: Option<(u64, SlideTiming)>,
     /// How long each app took to paint a new size lately.
     paint_ns: HashMap<WindowId, u64>,
+    repaints: pace::Repaints,
     pending_exits: Vec<PendingExit>,
     /// Windows resized while hidden or cloaked mid-repaint that must pass WGC
     /// validation on their next workspace reveal instead of using raw DirectLive.
@@ -509,6 +559,8 @@ pub struct HybridCompositor {
     last_idle_trim: Instant,
     idle_gpu_trim_due: Option<Instant>,
     retired_handoffs: Vec<(u64, WindowId, u32)>,
+    /// The last field. See its `Drop`.
+    dev: SharedCompositorDevice,
 }
 
 impl HybridCompositor {
@@ -524,13 +576,17 @@ impl HybridCompositor {
         let mut pool = GpuTexturePool::new(config.pool);
         pool.set_cache_enabled(config.gpu_surface_cache);
         Ok(Self {
-            dev,
             stages,
             pool,
             edge_fills: EdgeFills::default(),
+            app_colors: app_color::AppColors::default(),
             frame_skins: FrameSkins::default(),
             stage_shown_ns: 0,
             interrupts: false,
+            goes_on_from_ns: None,
+            appears: true,
+            stood_by_at_ns: 0,
+            expected: HashMap::new(),
             diag: DiagnosticsRecorder::new(config.diagnostics),
             config,
             origin,
@@ -545,6 +601,7 @@ impl HybridCompositor {
             pending_launch: None,
             launched: None,
             paint_ns: HashMap::new(),
+            repaints: pace::Repaints::default(),
             pending_exits: Vec::with_capacity(PENDING_EXIT_MAX),
             pending_hidden_paint: HashMap::with_capacity(8),
             last_warm_attempt: HashMap::with_capacity(16),
@@ -552,11 +609,12 @@ impl HybridCompositor {
             last_idle_trim: Instant::now(),
             idle_gpu_trim_due: Some(Instant::now() + Duration::from_secs(8)),
             retired_handoffs: Vec::with_capacity(8),
+            dev,
         })
     }
 
     /// Drains `(generation, window, monitor_id)` tuples for nodes whose native handoff
-    /// just committed so [`HybridCaptureManager`] can transition them out of active
+    /// just committed so the `HybridCaptureManager` can transition them out of active
     /// pre-handoff monitoring.
     pub fn take_committed_handoffs(&mut self) -> Vec<(u64, WindowId, u32)> {
         std::mem::take(&mut self.retired_handoffs)
@@ -573,6 +631,11 @@ impl HybridCompositor {
     /// Keeps the diagnostics in a file as well, while they are enabled.
     pub fn log_diagnostics(&mut self, path: &std::path::Path) {
         self.diag.log_to(path);
+    }
+
+    /// Keeps the colors of apps in a file, so that their tiles look right from the start.
+    pub fn keep_app_colors(&mut self, path: &std::path::Path) {
+        self.app_colors.keep_in(path);
     }
 
     pub fn diagnostics_summary(&self) -> DiagnosticsSummary {
@@ -676,6 +739,7 @@ impl HybridCompositor {
         if !self.is_visible() {
             if now.saturating_duration_since(self.last_idle_trim) >= Duration::from_secs(5) {
                 self.last_idle_trim = now;
+                self.app_colors.save();
                 if self.pool.trim_idle() > 0 {
                     let _ = unsafe { self.dev.dcomp.Commit() };
                     self.dev.gpu.flush();
@@ -895,7 +959,9 @@ impl HybridCompositor {
         self.pending_hidden_paint.remove(&window);
         self.pool.remove_window(window);
         self.edge_fills.remove(window);
+        self.app_colors.remove(window);
         self.paint_ns.remove(&window);
+        self.repaints.forget(window);
         if let Some(pending) = &mut self.pending_launch {
             pending.entries.retain(|&(_, w), _| w != window);
         }
@@ -1013,27 +1079,51 @@ impl HybridCompositor {
         self.hide_preview(None);
     }
 
-    pub fn rebuild(&mut self, displays: &[DisplayInfo]) -> Result<()> {
-        self.pending_launch = None;
-        self.pending_hidden_paint.clear();
+    /// Whether the graphics driver has stopped working, e.g. for an update.
+    pub fn has_lost_device(&self) -> bool {
+        self.dev.gpu.check_device_healthy().is_err()
+    }
+
+    /// See [`D3d11Context::is_current`].
+    pub fn has_current_device(&self) -> bool {
+        self.dev.gpu.is_current()
+    }
+
+    /// Takes the wallpaper from a new Explorer ahead of the next motion. A new picture is
+    /// empty for a moment.
+    pub fn renew_wallpapers(&mut self) {
+        for stage in &mut self.stages {
+            stage.renew_wallpaper(&self.dev);
+        }
+        let _ = unsafe { self.dev.dcomp.Commit() };
+    }
+
+    /// Fits the overlays to the displays. A bar that starts again changes the room for
+    /// windows several times, so the device and the pictures of the windows stay if they
+    /// can. Returns whether the device is a new one.
+    pub fn rebuild(&mut self, displays: &[DisplayInfo]) -> Result<bool> {
+        self.repaints.clear();
         self.cancel_and_hide();
+        let renew = !self.has_current_device() || self.renew_stages(displays).is_err();
+        if renew {
+            self.renew_device(displays)?;
+        }
+        Ok(renew)
+    }
+
+    fn renew_device(&mut self, displays: &[DisplayInfo]) -> Result<()> {
+        // All that was made with the old one goes before it, see its `Drop`.
+        self.stages.clear();
         self.pool.clear();
         self.edge_fills.clear();
         self.frame_skins.clear();
-        let dev = SharedCompositorDevice::new()?;
-        let stages = MonitorStage::build_all(displays, &dev)?;
-        let _ = unsafe { dev.dcomp.Commit() };
-        self.dev = dev;
-        self.stages = stages;
-
-        Ok(())
+        self.last_warm_attempt.clear();
+        self.dev = SharedCompositorDevice::new()?;
+        self.renew_stages(displays)
     }
-}
 
-impl Drop for HybridCompositor {
-    fn drop(&mut self) {
-        self.cancel_and_hide();
-        self.empty_hidden_stages(u64::MAX);
-        self.pool.clear();
+    fn renew_stages(&mut self, displays: &[DisplayInfo]) -> Result<()> {
+        self.stages = MonitorStage::build_all(displays, &self.dev)?;
+        unsafe { self.dev.dcomp.Commit() }
     }
 }

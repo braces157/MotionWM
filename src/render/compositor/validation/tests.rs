@@ -1439,9 +1439,47 @@ fn the_shader_reads_the_same_page_from_a_window_at_another_size() {
             size: (480, 760),
             page: before,
             is_current: false,
+            is_recent: false,
         }],
         Some(finished.clone()),
     );
     assert_eq!(tracker.judge(&between, (480, 760)), PageState::Unfinished);
     assert_eq!(tracker.judge(&finished, (480, 760)), PageState::Known);
+}
+
+#[cfg(windows)]
+#[test]
+fn the_shader_finds_where_something_starts_and_ends_inside_of_a_cell() {
+    let device = crate::render::d3d11::D3d11Context::new().unwrap();
+    let mut validator = GpuGridValidator::new(device.clone());
+    let size = (717, 523);
+    // Boxes that start and end anywhere, on a background that changes from top to bottom.
+    let luma = |x: u32, y: u32| -> u8 {
+        let row = y / 37;
+        let (from, to) = (90 + row * 13, 610 - row * 17);
+        if (from..to).contains(&x) && y % 37 > 9 {
+            120 + (row * 9) as u8
+        } else {
+            20 + (y / 60) as u8
+        }
+    };
+    for dpi in [96, 120, 168] {
+        let texture = create_test_bgra_texture(&device, size.0, size.1, true, |x, y| {
+            let l = luma(x, y);
+            [l, l, l, 255]
+        });
+        let ticket = validator
+            .dispatch_frame(&texture, size, size, 1000, Some(dpi))
+            .unwrap();
+        let mut grid = ResizeGridResult::default();
+        assert_eq!(
+            validator.try_read_resize_grid(ticket, false, &mut grid),
+            Ok(true)
+        );
+        assert_eq!(
+            grid.page.unwrap(),
+            page_tests::drawn(size, dpi, luma),
+            "{dpi}"
+        );
+    }
 }

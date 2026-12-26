@@ -245,7 +245,7 @@ impl DwindleNode {
     }
 }
 
-/// Optional Hyprland-style nested binary split tree (Dwindle layout, P07).
+/// Optional Hyprland-style nested binary split tree (Dwindle layout).
 #[derive(Clone, Eq, PartialEq, Debug, Default, Serialize, Deserialize)]
 pub struct DwindleTree {
     root: Option<DwindleNode>,

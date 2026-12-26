@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tungstenite::handshake::server::{Request, Response};
@@ -490,6 +490,8 @@ struct SharedHub {
     cmd_tx: Option<Sender<CompatCommand>>,
     wake: Box<dyn Fn() + Send + Sync>,
     next_sub_id: AtomicU64,
+    /// When the last client that quit did so.
+    left_at: Mutex<Option<Instant>>,
     shutdown: AtomicBool,
 }
 
@@ -548,6 +550,7 @@ impl CompatWsServer {
             cmd_tx,
             wake: Box::new(wake),
             next_sub_id: AtomicU64::new(1),
+            left_at: Mutex::new(None),
             shutdown: AtomicBool::new(false),
         });
 
@@ -587,6 +590,11 @@ impl CompatWsServer {
 
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// When a bar has quit or lost its connection, most recently.
+    pub fn last_client_left(&self) -> Option<Instant> {
+        *self.hub.left_at.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     pub fn set_appearance(&self, a: &crate::config::AppearanceSection) {
@@ -778,6 +786,7 @@ fn handle_client(stream: TcpStream, hub: Arc<SharedHub>) {
         .unwrap_or_else(|p| p.into_inner())
         .retain(|wake| !Arc::ptr_eq(wake, &client.wake));
     cleanup_client_subs(&hub, &owned_sub_ids);
+    *hub.left_at.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
 }
 
 // Tungstenite retains partially written frames until the next flush.

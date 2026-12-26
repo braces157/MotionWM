@@ -28,8 +28,8 @@ pub use analysis::{analyze_resize_grid, analyze_tile_grid};
 pub use gpu::{GpuGridValidator, PendingGridTicket};
 #[cfg(test)]
 pub(in crate::render::compositor) use page::tests as page_tests;
+pub use page::{Above, Hangs, Hold, Layout, MAX_PAGE_CELLS, Middle, PageMap, Shift, Title};
 pub(in crate::render::compositor) use page::{EarlierPage, PageState, PageTracker};
-pub use page::{MAX_PAGE_CELLS, PageMap};
 pub use profiler::{
     AppRepaintProfiler, AppRepaintStats, CategoryRepaintStats, ClientEngineHint, TransitionCategory,
 };

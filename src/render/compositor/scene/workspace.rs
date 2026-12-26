@@ -10,7 +10,7 @@ impl HybridCompositor {
     ) {
         // Each monitor owns a timeline. Starting a slide on one display
         // must not restart a slide on another display at a different Hz.
-        let Some(stage) = self.stages.iter_mut().find(|s| {
+        let Some(at) = self.stages.iter().position(|s| {
             s.area == area
                 && s.is_workspace_slide
                 && s.active_generation == timeline.generation()
@@ -18,9 +18,14 @@ impl HybridCompositor {
         }) else {
             return;
         };
+        let goes_on = !timeline.is_fresh_start() || self.interrupts;
+        if goes_on {
+            self.continue_from_screen(timeline);
+        }
+        let stage = &mut self.stages[at];
         // Like every other motion, a slide starts with the first frame the user can see.
         // Otherwise it would begin in the middle of the way.
-        if timeline.is_fresh_start() && !self.interrupts {
+        if !goes_on {
             let refresh_ns = stage
                 .refresh_hz
                 .filter(|&hz| hz > 1)
@@ -29,8 +34,6 @@ impl HybridCompositor {
             let now_ns = self.origin.elapsed().as_nanos() as u64;
             let shown_ns = self.stage_shown_ns.saturating_add(lead_ns);
             timeline.start_when_visible(shown_ns.max(now_ns.saturating_add(lead_ns / 2)));
-        } else if let Some(frame_ns) = win_sched::last_composed_ns(&self.dev.dcomp, self.origin) {
-            timeline.advance_start_to(frame_ns);
         }
         let Some(timing) = timeline.compositor_timing(stage.refresh_hz) else {
             stage.static_fallback = true;
@@ -148,6 +151,8 @@ impl HybridCompositor {
         for target in &mut capture_targets {
             target.monitor_deadline_ns = stage_monitor_deadline;
         }
+        let resized = capture_targets.iter().map(|t| (t.window, t.generation));
+        self.repaints.begin(resized, now_ns);
         capture_targets
     }
 }

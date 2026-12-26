@@ -31,7 +31,7 @@ fn main() -> ExitCode {
 }
 
 fn print_usage() {
-    println!("motionwm-lab — P02/P03 safe disposable-window visual test harness");
+    println!("motionwm-lab: shows small test windows and checks that previews always go away");
     println!();
     println!("Usage:");
     println!(

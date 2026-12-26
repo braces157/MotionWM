@@ -203,13 +203,14 @@ impl MonitorOverlay {
 pub struct OverlayPresenter {
     overlays: Vec<MonitorOverlay>,
     frame_buf: Vec<EvaluatedTrack>,
-    slide_device: Option<SlideDevice>,
     gpu_cache: GpuSurfaceCache,
     gpu_surface_cache_enabled: bool,
     rounded_corners: bool,
     last_transfer_at: Option<Instant>,
     origin: Instant,
     primary_hz: Option<u32>,
+    /// The last field. See its `Drop`.
+    slide_device: Option<SlideDevice>,
 }
 
 #[cfg(windows)]
@@ -245,7 +246,6 @@ impl OverlayPresenter {
         let mut presenter = Self {
             overlays,
             frame_buf: Vec::with_capacity(32),
-            slide_device: None,
             gpu_cache: GpuSurfaceCache::default(),
             gpu_surface_cache_enabled,
             rounded_corners,
@@ -255,6 +255,7 @@ impl OverlayPresenter {
                 .iter()
                 .find(|display| display.is_primary)
                 .and_then(|display| display.refresh_hz),
+            slide_device: None,
         };
         presenter.set_compositor_slides(compositor_slides);
         presenter
@@ -277,18 +278,17 @@ impl OverlayPresenter {
 
     pub fn set_compositor_slides(&mut self, enabled: bool) {
         if !enabled {
+            self.cancel_and_hide();
             self.gpu_cache.clear();
             for overlay in &mut self.overlays {
                 overlay.still_cache.clear();
             }
-        }
-        self.slide_device = if enabled {
-            SlideDevice::new(self.origin)
+            self.slide_device = None;
+        } else if self.slide_device.is_none() {
+            self.slide_device = SlideDevice::new(self.origin)
                 .map_err(SlideDevice::fallback)
-                .ok()
-        } else {
-            None
-        };
+                .ok();
+        }
     }
 
     /// A native slide may have advanced since the last UI thread callback.
@@ -554,23 +554,6 @@ impl OverlayPresenter {
             .iter()
             .map(|o| o.surface.raw_handle())
             .collect()
-    }
-
-    /// Rebuilds overlay surfaces after a monitor hotplug or DPI change.
-    pub fn rebuild(
-        &mut self,
-        displays: &[DisplayInfo],
-        compositor_slides: bool,
-        gpu_surface_cache_enabled: bool,
-        rounded_corners: bool,
-    ) {
-        *self = Self::new(
-            displays,
-            self.origin,
-            compositor_slides,
-            gpu_surface_cache_enabled,
-            rounded_corners,
-        );
     }
 
     /// Prepares stationary desktop thumbnails and window thumbnails BEFORE real window bounds move.

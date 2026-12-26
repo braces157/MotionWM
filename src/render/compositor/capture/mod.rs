@@ -58,6 +58,8 @@ use crate::render::compositor::texture_pool::SnapshotScale;
 use crate::render::compositor::validation::{
     AppRepaintProfiler, ClientEngineHint, SafeEdgeBands, TransitionCategory,
 };
+#[cfg(windows)]
+use crate::render::compositor::validation::{Layout, ResizeGridResult};
 
 const PROBE_ACTIVE_WAIT_MS: u64 = 3;
 const POST_HANDOFF_WATCH_MS: u64 = 350;
@@ -93,6 +95,10 @@ pub struct CaptureTarget {
     pub shows_layout: bool,
     /// The user has worked in the app since, so some of its text may be out of date.
     pub layout_is_old: bool,
+    /// The window has just opened, and its tile is bare until the first good picture.
+    pub is_new: bool,
+    /// The app had time to paint such a window before it got this size.
+    pub had_page: bool,
 }
 
 impl CaptureTarget {
@@ -140,6 +146,8 @@ impl CaptureTarget {
             category: TransitionCategory::SmallAdjustment,
             shows_layout: false,
             layout_is_old: false,
+            is_new: false,
+            had_page: false,
             ..self
         })
     }
@@ -202,6 +210,8 @@ pub struct ValidatedGpuFrame {
     pub interior_edge_density: f32,
     pub dark_band_mask: (u16, u16),
     pub content_hash: u64,
+    /// What the page looks like, if the app is one that lays it out late.
+    pub layout: Option<Layout>,
 }
 
 #[cfg(windows)]
@@ -371,6 +381,7 @@ struct WorkerCommandState {
     transition_active: bool,
     finish_active: bool,
     replace_monitors: Vec<u32>,
+    replace_windows: Vec<WindowId>,
     replace_all: bool,
     #[cfg(windows)]
     submitted_100ns: Option<i64>,
@@ -408,6 +419,8 @@ struct KnownPage {
     size: (i32, i32),
     page: PageMap,
     seen: Instant,
+    /// The app was done with it. Any other one only tells what it showed last.
+    settled: bool,
 }
 
 #[cfg(windows)]
@@ -416,17 +429,23 @@ impl PageMemory {
     const SIZES: usize = 8;
     /// A command key brings new pictures right before the resize.
     const CURRENT: Duration = Duration::from_millis(1_000);
+    /// A key that stays down needs less to send the edge across the whole display.
+    const RECENT: Duration = Duration::from_millis(3_000);
 
-    fn remember(&mut self, target: &CaptureTarget, page: PageMap) {
+    /// Keeps the page that a window shows at its new size. As long as it is not `settled`,
+    /// it can still move, so it does not take the place of one that is.
+    fn remember(&mut self, target: &CaptureTarget, page: PageMap, settled: bool) {
         let known = self.0.entry(target.window).or_default();
         let size = (target.target_width, target.target_height);
-        known.retain(|k| k.hwnd == target.hwnd && !(k.size == size && k.page.dpi() == page.dpi()));
+        let same = |k: &KnownPage| k.size == size && k.page.dpi() == page.dpi();
+        known.retain(|k| k.hwnd == target.hwnd && k.settled && !(settled && same(k)));
         known.truncate(Self::SIZES - 1);
         known.push_front(KnownPage {
             hwnd: target.hwnd,
             size,
             page,
             seen: Instant::now(),
+            settled,
         });
     }
 
@@ -440,18 +459,26 @@ impl PageMemory {
             let ours = |k: &&KnownPage| k.hwnd == target.hwnd && k.page.dpi() == target.target_dpi;
             for (age, k) in pages.filter(ours).enumerate() {
                 if k.size == next {
-                    known = Some(k.page.clone());
+                    if k.settled {
+                        known = Some(k.page.clone());
+                    }
                 } else if !target.dpi_changed() && (k.size == old || age < 2) {
                     // The newest one is what the app painted last.
                     before.push(EarlierPage {
                         size: k.size,
                         page: k.page.clone(),
                         is_current: k.size == old && k.seen.elapsed() < Self::CURRENT,
+                        is_recent: k.seen.elapsed() < Self::RECENT,
                     });
                 }
             }
         }
-        PageTracker::new(before, known)
+        let tracker = PageTracker::new(before, known);
+        if target.compares_pages() {
+            tracker.with_page_at(Win32Backend::page_top(target.hwnd))
+        } else {
+            tracker
+        }
     }
 }
 
@@ -630,6 +657,36 @@ impl HybridCaptureManager {
         self.shared.wake.notify_one();
     }
 
+    /// Submits targets for some windows. All others go on with theirs: their apps still
+    /// paint the sizes that they got from an earlier command.
+    pub fn track_windows(&self, generation: u64, mut targets: Vec<CaptureTarget>) {
+        if targets.is_empty() {
+            return;
+        }
+        for target in &mut targets {
+            target.generation = generation;
+            target.cache_only = false;
+        }
+        let mut guard = self.shared.commands();
+        guard.batch_seq = guard.batch_seq.wrapping_add(1);
+        #[cfg(windows)]
+        {
+            guard.submitted_100ns = qpc_100ns();
+        }
+        guard.transition_active = true;
+        guard.finish_active = false;
+        guard.warm_targets.clear();
+        for target in &targets {
+            guard.targets.retain(|t| t.window != target.window);
+            if !guard.replace_all && !guard.replace_windows.contains(&target.window) {
+                guard.replace_windows.push(target.window);
+            }
+        }
+        guard.targets.extend(targets);
+        drop(guard);
+        self.shared.wake.notify_one();
+    }
+
     /// Queues background snapshots when no transition targets are pending.
     /// The warm pool can retain their capture sessions for reuse.
     pub fn warm_cache(&self, targets: Vec<CaptureTarget>) {
@@ -660,6 +717,7 @@ impl HybridCaptureManager {
         guard.targets.clear();
         guard.replace_all = false;
         guard.replace_monitors.clear();
+        guard.replace_windows.clear();
         guard.finish_active = true;
         #[cfg(windows)]
         {
@@ -725,6 +783,7 @@ impl HybridCaptureManager {
         guard.transition_active = !targets.is_empty();
         guard.replace_all = true;
         guard.replace_monitors.clear();
+        guard.replace_windows.clear();
         guard.targets = targets;
         guard.warm_targets.clear();
         guard.finish_active = false;
@@ -879,7 +938,7 @@ impl CaptureContext {
         target: &CaptureTarget,
         inflight: &InFlightReadback,
         analysis: &FrameAnalysis,
-        fits_sdr: bool,
+        grid: &ResizeGridResult,
     ) -> Option<ValidatedGpuFrame> {
         let (width, height) = (inflight.valid_w, inflight.valid_h);
         let src_texture = &inflight.texture;
@@ -890,7 +949,7 @@ impl CaptureContext {
         unsafe { src_texture.GetDesc(&mut source_desc) };
         let to_sdr = target
             .hdr_white_level
-            .filter(|_| fits_sdr)
+            .filter(|_| grid.fits_sdr)
             .and_then(|white| {
                 let pass = self
                     .sdr
@@ -996,6 +1055,7 @@ impl CaptureContext {
             interior_edge_density: analysis.interior_edge_density,
             dark_band_mask: (analysis.dark_cols, analysis.dark_rows),
             content_hash: analysis.content_hash,
+            layout: grid.page.clone().map(Layout::new),
         })
     }
 }

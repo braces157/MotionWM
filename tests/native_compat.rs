@@ -5,7 +5,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use motionwm::model::HandleFingerprint;
-use motionwm::win32::Win32Backend;
+use motionwm::win32::{PlatformBackend, Win32Backend};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -233,4 +233,71 @@ fn a_window_without_a_redirection_surface_can_be_see_through_too() {
         Win32Backend::planned_opacity(own.fingerprint().hwnd, 60),
         177
     );
+}
+
+/// A window that moves takes its page along, so the place of that in the window stays the same.
+#[test]
+fn the_page_of_a_window_that_moves_stays_where_it_is() {
+    use std::sync::mpsc;
+    use windows::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+    };
+    // All places in pixels of the display, as in MotionWM.
+    let in_pixels =
+        || unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    unsafe extern "system" fn plain(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        unsafe { DefWindowProcW(h, m, w, l) }
+    }
+    const PAGE: PCWSTR = w!("Chrome_RenderWidgetHostHWND");
+    let (hwnd_tx, hwnd_rx) = mpsc::channel();
+    let (stop, stopped) = mpsc::channel::<()>();
+    let owner = std::thread::spawn(move || {
+        in_pixels();
+        let instance = unsafe { GetModuleHandleW(None) }.unwrap();
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(plain),
+            hInstance: instance.into(),
+            lpszClassName: PAGE,
+            ..Default::default()
+        };
+        assert_ne!(unsafe { RegisterClassW(&class) }, 0);
+        let create = |class, style, y, parent: Option<HWND>| {
+            let ex = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            let (name, instance) = (PCWSTR::null(), Some(instance.into()));
+            let x = if parent.is_none() { -20_000 } else { 0 };
+            unsafe {
+                CreateWindowExW(
+                    ex, class, name, style, x, y, 400, 300, parent, None, instance, None,
+                )
+            }
+            .unwrap()
+        };
+        // Nobody can see it so far away from every display.
+        let window = Hidden(create(w!("STATIC"), WS_OVERLAPPEDWINDOW, -9_000, None));
+        let page = create(PAGE, WS_CHILD | WS_VISIBLE, 70, Some(window.0));
+        create(PAGE, WS_CHILD, 10, Some(window.0));
+        let _ = unsafe { ShowWindow(window.0, SW_SHOWNA) };
+        let top = |hwnd: HWND| Win32Backend::raw_window_rect(hwnd.0 as isize).unwrap().y;
+        let below = top(page) - top(window.0);
+        hwnd_tx.send((window.0.0 as isize, below)).unwrap();
+        let mut is_down = false;
+        while stopped.try_recv() == Err(mpsc::TryRecvError::Empty) {
+            is_down = !is_down;
+            let y = if is_down { -9_000 } else { -9_400 };
+            let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+            unsafe { SetWindowPos(window.0, None, -20_000, y, 0, 0, flags) }.unwrap();
+        }
+    });
+    in_pixels();
+    let (hwnd, below) = hwnd_rx.recv().unwrap();
+    assert!(below > 90, "no title bar: {below}");
+    let tops: Vec<_> = (0..5_000).map(|_| Win32Backend::page_top(hwnd)).collect();
+    stop.send(()).unwrap();
+    owner.join().unwrap();
+    let wrong = tops
+        .iter()
+        .enumerate()
+        .filter(|&(_, &top)| top != Some(below));
+    let wrong: Vec<_> = wrong.collect();
+    assert_eq!(wrong, [], "of {}", tops.len());
 }

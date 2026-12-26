@@ -218,7 +218,69 @@ pub(super) fn refreshed_model(
     }
 }
 
+/// A bar that quits gives its room back edge by edge, with breaks shorter than this.
+const BAR_LEAVES_MS: u64 = 700;
+/// A bar that starts again has its room back within this time.
+const BAR_RETURNS_MS: u64 = 4000;
+
+/// The graphics driver can need a while until it works again.
+const LOST_DEVICE_MS: u64 = 500;
+/// After that, another renderer stands in, and this many attempts follow. The first one comes
+/// after a second, and every other one after twice the time.
+const RENDERER_TRIES: u32 = 5;
+
+/// Whether the displays are the same, and windows have at least the room they had.
+fn only_gives_room(before: &[DisplayInfo], now: &[DisplayInfo]) -> bool {
+    let gives = |(before, now): (&DisplayInfo, &DisplayInfo)| {
+        let same = DisplayInfo {
+            work_rect: now.work_rect,
+            usable_rect_from_work_area: now.usable_rect_from_work_area,
+            ..before.clone()
+        };
+        let kept = crate::timeline::intersect_rect(before.work_rect, now.work_rect);
+        same == *now && kept == Some(before.work_rect)
+    };
+    before.len() == now.len() && before.iter().zip(now).all(gives)
+}
+
 impl DesktopState {
+    /// The room of a bar is free from when it quits until it has started again, and Explorer
+    /// takes the room of all bars away when it starts. All windows would jump into that room
+    /// and back, several times. Returns until when they wait before they use it.
+    pub(super) fn bar_returns_by(
+        &mut self,
+        displays: &[DisplayInfo],
+        bar_left_ms: Option<u64>,
+        now_ms: u64,
+    ) -> Option<u64> {
+        let free_ms = self.free_since_ms.take().unwrap_or(now_ms);
+        let gone_ms = bar_left_ms.max(self.shell_changed_ms);
+        let returns_ms = gone_ms.map_or(0, |ms| ms.saturating_add(BAR_RETURNS_MS));
+        let until_ms = returns_ms
+            .max(self.noticed_ms.saturating_add(BAR_LEAVES_MS))
+            // A script can connect and leave every second, and is no bar.
+            .min(free_ms.saturating_add(BAR_LEAVES_MS + BAR_RETURNS_MS));
+        if now_ms >= until_ms
+            || self.displays == displays
+            || !only_gives_room(&self.displays, displays)
+        {
+            return None;
+        }
+        self.free_since_ms = Some(free_ms);
+        Some(until_ms)
+    }
+
+    /// How long to wait before the renderer is tried again that the user wants. `None` if it
+    /// `works`, or if it never has.
+    pub(super) fn next_renderer_try(&mut self, works: bool) -> Option<u64> {
+        if works {
+            self.renderer_tries = RENDERER_TRIES;
+            return None;
+        }
+        self.renderer_tries = self.renderer_tries.checked_sub(1)?;
+        Some(1_000 << (RENDERER_TRIES - 1 - self.renderer_tries))
+    }
+
     pub(super) fn supersede_reload(&mut self) {
         if let Some(previous) = self.pending_reload.take() {
             let _ = previous
@@ -290,8 +352,53 @@ impl DesktopState {
 }
 
 impl LiveSession {
+    /// Explorer starts again after a crash, and some tools restart it. While it does, it can
+    /// show windows of hidden workspaces.
+    pub(super) fn follow_explorer(&mut self, shell: isize, now_ms: u64) {
+        if self.desktop.shell != shell {
+            self.desktop.shell = shell;
+            self.desktop.shell_changed_ms = Some(now_ms);
+        }
+        if let Some(changed_ms) = self.desktop.shell_changed_ms {
+            self.renderer.renew_wallpapers();
+            // Without Explorer, no window can be hidden like that.
+            if shell != 0 {
+                self.controller.check_hidden(now_ms);
+            }
+            let until_ms = changed_ms.saturating_add(BAR_RETURNS_MS);
+            if now_ms < until_ms {
+                self.desktop.refresh_at = Some(until_ms);
+            } else {
+                self.desktop.shell_changed_ms = None;
+            }
+        }
+    }
+
+    /// Windows does not always tell when the graphics driver has started again.
+    pub(super) fn follow_graphics_driver(&mut self, now_ms: u64) {
+        if self.desktop.refresh_at.is_some() {
+            return;
+        }
+        let wait_ms = if self.renderer.has_lost_device() {
+            Some(LOST_DEVICE_MS)
+        } else {
+            let works = self.renderer.mode() == self.config.motion.effective_renderer();
+            self.desktop.next_renderer_try(works)
+        };
+        self.desktop.refresh_at = wait_ms.map(|ms| now_ms.saturating_add(ms));
+    }
+
+    fn rebuild_renderer(&mut self) {
+        self.renderer.rebuild(&self.desktop.displays, &self.config);
+        if self.renderer.mode() == self.config.motion.effective_renderer() {
+            // If it stops again, it gets all of its tries.
+            self.desktop.next_renderer_try(true);
+        }
+    }
+
     pub(super) fn refresh_displays(&mut self, now_ns: u64) {
         let now_ms = now_ns / 1_000_000;
+        self.follow_graphics_driver(now_ms);
         if !self
             .desktop
             .take_due_refresh(now_ms, self.controller.model())
@@ -302,15 +409,37 @@ impl LiveSession {
             self.desktop.retry(now_ms);
             return;
         };
-        if report.displays == self.desktop.displays && !self.desktop.placement_pending {
+        self.follow_explorer(Win32Backend::shell_window(), now_ms);
+        self.follow_displays(report.displays, now_ns);
+    }
+
+    /// Brings the windows, the overlays and the bars in line with the displays.
+    pub(super) fn follow_displays(&mut self, displays: Vec<DisplayInfo>, now_ns: u64) {
+        let now_ms = now_ns / 1_000_000;
+        let bar_left = self.bars.server.as_ref().and_then(|s| s.last_client_left());
+        let bar_left_ms =
+            bar_left.map(|at| at.saturating_duration_since(self.origin).as_millis() as u64);
+        let bar_returns = self.desktop.bar_returns_by(&displays, bar_left_ms, now_ms);
+        if bar_returns.is_some() {
+            self.desktop.refresh_at = bar_returns;
             return;
         }
-        let Some(mut model) = desktop_model(&report.displays, &self.config).and_then(|next| {
+        if displays == self.desktop.displays && !self.desktop.placement_pending {
+            if !self.renderer.is_current(&self.config) {
+                self.renderer.cancel_and_hide();
+                self.controller.cancel_previews();
+                self.pacer.set_active(false);
+                self.rebuild_renderer();
+                sync_visible_windows(self.controller.model(), &mut self.renderer);
+            }
+            return;
+        }
+        let Some(mut model) = desktop_model(&displays, &self.config).and_then(|next| {
             refreshed_model(
                 self.controller.model(),
                 &self.desktop.displays,
                 next,
-                &report.displays,
+                &displays,
                 &mut self.desktop.disconnected,
             )
         }) else {
@@ -343,9 +472,9 @@ impl LiveSession {
         if let Err(err) = placement {
             eprintln!("Display placement failed: {err}");
         }
-        if self.desktop.displays != report.displays {
-            self.desktop.displays = report.displays;
-            self.renderer.rebuild(&self.desktop.displays, &self.config);
+        if self.desktop.displays != displays {
+            self.desktop.displays = displays;
+            self.rebuild_renderer();
         }
         sync_visible_windows(self.controller.model(), &mut self.renderer);
         let focused = self.controller.model().focused_window();

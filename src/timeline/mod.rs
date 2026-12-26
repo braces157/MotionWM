@@ -1,7 +1,7 @@
 use crate::config::{Easing, MotionSection, RendererMode};
 use crate::layout::{Rect, WindowId};
 
-/// Trial-validated motion durations from docs/EXPERIMENTS.md (in milliseconds).
+/// What a motion is for. Each kind has its own duration.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum TransitionKind {
     WorkspaceSwitch,
@@ -90,7 +90,7 @@ impl Easing {
     }
 }
 
-/// Trial/Hyprland-inspired ease-out curve from docs/EXPERIMENTS.md:
+/// Hyprland-inspired ease-out curve:
 /// `s = (1 - t)^2`, `progress = 1 - s * (0.25 + 0.75 * s)`.
 /// Covers most distance early for immediate responsiveness and settles smoothly.
 #[inline]
@@ -320,6 +320,8 @@ struct MotionTrack {
     last_committed: Option<Pose>,
     native_scale: bool,
     curve: SlideCurve,
+    /// The overlay has a tile for it.
+    has_tile: bool,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -341,7 +343,27 @@ pub enum FrameStatus {
 enum SlideCurve {
     Preset(Easing),
     Expansion,
+    /// Goes on at this slope and comes to rest as gently as the presets.
     Continuation(f64),
+}
+
+/// A faster motion would stop too suddenly.
+const MAX_SLOPE: f64 = 8.0;
+
+/// How far each edge has to go: left, top, right and bottom.
+fn edge_moves(from: Rect, to: Rect) -> [f64; 4] {
+    [
+        f64::from(to.left()) - f64::from(from.left()),
+        f64::from(to.top()) - f64::from(from.top()),
+        f64::from(to.right()) - f64::from(from.right()),
+        f64::from(to.bottom()) - f64::from(from.bottom()),
+    ]
+}
+
+#[cfg(windows)]
+fn edge_distance(from: Rect, to: Rect) -> f64 {
+    let moves = edge_moves(from, to);
+    moves.iter().map(|d| d * d).sum::<f64>().sqrt()
 }
 
 impl SlideCurve {
@@ -369,8 +391,19 @@ impl SlideCurve {
             // Reveal the first few pixels slowly while the new client surface
             // paints, then settle at the original deadline.
             Self::Expansion => Easing::Balanced.sample(t * t),
-            // The quintic keeps the previous velocity and brakes to a stop.
-            Self::Continuation(m) => t + (m - 1.0) * t * (1.0 - t).powi(2) + t.powi(4) * (1.0 - t),
+            // Up to 2.5 this is the path with the least jerk. It would overshoot above that,
+            // so it turns into the reference curve, which has a slope of 4.
+            Self::Continuation(m) => {
+                let left = (1.0 - t).max(0.0);
+                if m <= 2.5 {
+                    let bend = 10.0 - 6.0 * m + t * (8.0 * m - 15.0 + t * (6.0 - 3.0 * m));
+                    t * (m + t * t * bend)
+                } else if m <= 4.0 {
+                    1.0 - left.powi(4) * (5.0 - m - (4.0 - m) * left)
+                } else {
+                    1.0 - left.powf(m)
+                }
+            }
         }
     }
 
@@ -378,7 +411,16 @@ impl SlideCurve {
         match self {
             Self::Preset(easing) => easing.derivative(t),
             Self::Expansion => 2. * t * Easing::Balanced.derivative(t * t),
-            Self::Continuation(m) => (1.0 - t) * (m + t * (4.0 - 3.0 * m + t * (1.0 + 5.0 * t))),
+            Self::Continuation(m) => {
+                let left = (1.0 - t).max(0.0);
+                if m <= 2.5 {
+                    left.powi(2) * (m * (1.0 + 2.0 * t) + 15.0 * (2.0 - m) * t * t)
+                } else if m <= 4.0 {
+                    left.powi(3) * (m + 5.0 * (4.0 - m) * t)
+                } else {
+                    m * left.powf(m - 1.0)
+                }
+            }
         }
     }
 }
@@ -488,6 +530,20 @@ impl MotionTimeline {
         self.phase != Phase::Idle
     }
 
+    /// Whether the overlay has a live picture of this window until the motion ends.
+    pub(crate) fn stands_in_for(&self, window: WindowId) -> bool {
+        self.is_active()
+            && self.motion.uses_compositor_slides()
+            && self.tracks.iter().any(|t| t.window == window && t.has_tile)
+    }
+
+    /// The overlay could not make a tile for this window, so nothing stands in for it.
+    pub fn leave_out(&mut self, window: WindowId) {
+        for track in self.tracks.iter_mut().filter(|t| t.window == window) {
+            track.has_tile = false;
+        }
+    }
+
     /// Holds the motion until its first image is there, at the latest until `launch_by_ns`.
     pub(crate) fn defer_launch(&mut self, launch_by_ns: u64) {
         if self.is_active() {
@@ -525,10 +581,21 @@ impl MotionTimeline {
         }
     }
 
-    /// The interrupted motion went on while the new one was prepared.
+    /// The interrupted motion went on while the new one was prepared. The rest of the way
+    /// begins at the same speed.
     #[cfg(windows)]
     pub(crate) fn move_start(&mut self, window: WindowId, pose: Pose) {
         if let Some(track) = self.tracks.iter_mut().find(|t| t.window == window) {
+            let before = edge_distance(track.start.rect, track.end.rect);
+            let left = edge_distance(pose.rect, track.end.rect);
+            if let SlideCurve::Continuation(slope) = &mut track.curve
+                && left > 0.0
+            {
+                *slope = (*slope * before / left).min(MAX_SLOPE);
+                if self.sliding && before > 0.0 {
+                    self.slide_curve = track.curve;
+                }
+            }
             track.start = pose;
             track.current = pose;
         }
@@ -677,7 +744,7 @@ impl MotionTimeline {
             // pixel per 120 Hz tick to avoid a pause from rounding small moves.
             let min_speed = 120.0 / 1e9;
             let slope = (velocity * dx.signum()).max(min_speed) * duration_ns as f64 / dx.abs();
-            Some(slope.min(3.0))
+            Some(slope.min(MAX_SLOPE))
         })
     }
 
@@ -694,22 +761,12 @@ impl MotionTimeline {
         if duration_ns == 0 || old_duration_ns == 0 {
             return None;
         }
-        let new_edges = [
-            f64::from(target.end.rect.left()) - f64::from(old.current.rect.left()),
-            f64::from(target.end.rect.top()) - f64::from(old.current.rect.top()),
-            f64::from(target.end.rect.right()) - f64::from(old.current.rect.right()),
-            f64::from(target.end.rect.bottom()) - f64::from(old.current.rect.bottom()),
-        ];
+        let new_edges = edge_moves(old.current.rect, target.end.rect);
         let new_mag_sq: f64 = new_edges.iter().map(|&d| d * d).sum();
         if new_mag_sq <= 0.0 {
             return None;
         }
-        let old_edges = [
-            f64::from(old.end.rect.left()) - f64::from(old.start.rect.left()),
-            f64::from(old.end.rect.top()) - f64::from(old.start.rect.top()),
-            f64::from(old.end.rect.right()) - f64::from(old.start.rect.right()),
-            f64::from(old.end.rect.bottom()) - f64::from(old.start.rect.bottom()),
-        ];
+        let old_edges = edge_moves(old.start.rect, old.end.rect);
         if old_edges.iter().all(|&d| d == 0.0) {
             return None;
         }
@@ -724,11 +781,11 @@ impl MotionTimeline {
         let min_slope = min_speed * duration_ns as f64 / max_edge;
         let slope = if dot > 0.0 {
             let projected = (dot * rate / old_duration_ns as f64 / new_mag_sq) * duration_ns as f64;
-            projected.max(min_slope).min(3.0)
+            projected.max(min_slope)
         } else {
-            min_slope.min(3.0)
+            min_slope
         };
-        Some((new_mag_sq, slope))
+        Some((new_mag_sq, slope.min(MAX_SLOPE)))
     }
 
     // Preserve incoming 4-edge velocity across interrupted window resizes,
@@ -845,6 +902,7 @@ impl MotionTimeline {
             last_committed: None,
             native_scale: false,
             curve: SlideCurve::Preset(Easing::EaseOut),
+            has_tile: false,
         }; 32];
         let prev_len = if preserve_prev {
             self.tracks.len().min(prev_tracks.len())
@@ -890,9 +948,24 @@ impl MotionTimeline {
                 last_committed: None,
                 native_scale: target.native_scale,
                 curve,
+                has_tile: true,
             });
         }
         self.phase = Phase::Running;
+    }
+
+    /// More steps follow soon, as from a key that stays down. The presets start fast and
+    /// almost stop before the second step, so whatever is at rest gains its speed slowly.
+    pub(crate) fn start_softly(&mut self) {
+        if self.motion.window_easing == Easing::Linear {
+            return;
+        }
+        let tracks = self.tracks.iter_mut().map(|track| &mut track.curve);
+        for curve in tracks.chain([&mut self.slide_curve]) {
+            if !matches!(curve, SlideCurve::Continuation(_)) {
+                *curve = SlideCurve::Continuation(1.0);
+            }
+        }
     }
 
     /// Redirect from the frame DComp has already composed, even if its presentation
@@ -1154,7 +1227,7 @@ impl MotionTimeline {
     }
 }
 
-/// Separates submission timing from actual OS/camera presentation timing per PLAN.md P03.
+/// Separates submission timing from actual OS/camera presentation timing.
 #[derive(Clone, Debug)]
 pub struct CadenceReport {
     pub target_hz: f64,

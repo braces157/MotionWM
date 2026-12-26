@@ -35,7 +35,7 @@ impl KeyboardInput {
     /// Peeking must never run a launch or look through a sequence boundary.
     pub(crate) fn single_command(&self) -> Option<super::ManagerCommand> {
         match self.0 {
-            Batch::Single(InputAction::Command(cmd)) => Some(cmd),
+            Batch::Single(InputAction::Command(cmd) | InputAction::Repeat(cmd)) => Some(cmd),
             _ => None,
         }
     }

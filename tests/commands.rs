@@ -648,7 +648,7 @@ fn thirty_two_window_command_latency_under_budget() {
     }
     samples_ns.sort_unstable();
     let p95 = samples_ns[(samples_ns.len() * 95).div_ceil(100) - 1];
-    // PLAN.md P04 target: p95 <= 2 ms (2,000,000 ns) for 32 windows.
+    // Target: p95 <= 2 ms (2,000,000 ns) for 32 windows.
     assert!(
         p95 <= 2_000_000,
         "32-window command p95 {p95} ns exceeded 2 ms budget"

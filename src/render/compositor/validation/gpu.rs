@@ -52,6 +52,10 @@ struct GridParams {
 struct PageParams {
     grid: PageGrid,
     scrgb_scale: f32,
+    top: u32,
+    base: u32,
+    is_low: u32,
+    pad: u32,
 }
 
 const GRID_BYTES: usize = std::mem::size_of::<TileCell>() * RESIZE_GRID_CELLS;
@@ -67,8 +71,9 @@ struct PagePass {
 
 struct ComputeReadbackSlot {
     buffer: ID3D11Buffer,
-    /// The page cells behind the grid, and the display scale they were taken at.
-    page: Option<(PageGrid, u32)>,
+    /// The page cells behind the grid, the display scale they were taken at, and the size
+    /// of the picture.
+    page: Option<(PageGrid, u32, (u32, u32))>,
     hdr: bool,
     in_use: bool,
     version: u64,
@@ -603,7 +608,7 @@ impl GpuGridValidator {
                     .filter(|(grid, _, _)| grid.len() > 0);
                 self.compute_slots[slot_idx].hdr = scrgb_scale > 0.0;
                 self.compute_slots[slot_idx].page =
-                    page.as_ref().map(|&(grid, dpi, _)| (grid, dpi));
+                    page.as_ref().map(|&(grid, dpi, _)| (grid, dpi, (vw, vh)));
                 let staging_buf = &self.compute_slots[slot_idx].buffer;
                 let mapped_ok = {
                     let _guard = self.d3d11.lock_context();
@@ -617,14 +622,27 @@ impl GpuGridValidator {
                             ctx.CSSetUnorderedAccessViews(0, 1, Some(&Some(uav.clone())), None);
                             ctx.Dispatch(1, 1, 1);
                         }
-                        if written && let Some((grid, _, pass)) = page {
-                            let params = PageParams { grid, scrgb_scale };
-                            written = write_params(ctx, &pass.cbuffer, &params);
-                            if written {
-                                ctx.CSSetShader(&pass.shader, None);
-                                ctx.CSSetConstantBuffers(0, Some(&[Some(pass.cbuffer.clone())]));
-                                let view = Some(pass.view.clone());
-                                ctx.CSSetUnorderedAccessViews(0, 1, Some(&view), None);
+                        if written && let Some((grid, dpi, pass)) = page {
+                            let from_top = PageParams {
+                                grid,
+                                scrgb_scale,
+                                top: 0,
+                                base: 0,
+                                is_low: 0,
+                                pad: 0,
+                            };
+                            let from_below = PageParams {
+                                top: grid.first_low(vh, dpi),
+                                base: grid.len() as u32,
+                                is_low: 1,
+                                ..from_top
+                            };
+                            ctx.CSSetShader(&pass.shader, None);
+                            ctx.CSSetConstantBuffers(0, Some(&[Some(pass.cbuffer.clone())]));
+                            let view = Some(pass.view.clone());
+                            ctx.CSSetUnorderedAccessViews(0, 1, Some(&view), None);
+                            for params in [from_top, from_below].iter().take(grid.sets()) {
+                                written &= write_params(ctx, &pass.cbuffer, params);
                                 ctx.Dispatch(grid.cols.div_ceil(8), grid.rows.div_ceil(8), 1);
                             }
                         }
@@ -637,7 +655,7 @@ impl GpuGridValidator {
                                 copy_bytes(
                                     ctx,
                                     &pass.cells,
-                                    grid.len() * 4,
+                                    grid.len() * grid.sets() * 4,
                                     staging_buf,
                                     GRID_BYTES,
                                 );
@@ -884,11 +902,12 @@ impl GpuGridValidator {
                     out.has_bottom_strip = slot.has_bottom_strip;
                     out.has_right_seam = slot.has_right_seam;
                     out.has_bottom_seam = slot.has_bottom_seam;
-                    out.page = slot.page.map(|(grid, dpi)| {
+                    out.page = slot.page.map(|(grid, dpi, size)| {
                         let first = unsafe { mapped.pData.cast::<u8>().add(GRID_BYTES) };
+                        let count = grid.len() * grid.sets();
                         let cells =
-                            unsafe { std::slice::from_raw_parts(first.cast::<u32>(), grid.len()) };
-                        PageMap::new(grid, dpi, cells)
+                            unsafe { std::slice::from_raw_parts(first.cast::<u32>(), count) };
+                        PageMap::new(grid, dpi, size, cells)
                     });
                     out.fits_sdr = slot.hdr && fits_sdr(&out.full);
                     unsafe { ctx.Unmap(&slot.buffer, 0) };

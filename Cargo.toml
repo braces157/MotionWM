@@ -1,6 +1,6 @@
 [package]
 name = "motionwm"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Standalone Windows 11 tiling window manager built from scratch in Rust"
 license = "MIT OR Apache-2.0"
@@ -46,6 +46,7 @@ windows = { version = "0.101", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Performance",
     "Win32_System_Pipes",
+    "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_System_SystemInformation",
     "Win32_System_WinRT",

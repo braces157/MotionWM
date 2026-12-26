@@ -212,6 +212,280 @@ mod live {
         ));
     }
 
+    /// Two displays with this much room for windows.
+    fn room(left: [i32; 4], main: [i32; 4]) -> Vec<DisplayInfo> {
+        let rect = |[x, y, w, h]: [i32; 4]| Rect::new(x, y, w, h);
+        let screens = [[-1080, 0, 1080, 1920], [0, 0, 2880, 1800]];
+        let displays = [left, main].into_iter().zip(screens);
+        let display = |(room, screen): ([i32; 4], [i32; 4])| DisplayInfo {
+            device_name: format!("display at {}", screen[0]),
+            stable_id: String::new(),
+            friendly_name: String::new(),
+            is_primary: screen[0] == 0,
+            monitor_rect: rect(screen),
+            work_rect: rect(room),
+            dpi_x: 96,
+            dpi_y: 96,
+            scale_percent: 100,
+            refresh_hz: Some(60),
+            inner_gap_px: 12,
+            outer_gap_px: 8,
+            usable_rect_from_work_area: rect(room).inset(8),
+            local_workspaces: [1, 2, 3, 4],
+        };
+        displays.map(display).collect()
+    }
+
+    const LEFT: [i32; 4] = [-1022, 10, 1012, 1900];
+    const MAIN: [i32; 4] = [105, 18, 2757, 1764];
+    const ALL_LEFT: [i32; 4] = [-1080, 0, 1080, 1920];
+    const ALL_MAIN: [i32; 4] = [0, 0, 2880, 1800];
+
+    /// What Windows reported while a bar started again, and the milliseconds in between.
+    fn bar_restart() -> [(u64, Vec<DisplayInfo>); 7] {
+        [
+            (0, room(LEFT, [0, 18, 2862, 1764])),
+            (384, room(LEFT, ALL_MAIN)),
+            (394, room(ALL_LEFT, ALL_MAIN)),
+            (1_394, room(ALL_LEFT, [105, 0, 2775, 1800])),
+            (1_803, room(ALL_LEFT, MAIN)),
+            (1_846, room([-1022, 0, 1022, 1920], MAIN)),
+            (2_392, room(LEFT, MAIN)),
+        ]
+    }
+
+    #[test]
+    fn windows_use_the_room_of_a_bar_once_it_is_known_to_stay_away() {
+        let mut desktop = DesktopState {
+            displays: room(LEFT, MAIN),
+            ..Default::default()
+        };
+        // It gives all of its room back before its process ends.
+        let quit_ms = 7_950;
+        let quit = Some(quit_ms);
+        for (after_ms, displays) in &bar_restart()[..6] {
+            desktop.noticed_ms = 7_408 + after_ms;
+            let now_ms = desktop.noticed_ms + 150;
+            let known = quit.filter(|&ms| ms < now_ms);
+            let waits = desktop.bar_returns_by(displays, known, now_ms);
+            let until_ms = known.map_or(desktop.noticed_ms + 700, |ms| ms + 4_000);
+            assert_eq!(waits, Some(until_ms), "after {after_ms} ms");
+        }
+
+        // It does not come back.
+        let free = room(ALL_LEFT, ALL_MAIN);
+        desktop.noticed_ms = 7_802;
+        assert_eq!(desktop.bar_returns_by(&free, quit, 11_949), Some(11_950));
+        assert_eq!(desktop.bar_returns_by(&free, quit, 11_950), None);
+        // It only hides, or another program made room.
+        assert_eq!(desktop.bar_returns_by(&free, None, 8_501), Some(8_502));
+        assert_eq!(desktop.bar_returns_by(&free, None, 8_502), None);
+        // Explorer takes the room of all bars away when it starts.
+        desktop.shell_changed_ms = Some(8_000);
+        assert_eq!(desktop.bar_returns_by(&free, None, 8_502), Some(12_000));
+        // Windows would lie below a bar that takes more room than before.
+        for taken in [[165, 18, 2697, 1764], [0, 60, 2880, 1740]] {
+            let displays = room(LEFT, taken);
+            assert_eq!(desktop.bar_returns_by(&displays, quit, 8_150), None);
+        }
+        // Other changes of a display cannot wait.
+        assert_eq!(desktop.bar_returns_by(&free[1..], quit, 8_150), None);
+        let mut scaled = free.clone();
+        scaled[1].dpi_x = 120;
+        assert_eq!(desktop.bar_returns_by(&scaled, quit, 8_150), None);
+    }
+
+    #[test]
+    fn a_script_that_keeps_asking_does_not_hold_up_the_windows() {
+        let mut desktop = DesktopState {
+            displays: room(LEFT, MAIN),
+            ..Default::default()
+        };
+        let free = room(ALL_LEFT, ALL_MAIN);
+        // Twice, because the first time must not count for the second one.
+        for start_ms in [20_000, 90_000] {
+            let waits = |now_ms: &u64| {
+                desktop.noticed_ms = now_ms - 200;
+                let left_ms = Some(now_ms - 100);
+                desktop.bar_returns_by(&free, left_ms, *now_ms).is_some()
+            };
+            let times = (start_ms..).step_by(1_000);
+            assert_eq!(times.take_while(waits).count(), 5);
+        }
+        // Once the bar is back, the next time is a new one.
+        desktop.noticed_ms = 100_000;
+        let (quit, again) = (Some(100_000), Some(104_500));
+        let back = room(LEFT, MAIN);
+        assert_eq!(desktop.bar_returns_by(&free, quit, 100_150), Some(104_000));
+        assert_eq!(desktop.bar_returns_by(&back, quit, 102_400), None);
+        assert_eq!(desktop.bar_returns_by(&free, again, 104_650), Some(108_500));
+    }
+
+    /// A session without windows, hooks and shortcuts.
+    fn quiet_session(displays: Vec<DisplayInfo>, server: CompatWsServer) -> LiveSession {
+        let mut config = MotionConfig::default();
+        config.motion.renderer = Some(crate::config::RendererMode::Hybrid);
+        let origin = Instant::now();
+        let model = desktop_model(&displays, &config).unwrap();
+        LiveSession {
+            bars: Bars {
+                server: Some(server),
+                child: None,
+                binding_mode: ((false, None), None),
+            },
+            windows: WindowRegistry::new(),
+            focus: FocusTracker::default(),
+            activity: Activity {
+                workspace_keys_applied: 0,
+                last_wm_tick: 0,
+                last_input: 0,
+                last_key_seq: 0,
+                command_key_seq: 0,
+                keys_before_command: 0,
+                took_over: false,
+                mouse_was_down: false,
+                looks_left: 0,
+                looked_at: origin,
+                cursor: None,
+                title_foreground: None,
+            },
+            pending_hides: PendingHides::default(),
+            openings: Default::default(),
+            last_settle_poll: origin,
+            wincast_message: None,
+            pacer: CompositorPacer::spawn(|_| {}),
+            renderer: ActiveRenderer::new(&displays, origin, &config, Arc::new(|| {})),
+            origin,
+            desktop: DesktopState {
+                displays,
+                shell: Win32Backend::shell_window(),
+                ..Default::default()
+            },
+            shutdown_flag: Arc::default(),
+            controller: Controller::new(model, Win32Backend::new(), RecoveryJournal::in_memory()),
+            rules: RuleEngine::with_builtin_defaults(Vec::new()).unwrap(),
+            config: Arc::new(config),
+            config_path: None,
+        }
+    }
+
+    #[test]
+    fn a_bar_that_starts_again_changes_nothing() {
+        use tungstenite::client::IntoClientRequest;
+        let config = MotionConfig::default();
+        let model = desktop_model(&room(LEFT, MAIN), &config).unwrap();
+        let state = BarStateSnapshot::from_model(&model, false, &|_| None);
+        let server = CompatWsServer::start("127.0.0.1:0", state, None).unwrap();
+        let mut request = format!("ws://{}", server.local_addr())
+            .into_client_request()
+            .unwrap();
+        let token = format!("Bearer {}", server.session_token());
+        request
+            .headers_mut()
+            .insert("Authorization", token.parse().unwrap());
+        let mut bar = Some(tungstenite::connect(request).unwrap().0);
+
+        let mut session = quiet_session(room(LEFT, MAIN), server);
+        let overlays = |session: &LiveSession| match &session.renderer {
+            ActiveRenderer::Hybrid { compositor, .. } => compositor.overlay_handles(),
+            other => panic!("{:?}", other.mode()),
+        };
+        let first = overlays(&session);
+        assert_eq!(first.len(), 2);
+        let (tx, rx) = mpsc::channel();
+        let elapsed = |session: &LiveSession| session.origin.elapsed().as_nanos() as u64;
+        for (i, (_, displays)) in bar_restart().into_iter().enumerate() {
+            if i == 3 {
+                drop(bar.take());
+                thread::sleep(Duration::from_millis(100));
+            }
+            tx.send(SystemEvent::DisplayChanged).unwrap();
+            let now_ns = elapsed(&session);
+            session.system_events(&rx, now_ns);
+            session.follow_displays(displays, now_ns);
+            assert_eq!(session.desktop.displays, room(LEFT, MAIN), "step {i}");
+        }
+        assert_eq!(session.controller.model().generation(), 0);
+        assert_eq!(overlays(&session), first);
+
+        // This time it stays away. The overlays follow, on the same graphics device.
+        let free = room(ALL_LEFT, ALL_MAIN);
+        let now_ns = elapsed(&session);
+        session.follow_displays(free.clone(), now_ns);
+        assert_ne!(session.desktop.displays, free);
+        let later_ns = session.desktop.refresh_at.unwrap() * 1_000_000;
+        assert!(later_ns > now_ns + 3_000_000_000);
+        session.follow_displays(free.clone(), later_ns);
+        assert_eq!(session.desktop.displays, free);
+        assert_ne!(overlays(&session), first);
+        assert!(session.controller.model().generation() > 0);
+        // A bar that needs room gets it at once.
+        session.follow_displays(room(LEFT, MAIN), later_ns + 1);
+        assert_eq!(session.desktop.displays, room(LEFT, MAIN));
+    }
+
+    #[test]
+    fn the_renderer_that_the_user_wants_gets_a_few_more_tries() {
+        use crate::config::RendererMode;
+        let config = MotionConfig::default();
+        let displays = room(LEFT, MAIN);
+        let model = desktop_model(&displays, &config).unwrap();
+        let state = BarStateSnapshot::from_model(&model, false, &|_| None);
+        let server = CompatWsServer::start("127.0.0.1:0", state, None).unwrap();
+        let mut session = quiet_session(displays.clone(), server);
+        let mut other = config.clone();
+        other.motion.renderer = Some(RendererMode::Legacy);
+        let stand_in = || ActiveRenderer::new(&displays, Instant::now(), &other, Arc::new(|| {}));
+        let waits = |session: &mut LiveSession, now_ms| {
+            session.desktop.refresh_at = None;
+            session.follow_graphics_driver(now_ms);
+            session.desktop.refresh_at.map(|at| at - now_ms)
+        };
+        // It never worked on this PC, so nobody waits for it.
+        let works = std::mem::replace(&mut session.renderer, stand_in());
+        assert_eq!(waits(&mut session, 5_000), None);
+        // It did, and then the driver took longer to start again.
+        session.renderer = works;
+        assert_eq!(waits(&mut session, 6_000), None);
+        for _ in 0..2 {
+            session.renderer = stand_in();
+            let all = [1_000, 2_000, 4_000, 8_000, 16_000].map(Some);
+            for wait in all.into_iter().chain([None, None]) {
+                assert_eq!(waits(&mut session, 7_000), wait);
+            }
+            // Something else is due before.
+            session.desktop.refresh_at = Some(9_000);
+            session.follow_graphics_driver(8_000);
+            assert_eq!(session.desktop.refresh_at, Some(9_000));
+            // One of the tries works, although nothing about the displays has changed.
+            session.follow_displays(displays.clone(), 9_000_000_000);
+            assert_eq!(session.renderer.mode(), RendererMode::Hybrid);
+        }
+        assert_eq!(waits(&mut session, 10_000), None);
+        // The user wants the other one.
+        session.config = Arc::new(other.clone());
+        session.renderer = stand_in();
+        assert_eq!(waits(&mut session, 11_000), None);
+    }
+
+    #[test]
+    fn a_new_explorer_is_watched_for_a_while() {
+        let config = MotionConfig::default();
+        let model = desktop_model(&room(LEFT, MAIN), &config).unwrap();
+        let state = BarStateSnapshot::from_model(&model, false, &|_| None);
+        let server = CompatWsServer::start("127.0.0.1:0", state, None).unwrap();
+        let mut session = quiet_session(room(LEFT, MAIN), server);
+        let shell = session.desktop.shell;
+        session.follow_explorer(shell, 5_000);
+        assert_eq!(session.desktop.refresh_at, None);
+        session.follow_explorer(shell + 8, 6_000);
+        assert_eq!(session.desktop.refresh_at, Some(10_000));
+        session.desktop.refresh_at = None;
+        session.follow_explorer(shell + 8, 10_000);
+        assert_eq!(session.desktop.refresh_at, None);
+        assert_eq!(session.desktop.shell_changed_ms, None);
+    }
+
     #[test]
     fn overlapping_checked_reloads_only_confirm_the_matching_revision_once() {
         use sha2::{Digest, Sha256};

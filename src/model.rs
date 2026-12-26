@@ -407,7 +407,7 @@ pub struct ModelTransition {
     pub reflow_suppressed_by_drag: bool,
 }
 
-/// Authoritative P04 workspace model owning monitors, persistent local workspaces,
+/// The workspace model. It owns monitors, persistent local workspaces,
 /// window modes, handle fingerprints, focus history, drag state, and layout modes.
 #[derive(Clone, Debug)]
 pub struct WorkspaceModel {

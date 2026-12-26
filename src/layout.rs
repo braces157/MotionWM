@@ -23,7 +23,7 @@ pub const DEFAULT_TILE_WEIGHT: u32 = 10_000;
 /// Minimum allowed tile weight so repeated shrinks never collapse a tile.
 pub const MIN_TILE_WEIGHT: u32 = 500;
 
-/// Default logical gaps from docs/DESKTOP.md (12 px inner, 8 px outer at 96 DPI).
+/// Default logical gaps (12 px inner, 8 px outer at 96 DPI).
 pub const DEFAULT_INNER_GAP_LOGICAL_PX: u32 = 12;
 pub const DEFAULT_OUTER_GAP_LOGICAL_PX: u32 = 8;
 

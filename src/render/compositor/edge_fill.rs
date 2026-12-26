@@ -10,34 +10,57 @@
 
 use crate::layout::Rect;
 
-use super::window_node::fitted::{BOTTOM_LOGICAL_PX, EdgeBars, SCROLL_LOGICAL_PX};
+use super::window_node::fitted::{Buttons, EdgeBars, border_px};
 
+/// Holds the border of a window and whatever it blends with.
+const BORDER_LOGICAL_PX: i32 = 3;
+/// The widest scroll bar.
+const SCROLL_LOGICAL_PX: i32 = 18;
+/// Tall enough for an editor's status bar.
+const BOTTOM_LOGICAL_PX: i32 = 26;
 /// How far in from the edge bars to look for the background.
 const DEPTH_LOGICAL_PX: i32 = 96;
 /// The padding that most pages keep between their content and the scroll bar.
 const PADDING_LOGICAL_PX: i32 = 12;
 /// The share of the padding that one color needs to settle a row on its own.
 const PADDING_SHARE: f32 = 0.6;
+/// Less than any padding between a page's content and the edge of the window.
+const BESIDE_LOGICAL_PX: i32 = 6;
 /// Title bars have no such padding. Caption buttons reach the edge.
 const CAPTION_LOGICAL_PX: i32 = 40;
 /// Rules, underlines and highlights thinner than this do not continue.
 const THIN_LOGICAL_PX: i32 = 14;
-/// The tallest strip at the bottom that counts as a status bar.
-const BAR_LOGICAL_PX: i32 = 60;
+/// The strips at the bottom that count as a status bar, from the lowest to the tallest. It
+/// holds a line of text.
+const BAR_LOGICAL_PX: (i32, i32) = (16, 60);
+/// Further than any rule between the page and a status bar.
+const RULE_LOGICAL_PX: i32 = 4;
 /// A photo behind the page changes color all the time. Blending its rows over this
 /// distance keeps it from continuing as stripes.
 const BLEND_LOGICAL_PX: i32 = 64;
-/// Leaves out the window's own border.
-const BORDER_LOGICAL_PX: i32 = 3;
 /// A scroll bar changes color this often from top to bottom, counting its thumb
 /// and arrows. Text does so on every line.
 const SCROLL_BAR_CHANGES: usize = 10;
+/// Taller than a letter. A thumb is, and so is a track.
+const TALL_LOGICAL_PX: i32 = 16;
 /// The share of a row that one color needs before it counts as background.
 const CLEAR_SHARE: f32 = 0.4;
 /// Below a toolbar, whose buttons reach the edge.
 const PAGE_LOGICAL_PX: i32 = 128;
 /// The arrow button at the end of a scroll bar.
 const ARROW_LOGICAL_PX: i32 = 20;
+/// The right end of a title bar: room for the caption buttons and the gap before them, and
+/// the rows below the round corner that show their marks.
+const BUTTONS_LOGICAL_PX: i32 = 200;
+const MARKS_LOGICAL_PX: (i32, i32) = (8, 32);
+/// Where the caption buttons are at any width, so most of it is free space.
+const CLOSE_LOGICAL_PX: i32 = 92;
+/// The widest mark of a caption button, and the largest hole in one.
+const MARK_LOGICAL_PX: (i32, i32) = (16, 4);
+/// The space between the marks of two buttons.
+const APART_LOGICAL_PX: (i32, i32) = (8, 40);
+/// As far from both edges as round corners reach.
+const CORNER_LOGICAL_PX: i32 = 8;
 /// Samples per row. Enough to outvote text without reading every pixel.
 const SAMPLES: usize = 80;
 /// Holds the round corner of a window at any scale up to 300 %, and a bit more.
@@ -86,7 +109,7 @@ pub(super) fn strips(size: (i32, i32), dpi: u32) -> [(i32, i32, i32, i32); 2] {
     };
     let (w, h) = (
         depth(SCROLL_LOGICAL_PX, size.0),
-        depth(BAR_LOGICAL_PX, size.1),
+        depth(BAR_LOGICAL_PX.1, size.1),
     );
     [(size.0 - w, 0, w, size.1), (0, size.1 - h, size.0, h)]
 }
@@ -131,6 +154,13 @@ fn resample(colors: &[Pixel], len: usize) -> Vec<Pixel> {
         .collect()
 }
 
+/// The right end of the title bar, which holds the caption buttons.
+fn buttons_strip(size: (i32, i32), dpi: u32) -> (i32, i32, i32, i32) {
+    let w = scaled(BUTTONS_LOGICAL_PX, dpi).min(size.0);
+    let h = scaled(MARKS_LOGICAL_PX.1, dpi).min(size.1);
+    (size.0 - w, 0, w, h)
+}
+
 fn scaled(logical: i32, dpi: u32) -> i32 {
     logical * if dpi == 0 { 96 } else { dpi as i32 } / 96
 }
@@ -144,32 +174,49 @@ impl EdgeFill {
     ) -> Self {
         let thin = scaled(THIN_LOGICAL_PX, dpi) as usize;
         let padding = scaled(PADDING_LOGICAL_PX, dpi) as usize;
+        let border = scaled(BORDER_LOGICAL_PX, dpi);
         let wide = right.or(bottom).is_some_and(|s| s.wide);
         let scroll = edge(SCROLL_LOGICAL_PX, size.0, dpi) as usize;
-        let mut rows = right.map_or_else(Vec::new, |s| {
-            let body = (s.width - scroll.min(s.width - 1)).max(1);
-            let near = padding.min(body);
-            let caption = scaled(CAPTION_LOGICAL_PX, dpi) as usize;
+        let caption = scaled(CAPTION_LOGICAL_PX, dpi) as usize;
+        // The colors beside a bar of a width, from the last pixels before it.
+        let beside = |s: &Strip, bar: usize, near: usize| {
+            let body = (s.width - bar.min(s.width - 1)).max(1);
+            let near = near.min(body);
             let lines = (0..s.height).map(|y| {
                 let start = y * s.width;
                 let near = (y >= caption).then_some((start + body - near, 1, near));
                 (near, (start, 1, body))
             });
             background(lines, s, thin)
-        });
-        let bars = right.and_then(|s| {
-            let bottom = status_bar(&rows, wide, dpi)?;
+        };
+        let page_of = |s: &Strip, low: Option<i32>| {
             let top = (scaled(PAGE_LOGICAL_PX, dpi) as usize).min(s.height / 3);
-            let end = bottom + scaled(ARROW_LOGICAL_PX, dpi);
-            let page = top..s.height.saturating_sub(end as usize).max(top + 1);
+            let end = low.unwrap_or(0) + scaled(ARROW_LOGICAL_PX, dpi);
+            top..s.height.saturating_sub(end as usize).max(top + 1)
+        };
+        // A scroll bar can be anywhere in here, so this leaves out all of it.
+        let mut rows = right.map_or_else(Vec::new, |s| beside(s, scroll, padding));
+        let bars = right.and_then(|s| {
+            let low = last_strip(&rows, wide, dpi)?;
+            let bar = scroll_bar(s, page_of(s, low), scroll, dpi);
+            // The gap opens right beside the bar. A page can end there with its padding, in
+            // another color than the column before it. A faint thumb changes the color where
+            // the page does not.
+            let nearest = beside(
+                s,
+                bar.max(border) as usize,
+                scaled(BESIDE_LOGICAL_PX, dpi) as usize,
+            );
+            if changes(&nearest, wide) <= changes(&rows, wide) {
+                rows = nearest;
+            }
+            let low = last_strip(&rows, wide, dpi)?;
+            let page = page_of(s, low);
+            let low = low.filter(|&low| is_status_bar(low, page, s, bottom, dpi));
             Some(EdgeBars {
-                right: scroll_bar(
-                    s,
-                    page,
-                    scroll,
-                    edge(BORDER_LOGICAL_PX, size.0, dpi) as usize,
-                ),
-                bottom,
+                right: bar,
+                bottom: low.unwrap_or(border_px(dpi)),
+                caption: None,
             })
         });
         let mut columns = bottom.map_or_else(Vec::new, |s| {
@@ -183,7 +230,7 @@ impl EdgeFill {
             background(lines, s, thin)
         });
         for lines in [&mut rows, &mut columns] {
-            without_border(lines, scaled(BORDER_LOGICAL_PX, dpi) as usize);
+            without_border(lines, border as usize);
             soften(
                 lines,
                 wide,
@@ -201,37 +248,169 @@ impl EdgeFill {
     }
 }
 
-/// How much of the window's bottom moves with its edge: the status bar, or just
-/// the border if there is none. `rows` are the colors along the right edge.
-fn status_bar(rows: &[Pixel], wide: bool, dpi: u32) -> Option<i32> {
+/// How often the color changes along an edge.
+fn changes(colors: &[Pixel], wide: bool) -> usize {
+    let differs = |pair: &&[Pixel]| !similar(pair[0], pair[1], wide);
+    colors.windows(2).filter(differs).count()
+}
+
+/// The height of what may be a status bar: the last strip of one color, if it is as high as
+/// one. `rows` are the colors along the right edge.
+fn last_strip(rows: &[Pixel], wide: bool, dpi: u32) -> Option<Option<i32>> {
     let border = scaled(BORDER_LOGICAL_PX, dpi);
     let above = rows.len().checked_sub(border as usize + 1)?;
     let run = rows[..=above]
         .iter()
         .rev()
         .take_while(|&&row| similar(row, rows[above], wide));
-    let bar = run.count() as i32 + border;
-    Some(if bar <= scaled(BAR_LOGICAL_PX, dpi) {
-        bar
-    } else {
-        border
+    let height = run.count() as i32 + border;
+    let (least, most) = BAR_LOGICAL_PX;
+    let bars = scaled(least, dpi)..=scaled(most, dpi);
+    Some(Some(height).filter(|height| bars.contains(height)))
+}
+
+/// Whether the last `height` rows of a window are a status bar, which moves with its edge.
+/// The free space below the cards of a page has one color too. But it goes on beside them, a
+/// card can reach into it, and nothing is written there. `page` are rows above it.
+fn is_status_bar(
+    height: i32,
+    page: std::ops::Range<usize>,
+    right: &Strip,
+    bottom: Option<&Strip>,
+    dpi: u32,
+) -> bool {
+    let (rule, border) = (
+        scaled(RULE_LOGICAL_PX, dpi) as usize,
+        scaled(BORDER_LOGICAL_PX, dpi) as usize,
+    );
+    let edge = |s: &Strip| s.height.saturating_sub(height as usize);
+    // A scroll bar can have the color of the status bar, but it has a thumb as well.
+    let beside = border..(border + scaled(PADDING_LOGICAL_PX, dpi) as usize / 2).min(right.width);
+    let below = (edge(right) + rule).min(right.height - 1);
+    let goes_on = |i: &usize| {
+        let at = |y: usize| right.px[y * right.width + right.width - 1 - i];
+        let mut rows = page.clone().step_by(rule);
+        rows.all(|y| similar(at(y), at(below), right.wide))
+    };
+    if beside.clone().filter(goes_on).count() * 2 > beside.len() {
+        return false;
+    }
+    let Some(s) = bottom else {
+        return true;
+    };
+    let above = edge(s).saturating_sub(rule) * s.width;
+    let below = (edge(s) + rule).min(s.height - 1) * s.width;
+    let mut votes: Vec<_> = s.px[below..below + s.width]
+        .iter()
+        .map(|&px| (key(px, s.wide), px))
+        .collect();
+    let Some((color, _)) = most_common(&mut votes) else {
+        return false;
+    };
+    let crosses = |x: &usize| {
+        let px = s.px[below + x];
+        !similar(px, color, s.wide) && similar(px, s.px[above + x], s.wide)
+    };
+    let inner = below..(s.height - border.min(s.height)) * s.width;
+    let is_ink = |px: &Pixel| apart(*px, color, s.wide) > 20;
+    // A twentieth of the width is less than a card has.
+    (0..s.width).filter(crosses).count() * 20 < s.width
+        && s.px.get(inner).is_some_and(|px| px.iter().any(is_ink))
+}
+
+/// Where the caption buttons are, on a picture of [`buttons_strip`]. An app can draw its
+/// own ones of any size, and its title can reach up to them. Each one is a small mark with
+/// free space around it, so the leftmost one begins half of a gap before its mark.
+fn caption_buttons(strip: &Strip, dpi: u32) -> Option<Buttons> {
+    let px = |logical: i32| scaled(logical, dpi) as usize;
+    let border = px(BORDER_LOGICAL_PX);
+    let inner = strip.width.checked_sub(border).filter(|&inner| inner > 0)?;
+    let rows = px(MARKS_LOGICAL_PX.0).min(strip.height)..strip.height;
+    let mut is_filled = vec![false; inner];
+    let mut votes = Vec::with_capacity(px(CLOSE_LOGICAL_PX));
+    for y in rows {
+        let row = &strip.px[y * strip.width..][..inner];
+        votes.clear();
+        let end = &row[inner.saturating_sub(px(CLOSE_LOGICAL_PX))..];
+        votes.extend(end.iter().map(|&px| (key(px, strip.wide), px)));
+        // A row without a color of its own has a picture behind the buttons.
+        let (free, count) = most_common(&mut votes)?;
+        if (count as f32) < votes.len() as f32 * CLEAR_SHARE {
+            return None;
+        }
+        for (filled, &px) in is_filled.iter_mut().zip(row) {
+            *filled |= apart(px, free, strip.wide) > 20;
+        }
+    }
+    // Where marks start and end, counted from the right edge of the window.
+    let mut marks: Vec<(usize, usize)> = Vec::new();
+    for x in (0..inner).rev().filter(|&x| is_filled[x]) {
+        let at = strip.width - 1 - x;
+        match marks.last_mut() {
+            Some(mark) if at - mark.1 <= px(MARK_LOGICAL_PX.1) => mark.1 = at + 1,
+            _ => marks.push((at, at + 1)),
+        }
+    }
+    let (least, most) = (px(APART_LOGICAL_PX.0), px(APART_LOGICAL_PX.1));
+    let (mut end, mut gap, mut count) = (0, 0, 0);
+    for &(from, until) in marks.iter().take(3) {
+        let is_button = until - from <= px(MARK_LOGICAL_PX.0) && from - end <= most;
+        if !is_button || count > 0 && from - end < least {
+            break;
+        }
+        // The last one can be closer to the edge than to the next one.
+        gap = if count == 0 { 2 * from } else { from - end };
+        (end, count) = (until, count + 1);
+    }
+    let free = marks.get(count).map_or(strip.width, |mark| mark.0);
+    // Less than three stand alone, or else something hides the others.
+    let is_all = count == 3 || count > 0 && free - end > most;
+    is_all.then(|| Buttons {
+        width: (end + gap / 2).min(free) as i32,
+        free: free as i32,
     })
 }
 
-/// How many columns at the right edge belong to a scroll bar or to empty page.
-/// The desktop can shine through the outermost ones.
-fn scroll_bar(strip: &Strip, rows: std::ops::Range<usize>, most: usize, border: usize) -> i32 {
-    let calm = |x: usize| {
-        let at = |y: usize| strip.px[y * strip.width + x];
-        let changes = rows
-            .clone()
-            .skip(1)
+/// How many columns at the right edge belong to a scroll bar, or just to the border if there
+/// is none. Empty space there is no bar: the page's color continues it better, and at
+/// another size of the window it can hold text.
+fn scroll_bar(strip: &Strip, rows: std::ops::Range<usize>, most: usize, dpi: u32) -> i32 {
+    let border = scaled(BORDER_LOGICAL_PX, dpi) as usize;
+    let tall = scaled(TALL_LOGICAL_PX, dpi) as usize;
+    let padding = scaled(PADDING_LOGICAL_PX, dpi) as usize;
+    // Lengths and colors of what a column shows from top to bottom.
+    let column = |x: usize| {
+        let mut runs: Vec<(usize, Pixel)> = Vec::new();
+        let mut above = None;
+        for y in rows.clone() {
+            let px = strip.px[y * strip.width + x];
             // Text is stronger than the photo that a page may have behind it.
-            .filter(|&y| apart(at(y), at(y - 1), strip.wide) > 20);
-        changes.count() <= SCROLL_BAR_CHANGES
+            match runs.last_mut() {
+                Some(run) if above.is_some_and(|a| apart(px, a, strip.wide) <= 20) => run.0 += 1,
+                _ => runs.push((1, px)),
+            }
+            above = Some(px);
+        }
+        runs
     };
-    let inner = (0..strip.width).rev().take(most).skip(border);
-    ((border + inner.take_while(|&x| calm(x)).count()) as i32).max(1)
+    let tall_colors = |runs: &[(usize, Pixel)]| -> Vec<Pixel> {
+        let tall = runs.iter().filter(|run| run.0 >= tall);
+        tall.map(|run| run.1).collect()
+    };
+    let page = tall_colors(&column(strip.width.saturating_sub(most + padding / 2 + 1)));
+    let is_new = |px: &Pixel| page.iter().all(|&p| apart(*px, p, strip.wide) > 20);
+    let mut bar = border_px(dpi);
+    for i in border..most.min(strip.width) {
+        let runs = column(strip.width - 1 - i);
+        if runs.len() > SCROLL_BAR_CHANGES + 1 {
+            break;
+        }
+        // A thumb or a track has a color of its own over a length that no letter has.
+        if tall_colors(&runs).iter().any(is_new) {
+            bar = i as i32 + 1;
+        }
+    }
+    bar
 }
 
 /// The first index, step and length of a run of pixels.
@@ -397,6 +576,16 @@ fn channels(px: Pixel, wide: bool) -> [f32; 3] {
     }
 }
 
+/// How bright a color is, as light from 0 to 1. `white` is as bright as white in half floats.
+pub(in crate::render::compositor) fn light(px: Pixel, wide: bool, white: f32) -> f32 {
+    let [r, g, b] = channels(px, wide).map(|v| match (wide, v / 255.0) {
+        (true, _) => v / white,
+        (false, v) if v <= 0.04045 => v / 12.92,
+        (false, v) => ((v + 0.055) / 1.055).powf(2.4),
+    });
+    (0.25 * r + 0.5 * g + 0.25 * b).clamp(0.0, 1.0)
+}
+
 fn with_channels(px: Pixel, [r, g, b]: [f32; 3], wide: bool) -> Pixel {
     if wide {
         let [r, g, b] = [r, g, b].map(|v| u64::from(f32_to_half(v)));
@@ -475,6 +664,7 @@ pub(super) use active::*;
 mod active {
     use super::*;
     use crate::layout::WindowId;
+    use crate::render::compositor::window_node::fitted::SeenBars;
     use crate::render::compositor::window_node::frame::Corner;
     use crate::render::d3d11::D3d11Context;
     use crate::win32::Win32Backend;
@@ -620,11 +810,11 @@ mod active {
         }
     }
 
-    /// Both edges of a captured window on their way from the GPU.
+    /// Both edges and the caption buttons of a captured window on their way from the GPU.
     struct SentEdges {
         from: Wanted,
-        strips: [SentStrip; 2],
-        read: [Option<Strip>; 2],
+        strips: [SentStrip; 3],
+        read: [Option<Strip>; 3],
     }
 
     /// More would only pile up copies of windows that keep changing.
@@ -742,7 +932,7 @@ mod active {
     #[derive(Default)]
     pub(in crate::render::compositor) struct EdgeFills {
         known: HashMap<WindowId, Vec<Known>>,
-        bars: HashMap<WindowId, EdgeBars>,
+        bars: HashMap<WindowId, SeenBars>,
         /// The corner of a window and the scale the window had then.
         /// For every scale that the window has been seen at.
         corners: HashMap<(WindowId, u32), Corner>,
@@ -759,7 +949,7 @@ mod active {
     impl EdgeFills {
         pub fn learn(&mut self, window: WindowId, title: u64, mut fill: EdgeFill) {
             if let Some(bars) = fill.bars {
-                self.bars.insert(window, bars);
+                self.bars.entry(window).or_default().learn(fill.size, bars);
             }
             let sizes = self.known.entry(window).or_default();
             let same = |k: &Known| k.fill.size == fill.size && k.title == title;
@@ -795,8 +985,8 @@ mod active {
             self.landed.retain(|w| w.window != window);
         }
 
-        pub fn bars(&self, window: WindowId) -> Option<EdgeBars> {
-            self.bars.get(&window).copied()
+        pub fn bars(&self, window: WindowId) -> Option<&SeenBars> {
+            self.bars.get(&window)
         }
 
         /// Whether a resting window should be looked at. Asks a few times at most.
@@ -812,6 +1002,17 @@ mod active {
         /// The corner of the window, if it was measured at this scale.
         pub fn corner(&self, window: WindowId, dpi: u32) -> Option<Corner> {
             self.corners.get(&(window, dpi)).copied()
+        }
+
+        /// How bright the window is at its upper, lower left and lower right corners.
+        pub fn corner_light(&self, window: WindowId, dpi: u32, white: f32) -> Option<[f32; 3]> {
+            let both = |k: &&Known| !k.fill.right.is_empty() && !k.fill.bottom.is_empty();
+            let fill = &self.known.get(&window)?.iter().rev().find(both)?.fill;
+            let near = scaled(CORNER_LOGICAL_PX, dpi) as usize;
+            let (rows, columns) = (&fill.right, &fill.bottom);
+            let far = columns.len().checked_sub(near + 1)?;
+            let corners = [rows.get(near)?, columns.get(near)?, &columns[far]];
+            Some(corners.map(|&px| light(px, fill.wide, white)))
         }
 
         /// Whether the window has a dark title bar. A closed window keeps its last answer.
@@ -914,13 +1115,15 @@ mod active {
                 self.sent.remove(0);
             }
             let size = (from.frame.width, from.frame.height);
-            let [right, bottom] =
-                strips(size, from.dpi).map(|part| SentStrip::send(gpu, texture, part));
-            if let (Ok(right), Ok(bottom)) = (right, bottom) {
+            let [right, bottom] = strips(size, from.dpi);
+            let parts = [right, bottom, buttons_strip(size, from.dpi)];
+            if let [Ok(right), Ok(bottom), Ok(buttons)] =
+                parts.map(|part| SentStrip::send(gpu, texture, part))
+            {
                 self.sent.push(SentEdges {
                     from,
-                    strips: [right, bottom],
-                    read: [None, None],
+                    strips: [right, bottom, buttons],
+                    read: [None, None, None],
                 });
             }
         }
@@ -937,10 +1140,13 @@ mod active {
                         *read = result.ok();
                     }
                 }
-                if let [Some(right), Some(bottom)] = &edges.read {
+                if let [Some(right), Some(bottom), Some(buttons)] = &edges.read {
                     let from = edges.from;
                     let size = (from.frame.width, from.frame.height);
-                    let fill = EdgeFill::from_strips(size, from.dpi, Some(right), Some(bottom));
+                    let mut fill = EdgeFill::from_strips(size, from.dpi, Some(right), Some(bottom));
+                    if let Some(bars) = &mut fill.bars {
+                        bars.caption = caption_buttons(buttons, from.dpi);
+                    }
                     self.learn(from.window, from.title, fill);
                     self.landed.push(from);
                 } else if !failed {
@@ -1241,7 +1447,7 @@ mod tests {
             let worst = (60..380).map(step).max().unwrap();
             assert!(worst <= 2, "a stripe of {worst} levels, wide: {wide}");
             assert!(apart(fill.right[60], fill.right[380], wide) > 30);
-            assert_eq!(fill.bars.unwrap().right, SCROLL_LOGICAL_PX);
+            assert_eq!(fill.bars.unwrap().right, 14);
         }
     }
 
@@ -1264,11 +1470,69 @@ mod tests {
             fill.bars.unwrap().bottom
         };
         assert_eq!(app(22), 22);
-        assert_eq!(app(0), BORDER_LOGICAL_PX);
+        assert_eq!(app(0), border_px(96));
         // A large footer is part of the page.
-        assert_eq!(app(150), BORDER_LOGICAL_PX);
+        assert_eq!(app(150), border_px(96));
         let unknown = EdgeFill::from_strips((900, 400), 96, None, None);
         assert_eq!(unknown.bars, None);
+    }
+
+    #[test]
+    fn a_strip_without_text_or_with_a_card_across_it_is_no_status_bar() {
+        const CARD: Pixel = 0xff60_6878;
+        let bar = |bottom: Option<&dyn Fn(usize, usize) -> Pixel>| {
+            let right = strip(114, 400, |_, y| if y >= 376 { STATUS } else { PAGE });
+            let bottom = bottom.map(|paint| strip(900, 156, paint));
+            let fill = EdgeFill::from_strips((900, 400), 96, Some(&right), bottom.as_ref());
+            fill.bars.unwrap().bottom
+        };
+        // A sidebar can have the color of the bar.
+        let is_text = |x: usize, y: usize| (140..146).contains(&y) && x < 200 && x % 5 < 2;
+        let editor = |x: usize, y: usize| match y {
+            _ if is_text(x, y) => TEXT,
+            132.. => STATUS,
+            _ if x < 400 => STATUS,
+            _ => PAGE,
+        };
+        assert_eq!(bar(Some(&editor)), 24);
+        assert_eq!(bar(None), 24, "only the height moves the bar");
+        let card = |x: usize, y: usize| match y {
+            _ if is_text(x, y) => TEXT,
+            0..150 if (300..500).contains(&x) => CARD,
+            _ => editor(x, y),
+        };
+        assert_eq!(bar(Some(&card)), border_px(96));
+        let empty = |_: usize, y: usize| if y >= 132 { STATUS } else { PAGE };
+        assert_eq!(bar(Some(&empty)), border_px(96));
+    }
+
+    #[test]
+    fn the_free_space_around_the_columns_of_a_page_is_no_status_bar() {
+        // The last column ends before the right and the bottom edge.
+        let page = |around: Pixel| {
+            let right = strip(114, 400, |x, y| match x < 96 && y < 376 {
+                true => PAGE,
+                false => around,
+            });
+            let fill = EdgeFill::from_strips((900, 400), 96, Some(&right), None);
+            fill.bars.unwrap()
+        };
+        assert_eq!(page(TITLE).bottom, border_px(96));
+        // An old scroll bar has the color of the status bar, and a thumb.
+        let app = strip(114, 400, |x, y| match (x, y) {
+            (97.., 200..260) => TEXT,
+            (97.., _) | (_, 376..) => STATUS,
+            _ => PAGE,
+        });
+        let fill = EdgeFill::from_strips((900, 400), 96, Some(&app), None);
+        assert_eq!(
+            fill.bars,
+            Some(EdgeBars {
+                right: 17,
+                bottom: 24,
+                caption: None,
+            })
+        );
     }
 
     #[test]
@@ -1320,11 +1584,38 @@ mod tests {
     }
 
     #[test]
+    fn a_page_continues_past_the_column_before_its_padding() {
+        // Close enough to the page not to count as a scroll bar.
+        const COLUMN: Pixel = 0xff50_5768;
+        let app = |is_column: &dyn Fn(usize, usize) -> bool| {
+            let part = strip(114, 500, |x, y| match y {
+                0..32 => TITLE,
+                _ if is_column(x, y) => COLUMN,
+                _ => PAGE,
+            });
+            let fill = EdgeFill::from_strips((900, 500), 96, Some(&part), None);
+            assert_eq!(fill.bars.unwrap().right, border_px(96));
+            fill.right
+        };
+        for padding in [8, 12, 18, 24] {
+            let board = app(&|x, y| x < 114 - padding && (60..470).contains(&y));
+            assert!(board[32..].iter().all(|&p| p == PAGE), "{padding}");
+        }
+        // A faint thumb of a scroll bar lies in the same place.
+        let thumb = app(&|x, y| x >= 104 && (32..200).contains(&y));
+        assert!(thumb[32..].iter().all(|&p| p == PAGE));
+        // What reaches the edge is a part of the page there.
+        let panel = app(&|_, y| y < 300);
+        assert_eq!((panel[200], panel[400]), (COLUMN, PAGE));
+    }
+
+    #[test]
     fn a_wide_card_above_the_status_bar_is_not_the_page() {
         const CARD: Pixel = 0xff60_6060;
         let right = strip(114, 500, |_, y| if y >= 460 { STATUS } else { PAGE });
         // Most of the width, and most of the depth, but not the last few pixels.
         let bottom = strip(600, 156, |x, y| match (x, y) {
+            (20..80, 130..140) if x % 5 < 2 => TEXT,
             (_, 116..) => STATUS,
             (60..540, ..96) => CARD,
             _ => PAGE,
@@ -1351,8 +1642,97 @@ mod tests {
         };
         assert_eq!(app(12), 12);
         // Text up to the edge stays with its line.
-        assert_eq!(app(0), BORDER_LOGICAL_PX);
-        assert_eq!(app(40), SCROLL_LOGICAL_PX);
+        assert_eq!(app(0), border_px(96));
+        assert_eq!(app(17), 17);
+        // Anything that wide is a part of the page.
+        assert_eq!(app(40), border_px(96));
+    }
+
+    /// The lines of a terminal end anywhere, and only some of them reach the edge.
+    #[test]
+    fn a_few_lines_of_text_at_the_edge_are_not_a_scroll_bar() {
+        let bar = |lines: usize, thumb: bool| {
+            let part = strip(114, 500, move |x, y| {
+                let (line, in_line) = (y / 20, y % 20 < 13);
+                let ink = x % 8 < 6 && (x * 5 + y * 3) % 7 < 3;
+                // It lies above the text, like the thin ones that only show up at times.
+                let is_thumb = thumb && (104..111).contains(&x) && (150..260).contains(&y);
+                if is_thumb || in_line && ink && (9..9 + lines).contains(&line) {
+                    TEXT
+                } else {
+                    PAGE
+                }
+            });
+            let fill = EdgeFill::from_strips((900, 500), 96, Some(&part), None);
+            fill.bars.unwrap().right
+        };
+        for lines in [0, 2, 3, 4, 8, 14] {
+            assert_eq!(bar(lines, false), border_px(96), "{lines}");
+        }
+        assert_eq!(bar(0, true), 10);
+        assert_eq!(bar(2, true), 10);
+    }
+
+    /// The end of a title bar with buttons of one width. Their marks are 10 px wide, and the
+    /// title ends some way from the edge.
+    fn title_bar(buttons: usize, width: usize, title: usize) -> Strip {
+        strip(200, 32, move |x, y| {
+            let at = 199 - x;
+            let is_mark = at / width < buttons
+                && at % width + 5 >= width / 2
+                && at % width < width / 2 + 5
+                && (11..21).contains(&y);
+            let is_title = at >= title && (at - title) % 7 < 5 && (10..22).contains(&y);
+            if is_mark || is_title { TEXT } else { TITLE }
+        })
+    }
+
+    #[test]
+    fn caption_buttons_end_where_the_title_can_begin() {
+        let width = |bar: &Strip| caption_buttons(bar, 96).map(|buttons| buttons.width);
+        // Those of Windows, and smaller ones of an app.
+        for button in [28, 32, 46] {
+            for title in [button * 3 + 60, button * 3 + 8, button * 3] {
+                let bar = title_bar(3, button, title);
+                assert_eq!(width(&bar), Some(button as i32 * 3), "{button}, {title}");
+                let free = caption_buttons(&bar, 96).map(|buttons| buttons.free);
+                assert_eq!(free, Some(title as i32), "{button}");
+            }
+        }
+        // A title can come closer than another button would.
+        assert_eq!(width(&title_bar(3, 46, 130)), Some(130));
+        // Only one button, and then nothing for a while.
+        assert_eq!(width(&title_bar(1, 46, 150)), Some(46));
+        assert_eq!(width(&title_bar(1, 46, 60)), None);
+        assert_eq!(width(&title_bar(0, 46, 20)), None);
+        assert_eq!(width(&title_bar(0, 46, 200)), None);
+    }
+
+    #[test]
+    fn caption_buttons_that_cannot_be_told_have_no_width() {
+        // The pointer is on the left one, or on the one at the edge.
+        for at in [92..138, 0..46] {
+            let mut bar = title_bar(3, 46, 160);
+            for (i, px) in bar.px.iter_mut().enumerate() {
+                if at.contains(&(199 - i % 200)) && *px == TITLE {
+                    *px = STATUS;
+                }
+            }
+            assert_eq!(caption_buttons(&bar, 96), None, "{at:?}");
+        }
+        let photo = strip(200, 32, |x, y| {
+            0xff00_0000 | ((x * 7919 + y * 104_729) as u64 & 0xff_ffff)
+        });
+        assert_eq!(caption_buttons(&photo, 96), None);
+        // The border and the round corner of the window are no buttons, and neither is a line
+        // below the title bar.
+        let empty = strip(350, 56, |x, y| match (349 - x, y) {
+            (0..2, _) | (_, 0..2) | (_, 52) => STATUS,
+            (a, b) if a + b < 14 => 0,
+            _ => TITLE,
+        });
+        assert_eq!(caption_buttons(&empty, 168), None);
+        assert_eq!(caption_buttons(&strip(3, 3, |_, _| TITLE), 168), None);
     }
 
     #[test]

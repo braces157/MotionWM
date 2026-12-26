@@ -39,6 +39,11 @@ pub enum ManagerCommand {
         workspace: Option<u8>,
         floating: Option<Rect>,
     },
+    /// An app has told how small its window can get, after the window has opened.
+    LearnMinimum {
+        window: WindowId,
+        size: (i32, i32),
+    },
     CloseWindow {
         window: Option<WindowId>,
     },
@@ -238,6 +243,9 @@ impl CommandDispatcher {
                 floating,
             } => {
                 model.open_window(window, handle, monitor, workspace, floating)?;
+            }
+            ManagerCommand::LearnMinimum { window, size } => {
+                model.set_min_size(window, Some(size))?;
             }
             ManagerCommand::CloseWindow { window } => {
                 let _ = model.close_window(window)?;

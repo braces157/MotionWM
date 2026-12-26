@@ -31,7 +31,7 @@ Open an app and it takes its place. Close it and the others fill the space. You 
 - **Groups and floating windows.** Put several apps in one tile with tabs, or float one above the rest.
 - **App rules.** Send an app to a workspace, float it, or leave it alone, by process, class or title.
 - **Your windows come back.** After a restart, open apps return to their workspace, order and size. If a session ends badly, the next start brings hidden windows back.
-- **Bring your own bar.** Works with bars that speak the GlazeWM protocol, such as YASB, Zebar and Caelestia.
+- **Bring your own bar.** Works with bars that speak the GlazeWM protocol, such as YASB, Zebar and Caelestia. Restart the bar whenever you like, your windows stay in place.
 
 ## Install
 
@@ -110,6 +110,7 @@ MotionWM is young. A few things to know:
 - The animations use a Windows preview interface that Microsoft does not document. If a Windows update removes it, windows still tile, without this motion.
 - Shortcuts do not reach MotionWM while a program that runs as administrator has the focus. [Run MotionWM elevated](docs/install.md#shortcuts-in-elevated-apps) if you need that.
 - See-through windows cost more graphics power. On a large HDR display with integrated graphics, their motion is less smooth.
+- Dialogs, small helper windows and videos in the corner disappear for a moment while tiles move.
 
 ## Documentation
 
@@ -120,6 +121,7 @@ MotionWM is young. A few things to know:
 | [Motion](docs/motion.md) | Durations, easing, and how the animations work |
 | [Installing and starting](docs/install.md) | Source install, start at sign-in, status bars, what a restart restores |
 | [Recovery](docs/rollback.md) | Stop MotionWM and get hidden windows back |
+| [Changelog](CHANGELOG.md) | What is new in each version |
 
 ## Build from source
 

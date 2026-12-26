@@ -157,7 +157,15 @@ pub trait PlatformBackend {
     /// Lets Chromium windows paint although other windows cover them, or stops that.
     fn wake_covered(&mut self, _on: bool) {}
     fn focus_window(&mut self, fp: HandleFingerprint) -> Result<(), PlatformError>;
+    /// Gives the keyboard to a window that this manager has hidden and is about to show.
+    fn focus_hidden(&mut self, fp: HandleFingerprint) -> Result<(), PlatformError> {
+        self.focus_window(fp)
+    }
     fn foreground_hwnd(&self) -> Option<isize>;
+    /// Whether no window that the user can see has the keyboard.
+    fn is_keyboard_lost(&self) -> bool {
+        false
+    }
 
     /// Moves OS foreground to the desktop shell when switching to an empty workspace
     /// so keystrokes never target an invisible cloaked window and Windows does not
@@ -190,6 +198,8 @@ pub struct Win32Backend {
     unanswered: std::collections::HashMap<HandleFingerprint, (bool, std::time::Instant)>,
     /// When the current command began to wait for apps, and how long it has waited.
     waited: Option<(std::time::Instant, std::time::Duration)>,
+    /// How small some windows can get, for those that were asked before.
+    minimum_sizes: std::collections::HashMap<HandleFingerprint, Option<(i32, i32)>>,
 }
 
 /// How long a command waits for apps to hide or show their windows, all of them together.
@@ -199,6 +209,9 @@ const ANSWER_TIME: std::time::Duration = std::time::Duration::from_millis(8);
 /// A request waits for the app. It is not repeated before this.
 #[cfg(windows)]
 const ASK_AGAIN: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long a command waits for a window to tell how small it can get.
+#[cfg(windows)]
+const MINIMUM_SIZE_MS: u32 = 15;
 /// Later than this, it is another command.
 #[cfg(windows)]
 const COMMAND_TIME: std::time::Duration = std::time::Duration::from_millis(100);
@@ -247,6 +260,70 @@ impl Win32Backend {
             let at = all.iter().position(|&h| h == hwnd(w));
             std::cmp::Reverse(at.unwrap_or(usize::MAX))
         });
+    }
+
+    /// Whether the user sees a window on this display that is none of these, for example a
+    /// dialog or a video in the corner. Windows below all of these do not count.
+    pub fn shows_others(area: Rect, these: &[isize]) -> bool {
+        use windows::Win32::Foundation::{HWND, LPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::EnumWindows;
+        use windows::core::BOOL;
+
+        unsafe extern "system" fn each(hwnd: HWND, all: LPARAM) -> BOOL {
+            unsafe { &mut *(all.0 as *mut Vec<isize>) }.push(hwnd.0 as isize);
+            true.into()
+        }
+        let mut all: Vec<isize> = Vec::with_capacity(512);
+        let _ = unsafe { EnumWindows(Some(each), LPARAM(&raw mut all as isize)) };
+        let last = all.iter().rposition(|h| these.contains(h));
+        let front = &all[..last.unwrap_or(all.len())];
+        front
+            .iter()
+            .any(|&h| !these.contains(&h) && Self::is_in_sight(h, area))
+    }
+
+    fn is_in_sight(hwnd: isize, area: Rect) -> bool {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GetClassNameW, GetWindowLongW, IsIconic, IsWindowVisible,
+            WS_EX_TRANSPARENT,
+        };
+        /// A hidden taskbar still shows an edge.
+        const EDGE_PX: i32 = 8;
+
+        let h = HWND(hwnd as *mut _);
+        let shows = unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() };
+        // Those that let clicks through are decoration, for example an outline.
+        if !shows
+            || unsafe { GetWindowLongW(h, GWL_EXSTYLE) } as u32 & WS_EX_TRANSPARENT.0 != 0
+            || shell::cloak_state(h).is_ok_and(|state| state != 0)
+            || Self::opacity(hwnd) == 0
+            || Self::current_pid(hwnd) == Some(std::process::id())
+        {
+            return false;
+        }
+        let overlaps = Self::raw_window_rect(hwnd).is_some_and(|r| {
+            let width = r.right().min(area.right()) - r.left().max(area.left());
+            let height = r.bottom().min(area.bottom()) - r.top().max(area.top());
+            width > EDGE_PX && height > EDGE_PX
+        });
+        if !overlaps {
+            return false;
+        }
+        let mut class = [0u16; 64];
+        let len = unsafe { GetClassNameW(h, &mut class) }.max(0) as usize;
+        let class = String::from_utf16_lossy(&class[..len]);
+        // The desktop, and the shell that stays above the overlay.
+        !["Progman", "WorkerW", "CaelestiaShellWnd"].contains(&class.as_str())
+    }
+
+    /// Keeps the answer of a window about its smallest size, for the command that opens it.
+    pub fn remember_minimum_size(&mut self, fp: HandleFingerprint, size: Option<(i32, i32)>) {
+        self.minimum_sizes.insert(fp, size);
+    }
+
+    pub fn forget_minimum_size(&mut self, fp: HandleFingerprint) {
+        self.minimum_sizes.remove(&fp);
     }
 
     /// `windows` from top to bottom, without those whose own dialogs are still visible.
@@ -360,6 +437,7 @@ impl Win32Backend {
             preview_sign: None,
             unanswered: Default::default(),
             waited: None,
+            minimum_sizes: Default::default(),
         }
     }
 
@@ -384,6 +462,12 @@ impl Win32Backend {
             && !self.is_window_hidden(fp.hwnd)
             && !self.is_window_minimized(fp.hwnd)
             && self.is_uncloaked(fp.hwnd)
+    }
+
+    /// The window that Explorer draws the desktop in, or 0 while Explorer does not run.
+    pub fn shell_window() -> isize {
+        use windows::Win32::UI::WindowsAndMessaging::GetShellWindow;
+        unsafe { GetShellWindow() }.0 as isize
     }
 
     pub fn current_pid(hwnd: isize) -> Option<u32> {
@@ -412,6 +496,65 @@ impl Win32Backend {
         let mut r = RECT::default();
         unsafe { GetWindowRect(HWND(hwnd as *mut _), &mut r) }.ok()?;
         Some(Rect::from_ltrb(r.left, r.top, r.right, r.bottom))
+    }
+
+    /// Where the page starts in a window of Chromium, in pixels from the top of its frame.
+    /// The tabs and the toolbar of a browser are above it. Chromium keeps a window for screen
+    /// readers over each page.
+    pub fn page_top(hwnd: isize) -> Option<i32> {
+        // Windows moves a window and its page one after the other, and every call can read
+        // the places of the two in between. Such a wrong answer does not come twice in a row.
+        let mut last = Self::read_page_top(hwnd);
+        for _ in 0..4 {
+            let again = Self::read_page_top(hwnd);
+            if again == last {
+                break;
+            }
+            last = again;
+        }
+        last
+    }
+
+    fn read_page_top(hwnd: isize) -> Option<i32> {
+        use windows::Win32::Foundation::{HWND, POINT, RECT};
+        use windows::Win32::Graphics::Gdi::MapWindowPoints;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            FindWindowExW, GetClientRect, GetWindowInfo, IsWindowVisible, WINDOWINFO,
+        };
+        use windows::core::w;
+
+        let parent = HWND(hwnd as *mut _);
+        let mut info = WINDOWINFO {
+            cbSize: std::mem::size_of::<WINDOWINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe { GetWindowInfo(parent, &mut info) }.ok()?;
+        let client_top = info.rcClient.top - info.rcWindow.top;
+        let place = |page: HWND| {
+            let (mut size, mut corner) = (RECT::default(), [POINT::default()]);
+            unsafe {
+                GetClientRect(page, &mut size).ok()?;
+                MapWindowPoints(Some(page), Some(parent), &mut corner);
+            }
+            let area = i64::from(size.right) * i64::from(size.bottom);
+            Some((area, client_top + corner[0].y))
+        };
+        let next = |previous: Option<HWND>| unsafe {
+            FindWindowExW(
+                Some(parent),
+                previous,
+                w!("Chrome_RenderWidgetHostHWND"),
+                None,
+            )
+            .ok()
+        };
+        let pages = std::iter::successors(next(None), |page| next(Some(*page)))
+            .take(16)
+            .filter(|page| unsafe { IsWindowVisible(*page) }.as_bool())
+            .filter_map(place);
+        // A browser can have another one in a side panel.
+        let (_, top) = pages.max_by_key(|&(area, _)| area)?;
+        Some(top.max(0))
     }
 
     pub fn caption_hidden_by_manager(hwnd: isize) -> bool {
@@ -450,6 +593,29 @@ impl Win32Backend {
             return None;
         }
         Some(String::from_utf16_lossy(&buf[..len as usize]))
+    }
+
+    /// The path of a program, if Windows knows it. The error means that this process may
+    /// not ask.
+    pub fn process_path(pid: u32) -> windows::core::Result<Option<String>> {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{
+            OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+            QueryFullProcessImageNameW,
+        };
+        use windows::core::PWSTR;
+
+        let mut path = [0u16; 512];
+        let mut len = path.len() as u32;
+        unsafe {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)?;
+            let out = PWSTR(path.as_mut_ptr());
+            let asked = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, out, &mut len);
+            let _ = CloseHandle(process);
+            Ok(asked
+                .is_ok()
+                .then(|| String::from_utf16_lossy(&path[..len as usize])))
+        }
     }
 
     fn process_name_from_toolhelp(pid: u32) -> Option<String> {
@@ -522,26 +688,69 @@ impl Win32Backend {
         Ok(())
     }
 
+    /// A cheap first look at a window that was just made: it has a frame that can be
+    /// resized or a caption, and it belongs to no other window.
+    pub fn may_become_app_window(hwnd: isize) -> bool {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetWindow, GetWindowLongW, WS_CAPTION, WS_CHILD,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_THICKFRAME,
+        };
+        let h = HWND(hwnd as *mut _);
+        let style = unsafe { GetWindowLongW(h, GWL_STYLE) } as u32;
+        let ex_style = unsafe { GetWindowLongW(h, GWL_EXSTYLE) } as u32;
+        style & WS_CHILD.0 == 0
+            && (style & WS_THICKFRAME.0 != 0 || style & WS_CAPTION.0 == WS_CAPTION.0)
+            && ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) == 0
+            && !unsafe { GetWindow(h, GW_OWNER) }.is_ok_and(|owner| !owner.0.is_null())
+            && Self::raw_window_rect(hwnd).is_some_and(|r| r.width > 100 && r.height > 60)
+    }
+
+    /// Lets Windows fade and zoom this window when it opens, closes or gets minimized, or
+    /// stops that. To affect the opening, this has to come before the window shows.
+    pub fn allow_transitions(hwnd: isize, allowed: bool) {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Graphics::Dwm::{
+            DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute,
+        };
+        let disabled = windows::core::BOOL::from(!allowed);
+        let _ = unsafe {
+            DwmSetWindowAttribute(
+                HWND(hwnd as *mut _),
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                (&raw const disabled).cast(),
+                size_of_val(&disabled) as u32,
+            )
+        };
+    }
+
     /// Inspects a single native `HWND` to gather its fingerprint, process/class/title metadata,
     /// style flags, and visible frame bounds.
     pub fn inspect_window(&self, hwnd: isize) -> Option<DiscoveredWindow> {
-        use windows::Win32::Foundation::{CloseHandle, HWND};
-        use windows::Win32::System::Threading::{
-            OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-            QueryFullProcessImageNameW,
-        };
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+
+        let h = HWND(hwnd as *mut _);
+        // Skip DWM-cloaked UWP background / other virtual desktop windows during discovery.
+        if !unsafe { IsWindowVisible(h) }.as_bool()
+            || shell::cloak_state(h).is_ok_and(|state| state != 0)
+        {
+            return None;
+        }
+        self.describe_window(hwnd)
+    }
+
+    /// Like [`Self::inspect_window`], also for a window that is still hidden.
+    pub fn describe_window(&self, hwnd: isize) -> Option<DiscoveredWindow> {
+        use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::{
-            GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetWindow, GetWindowLongW,
-            IsWindowVisible, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_THICKFRAME,
+            GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetWindow, GetWindowLongW, WS_CHILD,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_THICKFRAME,
         };
-        use windows::core::PWSTR;
 
         let h = HWND(hwnd as *mut _);
         let pid = Self::current_pid(hwnd)?;
 
-        if !unsafe { IsWindowVisible(h) }.as_bool() {
-            return None;
-        }
         // WinEvent also reports child render surfaces that EnumWindows omits.
         let style = unsafe { GetWindowLongW(h, GWL_STYLE) } as u32;
         if style & WS_CHILD.0 != 0 {
@@ -549,11 +758,6 @@ impl Win32Backend {
         }
         // Skip owned secondary windows (menus, tooltips, IME popups).
         if unsafe { GetWindow(h, GW_OWNER) }.is_ok_and(|owner| !owner.0.is_null()) {
-            return None;
-        }
-
-        // Skip DWM-cloaked UWP background / other virtual desktop windows during discovery.
-        if shell::cloak_state(h).is_ok_and(|state| state != 0) {
             return None;
         }
 
@@ -571,36 +775,17 @@ impl Win32Backend {
             return None;
         }
 
-        let (process_name, process_inaccessible) = unsafe {
-            match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
-                Ok(proc_h) => {
-                    let mut path_buf = [0u16; 512];
-                    let mut len = path_buf.len() as u32;
-                    let name = if QueryFullProcessImageNameW(
-                        proc_h,
-                        PROCESS_NAME_WIN32,
-                        PWSTR(path_buf.as_mut_ptr()),
-                        &mut len,
-                    )
-                    .is_ok()
-                    {
-                        let full = String::from_utf16_lossy(&path_buf[..len as usize]);
-                        std::path::Path::new(&full)
-                            .file_stem()
-                            .map(|s| s.to_string_lossy().into_owned())
-                            .unwrap_or_default()
-                    } else {
-                        Self::process_name_from_toolhelp(pid).unwrap_or_default()
-                    };
-                    let _ = CloseHandle(proc_h);
-                    (name, false)
-                }
-                Err(_) => (
-                    Self::process_name_from_toolhelp(pid).unwrap_or_default(),
-                    true,
-                ),
-            }
-        };
+        let path = Self::process_path(pid);
+        let process_inaccessible = path.is_err();
+        let process_name = path
+            .ok()
+            .flatten()
+            .and_then(|path| {
+                let stem = std::path::Path::new(&path).file_stem();
+                stem.map(|s| s.to_string_lossy().into_owned())
+            })
+            .or_else(|| Self::process_name_from_toolhelp(pid))
+            .unwrap_or_default();
 
         let rect = self
             .extended_frame_bounds(hwnd)
@@ -867,7 +1052,8 @@ impl PlatformBackend for Win32Backend {
     }
 
     fn minimum_size(&self, fp: HandleFingerprint) -> Option<(i32, i32)> {
-        Win32Backend::minimum_size(self, fp)
+        let known = self.minimum_sizes.get(&fp).copied();
+        known.unwrap_or_else(|| self.ask_minimum_size(fp, MINIMUM_SIZE_MS))
     }
 
     fn set_float_bounds(
@@ -927,8 +1113,12 @@ impl PlatformBackend for Win32Backend {
                 return Ok(());
             }
             // SWP_HIDEWINDOW can replace a live Chromium thumbnail with an app icon.
-            if !local && self.set_shell_cloak(fp, true).is_ok() {
-                return Ok(());
+            if !local {
+                if self.set_shell_cloak(fp, true).is_ok() {
+                    return Ok(());
+                }
+                // A window that was hidden through an earlier Explorer still has it.
+                shell::clear_marker(hwnd);
             }
         } else if reveal_shell {
             if (state & DWM_CLOAKED_SHELL) != 0 {
@@ -1102,11 +1292,44 @@ impl PlatformBackend for Win32Backend {
         }
     }
 
+    fn focus_hidden(&mut self, fp: HandleFingerprint) -> Result<(), PlatformError> {
+        use windows::Win32::Foundation::HWND;
+
+        if !self.is_window_valid(fp) {
+            return Err(PlatformError::HandleInvalidOrReused(fp));
+        }
+        if self.is_window_hidden(fp.hwnd)
+            || self.is_window_minimized(fp.hwnd)
+            || !shell::owns_cloak(fp)
+        {
+            return self.focus_window(fp);
+        }
+        if activate_hwnd(HWND(fp.hwnd as *mut _)) {
+            Ok(())
+        } else {
+            Err(PlatformError::AccessDenied(fp.hwnd))
+        }
+    }
+
+    fn is_keyboard_lost(&self) -> bool {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
+
+        let Some(hwnd) = self.foreground_hwnd() else {
+            return true;
+        };
+        let owned = Self::current_pid(hwnd)
+            .is_some_and(|pid| shell::owns_cloak(HandleFingerprint { hwnd, pid }));
+        let mut name = [0u16; 16];
+        let len = unsafe { GetClassNameW(HWND(hwnd as *mut _), &mut name) }.max(0) as usize;
+        let name = String::from_utf16_lossy(&name[..len]);
+        owned && !self.is_uncloaked(hwnd) || ["Progman", "WorkerW"].contains(&name.as_str())
+    }
+
     fn focus_desktop(&mut self) {
-        use windows::Win32::UI::WindowsAndMessaging::GetShellWindow;
-        let shell = unsafe { GetShellWindow() };
-        if !shell.0.is_null() {
-            let _ = activate_hwnd(shell);
+        let shell = Self::shell_window();
+        if shell != 0 {
+            let _ = activate_hwnd(windows::Win32::Foundation::HWND(shell as *mut _));
         }
     }
 

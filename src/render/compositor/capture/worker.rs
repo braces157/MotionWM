@@ -35,6 +35,7 @@ pub(super) fn is_target_superseded(
         || guard.finish_active
         || guard.replace_all
         || guard.replace_monitors.contains(&monitor_id)
+        || guard.replace_windows.contains(&window)
         || guard.evict_windows.contains(&window)
 }
 
@@ -327,6 +328,18 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
             && self.shared.commands().batch_seq == self.active_batch_seq
     }
 
+    /// Whether a newer request has replaced this target or taken its window away. One for
+    /// other windows leaves everything as it is that is known about this one.
+    fn is_over(&self, target: &CaptureTarget) -> bool {
+        self.shared.shutdown.load(Ordering::Acquire)
+            || is_target_superseded(
+                &self.shared,
+                self.active_batch_seq,
+                target.monitor_id,
+                target.window,
+            )
+    }
+
     fn run(&mut self) {
         loop {
             self.maintain_pool();
@@ -543,20 +556,14 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
             self.active.retain(|e| e.target.window != w);
             self.warm.remove_window(w);
         }
-        let replace = !batch.targets.is_empty()
-            || batch.invalidate
-            || batch.replace_all
-            || !batch.replace_monitors.is_empty();
-        if replace {
-            self.replace_targets(
-                batch.targets,
-                batch.submitted_100ns,
-                if !batch.invalidate && !batch.replace_all {
-                    &batch.replace_monitors
-                } else {
-                    &[]
-                },
-            );
+        let some = !batch.replace_monitors.is_empty() || !batch.replace_windows.is_empty();
+        let all = batch.invalidate || batch.replace_all;
+        if !batch.targets.is_empty() || all || some {
+            self.replace_targets(batch.targets, batch.submitted_100ns, |old| {
+                all || !some
+                    || batch.replace_monitors.contains(&old.monitor_id)
+                    || batch.replace_windows.contains(&old.window)
+            });
         }
         let has_live_validation = self.active.iter().any(|entry| {
             !entry.target.cache_only && !matches!(entry.phase, EntryPhase::PostHandoffWatch { .. })
@@ -573,17 +580,12 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
         &mut self,
         new_targets: Vec<CaptureTarget>,
         submitted: Option<i64>,
-        replace_monitors: &[u32],
+        is_over: impl Fn(&CaptureTarget) -> bool,
     ) {
-        let mut previous = if replace_monitors.is_empty() {
-            std::mem::take(&mut self.active)
-        } else {
-            let (replaced, kept) = std::mem::take(&mut self.active)
-                .into_iter()
-                .partition(|e| replace_monitors.contains(&e.target.monitor_id));
-            self.active = kept;
-            replaced
-        };
+        let (mut previous, kept) = std::mem::take(&mut self.active)
+            .into_iter()
+            .partition(|e| is_over(&e.target));
+        self.active = kept;
         for target in new_targets {
             if self.shared.shutdown.load(Ordering::Acquire) {
                 break;
@@ -795,7 +797,10 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
         match result {
             PollResult::Pending => {}
             PollResult::Rejected(reason) => {
-                if matches!(phase, EntryPhase::Validating) && !target.cache_only && self.current() {
+                if matches!(phase, EntryPhase::Validating)
+                    && !target.cache_only
+                    && !self.is_over(&target)
+                {
                     (self.on_event)(CaptureEvent::FrameRejected {
                         generation: target.generation,
                         window: target.window,
@@ -808,7 +813,7 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
             PollResult::Revoked { frame_seq, reason } => match phase {
                 EntryPhase::MonitoringUntilHandoff { .. } => {
                     self.active[i].phase = EntryPhase::Validating;
-                    if !target.cache_only && self.current() {
+                    if !target.cache_only && !self.is_over(&target) {
                         (self.on_event)(CaptureEvent::ReadinessRevoked {
                             generation: target.generation,
                             window: target.window,
@@ -884,13 +889,13 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
                 };
                 // A replacement during polling leaves the entry validating. Never
                 // advance it to monitoring or parking without delivering readiness.
-                if !self.current() {
+                if self.is_over(&target) {
                     return Step::Superseded;
                 }
                 if reason == HandoffReason::ValidatedFrame
                     && let Some(page) = &frame.page
                 {
-                    self.shared.pages().remember(&target, page.clone());
+                    self.shared.pages().remember(&target, page.clone(), true);
                 }
                 if target.cache_only {
                     self.publish_cache(target, frame, CacheSource::Ready);
@@ -964,7 +969,11 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
             }
             EntryPhase::Validating => {}
         }
-        if self.current() {
+        if !self.is_over(&target) {
+            if let Some(page) = frame.page {
+                // The next resize can come before the app is quiet.
+                self.shared.pages().remember(&target, page, false);
+            }
             let frame_token = self.store_frame(frame.captured);
             (self.on_event)(CaptureEvent::ProvisionalFrame {
                 generation: target.generation,
@@ -994,11 +1003,11 @@ impl<'a, F: FnMut(CaptureEvent)> Worker<'a, F> {
         snapshot.frame_seq = frame_seq;
         // Watch refreshes consume their sequence even on cancellation. Ready
         // checks the batch before allocating a sequence or changing the entry.
-        if matches!(source, CacheSource::Watch) && !self.current() {
+        if matches!(source, CacheSource::Watch) && self.is_over(&target) {
             return;
         }
         if let Some(page) = frame.page {
-            self.shared.pages().remember(&target, page);
+            self.shared.pages().remember(&target, page, true);
         }
         let frame_token = self.store_frame(Some(snapshot));
         (self.on_event)(CaptureEvent::CacheSnapshotReady {

@@ -109,7 +109,7 @@ Windows repeats such a key about 30 times a second. An app cannot lay out and pa
 - **The tiles** start softly, and every step flows into the next one.
 - **The apps** get their next size together, and always the newest one. That happens at most every 100 ms, and only once all of them have painted the last one. MotionWM waits for an app 25 ms longer than it usually takes, but never longer than 150 ms.
 - **The pictures** of the sizes on the way take over at once, without a dissolve, because the next one follows soon.
-- **When you let go**, the apps get their last size as soon as they have painted the one before.
+- **When you let go**, the apps get their last size as soon as they have painted the one before, with the same limit.
 
 A tile that keeps its size shows its live window all the time.
 

@@ -460,8 +460,8 @@ mod live {
             // One of the tries works, although nothing about the displays has changed.
             session.follow_displays(displays.clone(), 9_000_000_000);
             assert_eq!(session.renderer.mode(), RendererMode::Hybrid);
-            assert_eq!(waits(&mut session, 10_000), None);
         }
+        assert_eq!(waits(&mut session, 10_000), None);
         // The user wants the other one.
         session.config = Arc::new(other.clone());
         session.renderer = stand_in();

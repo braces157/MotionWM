@@ -465,6 +465,8 @@ impl LiveSession {
             } else if let Some(ws) = self.bars.server.as_ref() {
                 ws.publish_event("window_managed", json!({ "handle": hwnd }));
             }
+        } else {
+            self.opening_has_owner(hwnd);
         }
     }
 }

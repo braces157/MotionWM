@@ -24,6 +24,7 @@ const ANSWER_MS: u32 = 800;
 
 struct Opening {
     fingerprint: HandleFingerprint,
+    app: (String, String),
     made_ms: u64,
     shown: Option<(WindowId, u64)>,
     /// Where the app had put it, and the tile that it got instead.
@@ -45,6 +46,27 @@ pub(super) struct Openings {
 }
 
 impl Opening {
+    /// Where a window belongs that got a tile by mistake and is at `now`. `None` if its app has
+    /// given it another size since.
+    fn own_place(&self, now: Rect) -> Option<Rect> {
+        let (from, tile) = self.moved?;
+        // A busy app has not even followed so far.
+        if now == tile || now == from {
+            return Some(from);
+        }
+        // The app has only moved it, for example to the middle of another window.
+        let (wider, higher) = (now.width - from.width, now.height - from.height);
+        let is_as_large = (now.width, now.height) == (tile.width, tile.height);
+        is_as_large.then(|| {
+            Rect::new(
+                now.x + wider / 2,
+                now.y + higher / 2,
+                from.width,
+                from.height,
+            )
+        })
+    }
+
     /// Puts a window back that nobody has seen so far. Its app may show it much later, and
     /// then it opens where the app has put it.
     fn give_back(&self, backend: &mut Win32Backend) {
@@ -53,15 +75,13 @@ impl Opening {
         if self.still {
             Win32Backend::allow_transitions(hwnd, true);
         }
-        if let Some((from, tile)) = self.moved
-            && self.shown.is_none()
+        if self.shown.is_none()
             && backend.is_window_valid(fingerprint)
             && backend.is_window_hidden(hwnd)
-            // Its app can have moved it since. A busy one has not even followed so far.
-            && let Some(place) = backend.extended_frame_bounds(hwnd)
-            && (place == tile || place == from)
+            && let Some(now) = backend.extended_frame_bounds(hwnd)
+            && let Some(place) = self.own_place(now)
         {
-            let _ = backend.set_bounds(fingerprint, from);
+            let _ = backend.set_bounds(fingerprint, place);
         }
     }
 }
@@ -166,6 +186,7 @@ impl LiveSession {
         let monitor = monitor_for_rect(self.controller.model(), place);
         let mut opening = Opening {
             fingerprint,
+            app: app_of(&win),
             made_ms: now_ns / 1_000_000,
             shown: None,
             moved: moved.map(|tile| (win.rect, tile)),
@@ -243,22 +264,45 @@ impl LiveSession {
             let until_ns = now_ns.saturating_add(TAKE_OVER_NS);
             self.renderer.extend_stand_by(area, focused, until_ns);
         }
-        let (from, tile) = opening.moved?;
+        let place = opening.own_place(win.rect)?;
         let is_paused = self.controller.model().is_paused();
         let action = self.rules.evaluate(&win.identity);
         let belongs = matches!(
             action,
             WindowRuleAction::Tile | WindowRuleAction::Route { .. }
         );
-        if belongs && !is_paused || win.rect != tile {
+        if belongs && !is_paused {
             return None;
         }
         if !belongs {
             self.openings.odd.insert(app_of(win));
         }
         let backend = self.controller.backend_mut();
-        let _ = backend.set_bounds(win.fingerprint, from);
-        Some(from)
+        let _ = backend.set_bounds(win.fingerprint, place);
+        Some(place)
+    }
+
+    /// A window has shown up that is not one of its own, like a dialog. Some of them get their
+    /// owner only after they were made.
+    pub(super) fn opening_has_owner(&mut self, hwnd: isize) {
+        let backend = self.controller.backend_mut();
+        let is_dialog = |opening: &Opening| {
+            backend.is_revealed(opening.fingerprint) && backend.describe_window(hwnd).is_none()
+        };
+        if !self.openings.windows.get(&hwnd).is_some_and(is_dialog) {
+            return;
+        }
+        let Some(opening) = self.openings.windows.remove(&hwnd) else {
+            return;
+        };
+        if opening.still {
+            Win32Backend::allow_transitions(hwnd, true);
+        }
+        let now = backend.extended_frame_bounds(hwnd);
+        if let Some(place) = now.and_then(|now| opening.own_place(now)) {
+            let _ = backend.set_bounds(opening.fingerprint, place);
+            self.openings.odd.insert(opening.app);
+        }
     }
 
     /// Whether a window that shows up is as large as the tile that it got before. If that
@@ -381,9 +425,10 @@ mod tests {
     use crate::rules::WindowRule;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SW_SHOWNOACTIVATE,
-        ShowWindow, WINDOW_STYLE, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-        WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_HWNDPARENT, RegisterClassW,
+        SW_SHOWNOACTIVATE, SetWindowLongPtrW, ShowWindow, WINDOW_STYLE, WNDCLASSW,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP,
+        WS_THICKFRAME,
     };
     use windows::core::w;
 
@@ -773,5 +818,43 @@ mod tests {
         let second = App::new(place);
         session.window_created(second.id(), session.now());
         assert_eq!(second.rect(), before);
+    }
+
+    #[test]
+    fn a_dialog_that_gets_its_owner_late_opens_in_its_own_size() {
+        for is_centered in [false, true] {
+            let mut session = session("tile");
+            let area = session.area();
+            let place = Rect::new(area.x + 200, area.y + 100, 420, 260);
+            let (main, dialog) = (App::new(area), App::new(place));
+            let before = dialog.rect();
+            session.window_created(dialog.id(), session.now());
+            let tile = dialog.rect();
+            assert!(tile.width > before.width && tile.height > before.height);
+            let owner = main.id();
+            unsafe { SetWindowLongPtrW(dialog.0, GWLP_HWNDPARENT, owner) };
+            if is_centered {
+                let fingerprint = session.openings.windows[&dialog.id()].fingerprint;
+                let moved = Rect::new(tile.x + 60, tile.y - 20, tile.width, tile.height);
+                let backend = session.controller.backend_mut();
+                backend.set_bounds(fingerprint, moved).unwrap();
+            }
+            dialog.show();
+            session.window_shown(dialog.id(), false, session.now());
+            let now = dialog.rect();
+            assert_eq!((now.width, now.height), (before.width, before.height));
+            let middle = |r: Rect| (r.x + r.width / 2, r.y + r.height / 2);
+            let expected = match is_centered {
+                true => (middle(tile).0 + 60, middle(tile).1 - 20),
+                false => middle(before),
+            };
+            assert_eq!(middle(now), expected);
+            assert_eq!(session.controller.model().all_windows().count(), 0);
+            assert!(session.openings.windows.is_empty());
+            // The next one of this app keeps its place from the beginning.
+            let next = App::new(place);
+            session.window_created(next.id(), session.now());
+            assert_eq!(next.rect(), before);
+        }
     }
 }

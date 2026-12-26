@@ -388,6 +388,14 @@ impl LiveSession {
         self.desktop.refresh_at = wait_ms.map(|ms| now_ms.saturating_add(ms));
     }
 
+    fn rebuild_renderer(&mut self) {
+        self.renderer.rebuild(&self.desktop.displays, &self.config);
+        if self.renderer.mode() == self.config.motion.effective_renderer() {
+            // If it stops again, it gets all of its tries.
+            self.desktop.next_renderer_try(true);
+        }
+    }
+
     pub(super) fn refresh_displays(&mut self, now_ns: u64) {
         let now_ms = now_ns / 1_000_000;
         self.follow_graphics_driver(now_ms);
@@ -421,7 +429,7 @@ impl LiveSession {
                 self.renderer.cancel_and_hide();
                 self.controller.cancel_previews();
                 self.pacer.set_active(false);
-                self.renderer.rebuild(&self.desktop.displays, &self.config);
+                self.rebuild_renderer();
                 sync_visible_windows(self.controller.model(), &mut self.renderer);
             }
             return;
@@ -466,7 +474,7 @@ impl LiveSession {
         }
         if self.desktop.displays != displays {
             self.desktop.displays = displays;
-            self.renderer.rebuild(&self.desktop.displays, &self.config);
+            self.rebuild_renderer();
         }
         sync_visible_windows(self.controller.model(), &mut self.renderer);
         let focused = self.controller.model().focused_window();

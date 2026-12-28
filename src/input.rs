@@ -335,6 +335,19 @@ impl HotkeyRouter {
         self.resize_mode
     }
 
+    pub fn disable_binding_mode(&mut self, name: &str) -> bool {
+        if (self.resize_mode && name.eq_ignore_ascii_case("resize"))
+            || self
+                .mode_name()
+                .is_some_and(|m| m.eq_ignore_ascii_case(name))
+        {
+            self.change_mode(bindings::Mode::Custom(None));
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn set_resize_step_percent(&mut self, step: i32) {
         self.resize_step_percent = step.clamp(1, 25);
     }

@@ -1,0 +1,927 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Net;
+using System.Reflection;
+using System.Security.Cryptography;
+using System.Security.Principal;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Web.Script.Serialization;
+
+sealed class UpdateInfo
+{
+    public Version Version { get; set; }
+    public string Tag { get; set; }
+    public string ReleaseUrl { get; set; }
+    public string InstallerUrl { get; set; }
+    public string InstallerName { get; set; }
+    public string ChecksumsUrl { get; set; }
+
+    public bool HasInstaller
+    {
+        get { return !String.IsNullOrEmpty(InstallerUrl) && !String.IsNullOrEmpty(ChecksumsUrl); }
+    }
+}
+
+enum UpdateCheckStatus { UpToDate, UpdateAvailable, Error }
+
+sealed class UpdateCheckResult
+{
+    public UpdateCheckStatus Status { get; set; }
+    public UpdateInfo Update { get; set; }
+    public string ErrorMessage { get; set; }
+}
+
+sealed class VerifiedInstaller : IDisposable
+{
+    FileStream lockStream;
+
+    public string ExePath { get; private set; }
+    public string TempDirectory { get; private set; }
+
+    public VerifiedInstaller(string exePath, string tempDirectory, FileStream lockStream)
+    {
+        ExePath = exePath;
+        TempDirectory = tempDirectory;
+        this.lockStream = lockStream;
+    }
+
+    public void ReleaseLock()
+    {
+        FileStream stream = Interlocked.Exchange(ref lockStream, null);
+        if (stream == null) return;
+        try { stream.Dispose(); }
+        catch (Exception) { }
+    }
+
+    public void DeleteArtifacts()
+    {
+        ReleaseLock();
+        if (!String.IsNullOrEmpty(TempDirectory))
+            AutoUpdater.TryDeleteDirectory(TempDirectory);
+    }
+
+    public void Dispose()
+    {
+        ReleaseLock();
+    }
+}
+
+static class AutoUpdater
+{
+    public const string ReleaseApiUrl = "https://api.github.com/repos/braces157/MotionWM/releases/latest";
+
+    const int MaxRedirects = 5;
+    const int MaxReleaseBytes = 512 * 1024;
+    const int MaxChecksumsBytes = 64 * 1024;
+    const int MaxInstallerBytes = 64 * 1024 * 1024;
+    const int CheckTimeoutMs = 10000;
+    const int ChecksumsTimeoutMs = 30000;
+    const int InstallerTimeoutMs = 120000;
+    const string InstallerSuffix = "-x64-setup.exe";
+    const string ChecksumsName = "SHA256SUMS.txt";
+    const string UpdateTempPrefix = "MotionWM-Update-";
+
+    public static Version CurrentVersion()
+    {
+        Version version = Assembly.GetExecutingAssembly().GetName().Version;
+        if (version == null) return new Version(0, 0, 0);
+        return new Version(version.Major, version.Minor, version.Build < 0 ? 0 : version.Build);
+    }
+
+    public static Version ParseVersion(string raw)
+    {
+        if (String.IsNullOrEmpty(raw)) return null;
+        string text = raw;
+        if (text[0] == 'v' || text[0] == 'V') text = text.Substring(1);
+        if (text.Length == 0) return null;
+        string[] parts = text.Split('.');
+        if (parts.Length != 3 && parts.Length != 4) return null;
+        int[] values = new int[parts.Length];
+        for (int i = 0; i < parts.Length; ++i)
+        {
+            string part = parts[i];
+            if (part.Length == 0) return null;
+            int value = 0;
+            for (int j = 0; j < part.Length; ++j)
+            {
+                char c = part[j];
+                if (c < '0' || c > '9') return null;
+                if (value > (Int32.MaxValue - (c - '0')) / 10) return null;
+                value = value * 10 + (c - '0');
+            }
+            values[i] = value;
+        }
+        return new Version(values[0], values[1], values[2]);
+    }
+
+    public static bool IsNewer(Version current, Version candidate)
+    {
+        if (current == null || candidate == null) return false;
+        int currentBuild = current.Build < 0 ? 0 : current.Build;
+        int candidateBuild = candidate.Build < 0 ? 0 : candidate.Build;
+        if (candidate.Major != current.Major) return candidate.Major > current.Major;
+        if (candidate.Minor != current.Minor) return candidate.Minor > current.Minor;
+        return candidateBuild > currentBuild;
+    }
+
+    public static bool IsAllowedUrl(string rawUrl)
+    {
+        if (String.IsNullOrEmpty(rawUrl)) return false;
+        for (int i = 0; i < rawUrl.Length; ++i)
+        {
+            char c = rawUrl[i];
+            if (c == '\\' || Char.IsWhiteSpace(c) || Char.IsControl(c)) return false;
+        }
+        Uri uri;
+        if (!Uri.TryCreate(rawUrl, UriKind.Absolute, out uri)) return false;
+        if (!String.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)) return false;
+        if (uri.Port != 443) return false;
+        if (uri.UserInfo.Length != 0) return false;
+        string authority = AuthorityText(rawUrl);
+        if (String.IsNullOrEmpty(authority) || authority.IndexOf('@') >= 0) return false;
+        return IsAllowedHost(uri.Host);
+    }
+
+    static string AuthorityText(string rawUrl)
+    {
+        int scheme = rawUrl.IndexOf("://", StringComparison.Ordinal);
+        if (scheme < 0) return null;
+        int start = scheme + 3;
+        int end = start;
+        while (end < rawUrl.Length && rawUrl[end] != '/' && rawUrl[end] != '?' && rawUrl[end] != '#') ++end;
+        return rawUrl.Substring(start, end - start);
+    }
+
+    static bool IsAllowedHost(string host)
+    {
+        return String.Equals(host, "api.github.com", StringComparison.OrdinalIgnoreCase)
+            || String.Equals(host, "github.com", StringComparison.OrdinalIgnoreCase)
+            || String.Equals(host, "objects.githubusercontent.com", StringComparison.OrdinalIgnoreCase)
+            || String.Equals(host, "release-assets.githubusercontent.com", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static UpdateInfo ParseReleaseJson(string json, Version currentVersion)
+    {
+        string error;
+        return ParseReleaseCore(json, currentVersion, out error);
+    }
+
+    static UpdateInfo ParseReleaseCore(string json, Version currentVersion, out string error)
+    {
+        error = null;
+        if (String.IsNullOrEmpty(json))
+        {
+            error = "The update server returned an invalid response.";
+            return null;
+        }
+        IDictionary<string, object> root;
+        try
+        {
+            var serializer = new JavaScriptSerializer();
+            root = serializer.DeserializeObject(json) as IDictionary<string, object>;
+        }
+        catch (Exception)
+        {
+            error = "The update server returned an invalid response.";
+            return null;
+        }
+        if (root == null)
+        {
+            error = "The update server returned an invalid response.";
+            return null;
+        }
+        if (Flag(root, "draft") || Flag(root, "prerelease")) return null;
+        string tag = Text(root, "tag_name");
+        Version version = ParseVersion(tag);
+        if (version == null)
+        {
+            error = "The update server returned an invalid version.";
+            return null;
+        }
+        if (!IsNewer(currentVersion, version)) return null;
+        string releaseUrl = Text(root, "html_url");
+        if (!IsAllowedUrl(releaseUrl))
+        {
+            error = "The update release contains a disallowed address.";
+            return null;
+        }
+        string installerName = "MotionWM-" + version.Major + "." + version.Minor + "." + version.Build + InstallerSuffix;
+        string installerUrl = null;
+        string checksumsUrl = null;
+        IList assets = AsList(Field(root, "assets"));
+        if (assets != null)
+        {
+            foreach (object item in assets)
+            {
+                IDictionary<string, object> asset = item as IDictionary<string, object>;
+                if (asset == null) continue;
+                string name = Text(asset, "name");
+                string url = Text(asset, "browser_download_url");
+                if (String.Equals(name, installerName, StringComparison.Ordinal))
+                {
+                    if (!IsAllowedUrl(url))
+                    {
+                        error = "The update release contains a disallowed address.";
+                        return null;
+                    }
+                    installerUrl = url;
+                }
+                else if (String.Equals(name, ChecksumsName, StringComparison.Ordinal))
+                {
+                    if (!IsAllowedUrl(url))
+                    {
+                        error = "The update release contains a disallowed address.";
+                        return null;
+                    }
+                    checksumsUrl = url;
+                }
+            }
+        }
+        var info = new UpdateInfo();
+        info.Version = version;
+        info.Tag = tag;
+        info.ReleaseUrl = releaseUrl;
+        info.InstallerUrl = installerUrl;
+        info.InstallerName = installerName;
+        info.ChecksumsUrl = checksumsUrl;
+        return info;
+    }
+
+    static object Field(IDictionary<string, object> map, string key)
+    {
+        object value;
+        if (map != null && map.TryGetValue(key, out value)) return value;
+        return null;
+    }
+
+    static bool Flag(IDictionary<string, object> map, string key)
+    {
+        object value = Field(map, key);
+        return value is bool && (bool)value;
+    }
+
+    static string Text(IDictionary<string, object> map, string key)
+    {
+        return Field(map, key) as string;
+    }
+
+    static IList AsList(object value)
+    {
+        if (value is string) return null;
+        return value as IList;
+    }
+
+    public static string ParseExpectedSha256(string sha256SumsText, string fileName)
+    {
+        if (String.IsNullOrEmpty(sha256SumsText) || String.IsNullOrEmpty(fileName)) return null;
+        string[] lines = sha256SumsText.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+        for (int i = 0; i < lines.Length; ++i)
+        {
+            string line = lines[i].Trim();
+            if (line.Length == 0) continue;
+            int split = 0;
+            while (split < line.Length && !Char.IsWhiteSpace(line[split])) ++split;
+            if (split == 0 || split >= line.Length) continue;
+            string hash = line.Substring(0, split);
+            if (!IsSha256Hex(hash)) continue;
+            int start = split;
+            while (start < line.Length && Char.IsWhiteSpace(line[start])) ++start;
+            if (start < line.Length && line[start] == '*') ++start;
+            string name = line.Substring(start);
+            if (String.Equals(name, fileName, StringComparison.OrdinalIgnoreCase))
+                return hash.ToLowerInvariant();
+        }
+        return null;
+    }
+
+    static bool IsSha256Hex(string text)
+    {
+        if (text == null || text.Length != 64) return false;
+        for (int i = 0; i < text.Length; ++i)
+        {
+            char c = text[i];
+            bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!hex) return false;
+        }
+        return true;
+    }
+
+    static int HexValue(char c)
+    {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        return c - 'A' + 10;
+    }
+
+    static byte[] ParseHexBytes(string text)
+    {
+        if (!IsSha256Hex(text)) return null;
+        byte[] bytes = new byte[32];
+        for (int i = 0; i < bytes.Length; ++i)
+            bytes[i] = (byte)((HexValue(text[i * 2]) << 4) | HexValue(text[i * 2 + 1]));
+        return bytes;
+    }
+
+    public static bool VerifyFileSha256(string filePath, string expectedLowerHex)
+    {
+        if (ParseHexBytes(expectedLowerHex) == null || String.IsNullOrEmpty(filePath)) return false;
+        try
+        {
+            if (!File.Exists(filePath)) return false;
+            using (var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read))
+                return VerifyStreamSha256(stream, expectedLowerHex);
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    public static string ComputeSha256(Stream stream)
+    {
+        if (stream == null) return null;
+        using (var sha = SHA256.Create())
+        {
+            byte[] hash = sha.ComputeHash(stream);
+            const string digits = "0123456789abcdef";
+            var text = new StringBuilder(hash.Length * 2);
+            for (int i = 0; i < hash.Length; ++i)
+            {
+                text.Append(digits[hash[i] >> 4]);
+                text.Append(digits[hash[i] & 0x0F]);
+            }
+            return text.ToString();
+        }
+    }
+
+    public static bool VerifyStreamSha256(Stream stream, string expectedLowerHex)
+    {
+        byte[] expected = ParseHexBytes(expectedLowerHex);
+        if (expected == null || stream == null) return false;
+        try
+        {
+            using (var sha = SHA256.Create())
+            {
+                byte[] actual = sha.ComputeHash(stream);
+                if (actual == null || actual.Length != expected.Length) return false;
+                int diff = 0;
+                for (int i = 0; i < expected.Length; ++i)
+                    diff |= actual[i] ^ expected[i];
+                return diff == 0;
+            }
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    public static bool IsInstalledCopy(string startupDir)
+    {
+        if (String.IsNullOrEmpty(startupDir)) return false;
+        try { return File.Exists(Path.Combine(startupDir, "unins000.exe")); }
+        catch (Exception) { return false; }
+    }
+
+    public static bool IsElevated()
+    {
+        try
+        {
+            using (WindowsIdentity identity = WindowsIdentity.GetCurrent())
+            {
+                if (identity == null) return false;
+                var principal = new WindowsPrincipal(identity);
+                return principal.IsInRole(WindowsBuiltInRole.Administrator);
+            }
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    public static bool CanAutoInstall(string startupDir, UpdateInfo update)
+    {
+        return update != null && update.HasInstaller && IsInstalledCopy(startupDir) && !IsElevated();
+    }
+
+    public static void CleanupOldDownloads()
+    {
+        string root;
+        try { root = Path.GetTempPath(); }
+        catch (Exception) { return; }
+        CleanupOldDownloadsIn(root, DateTime.UtcNow);
+    }
+
+    public static void CleanupOldDownloadsIn(string root, DateTime utcNow)
+    {
+        if (String.IsNullOrEmpty(root)) return;
+        string[] directories;
+        try
+        {
+            if (!Directory.Exists(root)) return;
+            directories = Directory.GetDirectories(root);
+        }
+        catch (Exception)
+        {
+            return;
+        }
+        for (int i = 0; i < directories.Length; ++i)
+        {
+            string directory = directories[i];
+            try
+            {
+                string name = Path.GetFileName(directory);
+                if (String.IsNullOrEmpty(name)) continue;
+                if (!name.StartsWith(UpdateTempPrefix, StringComparison.OrdinalIgnoreCase)) continue;
+                DateTime written = Directory.GetLastWriteTimeUtc(directory);
+                if (utcNow - written <= TimeSpan.FromHours(1)) continue;
+                Directory.Delete(directory, true);
+            }
+            catch (Exception)
+            {
+                // Best effort: a running installer may still hold a file in the directory.
+            }
+        }
+    }
+
+    public static bool ReadCheckOnStartup(string configPath)
+    {
+        if (String.IsNullOrEmpty(configPath)) return true;
+        bool result = true;
+        bool topLevel = true;
+        bool inUpdates = false;
+        try
+        {
+            if (!File.Exists(configPath)) return true;
+            foreach (string rawLine in File.ReadLines(configPath))
+            {
+                string line = StripComment(rawLine).Trim();
+                if (line.Length == 0) continue;
+                if (line[0] == '[')
+                {
+                    topLevel = false;
+                    int close = line.IndexOf(']');
+                    if (close != line.Length - 1)
+                    {
+                        inUpdates = false;
+                        continue;
+                    }
+                    string inner = Unquote(line.Substring(1, close - 1).Trim());
+                    inUpdates = String.Equals(inner, "updates", StringComparison.OrdinalIgnoreCase);
+                    continue;
+                }
+                int equals = FindUnquoted(line, '=');
+                if (equals < 0) continue;
+                string rawKey = line.Substring(0, equals).Trim();
+                string value = line.Substring(equals + 1).Trim();
+                if (inUpdates)
+                {
+                    string key = Unquote(rawKey);
+                    if (String.Equals(key, "check_on_startup", StringComparison.OrdinalIgnoreCase))
+                        TryParseTomlBool(value, ref result);
+                }
+                else if (topLevel)
+                {
+                    int dot = FindUnquoted(rawKey, '.');
+                    if (dot >= 0)
+                    {
+                        string prefix = Unquote(rawKey.Substring(0, dot).Trim());
+                        string suffix = Unquote(rawKey.Substring(dot + 1).Trim());
+                        if (String.Equals(prefix, "updates", StringComparison.OrdinalIgnoreCase) &&
+                            String.Equals(suffix, "check_on_startup", StringComparison.OrdinalIgnoreCase))
+                            TryParseTomlBool(value, ref result);
+                    }
+                    else if (String.Equals(Unquote(rawKey), "updates", StringComparison.OrdinalIgnoreCase) &&
+                        value.Length >= 2 && value[0] == '{' && value[value.Length - 1] == '}')
+                    {
+                        ParseUpdatesInlineTable(value.Substring(1, value.Length - 2), ref result);
+                    }
+                }
+            }
+        }
+        catch (Exception)
+        {
+            return true;
+        }
+        return result;
+    }
+
+    static void TryParseTomlBool(string value, ref bool result)
+    {
+        if (String.Equals(value, "false", StringComparison.OrdinalIgnoreCase)) result = false;
+        else if (String.Equals(value, "true", StringComparison.OrdinalIgnoreCase)) result = true;
+    }
+
+    static void ParseUpdatesInlineTable(string body, ref bool result)
+    {
+        int start = 0;
+        char quote = '\0';
+        int depth = 0;
+        for (int i = 0; i <= body.Length; ++i)
+        {
+            bool atEnd = i == body.Length;
+            char c = atEnd ? ',' : body[i];
+            if (!atEnd)
+            {
+                if (quote == '\0')
+                {
+                    if (c == '"' || c == '\'') quote = c;
+                    else if (c == '{' || c == '[') ++depth;
+                    else if ((c == '}' || c == ']') && depth > 0) --depth;
+                }
+                else if (quote == '"')
+                {
+                    if (c == '\\') { ++i; continue; }
+                    if (c == '"') quote = '\0';
+                }
+                else
+                {
+                    if (c == '\'') quote = '\0';
+                }
+            }
+            if (atEnd || (c == ',' && quote == '\0' && depth == 0))
+            {
+                string entry = body.Substring(start, i - start).Trim();
+                start = i + 1;
+                if (entry.Length == 0) continue;
+                int eq = FindUnquoted(entry, '=');
+                if (eq < 0) continue;
+                string key = Unquote(entry.Substring(0, eq).Trim());
+                if (String.Equals(key, "check_on_startup", StringComparison.OrdinalIgnoreCase))
+                    TryParseTomlBool(entry.Substring(eq + 1).Trim(), ref result);
+            }
+        }
+    }
+
+    static string StripComment(string line)
+    {
+        if (line == null) return "";
+        char quote = '\0';
+        for (int i = 0; i < line.Length; ++i)
+        {
+            char c = line[i];
+            if (quote == '\0')
+            {
+                if (c == '#') return line.Substring(0, i);
+                if (c == '"' || c == '\'') quote = c;
+            }
+            else if (quote == '"')
+            {
+                if (c == '\\') { ++i; continue; }
+                if (c == '"') quote = '\0';
+            }
+            else
+            {
+                if (c == '\'') quote = '\0';
+            }
+        }
+        return line;
+    }
+
+    static int FindUnquoted(string line, char target)
+    {
+        char quote = '\0';
+        for (int i = 0; i < line.Length; ++i)
+        {
+            char c = line[i];
+            if (quote == '\0')
+            {
+                if (c == target) return i;
+                if (c == '"' || c == '\'') quote = c;
+            }
+            else if (quote == '"')
+            {
+                if (c == '\\') { ++i; continue; }
+                if (c == '"') quote = '\0';
+            }
+            else
+            {
+                if (c == '\'') quote = '\0';
+            }
+        }
+        return -1;
+    }
+
+    static string Unquote(string text)
+    {
+        if (text.Length >= 2)
+        {
+            char first = text[0];
+            char last = text[text.Length - 1];
+            if ((first == '"' && last == '"') || (first == '\'' && last == '\''))
+                return text.Substring(1, text.Length - 2);
+        }
+        return text;
+    }
+
+    public static Task<UpdateCheckResult> CheckAsync(Version currentVersion, CancellationToken ct)
+    {
+        return Task.Run<UpdateCheckResult>(delegate { return Check(currentVersion, ct); });
+    }
+
+    static UpdateCheckResult Check(Version currentVersion, CancellationToken ct)
+    {
+        try
+        {
+            if (currentVersion == null) return ErrorResult("The current version is unknown.");
+            ct.ThrowIfCancellationRequested();
+            EnableTls12();
+            byte[] data = FetchBytes(ReleaseApiUrl, MaxReleaseBytes, CheckTimeoutMs,
+                "MotionWM/" + VersionText(currentVersion), "application/vnd.github+json", ct);
+            string error;
+            UpdateInfo update = ParseReleaseCore(DecodeUtf8(data), currentVersion, out error);
+            if (error != null) return ErrorResult(error);
+            if (update == null) return new UpdateCheckResult { Status = UpdateCheckStatus.UpToDate };
+            return new UpdateCheckResult { Status = UpdateCheckStatus.UpdateAvailable, Update = update };
+        }
+        catch (OperationCanceledException)
+        {
+            return ErrorResult("The update check was cancelled.");
+        }
+        catch (TimeoutException)
+        {
+            return ErrorResult("The update check timed out.");
+        }
+        catch (Exception ex)
+        {
+            return ErrorResult(CleanMessage(ex));
+        }
+    }
+
+    static UpdateCheckResult ErrorResult(string message)
+    {
+        var result = new UpdateCheckResult();
+        result.Status = UpdateCheckStatus.Error;
+        result.ErrorMessage = message;
+        return result;
+    }
+
+    static string CleanMessage(Exception ex)
+    {
+        if (ex is InvalidOperationException)
+        {
+            string message = ex.Message;
+            if (!String.IsNullOrEmpty(message)) return message;
+        }
+        return "Could not check for updates.";
+    }
+
+    public static Task<VerifiedInstaller> DownloadAndVerifyInstallerAsync(UpdateInfo update, CancellationToken ct)
+    {
+        return Task.Run<VerifiedInstaller>(delegate { return DownloadAndVerify(update, ct); });
+    }
+
+    static VerifiedInstaller DownloadAndVerify(UpdateInfo update, CancellationToken ct)
+    {
+        if (update == null) throw new InvalidOperationException("The update information is missing.");
+        if (!update.HasInstaller) throw new InvalidOperationException("The update release does not include an installer.");
+        if (!IsAllowedUrl(update.ChecksumsUrl) || !IsAllowedUrl(update.InstallerUrl))
+            throw new InvalidOperationException("The update download address is not allowed.");
+        if (update.Version == null) throw new InvalidOperationException("The update information is missing.");
+        string installerName = update.InstallerName;
+        if (String.IsNullOrEmpty(installerName) || installerName == "." || installerName == ".."
+            || installerName.IndexOf('/') >= 0 || installerName.IndexOf('\\') >= 0
+            || installerName.IndexOf(':') >= 0
+            || !String.Equals(Path.GetFileName(installerName), installerName, StringComparison.Ordinal))
+            throw new InvalidOperationException("The update installer name is invalid.");
+        ct.ThrowIfCancellationRequested();
+        EnableTls12();
+        string userAgent = "MotionWM/" + VersionText(update.Version);
+        byte[] sums = FetchBytes(update.ChecksumsUrl, MaxChecksumsBytes, ChecksumsTimeoutMs, userAgent, "*/*", ct);
+        string expected = ParseExpectedSha256(DecodeUtf8(sums), installerName);
+        if (expected == null) throw new InvalidOperationException("The update checksum is missing.");
+        string tempDir = Path.Combine(Path.GetTempPath(),
+            UpdateTempPrefix + VersionText(update.Version) + "-" + Guid.NewGuid().ToString("N"));
+        bool completed = false;
+        FileStream lockStream = null;
+        try
+        {
+            Directory.CreateDirectory(tempDir);
+            if ((File.GetAttributes(tempDir) & FileAttributes.ReparsePoint) != 0)
+                throw new InvalidOperationException("The update download directory is not safe.");
+            string target = Path.Combine(tempDir, installerName);
+            using (var file = new FileStream(target, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                FetchToStream(update.InstallerUrl, file, MaxInstallerBytes, InstallerTimeoutMs, userAgent, "*/*", ct);
+            ct.ThrowIfCancellationRequested();
+            lockStream = new FileStream(target, FileMode.Open, FileAccess.Read, FileShare.Read);
+            if (!VerifyStreamSha256(lockStream, expected))
+                throw new InvalidOperationException("The update installer failed verification.");
+            var verified = new VerifiedInstaller(target, tempDir, lockStream);
+            completed = true;
+            lockStream = null;
+            return verified;
+        }
+        catch (Exception)
+        {
+            if (lockStream != null)
+            {
+                try { lockStream.Dispose(); }
+                catch (Exception) { }
+            }
+            throw;
+        }
+        finally
+        {
+            if (!completed) TryDeleteDirectory(tempDir);
+        }
+    }
+
+    public static Process LaunchInstaller(VerifiedInstaller installer)
+    {
+        if (installer == null)
+            throw new ArgumentNullException("installer");
+        if (String.IsNullOrEmpty(installer.ExePath))
+            throw new ArgumentException("Missing installer path.", "installer");
+        var info = new ProcessStartInfo(installer.ExePath, "/SILENT /NORESTART /RESTARTTRAY=1");
+        info.UseShellExecute = false;
+        Process process;
+        try
+        {
+            process = Process.Start(info);
+        }
+        catch (Exception)
+        {
+            installer.DeleteArtifacts();
+            throw;
+        }
+        if (process == null)
+        {
+            installer.DeleteArtifacts();
+            throw new InvalidOperationException("Could not start the installer.");
+        }
+        // Windows now holds the running image lock, so the read lock can be released.
+        installer.ReleaseLock();
+        return process;
+    }
+
+    internal static void TryDeleteDirectory(string path)
+    {
+        try
+        {
+            if (Directory.Exists(path)) Directory.Delete(path, true);
+        }
+        catch (Exception) { }
+    }
+
+    static void EnableTls12()
+    {
+        // TLS 1.2 and TLS 1.3 only. Never keep SSL3, TLS 1.0 or TLS 1.1 enabled.
+        try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | (SecurityProtocolType)12288; }
+        catch (Exception)
+        {
+            try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; }
+            catch (Exception) { }
+        }
+    }
+
+    static string VersionText(Version version)
+    {
+        if (version == null) return "0.0.0";
+        int build = version.Build < 0 ? 0 : version.Build;
+        return version.Major + "." + version.Minor + "." + build;
+    }
+
+    static string DecodeUtf8(byte[] bytes)
+    {
+        if (bytes == null || bytes.Length == 0) return "";
+        int start = 0;
+        if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF) start = 3;
+        return Encoding.UTF8.GetString(bytes, start, bytes.Length - start);
+    }
+
+    static byte[] FetchBytes(string url, int maxBytes, int timeoutMs, string userAgent, string accept, CancellationToken ct)
+    {
+        using (var memory = new MemoryStream())
+        {
+            FetchToStream(url, memory, maxBytes, timeoutMs, userAgent, accept, ct);
+            return memory.ToArray();
+        }
+    }
+
+    static bool HandleRedirect(HttpWebResponse response, ref string current, ref int redirects)
+    {
+        int status = (int)response.StatusCode;
+        if (status != 301 && status != 302 && status != 303 && status != 307 && status != 308)
+            return false;
+        string location = response.Headers["Location"];
+        if (String.IsNullOrEmpty(location))
+            throw new InvalidOperationException("The update server sent an incomplete redirect.");
+        if (redirects >= MaxRedirects)
+            throw new InvalidOperationException("The update server redirected too many times.");
+        string next;
+        try { next = new Uri(new Uri(current), location).AbsoluteUri; }
+        catch (Exception) { throw new InvalidOperationException("The update server sent an invalid redirect."); }
+        if (!IsAllowedUrl(next))
+            throw new InvalidOperationException("The update server redirected to a disallowed address.");
+        ++redirects;
+        current = next;
+        return true;
+    }
+
+    static void FetchToStream(string url, Stream destination, int maxBytes, int timeoutMs,
+        string userAgent, string accept, CancellationToken ct)
+    {
+        if (destination == null) throw new ArgumentNullException("destination");
+        if (!IsAllowedUrl(url)) throw new InvalidOperationException("The update download address is not allowed.");
+        var clock = Stopwatch.StartNew();
+        string current = url;
+        int redirects = 0;
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            int remaining = timeoutMs - (int)clock.ElapsedMilliseconds;
+            if (remaining <= 0) throw new TimeoutException("The update request timed out.");
+            var request = (HttpWebRequest)WebRequest.Create(current);
+            request.Method = "GET";
+            request.AllowAutoRedirect = false;
+            request.Timeout = remaining;
+            request.ReadWriteTimeout = remaining;
+            request.UserAgent = userAgent;
+            request.Accept = accept;
+            request.KeepAlive = false;
+            int timedOut = 0;
+            var timer = new System.Threading.Timer(delegate
+            {
+                Interlocked.Exchange(ref timedOut, 1);
+                try { request.Abort(); }
+                catch (Exception) { }
+            }, null, remaining, Timeout.Infinite);
+            using (ct.Register(delegate
+            {
+                try { request.Abort(); }
+                catch (Exception) { }
+            }))
+            {
+                try
+                {
+                    using (var response = (HttpWebResponse)request.GetResponse())
+                    {
+                        if (HandleRedirect(response, ref current, ref redirects))
+                            continue;
+                        int status = (int)response.StatusCode;
+                        if (status < 200 || status > 299)
+                            throw new InvalidOperationException("The update server returned HTTP " + status + ".");
+                        long contentLength = response.ContentLength;
+                        if (contentLength > maxBytes)
+                            throw new InvalidOperationException("The update response is too large.");
+                        using (var stream = response.GetResponseStream())
+                        {
+                            if (stream == null) throw new InvalidOperationException("The update server returned no data.");
+                            byte[] buffer = new byte[16384];
+                            int total = 0;
+                            while (true)
+                            {
+                                ct.ThrowIfCancellationRequested();
+                                if (Thread.VolatileRead(ref timedOut) != 0 || clock.ElapsedMilliseconds >= timeoutMs)
+                                    throw new TimeoutException("The update request timed out.");
+                                int read = stream.Read(buffer, 0, buffer.Length);
+                                if (read <= 0) break;
+                                total += read;
+                                if (total > maxBytes)
+                                    throw new InvalidOperationException("The update response is too large.");
+                                destination.Write(buffer, 0, read);
+                            }
+                        }
+                        return;
+                    }
+                }
+                catch (WebException ex)
+                {
+                    if (ct.IsCancellationRequested) throw new OperationCanceledException(ct);
+                    if (Thread.VolatileRead(ref timedOut) != 0 || ex.Status == WebExceptionStatus.Timeout
+                        || clock.ElapsedMilliseconds >= timeoutMs)
+                        throw new TimeoutException("The update request timed out.");
+                    var httpResponse = ex.Response as HttpWebResponse;
+                    if (httpResponse != null)
+                    {
+                        using (httpResponse)
+                        {
+                            if (HandleRedirect(httpResponse, ref current, ref redirects))
+                                continue;
+                            int code = (int)httpResponse.StatusCode;
+                            throw new InvalidOperationException("The update server returned HTTP " + code + ".");
+                        }
+                    }
+                    throw new InvalidOperationException("Could not reach the update server.");
+                }
+                catch (IOException)
+                {
+                    if (ct.IsCancellationRequested) throw new OperationCanceledException(ct);
+                    if (Thread.VolatileRead(ref timedOut) != 0 || clock.ElapsedMilliseconds >= timeoutMs)
+                        throw new TimeoutException("The update request timed out.");
+                    throw new InvalidOperationException("The update download was interrupted.");
+                }
+                finally
+                {
+                    timer.Dispose();
+                }
+            }
+        }
+    }
+}

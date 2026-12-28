@@ -264,6 +264,10 @@ namespace MotionWM.Desktop
                     Toggle("layout", "smart_gaps", "Remove gaps around a single tile", false);
                     Number("gaps", "inner_logical_px", "Space between tiles (px)", 0, 128, 12);
                     Number("gaps", "outer_logical_px", "Space around the layout (px)", 0, 128, 8);
+                    Number("gaps", "reserved_top_logical_px", "Reserved top margin for bar (px)", 0, 512, 0);
+                    Number("gaps", "reserved_bottom_logical_px", "Reserved bottom margin for bar (px)", 0, 512, 0);
+                    Number("gaps", "reserved_left_logical_px", "Reserved left margin for bar (px)", 0, 512, 0);
+                    Number("gaps", "reserved_right_logical_px", "Reserved right margin for bar (px)", 0, 512, 0);
                     break;
                 case 1:
                     bool bordersOn = document.Get("appearance", "borders_enabled", "true") == "true";
@@ -355,6 +359,8 @@ namespace MotionWM.Desktop
                     Toggle("appearance", "hover_highlight", "Highlight the tile under the pointer", true);
                     Toggle("appearance", "hide_title_bars", "Hide title bars", false);
                     Toggle("appearance", "hide_taskbar", "Hide Windows taskbar", false);
+                    Toggle("bar_compat", "enabled", "Status bar server (Zebar, YASB, Caelestia)", true);
+                    TrustedBars();
                     break;
                 case 2:
                     Toggle("motion", "enabled", "Animate windows", true);
@@ -385,6 +391,7 @@ namespace MotionWM.Desktop
                     var launcher = new TextBox { Text = document.Get("input", "bare_win_message", "Wincast_Toggle") };
                     launcher.TextChanged += delegate { Set("input", "bare_win_message", Document.Quote(launcher.Text)); };
                     Row("Left Win launcher message", launcher, 205);
+                    Toggle("updates", "check_on_startup", "Check for updates on startup", true);
                     break;
                 case ShortcutPage:
                     ShowShortcuts();
@@ -575,6 +582,130 @@ namespace MotionWM.Desktop
                 if (IsHandleCreated) BeginInvoke((Action)delegate { Navigate(page); });
             };
             Row(label, field, 50);
+        }
+
+        static string DetectZebarPath()
+        {
+            string[] candidates = {
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"glzr.io\Zebar\zebar.exe"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), @"glzr.io\Zebar\zebar.exe"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Programs\Zebar\zebar.exe")
+            };
+            for (int i = 0; i < candidates.Length; i++)
+                if (!String.IsNullOrEmpty(candidates[i]) && File.Exists(candidates[i]))
+                    return candidates[i];
+            return null;
+        }
+
+        internal bool AddTrustedBar(string exePath)
+        {
+            if (String.IsNullOrWhiteSpace(exePath)) return false;
+            string full = Path.GetFullPath(exePath.Trim());
+            var list = new List<string>(document.GetStringArray("bar_compat", "trusted_clients"));
+            for (int i = 0; i < list.Count; i++)
+                if (String.Equals(list[i], full, StringComparison.OrdinalIgnoreCase))
+                    return false;
+            list.Add(full);
+            document.SetStringArray("bar_compat", "trusted_clients", list);
+            Changed();
+            return true;
+        }
+
+        internal bool RemoveTrustedBarAt(int index)
+        {
+            var items = new List<string>(document.GetStringArray("bar_compat", "trusted_clients"));
+            if (index < 0 || index >= items.Count) return false;
+            items.RemoveAt(index);
+            document.SetStringArray("bar_compat", "trusted_clients", items);
+            Changed();
+            return true;
+        }
+
+        void TrustedBars()
+        {
+            var card = new Panel { Height = Px(192), Dock = DockStyle.Top, BackColor = Color.White,
+                Padding = new Padding(Px(18), Px(12), Px(18), Px(12)) };
+            var header = LabelFor("Trusted status bar executables (restart MotionWM after changing)", Font, Ink, DockStyle.Top);
+            header.Height = Px(26);
+            var hint = LabelFor("Connected bars (like Zebar) are measured and reserved automatically per display. Use Layout reserved margins only for non-IPC bars.",
+                small, Muted, DockStyle.Bottom);
+            hint.Height = Px(22);
+
+            var list = new ListBox { Name = "trusted_clients", AccessibleName = "Trusted status bars",
+                Dock = DockStyle.Fill, Font = mono, BorderStyle = BorderStyle.FixedSingle,
+                BackColor = Canvas, ForeColor = Ink, IntegralHeight = false };
+            var actions = new Panel { Dock = DockStyle.Right, Width = Px(122), Padding = new Padding(Px(10), 0, 0, 0) };
+            var addZebar = ButtonFor("Add Zebar", Accent, Color.White);
+            addZebar.Name = "add_zebar";
+            var browse = ButtonFor("Browse\u2026", Canvas, Ink);
+            browse.Name = "browse_bar";
+            var remove = ButtonFor("Remove", Canvas, Ink);
+            remove.Name = "remove_bar";
+
+            Action syncList = delegate
+            {
+                list.BeginUpdate();
+                list.Items.Clear();
+                foreach (string item in document.GetStringArray("bar_compat", "trusted_clients"))
+                    list.Items.Add(item);
+                list.EndUpdate();
+                remove.Enabled = list.SelectedIndex >= 0;
+            };
+            list.SelectedIndexChanged += delegate { remove.Enabled = list.SelectedIndex >= 0; };
+
+            Action<string> pickExe = delegate(string initialDir)
+            {
+                using (var dialog = new OpenFileDialog {
+                    Title = "Select status bar executable",
+                    Filter = "Executable files (*.exe)|*.exe|All files (*.*)|*.*",
+                    CheckFileExists = true,
+                    DereferenceLinks = true
+                })
+                {
+                    if (!String.IsNullOrEmpty(initialDir) && Directory.Exists(initialDir))
+                        dialog.InitialDirectory = initialDir;
+                    if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                    if (AddTrustedBar(dialog.FileName)) syncList();
+                    status.Text = "Save and restart MotionWM to trust this bar";
+                }
+            };
+
+            addZebar.Click += delegate
+            {
+                string detected = DetectZebarPath();
+                if (detected == null)
+                {
+                    pickExe(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles));
+                    return;
+                }
+                bool added = AddTrustedBar(detected);
+                syncList();
+                status.Text = added
+                    ? "Added Zebar — save and restart MotionWM"
+                    : "Zebar is already in trusted bars";
+            };
+            browse.Click += delegate { pickExe(null); };
+            remove.Click += delegate
+            {
+                if (RemoveTrustedBarAt(list.SelectedIndex)) syncList();
+            };
+
+            foreach (var b in new[] { remove, browse, addZebar })
+            {
+                b.Dock = DockStyle.Top;
+                b.Height = Px(30);
+                actions.Controls.Add(b);
+                actions.Controls.Add(new Panel { Dock = DockStyle.Top, Height = Px(6) });
+            }
+            var body = new Panel { Dock = DockStyle.Fill, Padding = new Padding(0, Px(6), 0, Px(6)) };
+            body.Controls.Add(list);
+            body.Controls.Add(actions);
+            card.Controls.Add(body);
+            card.Controls.Add(header);
+            card.Controls.Add(hint);
+            syncList();
+            Append(card);
+            Append(new Panel { Dock = DockStyle.Top, Height = 1 });
         }
 
         void Swatch(string section, string key, string label, string fallback)

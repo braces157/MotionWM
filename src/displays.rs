@@ -12,6 +12,31 @@ use crate::layout::{
 pub struct GapConfig {
     pub inner_logical_px: u32,
     pub outer_logical_px: u32,
+    pub reserved_top_logical_px: u32,
+    pub reserved_right_logical_px: u32,
+    pub reserved_bottom_logical_px: u32,
+    pub reserved_left_logical_px: u32,
+}
+
+impl GapConfig {
+    /// Returns per-edge reserved margins scaled to physical pixels as `(left, top, right, bottom)`.
+    #[inline]
+    pub fn reserved_px(self, dpi: u32) -> (i32, i32, i32, i32) {
+        (
+            scale_logical_px(self.reserved_left_logical_px, dpi),
+            scale_logical_px(self.reserved_top_logical_px, dpi),
+            scale_logical_px(self.reserved_right_logical_px, dpi),
+            scale_logical_px(self.reserved_bottom_logical_px, dpi),
+        )
+    }
+
+    #[inline]
+    pub const fn has_reserved(self) -> bool {
+        self.reserved_top_logical_px != 0
+            || self.reserved_right_logical_px != 0
+            || self.reserved_bottom_logical_px != 0
+            || self.reserved_left_logical_px != 0
+    }
 }
 
 impl Default for GapConfig {
@@ -19,6 +44,10 @@ impl Default for GapConfig {
         Self {
             inner_logical_px: DEFAULT_INNER_GAP_LOGICAL_PX,
             outer_logical_px: DEFAULT_OUTER_GAP_LOGICAL_PX,
+            reserved_top_logical_px: 0,
+            reserved_right_logical_px: 0,
+            reserved_bottom_logical_px: 0,
+            reserved_left_logical_px: 0,
         }
     }
 }
@@ -56,7 +85,79 @@ pub struct DisplayInfo {
     pub local_workspaces: [u8; LOCAL_WORKSPACES],
 }
 
+/// Detects per-edge physical pixel insets `(left, top, right, bottom)` for
+/// non-AppBar status bars (e.g. Zebar with `dockToEdge: false`) whose visible
+/// windows sit along an edge inside `work_rect`.
+///
+/// Bars that already register a Windows AppBar (e.g. Caelestia or docked Zebar)
+/// lie outside `work_rect` and contribute zero extra inset (preventing double padding
+/// or stray margins when switching bars). Small widgets, tray windows, and centered
+/// dialogs/settings windows are ignored.
+pub fn detect_bar_insets(work_rect: Rect, dpi: u32, bar_rects: &[Rect]) -> (i32, i32, i32, i32) {
+    if work_rect.is_empty() || bar_rects.is_empty() {
+        return (0, 0, 0, 0);
+    }
+    let min_px = scale_logical_px(8, dpi).max(1);
+    let max_x = scale_logical_px(96, dpi).min(work_rect.width / 4);
+    let max_y = scale_logical_px(96, dpi).min(work_rect.height / 4);
+    let edge_snap = scale_logical_px(24, dpi);
+
+    let (mut left, mut top, mut right, mut bottom) = (0, 0, 0, 0);
+    for &bar in bar_rects {
+        let Some(overlap) = crate::timeline::intersect_rect(bar, work_rect) else {
+            continue;
+        };
+        if overlap.width * 2 >= work_rect.width
+            && overlap.height >= min_px
+            && overlap.height <= max_y
+        {
+            if overlap.top() - work_rect.top() <= edge_snap {
+                top = top.max(overlap.bottom() - work_rect.top());
+                continue;
+            }
+            if work_rect.bottom() - overlap.bottom() <= edge_snap {
+                bottom = bottom.max(work_rect.bottom() - overlap.top());
+                continue;
+            }
+        }
+        if overlap.height * 2 >= work_rect.height
+            && overlap.width >= min_px
+            && overlap.width <= max_x
+        {
+            if overlap.left() - work_rect.left() <= edge_snap {
+                left = left.max(overlap.right() - work_rect.left());
+            } else if work_rect.right() - overlap.right() <= edge_snap {
+                right = right.max(work_rect.right() - overlap.left());
+            }
+        }
+    }
+    (left, top, right, bottom)
+}
+
 impl DisplayInfo {
+    /// Returns a copy whose `work_rect` and `usable_rect_from_work_area` exclude
+    /// the given physical-pixel edge insets `(left, top, right, bottom)`.
+    pub fn with_reserved_insets(&self, insets_px: (i32, i32, i32, i32), gaps: GapConfig) -> Self {
+        let (l, t, r, b) = insets_px;
+        let outer_gap_px = scale_logical_px(gaps.outer_logical_px, self.dpi_x);
+        let work_rect = self
+            .work_rect
+            .reserve_edges_for_gap(l, t, r, b, outer_gap_px);
+        Self {
+            work_rect,
+            outer_gap_px,
+            usable_rect_from_work_area: work_rect.inset(outer_gap_px),
+            ..self.clone()
+        }
+    }
+
+    /// Returns a copy whose `work_rect` and `usable_rect_from_work_area` exclude
+    /// the configured DPI-scaled reserved edge margins (clamping oversubscribed
+    /// margins rather than silently dropping the reservation).
+    pub fn with_reserved_margins(&self, gaps: GapConfig) -> Self {
+        self.with_reserved_insets(gaps.reserved_px(self.dpi_x), gaps)
+    }
+
     pub fn to_monitor_spec(&self, initial_workspace: u8, gaps: GapConfig) -> MonitorSpec {
         MonitorSpec {
             id: self.device_name.clone(),
@@ -131,6 +232,16 @@ pub fn format_display_report(report: &DisplayReport) -> String {
         "Configured gaps      : inner={} px, outer={} px (at 96 DPI) [configured default]",
         report.configured_gaps.inner_logical_px, report.configured_gaps.outer_logical_px
     );
+    if report.configured_gaps.has_reserved() {
+        let _ = writeln!(
+            out,
+            "Configured reserved  : L={} px, T={} px, R={} px, B={} px (at 96 DPI) [configured default]",
+            report.configured_gaps.reserved_left_logical_px,
+            report.configured_gaps.reserved_top_logical_px,
+            report.configured_gaps.reserved_right_logical_px,
+            report.configured_gaps.reserved_bottom_logical_px
+        );
+    }
     let _ = writeln!(
         out,
         "Discovered displays  : {} [live Win32]",
@@ -183,9 +294,22 @@ pub fn format_display_report(report: &DisplayReport) -> String {
             "  Physical gaps      : inner={} px, outer={} px [derived: live DPI + configured default]",
             d.inner_gap_px, d.outer_gap_px
         );
+        if report.configured_gaps.has_reserved() {
+            let (l, t, r, b) = report.configured_gaps.reserved_px(d.dpi_x);
+            let _ = writeln!(
+                out,
+                "  Reserved margins   : L={} px, T={} px, R={} px, B={} px [derived: live DPI + configured default]",
+                l, t, r, b
+            );
+        }
+        let usable_source = if report.configured_gaps.has_reserved() {
+            "[derived: live work area - reserved margins - outer gap]"
+        } else {
+            "[derived: live work area - outer gap]"
+        };
         let _ = writeln!(
             out,
-            "  Usable tile area   : {} (L={}, T={}, R={}, B={}) [derived: live work area - outer gap]",
+            "  Usable tile area   : {} (L={}, T={}, R={}, B={}) {usable_source}",
             d.usable_rect_from_work_area,
             d.usable_rect_from_work_area.left(),
             d.usable_rect_from_work_area.top(),
@@ -350,9 +474,11 @@ fn inspect_displays_windows(gaps: GapConfig) -> Result<DisplayReport, DisplayErr
             }
         };
 
+        let (l, t, r, b) = gaps.reserved_px(dpi_x);
         let inner_gap_px = scale_logical_px(gaps.inner_logical_px, dpi_x);
         let outer_gap_px = scale_logical_px(gaps.outer_logical_px, dpi_x);
-        let usable_rect_from_work_area = work_rect.inset(outer_gap_px);
+        let effective_work = work_rect.reserve_edges_for_gap(l, t, r, b, outer_gap_px);
+        let usable_rect_from_work_area = effective_work.inset(outer_gap_px);
 
         displays.push(DisplayInfo {
             device_name,

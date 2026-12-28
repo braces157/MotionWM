@@ -40,6 +40,7 @@ Name: "{userstartup}\{#Name}"; Filename: "{app}\MotionWMTray.exe"; Tasks: startu
 
 [Run]
 Filename: "{app}\MotionWMTray.exe"; Description: "Start {#Name} now"; Flags: postinstall nowait skipifsilent
+Filename: "{app}\MotionWMTray.exe"; Flags: nowait; Check: RestartAfterSilent
 
 [UninstallDelete]
 ; The tray can add it later.
@@ -76,6 +77,11 @@ var
   Code, I: Integer;
 begin
   Result := '';
+  if InUse('MotionWMSettings.exe') then
+  begin
+    Result := 'Close the MotionWM settings window, then try again.';
+    exit;
+  end;
   if InUse('MotionWMTray.exe') and CanExit then
     Exec(ExpandConstant('{app}\MotionWMTray.exe'), '--exit', '', SW_HIDE, ewWaitUntilTerminated, Code);
   for I := 1 to 20 do
@@ -92,6 +98,12 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := CloseRunning;
+end;
+
+{ A silent auto-update asks for the tray to start again with /RESTARTTRAY=1. }
+function RestartAfterSilent: Boolean;
+begin
+  Result := WizardSilent and (ExpandConstant('{param:restarttray|0}') = '1');
 end;
 
 function InitializeUninstall: Boolean;

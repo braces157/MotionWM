@@ -52,8 +52,8 @@ pub fn run_live_session(config_path: Option<PathBuf>) -> Result<(), String> {
         .iter()
         .position(|d| d.is_primary)
         .unwrap_or(0);
-    let model =
-        desktop_model(&display_report.displays, &config).ok_or("No usable display geometry")?;
+    let model = desktop_model_for(&display_report.displays, &config, &[])
+        .ok_or("No usable display geometry")?;
     let mut disconnected = Disconnected::default();
     let mut controller = Controller::new(model, backend, journal.clone());
     controller.set_motion(config.motion);
@@ -81,7 +81,7 @@ pub fn run_live_session(config_path: Option<PathBuf>) -> Result<(), String> {
     let wake_fn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
         let _ = unsafe { PostThreadMessageW(ui_thread, WM_NULL, WPARAM(0), LPARAM(0)) };
     });
-    let last_displays = display_report.displays;
+    let last_displays = effective_displays(&display_report.displays, &config, &[]);
     let renderer = ActiveRenderer::new(&last_displays, origin, &config, Arc::clone(&wake_fn));
     let pacer_wake = Arc::clone(&wake_fn);
     let pacer = CompositorPacer::spawn(move |_| {
@@ -139,6 +139,8 @@ pub fn run_live_session(config_path: Option<PathBuf>) -> Result<(), String> {
         overview: Default::default(),
         desktop: DesktopState {
             displays: last_displays,
+            connected_bar_hosts: Vec::new(),
+            tracked_bar_hwnds: Vec::new(),
             disconnected,
             shell: Win32Backend::shell_window(),
             ..Default::default()
@@ -1127,6 +1129,8 @@ impl LiveSession {
         }
         let previous_layout = active_layout(self.controller.model());
         let dragged = self.controller.model().dragging_window();
+        let before_workspaces =
+            events::workspaces_affected_before(command, self.controller.model());
         let overlay = Overlay {
             renderer: &mut self.renderer,
             pacer: &self.pacer,
@@ -1166,12 +1170,15 @@ impl LiveSession {
         let was_paused = matches!(command, ManagerCommand::TogglePause);
         self.finish_placement(was_paused, &transition, workspace_area);
         self.decorate_transition(command, &transition, prev_hovered, now_ns / 1_000_000);
+        let affected_workspaces =
+            events::affected_workspaces_for(command, &before_workspaces, self.controller.model());
         self.publish_transition(
             command,
             &transition,
             dragged,
             workspace_area.is_some(),
             previous_layout,
+            &affected_workspaces,
         );
 
         if FocusPolicy::after(command, &transition).suppress_foreground(background_route) {

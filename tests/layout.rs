@@ -825,3 +825,298 @@ fn dynamic_workspaces_expand_on_demand_and_collapse_trailing_empty() {
     reload_model.focus_window(WindowId(10)).unwrap();
     reload_model.focus_window(WindowId(11)).unwrap();
 }
+
+#[test]
+fn rect_inset_edges_applies_margins_and_clamps_dimensions() {
+    let r = Rect::new(10, 20, 200, 100);
+    assert_eq!(r.inset_edges(5, 10, 15, 20), Rect::new(15, 30, 180, 70));
+    assert_eq!(r.inset_edges(120, 0, 120, 0), Rect::new(130, 20, 0, 100));
+    assert_eq!(r.inset_edges(0, 60, 0, 60), Rect::new(10, 80, 200, 0));
+    assert_eq!(
+        Rect::new(i32::MAX - 5, i32::MIN, 10, 10).inset_edges(20, 0, 20, 0),
+        Rect::new(i32::MAX, i32::MIN, 0, 10)
+    );
+}
+
+#[test]
+fn config_reserved_margins_default_parse_and_validate() {
+    use motionwm::config::MotionConfig;
+
+    let default_cfg = MotionConfig::from_toml_str("").unwrap();
+    assert_eq!(default_cfg.gaps.reserved_top_logical_px, 0);
+    assert_eq!(default_cfg.gaps.reserved_right_logical_px, 0);
+    assert_eq!(default_cfg.gaps.reserved_bottom_logical_px, 0);
+    assert_eq!(default_cfg.gaps.reserved_left_logical_px, 0);
+    assert!(!default_cfg.gap_config().has_reserved());
+
+    let cfg = MotionConfig::from_toml_str(
+        r#"
+[gaps]
+reserved_top_logical_px = 40
+reserved_right_logical_px = 12
+reserved_bottom_logical_px = 8
+reserved_left_logical_px = 4
+"#,
+    )
+    .unwrap();
+    assert_eq!(cfg.gaps.reserved_px(120), (5, 50, 15, 10));
+    assert_eq!(cfg.gap_config().reserved_px(168), (7, 70, 21, 14));
+    assert!(cfg.gap_config().has_reserved());
+
+    for field in [
+        "reserved_top_logical_px",
+        "reserved_right_logical_px",
+        "reserved_bottom_logical_px",
+        "reserved_left_logical_px",
+    ] {
+        let toml = format!("[gaps]\n{field} = 513\n");
+        let err = MotionConfig::from_toml_str(&toml).unwrap_err();
+        assert!(
+            err.to_string().contains(field) && err.to_string().contains("512"),
+            "unexpected error for {field}: {err}"
+        );
+    }
+}
+
+#[test]
+fn reserved_margins_scale_per_dpi_hot_reload_without_drift_and_survive_smart_gaps() {
+    use motionwm::config::MotionConfig;
+
+    let specs = desktop_specs();
+    let orig_work_0 = specs[0].work_rect;
+    let orig_usable_0 = specs[0].usable_rect();
+    let orig_work_1 = specs[1].work_rect;
+    let orig_usable_1 = specs[1].usable_rect();
+
+    let mut model = WorkspaceModel::new(specs, 1).unwrap();
+    model
+        .open_window(WindowId(1), None, Some(1), Some(4), None)
+        .unwrap();
+
+    let cfg_zero = MotionConfig::from_toml_str("").unwrap();
+    let cfg_40 = MotionConfig::from_toml_str(
+        r#"
+[gaps]
+reserved_top_logical_px = 40
+"#,
+    )
+    .unwrap();
+    let cfg_smart_40 = MotionConfig::from_toml_str(
+        r#"
+[layout]
+smart_gaps = true
+
+[gaps]
+reserved_top_logical_px = 40
+"#,
+    )
+    .unwrap();
+
+    // 0 -> 40 scales 40 logical px to 50 px at 120 DPI (125%) and 70 px at 168 DPI (175%).
+    model.configure_profiles(&cfg_40, false);
+    assert_eq!(
+        model.monitor_spec(0).unwrap().work_rect,
+        Rect::from_ltrb(
+            orig_work_0.left(),
+            orig_work_0.top() + 50,
+            orig_work_0.right(),
+            orig_work_0.bottom()
+        )
+    );
+    assert_eq!(
+        model.monitor_usable_rect(0).unwrap(),
+        Rect::new(-1012, 70, 992, 1830)
+    );
+    assert_eq!(
+        model.monitor_spec(1).unwrap().work_rect,
+        Rect::from_ltrb(
+            orig_work_1.left(),
+            orig_work_1.top() + 70,
+            orig_work_1.right(),
+            orig_work_1.bottom()
+        )
+    );
+    assert_eq!(
+        model.monitor_usable_rect(1).unwrap(),
+        Rect::new(119, 102, 2729, 1666)
+    );
+
+    // smart_gaps removes outer gaps while preserving the reserved top bar margin.
+    model.configure_profiles(&cfg_smart_40, false);
+    let mut placements = Vec::new();
+    model.collect_visible_placements(&mut placements);
+    assert_eq!(placements.len(), 1);
+    assert_eq!(placements[0].rect, model.monitor_spec(1).unwrap().work_rect);
+    assert_eq!(placements[0].rect.top(), orig_work_1.top() + 70);
+
+    // 40 -> 0 restores exact original OS work_rect and usable_rect with zero drift.
+    model.configure_profiles(&cfg_zero, false);
+    assert_eq!(model.monitor_spec(0).unwrap().work_rect, orig_work_0);
+    assert_eq!(model.monitor_usable_rect(0).unwrap(), orig_usable_0);
+    assert_eq!(model.monitor_spec(1).unwrap().work_rect, orig_work_1);
+    assert_eq!(model.monitor_usable_rect(1).unwrap(), orig_usable_1);
+
+    // DisplayInfo::with_reserved_margins matches MonitorSpec::work_rect so compositor
+    // stages (and Win+O overview board.area matching) stay aligned with the model.
+    model.configure_profiles(&cfg_40, false);
+    let raw_display = DisplayInfo {
+        device_name: r"\\.\DISPLAY1".to_owned(),
+        stable_id: r"\\?\DISPLAY#TEST".to_owned(),
+        friendly_name: "Test".to_owned(),
+        is_primary: true,
+        monitor_rect: Rect::new(0, 0, 2880, 1800),
+        work_rect: orig_work_1,
+        dpi_x: 168,
+        dpi_y: 168,
+        scale_percent: 175,
+        refresh_hz: Some(120),
+        inner_gap_px: 21,
+        outer_gap_px: 14,
+        usable_rect_from_work_area: orig_usable_1,
+        local_workspaces: [1, 2, 3, 4],
+    };
+    let effective = raw_display.with_reserved_margins(cfg_40.gap_config());
+    assert_eq!(
+        effective.work_rect,
+        model.monitor_spec(1).unwrap().work_rect
+    );
+    assert_eq!(
+        effective.usable_rect_from_work_area,
+        model.monitor_usable_rect(1).unwrap()
+    );
+
+    // Dynamic per-monitor bar insets apply independently per display and clear cleanly.
+    model.set_bar_insets(&[(0, 0, 0, 0), (0, 70, 0, 0)]);
+    model.configure_profiles(&cfg_zero, false);
+    assert_eq!(model.monitor_spec(0).unwrap().work_rect, orig_work_0);
+    assert_eq!(
+        model.monitor_spec(1).unwrap().work_rect,
+        Rect::from_ltrb(
+            orig_work_1.left(),
+            orig_work_1.top() + 70,
+            orig_work_1.right(),
+            orig_work_1.bottom()
+        )
+    );
+    model.set_bar_insets(&[]);
+    model.configure_profiles(&cfg_zero, false);
+    assert_eq!(model.monitor_spec(1).unwrap().work_rect, orig_work_1);
+    assert_eq!(model.monitor_usable_rect(1).unwrap(), orig_usable_1);
+
+    // Oversized reservation (e.g. 512 logical px at 300% DPI = 1536 px on 1080 px display)
+    // clamps cleanly while leaving room for the outer gap so usable tiling space stays non-empty.
+    let small_work = Rect::new(0, 0, 1920, 1080);
+    let clamped = small_work.reserve_edges(0, 1536, 0, 0);
+    assert_eq!(clamped, Rect::new(0, 1079, 1920, 1));
+    assert!(!clamped.is_empty());
+
+    let clamped_with_gap = small_work.reserve_edges_for_gap(0, 1536, 0, 0, 24);
+    assert_eq!(clamped_with_gap.height, 49);
+    assert_eq!(clamped_with_gap.inset(24).height, 1);
+
+    let high_dpi_display = motionwm::displays::DisplayInfo {
+        device_name: "high-dpi".into(),
+        stable_id: "high-dpi".into(),
+        friendly_name: "High DPI".into(),
+        is_primary: true,
+        monitor_rect: small_work,
+        work_rect: small_work,
+        dpi_x: 288,
+        dpi_y: 288,
+        scale_percent: 300,
+        refresh_hz: Some(60),
+        inner_gap_px: 36,
+        outer_gap_px: 24,
+        usable_rect_from_work_area: small_work.inset(24),
+        local_workspaces: [1, 2, 3, 4],
+    };
+    let max_cfg = MotionConfig::from_toml_str(
+        "[gaps]\nouter_logical_px = 8\nreserved_top_logical_px = 512\n",
+    )
+    .unwrap();
+    let eff_high_dpi = high_dpi_display.with_reserved_margins(max_cfg.gap_config());
+    assert!(!eff_high_dpi.usable_rect_from_work_area.is_empty());
+    assert_eq!(eff_high_dpi.usable_rect_from_work_area.height, 1);
+
+    // Syncing raw OS work area + detected bar insets preserves dynamic bar space when
+    // manual reserved_top_logical_px is later lowered to 0.
+    model.configure_profiles(&cfg_40, false);
+    model.sync_work_area_inputs(&[orig_work_0, orig_work_1], &[(0, 0, 0, 0), (0, 70, 0, 0)]);
+    model.configure_profiles(&cfg_zero, false);
+    assert_eq!(
+        model.monitor_spec(1).unwrap().work_rect,
+        Rect::from_ltrb(
+            orig_work_1.left(),
+            orig_work_1.top() + 70,
+            orig_work_1.right(),
+            orig_work_1.bottom()
+        )
+    );
+}
+
+#[test]
+fn detect_bar_insets_handles_non_appbar_bars_appbars_pills_and_ignores_dialogs() {
+    use motionwm::displays::detect_bar_insets;
+
+    let primary = Rect::new(0, 0, 2880, 1800);
+    let portrait = Rect::new(-1080, 0, 1080, 1920);
+
+    // Non-AppBar Zebar top bars on both displays (including stray 1079x210 & 24x24 tray windows).
+    let zebar_rects = [
+        Rect::new(0, 0, 2880, 70),
+        Rect::new(-1080, 0, 1080, 50),
+        Rect::new(0, 0, 1079, 210), // < 50% of 2880 -> ignored
+        Rect::new(0, 0, 24, 24),    // tray window -> ignored
+    ];
+    assert_eq!(detect_bar_insets(primary, 168, &zebar_rects), (0, 70, 0, 0));
+    assert_eq!(
+        detect_bar_insets(portrait, 120, &zebar_rects),
+        (0, 50, 0, 0)
+    );
+
+    // AppBar (Caelestia left sidebar or docked Zebar) already excluded from rcWork -> zero extra inset!
+    let caelestia_work = Rect::from_ltrb(105, 0, 2880, 1800);
+    assert_eq!(
+        detect_bar_insets(caelestia_work, 168, &[Rect::new(0, 0, 105, 1800)]),
+        (0, 0, 0, 0)
+    );
+    let docked_zebar_work = Rect::from_ltrb(0, 70, 2880, 1800);
+    assert_eq!(
+        detect_bar_insets(docked_zebar_work, 168, &[Rect::new(0, 0, 2880, 70)]),
+        (0, 0, 0, 0)
+    );
+
+    // Bottom bar, right sidebar, and floating pill bar with 10px top gap.
+    assert_eq!(
+        detect_bar_insets(primary, 168, &[Rect::new(0, 1730, 2880, 70)]),
+        (0, 0, 0, 70)
+    );
+    assert_eq!(
+        detect_bar_insets(primary, 168, &[Rect::new(2800, 0, 80, 1800)]),
+        (0, 0, 80, 0)
+    );
+    assert_eq!(
+        detect_bar_insets(primary, 168, &[Rect::new(200, 10, 2480, 60)]),
+        (0, 70, 0, 0)
+    );
+
+    // Centered Settings dialog, tall window, or near-edge dialogs (> 96 logical px thick)
+    // must never be treated as a bar.
+    assert_eq!(
+        detect_bar_insets(primary, 168, &[Rect::new(900, 400, 1000, 800)]),
+        (0, 0, 0, 0)
+    );
+    assert_eq!(
+        detect_bar_insets(primary, 168, &[Rect::new(0, 0, 2880, 600)]),
+        (0, 0, 0, 0)
+    );
+    let fhd = Rect::new(0, 0, 1920, 1080);
+    assert_eq!(
+        detect_bar_insets(fhd, 96, &[Rect::new(400, 10, 1000, 150)]),
+        (0, 0, 0, 0)
+    );
+    assert_eq!(
+        detect_bar_insets(fhd, 96, &[Rect::new(10, 200, 150, 700)]),
+        (0, 0, 0, 0)
+    );
+}

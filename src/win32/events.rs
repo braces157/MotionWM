@@ -430,9 +430,11 @@ impl SystemEventWindow {
             unsafe { RegisterRawInputDevices(&rid, std::mem::size_of::<RAWINPUTDEVICE>() as u32) }
         };
         if !keyboard {
-            // Explorer has fewer rights than a manager that runs as administrator.
+            // Explorer and non-elevated AppBars have fewer rights than a manager that runs as administrator.
             let _ =
                 unsafe { ChangeWindowMessageFilterEx(hwnd, taskbar_created(), MSGFLT_ALLOW, None) };
+            let _ =
+                unsafe { ChangeWindowMessageFilterEx(hwnd, WM_SETTINGCHANGE, MSGFLT_ALLOW, None) };
         }
         let (usage, device) = if keyboard {
             (0x06, "keyboard")

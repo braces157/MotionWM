@@ -183,7 +183,15 @@ namespace MotionWM.Desktop
                             else if (msg.clientMessage != null && msg.clientMessage.StartsWith("query "))
                             {
                                 if (!msg.success) throw new InvalidDataException("Unsupported bar query.");
-                                if (msg.clientMessage == "query paused") paused = (bool)msg.data;
+                                if (msg.clientMessage == "query paused")
+                                {
+                                    var dict = msg.data as IDictionary<string, object>;
+                                    object flag;
+                                    if (dict != null && dict.TryGetValue("paused", out flag) && flag is bool)
+                                        paused = (bool)flag;
+                                    else if (msg.data is bool)
+                                        paused = (bool)msg.data;
+                                }
                                 if (msg.clientMessage == "query appearance")
                                     theme = json.ConvertToType<Theme>(msg.data);
                                 if (msg.clientMessage == "query monitors")

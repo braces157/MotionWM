@@ -58,9 +58,34 @@ pub(super) fn display_keys(displays: &[DisplayInfo]) -> Vec<String> {
         .collect()
 }
 
+pub(super) fn effective_displays(
+    raw: &[DisplayInfo],
+    config: &MotionConfig,
+    bar_insets: &[(i32, i32, i32, i32)],
+) -> Vec<DisplayInfo> {
+    let gaps = config.gap_config();
+    raw.iter()
+        .enumerate()
+        .map(|(i, d)| {
+            let (ml, mt, mr, mb) = gaps.reserved_px(d.dpi_x);
+            let (bl, bt, br, bb) = bar_insets.get(i).copied().unwrap_or((0, 0, 0, 0));
+            d.with_reserved_insets((ml.max(bl), mt.max(bt), mr.max(br), mb.max(bb)), gaps)
+        })
+        .collect()
+}
+
+#[cfg(test)]
 pub(super) fn desktop_model(
     displays: &[DisplayInfo],
     config: &MotionConfig,
+) -> Option<WorkspaceModel> {
+    desktop_model_for(displays, config, &[])
+}
+
+pub(super) fn desktop_model_for(
+    displays: &[DisplayInfo],
+    config: &MotionConfig,
+    bar_insets: &[(i32, i32, i32, i32)],
 ) -> Option<WorkspaceModel> {
     if displays
         .iter()
@@ -74,6 +99,7 @@ pub(super) fn desktop_model(
         .map(|d| d.to_monitor_spec(1, config.gap_config()))
         .collect();
     let mut model = WorkspaceModel::new(specs, primary).ok()?;
+    model.set_bar_insets(bar_insets);
     model.follow_config(None, config, false);
     Some(model)
 }
@@ -417,8 +443,43 @@ impl LiveSession {
         }
     }
 
+    /// Measures visible top-level windows of connected external `trusted_clients`
+    /// bars to reserve space automatically for non-AppBar bars (such as Zebar)
+    /// without double-padding AppBars (such as Caelestia or docked Zebar).
+    pub(super) fn bar_insets_for(
+        &mut self,
+        raw_displays: &[DisplayInfo],
+    ) -> Vec<(i32, i32, i32, i32)> {
+        let hosts = self
+            .bars
+            .server
+            .as_ref()
+            .map_or_else(Vec::new, CompatWsServer::connected_bar_hosts);
+        if hosts.is_empty() {
+            self.desktop.tracked_bar_hwnds.clear();
+            return vec![(0, 0, 0, 0); raw_displays.len()];
+        }
+        let bar_windows = Win32Backend::visible_bar_windows_for_hosts(&hosts);
+        self.desktop.tracked_bar_hwnds = bar_windows.iter().map(|&(hwnd, _)| hwnd).collect();
+        let rects: Vec<Rect> = bar_windows.into_iter().map(|(_, rect)| rect).collect();
+        raw_displays
+            .iter()
+            .map(|d| detect_bar_insets(d.work_rect, d.dpi_x, &rects))
+            .collect()
+    }
+
     pub(super) fn refresh_displays(&mut self, now_ns: u64) {
         let now_ms = now_ns / 1_000_000;
+        let hosts = self
+            .bars
+            .server
+            .as_ref()
+            .map_or_else(Vec::new, CompatWsServer::connected_bar_hosts);
+        if hosts != self.desktop.connected_bar_hosts {
+            self.desktop.connected_bar_hosts = hosts;
+            self.desktop.noticed_ms = now_ms;
+            self.desktop.refresh_at = Some(now_ms);
+        }
         self.follow_graphics_driver(now_ms);
         let moves = self.renderer.is_visible() || self.edge_drag.is_some();
         let model = self.controller.model();
@@ -490,8 +551,10 @@ impl LiveSession {
     }
 
     /// Brings the windows, the overlays and the bars in line with the displays.
-    pub(super) fn follow_displays(&mut self, displays: Vec<DisplayInfo>, now_ns: u64) {
+    pub(super) fn follow_displays(&mut self, raw_displays: Vec<DisplayInfo>, now_ns: u64) {
         let now_ms = now_ns / 1_000_000;
+        let bar_insets = self.bar_insets_for(&raw_displays);
+        let displays = effective_displays(&raw_displays, &self.config, &bar_insets);
         let ignore_bar_wait = self
             .desktop
             .taskbar_changed_until_ms
@@ -508,7 +571,11 @@ impl LiveSession {
                 return;
             }
         }
+        let raw_work_rects: Vec<Rect> = raw_displays.iter().map(|d| d.work_rect).collect();
         if displays == self.desktop.displays && !self.desktop.placement_pending {
+            self.controller
+                .model_mut()
+                .sync_work_area_inputs(&raw_work_rects, &bar_insets);
             if !self.renderer.is_current(&self.config) {
                 self.stop_motion();
                 self.rebuild_renderer();
@@ -516,18 +583,21 @@ impl LiveSession {
             }
             return;
         }
-        let Some(mut model) = desktop_model(&displays, &self.config).and_then(|next| {
-            refreshed_model(
-                self.controller.model(),
-                &self.desktop.displays,
-                next,
-                &displays,
-                &mut self.desktop.disconnected,
-            )
-        }) else {
+        let Some(mut model) =
+            desktop_model_for(&raw_displays, &self.config, &bar_insets).and_then(|next| {
+                refreshed_model(
+                    self.controller.model(),
+                    &self.desktop.displays,
+                    next,
+                    &displays,
+                    &mut self.desktop.disconnected,
+                )
+            })
+        else {
             self.desktop.retry(now_ms);
             return;
         };
+        model.sync_work_area_inputs(&raw_work_rects, &bar_insets);
         model.configure_profiles(
             &self.config,
             tabs_available(&self.config, self.bars.server.as_ref()),
@@ -538,6 +608,15 @@ impl LiveSession {
         self.focus.pending = None;
         self.focus.launcher = None;
         self.focus.hover.clear();
+        let changed_monitors: Vec<usize> = if self.desktop.displays.len() == displays.len() {
+            displays
+                .iter()
+                .enumerate()
+                .filter_map(|(i, d)| (self.desktop.displays[i] != *d).then_some(i))
+                .collect()
+        } else {
+            (0..displays.len()).collect()
+        };
         if self.desktop.displays != displays {
             self.desktop.displays = displays;
             self.rebuild_renderer();
@@ -562,8 +641,25 @@ impl LiveSession {
             &self.config,
             self.bars.server.as_ref(),
         );
-        if !self.desktop.placement_pending {
-            self.tell_bars("monitor_updated");
+        if !self.desktop.placement_pending
+            && let Some(server) = &self.bars.server
+        {
+            let snap = build_bar_snapshot(self.controller.model(), &self.windows);
+            let payloads: Vec<serde_json::Value> = if changed_monitors.is_empty() {
+                vec![snap.event_payload("monitor_updated")]
+            } else {
+                changed_monitors
+                    .iter()
+                    .filter_map(|&idx| {
+                        snap.monitor_json(idx)
+                            .map(|m| json!({ "updatedMonitor": m }))
+                    })
+                    .collect()
+            };
+            server.update_snapshot(snap);
+            for payload in payloads {
+                server.publish_event("monitor_updated", payload);
+            }
         }
     }
 
@@ -576,7 +672,46 @@ impl LiveSession {
         let tabs = tabs_available(&self.config, self.bars.server.as_ref());
         let mut next = self.controller.model().clone();
         next.follow_config(Some(previous), &self.config, tabs);
-        self.install(next, now_ns, false)
+        let changed_monitors: Vec<usize> = self
+            .desktop
+            .displays
+            .iter()
+            .enumerate()
+            .filter_map(|(i, d)| {
+                next.monitor_spec(i)
+                    .is_some_and(|s| s.work_rect != d.work_rect)
+                    .then_some(i)
+            })
+            .collect();
+        if !changed_monitors.is_empty() {
+            for (i, d) in self.desktop.displays.iter_mut().enumerate() {
+                if let Some(spec) = next.monitor_spec(i) {
+                    d.work_rect = spec.work_rect;
+                    d.outer_gap_px = spec.outer_gap_px();
+                    d.usable_rect_from_work_area = spec.usable_rect();
+                }
+            }
+            self.rebuild_renderer();
+            sync_visible_windows(&next, &mut self.renderer);
+        }
+        self.install(next, now_ns, false)?;
+        if !changed_monitors.is_empty()
+            && let Some(server) = &self.bars.server
+        {
+            let snap = build_bar_snapshot(self.controller.model(), &self.windows);
+            let payloads: Vec<serde_json::Value> = changed_monitors
+                .iter()
+                .filter_map(|&idx| {
+                    snap.monitor_json(idx)
+                        .map(|m| json!({ "updatedMonitor": m }))
+                })
+                .collect();
+            server.update_snapshot(snap);
+            for payload in payloads {
+                server.publish_event("monitor_updated", payload);
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn process_ipc(

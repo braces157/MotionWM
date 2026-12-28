@@ -73,3 +73,4 @@ jobs:
           .\desktop\build-tray.ps1 -Destination target\debug\MotionWMTray.exe
           .\desktop\build-settings.ps1 -Destination target\debug\MotionWMSettings.exe
           .\desktop\test-settings.ps1 -Target debug
+          .\desktop\test-updater.ps1

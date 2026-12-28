@@ -8,7 +8,8 @@ $info = Join-Path $PSScriptRoot '..\target\generated\TrayInfo.cs'
 $options = @(
     '/nologo', '/target:winexe', '/platform:x64', '/langversion:5', '/optimize+'
     '/reference:System.Windows.Forms.dll', '/reference:System.Drawing.dll'
+    '/reference:System.Web.Extensions.dll'
     "/win32icon:$icon", "/out:$Destination"
 )
-& $compiler @options (Join-Path $PSScriptRoot 'MotionWMTray.cs') (Join-Path $PSScriptRoot 'WincastShortcut.cs') $info
+& $compiler @options (Join-Path $PSScriptRoot 'MotionWMTray.cs') (Join-Path $PSScriptRoot 'AutoUpdater.cs') (Join-Path $PSScriptRoot 'WincastShortcut.cs') $info
 if ($LASTEXITCODE -ne 0) { throw 'Tray compilation failed.' }

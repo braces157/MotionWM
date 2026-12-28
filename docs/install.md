@@ -10,7 +10,24 @@ MotionWM also keeps the colors of your apps in `%LOCALAPPDATA%\MotionWM`, and th
 
 An update or removal first asks the running copy to restore your windows and exit. If MotionWM runs as administrator or was built before 0.1.0, that is not possible. Choose **Exit** in the tray yourself, then run the installer again.
 
-To go back to an older version, run its installer. An older version does not start if the configuration has something that it does not know. Before you go back to 0.1.2, remove `[hyprland.bindings]` and `[niri.bindings]`, and shortcuts for commands that came with 0.2.0.
+To go back to an older version, run its installer. An older version does not start if the configuration has something that it does not know. Before you go back to 0.2.2 or earlier, remove `[updates]`. Before you go back to 0.1.2, also remove `[hyprland.bindings]` and `[niri.bindings]`, and shortcuts for commands that came with 0.2.0.
+
+## Updates
+
+MotionWM checks GitHub Releases when the tray starts and notifies you when a newer version is out. You can also check at any time with **Check for updates** in the tray menu. If an update is available, click the notification or choose **Install update** in the tray menu. MotionWM downloads the installer and `SHA256SUMS.txt` from that release and starts the installer only when the file's SHA-256 matches the checksum, so a damaged or replaced download stays unopened. The installer then closes MotionWM, replaces the files and starts the tray again.
+
+For a portable ZIP copy, clicking the notification or choosing **Download update** opens the release page on GitHub so you can download the new ZIP. Choose **Exit** in the tray menu and close Settings if it is open, then unpack the new ZIP over your existing copy and start `MotionWMTray.exe` again. Your configuration in `%APPDATA%\MotionWM` stays as it is.
+
+MotionWM does not run the installer automatically when it is running as administrator. Clicking the notification or choosing **Download update** then opens the release page instead, so you can exit MotionWM and run the installer yourself.
+
+To turn the startup check off, clear **Check for updates on startup** under **Settings → Input**, or set this in `%APPDATA%\MotionWM\config.toml`:
+
+```toml
+[updates]
+check_on_startup = false
+```
+
+You can still update by hand at any time by running the installer from the release page.
 
 ## Install from source
 
@@ -51,14 +68,25 @@ When you disconnect a display, its windows move to the primary display. If it re
 
 ## Status bars
 
-MotionWM speaks the GlazeWM v3 protocol on `ws://127.0.0.1:6123`. Add the exact path of your bar's program to `trusted_clients` and restart MotionWM:
+MotionWM speaks the GlazeWM v3 protocol on `ws://127.0.0.1:6123`. Add the full path of your bar's executable to `trusted_clients` and restart MotionWM:
 
 ```toml
 [bar_compat]
-trusted_clients = ['C:\Program Files\MyBar\MyBar.exe']
+trusted_clients = ['C:\Program Files\glzr.io\Zebar\zebar.exe']
 ```
 
-Only add programs you trust. They can read window titles, move windows, overwrite saved layouts and exit MotionWM. Set `enabled = false` to turn the listener off.
+WebView2-hosted bars such as Zebar are verified through their Microsoft Edge WebView2 process tree, so you only need the bar's own executable path. Only add programs you trust. They can read window titles, move windows, overwrite saved layouts and exit MotionWM. Set `enabled = false` to turn the listener off.
+
+Bars that register a Windows AppBar (such as Caelestia, or Zebar with `dockToEdge.enabled = true`) shrink the desktop work area automatically. Connected non-AppBar bars (such as Zebar's default `with-glazewm` preset) are also measured and reserved dynamically per display while they run — and their space is reclaimed automatically when closed or when switching to a different bar.
+
+For standalone bars that do not connect over `bar_compat`, you can still set static edge margins in `[gaps]`:
+
+```toml
+[gaps]
+reserved_top_logical_px = 40
+```
+
+Reserved margins scale with each display's DPI and stay reserved even when `smart_gaps = true`.
 
 You can restart the bar at any time. The windows wait for it and [stay in place](motion.md#when-a-bar-explorer-or-the-graphics-driver-starts-again). If it does not come back, they use its room after about 4 seconds.
 

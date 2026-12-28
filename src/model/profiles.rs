@@ -138,6 +138,28 @@ impl AuthoritativeMonitor {
 }
 
 impl WorkspaceModel {
+    /// Sets per-monitor dynamic bar edge insets `(left, top, right, bottom)` in physical pixels.
+    pub fn set_bar_insets(&mut self, insets: &[(i32, i32, i32, i32)]) {
+        for (i, mon) in self.monitors.iter_mut().enumerate() {
+            mon.bar_insets_px = insets.get(i).copied().unwrap_or((0, 0, 0, 0));
+        }
+    }
+
+    /// Keeps raw OS work rectangles and detected bar insets current on every monitor even
+    /// when effective display geometry did not change (e.g. a 40px bar replacing a 40px manual margin).
+    pub fn sync_work_area_inputs(
+        &mut self,
+        os_work_rects: &[Rect],
+        bar_insets: &[(i32, i32, i32, i32)],
+    ) {
+        for (i, mon) in self.monitors.iter_mut().enumerate() {
+            if let Some(&raw) = os_work_rects.get(i) {
+                mon.os_work_rect = raw;
+            }
+            mon.bar_insets_px = bar_insets.get(i).copied().unwrap_or((0, 0, 0, 0));
+        }
+    }
+
     /// Takes a new configuration. Workspaces that it gives another layout than the `previous`
     /// one get that, also if the user has chosen one for them meanwhile.
     pub fn follow_config(
@@ -180,8 +202,18 @@ impl WorkspaceModel {
                 stack_bar_height: cfg.appearance.stack_bar_height,
                 fixed_workspaces: cfg.fixed_workspaces(index),
             };
+            let (ml, mt, mr, mb) = cfg.gaps.reserved_px(mon.spec.dpi);
+            let (bl, bt, br, bb) = mon.bar_insets_px;
             mon.spec.inner_gap_logical_px = cfg.gaps.inner_logical_px;
             mon.spec.outer_gap_logical_px = cfg.gaps.outer_logical_px;
+            let outer_gap_px = mon.spec.outer_gap_px();
+            mon.spec.work_rect = mon.os_work_rect.reserve_edges_for_gap(
+                ml.max(bl),
+                mt.max(bt),
+                mr.max(br),
+                mb.max(bb),
+                outer_gap_px,
+            );
             mon.usable_rect = mon.spec.usable_rect();
             mon.inner_gap_px = mon.spec.inner_gap_px();
             for i in 0..mon.workspaces.len() {

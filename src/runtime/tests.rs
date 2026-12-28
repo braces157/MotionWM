@@ -1295,18 +1295,16 @@ mod live {
         let (tx, rx) = mpsc::channel();
         let managed = HashMap::from([(42, registered(1))]);
         let mut pending = PendingHides::default();
+        let unmanaged_hide = SystemEvent::WindowHidden { hwnd: 17 };
         let hide = SystemEvent::WindowHidden { hwnd: 42 };
         let show = SystemEvent::WindowShown { hwnd: 42 };
         let uncloak = SystemEvent::WindowUncloaked { hwnd: 42 };
-        for event in [
-            SystemEvent::WindowHidden { hwnd: 17 },
-            hide,
-            hide,
-            show,
-            uncloak,
-        ] {
+        for event in [unmanaged_hide, hide, hide, show, uncloak] {
             tx.send(event).unwrap();
         }
+        // Unmanaged hides (e.g. a connected bar hiding/cloaking) are forwarded immediately,
+        // while managed hides are coalesced and deferred for HIDE_GRACE_MS.
+        assert_eq!(pending.next_event(&rx, &managed, 0), Some(unmanaged_hide));
         assert_eq!(pending.next_event(&rx, &managed, 0), Some(show));
         assert_eq!(pending.next_event(&rx, &managed, 0), Some(uncloak));
         assert_eq!(pending.next_event(&rx, &managed, HIDE_GRACE_MS - 1), None);
@@ -1314,6 +1312,156 @@ mod live {
         assert_eq!(pending.next_event(&rx, &managed, HIDE_GRACE_MS), Some(hide));
         assert_eq!(pending.next_event(&rx, &managed, HIDE_GRACE_MS), None);
         assert_eq!(pending.wait_ms(HIDE_GRACE_MS, 250), 250);
+    }
+
+    fn two_monitors() -> WorkspaceModel {
+        let specs = vec![
+            crate::layout::MonitorSpec {
+                id: "left".into(),
+                monitor_rect: Rect::new(-1080, 0, 1080, 1920),
+                work_rect: Rect::new(-1080, 0, 1080, 1920),
+                dpi: 120,
+                inner_gap_logical_px: 10,
+                outer_gap_logical_px: 10,
+                initial_workspace: 1,
+            },
+            crate::layout::MonitorSpec {
+                id: "right".into(),
+                monitor_rect: Rect::new(0, 0, 2880, 1800),
+                work_rect: Rect::new(0, 0, 2880, 1800),
+                dpi: 168,
+                inner_gap_logical_px: 10,
+                outer_gap_logical_px: 10,
+                initial_workspace: 1,
+            },
+        ];
+        WorkspaceModel::new(specs, 1).unwrap()
+    }
+
+    #[test]
+    fn queued_subject_command_is_rejected_after_live_focus_changes() {
+        let mut model = two_monitors();
+        CommandDispatcher::dispatch(
+            &mut model,
+            ManagerCommand::OpenWindow {
+                window: WindowId(1),
+                handle: Some(HandleFingerprint { hwnd: 101, pid: 1 }),
+                monitor: Some(0),
+                workspace: Some(1),
+                floating: None,
+            },
+            1,
+        )
+        .unwrap();
+        CommandDispatcher::dispatch(
+            &mut model,
+            ManagerCommand::OpenWindow {
+                window: WindowId(2),
+                handle: Some(HandleFingerprint { hwnd: 102, pid: 1 }),
+                monitor: Some(0),
+                workspace: Some(1),
+                floating: None,
+            },
+            2,
+        )
+        .unwrap();
+        // Focus win-1 when the client submits both commands against the stale snapshot.
+        CommandDispatcher::dispatch(
+            &mut model,
+            ManagerCommand::FocusWindow {
+                window: WindowId(1),
+            },
+            3,
+        )
+        .unwrap();
+        assert!(events::matches_live_focused_container(&model, "win-1"));
+
+        let queued = [
+            CompatCommand::Direct(ManagerCommand::FocusWindow {
+                window: WindowId(2),
+            }),
+            CompatCommand::WithSubject {
+                subject_id: "win-1".to_owned(),
+                command: Box::new(CompatCommand::ToggleFloating),
+            },
+        ];
+        // Command 1 moves focus to win-2.
+        let (subj1, cmd1) = queued[0].clone().into_subject_and_command();
+        assert!(subj1.is_none());
+        if let CompatCommand::Direct(mc) = cmd1 {
+            CommandDispatcher::dispatch(&mut model, mc, 4).unwrap();
+        }
+        assert_eq!(model.focused_window(), Some(WindowId(2)));
+
+        // Command 2 was scoped to win-1; live revalidation must reject it so win-2 stays tiled.
+        let (subj2, _cmd2) = queued[1].clone().into_subject_and_command();
+        assert_eq!(subj2.as_deref(), Some("win-1"));
+        assert!(!events::matches_live_focused_container(
+            &model,
+            subj2.as_deref().unwrap()
+        ));
+        assert!(matches!(
+            model.window(WindowId(2)).unwrap().mode,
+            WindowMode::Tiling
+        ));
+    }
+
+    #[test]
+    fn background_monitor_close_emits_affected_workspace_not_focused() {
+        let mut model = two_monitors();
+        CommandDispatcher::dispatch(
+            &mut model,
+            ManagerCommand::OpenWindow {
+                window: WindowId(1),
+                handle: Some(HandleFingerprint { hwnd: 201, pid: 1 }),
+                monitor: Some(0),
+                workspace: Some(2),
+                floating: None,
+            },
+            1,
+        )
+        .unwrap();
+        CommandDispatcher::dispatch(
+            &mut model,
+            ManagerCommand::OpenWindow {
+                window: WindowId(2),
+                handle: Some(HandleFingerprint { hwnd: 202, pid: 1 }),
+                monitor: Some(1),
+                workspace: Some(3),
+                floating: None,
+            },
+            2,
+        )
+        .unwrap();
+        assert_eq!(model.focused_monitor(), 1);
+        assert_eq!(model.focused_window(), Some(WindowId(2)));
+
+        let float_refusing = ManagerCommand::FloatRefusing {
+            window: WindowId(1),
+            actual: Rect::new(-1000, 100, 500, 500),
+        };
+        assert_eq!(
+            events::workspaces_affected_before(float_refusing, &model),
+            vec![(0, 2)]
+        );
+        assert_eq!(
+            events::affected_workspaces_for(float_refusing, &[], &model),
+            vec![(0, 2)]
+        );
+
+        let close = ManagerCommand::CloseWindow {
+            window: Some(WindowId(1)),
+        };
+        let before = events::workspaces_affected_before(close, &model);
+        assert_eq!(before, vec![(0, 2)]);
+        CommandDispatcher::dispatch(&mut model, close, 3).unwrap();
+        let affected = events::affected_workspaces_for(close, &before, &model);
+        assert_eq!(affected, vec![(0, 2)]);
+
+        let snap = BarStateSnapshot::from_model(&model, false, &|_| None);
+        let payloads = events::primary_event_payloads(&snap, "workspace_updated", &affected);
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0]["updatedWorkspace"]["id"], "ws-0-2");
     }
 
     #[test]

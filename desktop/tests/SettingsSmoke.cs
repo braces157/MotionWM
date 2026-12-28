@@ -68,10 +68,52 @@ static class SettingsSmoke
             !new Document("[niri]\nbindings = { \"Win+O\" = \"close\" }").CanEdit &&
             !new Document("[hyprland]\nbindings.\"Win+O\" = \"close\"").CanEdit &&
             !new Document("bindings = { \"Win+O\" = \"close\" }").CanEdit &&
+            !new Document("[updates]\n\"check_on_startup\" = false").CanEdit &&
+            !new Document("updates.check_on_startup = false").CanEdit &&
+            !new Document("updates = { check_on_startup = false }").CanEdit &&
+            new Document("[appearance]\nupdates = false").CanEdit &&
+            new Document("[updates]\ncheck_on_startup = false").CanEdit &&
             new Document("[niri]\n[niri.bindings]\n\"Win+O\" = \"close\"").CanEdit &&
             new Document("[bindings]\n'Alt+T' = 'launch wt'").CanEdit, "guard unsupported TOML keys");
         var escaped = new Document("[input]\nbare_win_message = \"a\\\\b\\\"c\\u0021\"");
         Check(escaped.Get("input", "bare_win_message", "") == "a\\b\"c!", "decode escaped TOML strings");
+        var barDoc = new Document("[bar_compat]\nenabled = true\ntrusted_clients = [\n  'D:\\bar\\caelestia.exe', # primary\n  \"C:\\\\Program Files\\\\glzr.io\\\\Zebar\\\\zebar.exe\",\n]\n");
+        string[] parsedBars = barDoc.GetStringArray("bar_compat", "trusted_clients");
+        Check(barDoc.CanEdit && parsedBars.Length == 2 &&
+            parsedBars[0] == @"D:\bar\caelestia.exe" &&
+            parsedBars[1] == @"C:\Program Files\glzr.io\Zebar\zebar.exe",
+            "read multiline trusted_clients array with comments");
+        barDoc.SetStringArray("bar_compat", "trusted_clients", new[] { @"C:\Program Files\glzr.io\Zebar\zebar.exe" });
+        string[] updatedBars = barDoc.GetStringArray("bar_compat", "trusted_clients");
+        Check(updatedBars.Length == 1 && updatedBars[0] == @"C:\Program Files\glzr.io\Zebar\zebar.exe" &&
+            barDoc.Get("bar_compat", "enabled", "") == "true",
+            "replace multiline trusted_clients while keeping sibling keys");
+        var quotedSingle = new Document("[bar_compat]\n\"trusted_clients\" = ['C:\\Program Files\\glzr.io\\Zebar\\zebar.exe']\n");
+        string[] parsedQuoted = quotedSingle.GetStringArray("bar_compat", "trusted_clients");
+        Check(quotedSingle.CanEdit && parsedQuoted.Length == 1 &&
+            parsedQuoted[0] == @"C:\Program Files\glzr.io\Zebar\zebar.exe",
+            "read quoted single-line trusted_clients key");
+        quotedSingle.SetStringArray("bar_compat", "trusted_clients", new[] { @"D:\bar\caelestia.exe" });
+        Check(quotedSingle.Text.Contains("\"trusted_clients\" = ['D:\\bar\\caelestia.exe']") &&
+            quotedSingle.Text.IndexOf("trusted_clients", quotedSingle.Text.IndexOf("trusted_clients") + 1) < 0,
+            "replace quoted single-line trusted_clients without duplicating key");
+        var quotedMulti = new Document("[bar_compat]\n'trusted_clients' = [\n  'D:\\bar\\caelestia.exe',\n]\nenabled = true\n");
+        quotedMulti.SetStringArray("bar_compat", "trusted_clients", new[] { @"C:\Program Files\glzr.io\Zebar\zebar.exe", @"D:\bar\caelestia.exe" });
+        string[] parsedMultiQuoted = quotedMulti.GetStringArray("bar_compat", "trusted_clients");
+        Check(parsedMultiQuoted.Length == 2 &&
+            quotedMulti.Text.Contains("'trusted_clients' = [") &&
+            quotedMulti.Text.IndexOf("trusted_clients", quotedMulti.Text.IndexOf("trusted_clients") + 1) < 0 &&
+            quotedMulti.Get("bar_compat", "enabled", "") == "true",
+            "replace quoted multiline trusted_clients while preserving key spelling");
+        var tripleQuoteDoc = new Document("[bar_compat]\nenabled = true\n");
+        string tripleQuotePath = @"C:\O'''Brien\zebar.exe";
+        tripleQuoteDoc.SetStringArray("bar_compat", "trusted_clients", new[] { tripleQuotePath });
+        string[] parsedTriple = tripleQuoteDoc.GetStringArray("bar_compat", "trusted_clients");
+        Check(tripleQuoteDoc.CanEdit && parsedTriple.Length == 1 && parsedTriple[0] == tripleQuotePath,
+            "keep paths with triple apostrophes editable by the form");
+        tripleQuoteDoc.SetStringArray("bar_compat", "trusted_clients", new string[0]);
+        Check(tripleQuoteDoc.CanEdit && tripleQuoteDoc.GetStringArray("bar_compat", "trusted_clients").Length == 0,
+            "remove path with triple apostrophes without breaking CanEdit");
         ShortcutLists();
         using (var f = new Settings(path))
         {
@@ -83,12 +125,16 @@ static class SettingsSmoke
             Find<CheckBox>(f, "smart_gaps").Checked = true;
             Find<NumericUpDown>(f, "scrolling_columns").Value = 3;
             Find<NumericUpDown>(f, "inner_logical_px").Value = 19;
+            Find<NumericUpDown>(f, "reserved_top_logical_px").Value = 40;
+            Find<NumericUpDown>(f, "reserved_bottom_logical_px").Value = 12;
             var layout = Find<ComboBox>(f, "default_mode");
             layout.SelectedIndex = layout.FindStringExact("Scrolling");
             Check(doc.Get("layout","default_mode","") == "scrolling" &&
                 doc.Get("layout","smart_gaps","") == "true" &&
                 doc.Get("layout","scrolling_columns","") == "3" &&
-                doc.Get("gaps","inner_logical_px","") == "19", "layout and gap controls edit separate sections");
+                doc.Get("gaps","inner_logical_px","") == "19" &&
+                doc.Get("gaps","reserved_top_logical_px","") == "40" &&
+                doc.Get("gaps","reserved_bottom_logical_px","") == "12", "layout and gap controls edit separate sections");
             Find<RadioButton>(f, "niri").Checked = true;
             f.Navigate(0);
             Check(doc.Get("layout","style","") == "niri" && Find<RadioButton>(f, "niri").Checked &&
@@ -142,12 +188,31 @@ static class SettingsSmoke
             Find<NumericUpDown>(f, "stack_bar_height").Value = 30;
             Find<CheckBox>(f, "stack_bar_rounded").Checked = false;
             Find<CheckBox>(f, "hide_taskbar").Checked = true;
+            Check(f.AddTrustedBar(@"C:\Program Files\glzr.io\Zebar\zebar.exe") &&
+                !f.AddTrustedBar(@"c:\program files\glzr.io\zebar\zebar.exe"),
+                "trusted bar helper adds path once case-insensitively");
+            f.Navigate(1);
+            var barList = Find<ListBox>(f, "trusted_clients");
+            Check(barList.Items.Count == 1 && (string)barList.Items[0] == @"C:\Program Files\glzr.io\Zebar\zebar.exe",
+                "trusted bar list shows configured executables");
+            var removeBtn = Find<Button>(f, "remove_bar");
+            Check(!removeBtn.Enabled, "remove button starts disabled without selection");
+            barList.SelectedIndex = 0;
+            Check(removeBtn.Enabled && f.RemoveTrustedBarAt(barList.SelectedIndex),
+                "remove enables on selection and removes trusted bar");
+            f.Navigate(1);
+            Check(Find<ListBox>(f, "trusted_clients").Items.Count == 0 &&
+                doc.GetStringArray("bar_compat", "trusted_clients").Length == 0,
+                "trusted bar list reflects removal");
+            Check(f.AddTrustedBar(@"C:\Program Files\glzr.io\Zebar\zebar.exe"),
+                "re-adding trusted bar succeeds for validation");
             f.Navigate(2);
             Find<NumericUpDown>(f, "workspace_switch_ms").Value = 177;
             f.Navigate(3);
             Find<CheckBox>(f, "mouse_follows_focus").Checked = true;
             Find<CheckBox>(f, "drag_with_win").Checked = false;
             Find<NumericUpDown>(f, "resize_step_percent").Value = 4;
+            Find<CheckBox>(f, "check_on_startup").Checked = false;
             Check(doc.Get("appearance","border_width","") == "3" &&
                 doc.Get("appearance","border_radius","") == "10" &&
                 doc.Get("appearance","stacked_focused_border_hex","") == "#f9e2af" &&
@@ -159,6 +224,11 @@ static class SettingsSmoke
                 doc.Get("layout","mouse_follows_focus","") == "true" &&
                 doc.Get("input","drag_with_win","") == "false" &&
                 doc.Get("input","resize_step_percent","") == "4", "appearance, motion and input controls edit the expected fields");
+            int updates = doc.Text.IndexOf("[updates]");
+            int toggled = updates < 0 ? -1 : doc.Text.IndexOf("check_on_startup = false", updates);
+            int next = updates < 0 ? -1 : doc.Text.IndexOf("\n[", updates + 1);
+            Check(doc.Get("updates","check_on_startup","") == "false" && toggled > updates &&
+                (next < 0 || toggled < next), "the update toggle writes check_on_startup = false under [updates]");
             Check(doc.Text.Contains("[[rules]]") && doc.Text.Contains("#"), "preserve rules and comments");
             System.Threading.SynchronizationContext.SetSynchronizationContext(null);
             ConfigStore.Validate(path, original, doc.Text, false).GetAwaiter().GetResult();

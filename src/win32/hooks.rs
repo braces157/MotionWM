@@ -694,6 +694,16 @@ impl KeyboardHookGuard {
         }
     }
 
+    pub fn disable_binding_mode(name: &str) -> bool {
+        let Ok(mut guard) = KEYBOARD_STATE.lock() else {
+            return false;
+        };
+        let Some(state) = guard.as_mut() else {
+            return false;
+        };
+        state.router.disable_binding_mode(name)
+    }
+
     pub fn mode_snapshot() -> ((bool, Option<usize>), Option<String>) {
         let Ok(guard) = KEYBOARD_STATE.lock() else {
             return Default::default();

@@ -1140,6 +1140,63 @@ mod dragged_edges {
     }
 
     #[test]
+    fn stacked_tile_without_tab_reservation_drags_without_offset() {
+        // With stack_bar_height = 48 (at 96 DPI), a stacked tile with pre-reservation height
+        // H = 75 (48 < 75 <= 96) reserves 0 px for its tab bar. Dragging its top edge must not
+        // apply a phantom -48 px offset when rebuilding slots.
+        let mut config = motionwm::config::MotionConfig::default();
+        config.layout.default_mode = LayoutMode::Dwindle;
+        config.appearance.stack_tabs = true;
+        config.appearance.stack_bar_height = 48;
+        config.gaps.inner_logical_px = 0;
+        config.gaps.outer_logical_px = 0;
+
+        let spec = MonitorSpec {
+            id: "0".to_owned(),
+            monitor_rect: Rect::new(0, 0, 400, 300),
+            work_rect: Rect::new(0, 0, 400, 300),
+            dpi: 96,
+            inner_gap_logical_px: 0,
+            outer_gap_logical_px: 0,
+            initial_workspace: 1,
+        };
+        let mut model = WorkspaceModel::new(vec![spec], 0).unwrap();
+        model.configure_profiles(&config, true);
+        model
+            .set_workspace_layout_mode(0, 1, LayoutMode::Dwindle)
+            .unwrap();
+        // 1 (y=0..150, h=150) above (2 (y=150..225, h=75) above 3 (y=225..300, h=75)),
+        // then split 2 horizontally with 4 and stack 4 onto 2 -> stacked row h=75 (reserved == 0).
+        model
+            .open_window(WindowId(1), None, Some(0), Some(1), None)
+            .unwrap();
+        model.preselect(Some(Direction::Down));
+        model
+            .open_window(WindowId(2), None, Some(0), Some(1), None)
+            .unwrap();
+        model.preselect(Some(Direction::Down));
+        model
+            .open_window(WindowId(3), None, Some(0), Some(1), None)
+            .unwrap();
+        model.focus_window(WindowId(2)).unwrap();
+        model.preselect(Some(Direction::Right));
+        model
+            .open_window(WindowId(4), None, Some(0), Some(1), None)
+            .unwrap();
+        model.stack(Direction::Left).unwrap();
+        let before = tile(&model, 4);
+        assert_eq!(before.y, 150);
+        assert_eq!(before.height, 75);
+
+        // Drag the shared horizontal edge above 4 up by 10 px to y = 140 (shrinking 1 from
+        // 150 to 140 >= 120). Must land at y = 140, not jump by -48 px.
+        model.drag_edge(WindowId(4), Direction::Up, 140);
+        let after = tile(&model, 4);
+        assert_eq!(after.y, 140);
+        assert_eq!(after.height, 85);
+    }
+
+    #[test]
     fn floating_and_fullscreen_windows_have_no_lines() {
         let mut model = setup(LayoutMode::EqualColumns, 3);
         model.focus_window(WindowId(2)).unwrap();

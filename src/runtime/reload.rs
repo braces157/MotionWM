@@ -520,6 +520,7 @@ impl LiveSession {
                 highlighted,
                 &self.config,
             );
+            self.refresh_launcher_border();
             self.renderer
                 .reconfigure_or_switch(&self.desktop.displays, &self.config);
             sync_visible_windows(self.controller.model(), &mut self.renderer);
@@ -767,6 +768,7 @@ impl LiveSession {
                 highlighted,
                 &self.config,
             );
+            self.refresh_launcher_border();
         }
 
         let displays = self.controller.model().monitor_count();

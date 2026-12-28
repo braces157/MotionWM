@@ -118,8 +118,7 @@ impl WorkspaceModel {
         if mon.active_workspace != ws || mon.workspaces[ws].fullscreen.is_some() {
             return None;
         }
-        let shown = self.fitted_slots(monitor);
-        let slots = mon.with_tabs(ws, &shown);
+        let (shown, slots) = self.fitted_slots_with_tabs(monitor);
         let place = |tiles: &[TilePlacement]| {
             let tile = tiles.iter().find(|t| t.window == window)?;
             Some(tile.rect.edge(side))

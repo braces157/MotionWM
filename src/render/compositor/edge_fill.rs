@@ -754,7 +754,7 @@ mod active {
     use crate::render::d3d11::D3d11Context;
     use crate::timeline::intersect_rect;
     use crate::win32::Win32Backend;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::rc::Rc;
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::time::{Duration, Instant};
@@ -1055,6 +1055,7 @@ mod active {
         corners: HashMap<(WindowId, u32), Corner>,
         corner_tries: HashMap<(WindowId, u32), u32>,
         dark: HashMap<WindowId, bool>,
+        stacked: HashSet<WindowId>,
         reader: Option<(Sender<Vec<Wanted>>, Receiver<Reading>)>,
         unanswered: usize,
         sent: Vec<SentEdges>,
@@ -1113,8 +1114,17 @@ mod active {
             self.corners.retain(|&(w, _), _| w != window);
             self.corner_tries.retain(|&(w, _), _| w != window);
             self.dark.remove(&window);
+            self.stacked.remove(&window);
             self.sent.retain(|s| s.from.window != window);
             self.landed.retain(|w| w.window != window);
+        }
+
+        pub fn set_stacked_windows(&mut self, stacked: HashSet<WindowId>) {
+            self.stacked = stacked;
+        }
+
+        pub fn is_stacked(&self, window: WindowId) -> bool {
+            self.stacked.contains(&window)
         }
 
         pub fn bars(&self, window: WindowId) -> Option<&SeenBars> {

@@ -602,6 +602,7 @@ pub(super) fn sync_visible_windows(model: &WorkspaceModel, renderer: &mut Active
     model.collect_visible_placements(&mut placements);
     let visible_ids: Vec<WindowId> = placements.into_iter().map(|p| p.window).collect();
     renderer.set_visible_windows(&visible_ids);
+    renderer.set_stacked_windows(model.stacked_windows());
 }
 
 pub(super) fn warm_visible_cache(

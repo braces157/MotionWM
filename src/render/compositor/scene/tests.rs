@@ -3427,6 +3427,52 @@ fn only_a_fullscreen_window_loses_its_frame() {
     assert!(framed([tile, tile]) && framed([away(tile), tile]) && framed([area, area]));
     // Its workspace slides in or out.
     assert!(!framed([full, away(full)]) && !framed([away(full), full]));
+
+    // Stacked windows retain grouped border colors in compositor frame_look.
+    let cfg = HybridCompositorConfig {
+        focused_border_bgra: [0x11, 0x22, 0x33, 0xFF],
+        unfocused_border_bgra: [0x44, 0x55, 0x66, 0xFF],
+        stacked_focused_border_bgra: [0xAA, 0xBB, 0xCC, 0xFF],
+        stacked_unfocused_border_bgra: [0x77, 0x88, 0x99, 0xFF],
+        ..Default::default()
+    };
+    known.set_stacked_windows([WindowId(2)].into_iter().collect());
+    let scale = SnapshotScale {
+        dpi_x: 120,
+        hdr_white_level: None,
+    };
+    let normal_on = prepare::frame_look(
+        &mut known,
+        &cfg,
+        (scale, area),
+        (WindowId(1), None, [tile; 2]),
+        true,
+    );
+    let normal_off = prepare::frame_look(
+        &mut known,
+        &cfg,
+        (scale, area),
+        (WindowId(1), None, [tile; 2]),
+        false,
+    );
+    let stack_on = prepare::frame_look(
+        &mut known,
+        &cfg,
+        (scale, area),
+        (WindowId(2), None, [tile; 2]),
+        true,
+    );
+    let stack_off = prepare::frame_look(
+        &mut known,
+        &cfg,
+        (scale, area),
+        (WindowId(2), None, [tile; 2]),
+        false,
+    );
+    assert_eq!(normal_on.border_bgra, cfg.focused_border_bgra);
+    assert_eq!(normal_off.border_bgra, cfg.unfocused_border_bgra);
+    assert_eq!(stack_on.border_bgra, cfg.stacked_focused_border_bgra);
+    assert_eq!(stack_off.border_bgra, cfg.stacked_unfocused_border_bgra);
 }
 
 /// One tile has moved, and the picture of another window is in the store.

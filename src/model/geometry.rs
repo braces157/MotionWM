@@ -274,6 +274,28 @@ impl WorkspaceModel {
         self.fitted_tiles(index, self.monitors[index].active_workspace)
     }
 
+    /// Returns `(shown, slots)` for the active workspace on `index`, where `slots` adds back
+    /// only each tile's exact pre-reservation tab height rather than guessing from post-emit size.
+    pub(super) fn fitted_slots_with_tabs(
+        &self,
+        index: usize,
+    ) -> (Vec<TilePlacement>, Vec<TilePlacement>) {
+        let mon = &self.monitors[index];
+        let ws_idx = mon.active_workspace;
+        let ws = &mon.workspaces[ws_idx];
+        let mut shown = Vec::with_capacity(ws.equal_tiles.len());
+        let reserved = mon.emit_with_reserved(&self.windows, index, ws_idx, &mut shown);
+        self.fit_native_minima(&mut shown, ws);
+        let mut slots = shown.clone();
+        for (slot, h) in slots.iter_mut().zip(reserved) {
+            if h > 0 {
+                slot.rect.y -= h;
+                slot.rect.height += h;
+            }
+        }
+        (shown, slots)
+    }
+
     /// The places of all tiles on a workspace, with the space that their apps need.
     pub(super) fn fitted_tiles(&self, index: usize, i: usize) -> Vec<TilePlacement> {
         let mon = &self.monitors[index];

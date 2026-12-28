@@ -278,6 +278,8 @@ pub struct HybridCompositorConfig {
     pub rounded_corners: bool,
     pub focused_border_bgra: [u8; 4],
     pub unfocused_border_bgra: [u8; 4],
+    pub stacked_focused_border_bgra: [u8; 4],
+    pub stacked_unfocused_border_bgra: [u8; 4],
     /// Percent, as in the configuration.
     pub focused_opacity: u8,
     pub unfocused_opacity: u8,
@@ -293,6 +295,8 @@ impl Default for HybridCompositorConfig {
             rounded_corners: true,
             focused_border_bgra: [0xF8, 0xB8, 0xCE, 0xFF], // #ceb8f8 in BGRA
             unfocused_border_bgra: [0x4F, 0x43, 0x47, 0xFF], // #47434f in BGRA
+            stacked_focused_border_bgra: [0xF8, 0xB8, 0xCE, 0xFF],
+            stacked_unfocused_border_bgra: [0x4F, 0x43, 0x47, 0xFF],
             focused_opacity: 100,
             unfocused_opacity: 100,
             adaptive_repaint_protection: true,
@@ -677,6 +681,10 @@ impl HybridCompositor {
 
     pub fn set_visible_windows(&mut self, visible: &[WindowId]) {
         self.pool.set_visible_windows(visible);
+    }
+
+    pub fn set_stacked_windows(&mut self, stacked: std::collections::HashSet<WindowId>) {
+        self.edge_fills.set_stacked_windows(stacked);
     }
 
     pub fn mark_pending_hidden_paint(&mut self, windows: &[WindowId]) {

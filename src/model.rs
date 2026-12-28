@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -561,6 +561,20 @@ impl WorkspaceModel {
                 .iter()
                 .any(|ws| ws.stacks.iter().any(|group| group.len() >= 2))
         })
+    }
+
+    pub fn stacked_windows(&self) -> HashSet<WindowId> {
+        let mut out = HashSet::new();
+        for m in &self.monitors {
+            for ws in &m.workspaces {
+                for group in &ws.stacks {
+                    if group.len() >= 2 {
+                        out.extend(group.iter().copied());
+                    }
+                }
+            }
+        }
+        out
     }
 
     pub fn monitor_count(&self) -> usize {

@@ -273,9 +273,13 @@ namespace MotionWM.Desktop
                     bool bordersOn = document.Get("appearance", "borders_enabled", "true") == "true";
                     bool customRadius = document.Get("appearance", "border_radius", "") != "";
                     bool groupedBorders = document.Get("appearance", "stacked_focused_border_hex", "") != ""
-                        || document.Get("appearance", "stacked_unfocused_border_hex", "") != "";
+                        || document.Get("appearance", "stacked_unfocused_border_hex", "") != ""
+                        || document.Get("appearance", "light_stacked_focused_border_hex", "") != ""
+                        || document.Get("appearance", "light_stacked_unfocused_border_hex", "") != "";
                     bool lightBorders = document.Get("appearance", "light_focused_border_hex", "") != ""
-                        || document.Get("appearance", "light_unfocused_border_hex", "") != "";
+                        || document.Get("appearance", "light_unfocused_border_hex", "") != ""
+                        || document.Get("appearance", "light_stacked_focused_border_hex", "") != ""
+                        || document.Get("appearance", "light_stacked_unfocused_border_hex", "") != "";
                     bool tabsOn = document.Get("appearance", "stack_tabs", "true") == "true";
                     ToggleRefresh("appearance", "borders_enabled", "Show window borders", true);
                     if (bordersOn)
@@ -313,10 +317,12 @@ namespace MotionWM.Desktop
                                 document.Remove("appearance", "light_stacked_unfocused_border_hex");
                             }
                         });
+                        string focusedFallback = document.Get("appearance", "focused_border_hex", "#ceb8f8");
+                        string unfocusedFallback = document.Get("appearance", "unfocused_border_hex", "#47434f");
                         if (groupedBorders)
                         {
-                            Swatch("appearance", "stacked_focused_border_hex", "Stacked focused border", "#f9e2af");
-                            Swatch("appearance", "stacked_unfocused_border_hex", "Stacked unfocused border", "#585b70");
+                            Swatch("appearance", "stacked_focused_border_hex", "Stacked focused border", focusedFallback);
+                            Swatch("appearance", "stacked_unfocused_border_hex", "Stacked unfocused border", unfocusedFallback);
                         }
                         OptionalToggle("light_mode_borders", "Different borders in Windows light mode", lightBorders, on =>
                         {
@@ -335,12 +341,16 @@ namespace MotionWM.Desktop
                         });
                         if (lightBorders)
                         {
-                            Swatch("appearance", "light_focused_border_hex", "Light mode focused border", "#1e66f5");
-                            Swatch("appearance", "light_unfocused_border_hex", "Light mode unfocused border", "#acb0be");
+                            Swatch("appearance", "light_focused_border_hex", "Light mode focused border", focusedFallback);
+                            Swatch("appearance", "light_unfocused_border_hex", "Light mode unfocused border", unfocusedFallback);
                             if (groupedBorders)
                             {
-                                Swatch("appearance", "light_stacked_focused_border_hex", "Light mode stacked focused", "#df8e1d");
-                                Swatch("appearance", "light_stacked_unfocused_border_hex", "Light mode stacked unfocused", "#bcc0cc");
+                                string lightFocused = document.Get("appearance", "light_focused_border_hex", focusedFallback);
+                                string lightUnfocused = document.Get("appearance", "light_unfocused_border_hex", unfocusedFallback);
+                                string lightStackedFocusedFallback = document.Get("appearance", "stacked_focused_border_hex", lightFocused);
+                                string lightStackedUnfocusedFallback = document.Get("appearance", "stacked_unfocused_border_hex", lightUnfocused);
+                                Swatch("appearance", "light_stacked_focused_border_hex", "Light mode stacked focused", lightStackedFocusedFallback);
+                                Swatch("appearance", "light_stacked_unfocused_border_hex", "Light mode stacked unfocused", lightStackedUnfocusedFallback);
                             }
                         }
                     }

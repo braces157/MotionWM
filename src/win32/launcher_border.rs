@@ -9,8 +9,8 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CombineRgn, CreateRectRgn, CreateRoundRectRgn, DC_BRUSH, DeleteObject, EndPaint,
-    FillRect, GetStockObject, HBRUSH, NULLREGION, PAINTSTRUCT, RGN_DIFF, SetDCBrushColor,
-    SetWindowRgn, UpdateWindow,
+    FillRect, GetStockObject, HBRUSH, InvalidateRect, NULLREGION, PAINTSTRUCT, RGN_DIFF,
+    SetDCBrushColor, SetWindowRgn, UpdateWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -22,6 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
+use crate::config::WindowCornerStyle;
 use crate::layout::Rect;
 use crate::render::compositor::scheduler::window_corner_radius_px;
 
@@ -46,7 +47,12 @@ unsafe extern "system" fn paint(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
 }
 
 impl LauncherBorder {
-    pub(crate) fn show(owner: isize, bounds: Rect, color: u32, rounded: bool) -> Option<Self> {
+    pub(crate) fn show(
+        owner: isize,
+        bounds: Rect,
+        color: u32,
+        corners: WindowCornerStyle,
+    ) -> Option<Self> {
         let target = HWND(owner as *mut _);
         let mut thickness = 0i32;
         unsafe {
@@ -63,7 +69,11 @@ impl LauncherBorder {
             return None;
         }
         let dpi = unsafe { GetDpiForWindow(target) };
-        let radius = window_corner_radius_px(dpi, rounded).round() as i32;
+        let radius = match corners {
+            WindowCornerStyle::Square => 0,
+            WindowCornerStyle::RoundSmall => (4.0 * dpi.max(96) as f32 / 96.0).round() as i32,
+            WindowCornerStyle::Round => window_corner_radius_px(dpi, true).round() as i32,
+        };
         let instance: HINSTANCE = unsafe { GetModuleHandleW(None) }.ok()?.into();
         if !*REGISTERED.get_or_init(|| unsafe {
             RegisterClassW(&WNDCLASSW {
@@ -134,6 +144,14 @@ impl LauncherBorder {
             }
             let _ = UpdateWindow(hwnd);
             Some(border)
+        }
+    }
+
+    pub(crate) fn set_color(&self, color: u32) {
+        unsafe {
+            SetWindowLongPtrW(self.0, GWLP_USERDATA, color as isize);
+            let _ = InvalidateRect(Some(self.0), None, false);
+            let _ = UpdateWindow(self.0);
         }
     }
 

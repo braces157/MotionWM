@@ -91,11 +91,21 @@ mod active {
             Some(hex) => parse_hex_bgra(hex, defaults.unfocused_border_bgra),
             None => [0, 0, 0, 0],
         };
+        let stacked_focused_border_bgra = match config.appearance.active_border_hex(true, true) {
+            Some(hex) => parse_hex_bgra(hex, focused_border_bgra),
+            None => [0, 0, 0, 0],
+        };
+        let stacked_unfocused_border_bgra = match config.appearance.active_border_hex(false, true) {
+            Some(hex) => parse_hex_bgra(hex, unfocused_border_bgra),
+            None => [0, 0, 0, 0],
+        };
         HybridCompositorConfig {
             gpu_surface_cache: config.motion.gpu_surface_cache,
             rounded_corners: config.appearance.rounded_corners,
             focused_border_bgra,
             unfocused_border_bgra,
+            stacked_focused_border_bgra,
+            stacked_unfocused_border_bgra,
             focused_opacity: config.appearance.focused_opacity,
             unfocused_opacity: config.appearance.unfocused_opacity,
             adaptive_repaint_protection: config.motion.adaptive_repaint_protection,
@@ -510,6 +520,12 @@ mod active {
         pub fn set_visible_windows(&mut self, visible: &[WindowId]) {
             if let Self::Hybrid { compositor, .. } = self {
                 compositor.set_visible_windows(visible);
+            }
+        }
+
+        pub fn set_stacked_windows(&mut self, stacked: std::collections::HashSet<WindowId>) {
+            if let Self::Hybrid { compositor, .. } = self {
+                compositor.set_stacked_windows(stacked);
             }
         }
 

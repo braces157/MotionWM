@@ -22,7 +22,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GW_HWNDNEXT, GW_HWNDPREV, GetWindow,
-    HTTRANSPARENT, HWND_TOP, HWND_TOPMOST, IsWindow, MA_NOACTIVATE, RegisterClassW, SW_HIDE,
+    HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOPMOST, IsWindow, MA_NOACTIVATE, RegisterClassW, SW_HIDE,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos,
     ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST,
     WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
@@ -168,6 +168,11 @@ impl BorderSurface {
         // An elevated window rejects being used as `hWndInsertAfter`, so walk upward until a
         // window in the same band accepts placement, then fall back to the top of that band.
         let flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+        // Demoting a previously topmost overlay requires HWND_NOTOPMOST; inserting after a
+        // non-topmost sibling or HWND_TOP alone can leave WS_EX_TOPMOST stuck.
+        if !target_topmost && Win32Backend::is_topmost(self.hwnd.0 as isize) {
+            let _ = unsafe { SetWindowPos(self.hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags) };
+        }
         let mut cursor = target;
         for _ in 0..64 {
             let Ok(prev) = (unsafe { GetWindow(cursor, GW_HWNDPREV) }) else {
@@ -191,7 +196,7 @@ impl BorderSurface {
         let top = if target_topmost {
             HWND_TOPMOST
         } else {
-            HWND_TOP
+            HWND_NOTOPMOST
         };
         if unsafe { SetWindowPos(self.hwnd, Some(top), 0, 0, 0, 0, flags) }.is_ok() {
             self.visible = true;
@@ -614,6 +619,16 @@ mod tests {
             overlays.surfaces[&fp].painted.unwrap().rgb,
             [0x31, 0x32, 0x44]
         );
+
+        // Promoting and demoting the target must promote and clear WS_EX_TOPMOST on the overlay.
+        let z_flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER;
+        unsafe { SetWindowPos(host, Some(HWND_TOPMOST), 0, 0, 0, 0, z_flags) }.unwrap();
+        overlays.sync(&[target]);
+        assert!(Win32Backend::is_topmost(overlay_hwnd.0 as isize));
+
+        unsafe { SetWindowPos(host, Some(HWND_NOTOPMOST), 0, 0, 0, 0, z_flags) }.unwrap();
+        overlays.sync(&[target]);
+        assert!(!Win32Backend::is_topmost(overlay_hwnd.0 as isize));
 
         overlays.hide_all();
         assert!(!unsafe { IsWindowVisible(overlay_hwnd) }.as_bool());

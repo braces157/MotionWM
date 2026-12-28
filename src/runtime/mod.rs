@@ -344,6 +344,7 @@ pub mod live {
         border: LauncherBorder,
         owner: HandleFingerprint,
         bounds: Rect,
+        corners: crate::config::WindowCornerStyle,
         launcher_pid: u32,
         // No expiry while Wincast has focus. Bound both failed opens and returns.
         expires_ms: Option<u64>,
@@ -372,15 +373,57 @@ pub mod live {
                 .is_some_and(|s| s.len() > 1);
             let hex = config.appearance.active_border_hex(true, stacked)?;
             let color = crate::win32::parse_hex_color_colorref(hex)?;
-            let border =
-                LauncherBorder::show(owner.hwnd, bounds, color, config.appearance.rounded_corners)?;
+            let corners = config.appearance.effective_window_corner_style();
+            let border = LauncherBorder::show(owner.hwnd, bounds, color, corners)?;
             Some(Self {
                 border,
                 owner,
                 bounds,
+                corners,
                 launcher_pid,
                 expires_ms: Some(now_ms.saturating_add(FOCUS_GRACE_MS)),
             })
+        }
+
+        fn refresh(
+            &mut self,
+            controller: &Controller<Win32Backend>,
+            windows: &WindowRegistry,
+            config: &MotionConfig,
+        ) -> bool {
+            if controller.model().is_paused() || config.appearance.border_width > 0 {
+                return false;
+            }
+            let Some(meta) = windows.by_hwnd.get(&self.owner.hwnd) else {
+                return false;
+            };
+            let stacked = controller
+                .model()
+                .stack_members(meta.window_id)
+                .is_some_and(|s| s.len() > 1);
+            let Some(hex) = config.appearance.active_border_hex(true, stacked) else {
+                return false;
+            };
+            let Some(color) = crate::win32::parse_hex_color_colorref(hex) else {
+                return false;
+            };
+            let corners = config.appearance.effective_window_corner_style();
+            if self.corners == corners {
+                self.border.set_color(color);
+                return true;
+            }
+            let Some(border) = LauncherBorder::show(self.owner.hwnd, self.bounds, color, corners)
+            else {
+                return false;
+            };
+            self.border = border;
+            self.corners = corners;
+            if let Some(fg) = controller.backend().foreground_hwnd()
+                && Win32Backend::current_pid(fg) == Some(self.launcher_pid)
+            {
+                let _ = self.border.below_launcher(fg);
+            }
+            true
         }
 
         fn keep(&mut self, backend: &Win32Backend, foreground: Option<isize>, now_ms: u64) -> bool {
@@ -760,6 +803,14 @@ pub mod live {
             }
         }
 
+        pub(super) fn refresh_launcher_border(&mut self) {
+            if let Some(launcher) = self.focus.launcher.as_mut()
+                && !launcher.refresh(&self.controller, &self.windows, &self.config)
+            {
+                self.focus.launcher = None;
+            }
+        }
+
         pub(super) fn sync_border_overlays(&mut self) {
             let appearance = &self.config.appearance;
             if !appearance.borders_enabled || appearance.border_width == 0 {
@@ -1057,6 +1108,19 @@ pub mod live {
                 ManagerCommand::Stack(_)
                     | ManagerCommand::Unstack
                     | ManagerCommand::CycleStack { .. }
+                    | ManagerCommand::CloseWindow { .. }
+                    | ManagerCommand::SendToWorkspace { .. }
+                    | ManagerCommand::RouteWindow { .. }
+                    | ManagerCommand::ToggleFloating
+                    | ManagerCommand::FloatRefusing { .. }
+                    | ManagerCommand::MoveWorkspace { .. }
+                    | ManagerCommand::MoveAndFollow { .. }
+                    | ManagerCommand::StepWorkspace {
+                        takes_window: true,
+                        ..
+                    }
+                    | ManagerCommand::DropOnWorkspace { .. }
+                    | ManagerCommand::LoadLayout
             ) {
                 let mut visible = Vec::new();
                 self.controller

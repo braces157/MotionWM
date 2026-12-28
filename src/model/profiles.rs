@@ -93,23 +93,34 @@ impl AuthoritativeMonitor {
             }
         }
     }
+    /// The places of all tiles on a workspace, returning each tile's reserved tab height so
+    /// callers can recover exact pre-reservation slots without guessing from rendered heights.
+    pub(super) fn emit_with_reserved(
+        &self,
+        windows: &Windows,
+        index: usize,
+        i: usize,
+        out: &mut Vec<TilePlacement>,
+    ) -> Vec<i32> {
+        let start = out.len();
+        self.emit_slots(windows, index, i, out);
+        let ws = &self.workspaces[i];
+        let mut reserved = Vec::with_capacity(out.len() - start);
+        if self.options.tabs && !ws.stacks.is_empty() {
+            for tile in &mut out[start..] {
+                let h = self.reserved_tab_height(ws, tile);
+                reserved.push(h);
+                tile.rect.y += h;
+                tile.rect.height -= h;
+            }
+        } else {
+            reserved.resize(out.len() - start, 0);
+        }
+        reserved
+    }
     fn reserved_tab_height(&self, ws: &AuthoritativeWorkspace, tile: &TilePlacement) -> i32 {
         let h = self.tab_height(ws, tile.window);
         if tile.rect.height > 2 * h { h } else { 0 }
-    }
-    /// The same tiles with the space of the tabs above them.
-    pub(super) fn with_tabs(&self, i: usize, tiles: &[TilePlacement]) -> Vec<TilePlacement> {
-        let ws = &self.workspaces[i];
-        let mut slots = tiles.to_vec();
-        for slot in &mut slots {
-            let h = self.tab_height(ws, slot.window);
-            // They got none if that would have left too little for the window.
-            if h > 0 && slot.rect.height > h {
-                slot.rect.y -= h;
-                slot.rect.height += h;
-            }
-        }
-        slots
     }
     fn emit_slots(&self, windows: &Windows, index: usize, i: usize, out: &mut Vec<TilePlacement>) {
         let (area, gap) = self.slot_area(i);

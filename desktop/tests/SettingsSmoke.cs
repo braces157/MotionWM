@@ -185,6 +185,12 @@ static class SettingsSmoke
             Find<NumericUpDown>(f, "border_radius").Value = 10;
             Find<CheckBox>(f, "grouped_borders").Checked = true;
             Find<CheckBox>(f, "light_mode_borders").Checked = true;
+            f.Navigate(1);
+            Check(Find<Button>(f, "light_stacked_focused_border_hex").Text == "#f9e2af" &&
+                Find<Button>(f, "light_stacked_unfocused_border_hex").Text == "#585b70" &&
+                doc.Get("appearance", "light_stacked_focused_border_hex", "") == "" &&
+                doc.Get("appearance", "light_stacked_unfocused_border_hex", "") == "",
+                "omitted light stacked swatches show inherited dark stacked colors without writing");
             Find<NumericUpDown>(f, "stack_bar_height").Value = 30;
             Find<CheckBox>(f, "stack_bar_rounded").Checked = false;
             Find<CheckBox>(f, "hide_taskbar").Checked = true;
@@ -281,6 +287,18 @@ static class SettingsSmoke
             }).GetAwaiter().GetResult();
             Check(warning == "placement failed" && File.ReadAllText(path) == original &&
                 File.ReadAllText(path + ".bak") == "# \u2603", "surface failed placement after a successful save");
+
+            string lightOnlyPath = Path.Combine(Path.GetDirectoryName(path), "light-stacked-only.toml");
+            File.WriteAllText(lightOnlyPath, "[appearance]\nlight_stacked_focused_border_hex = \"#123456\"\n");
+            using (var lightOnly = new Settings(lightOnlyPath))
+            {
+                lightOnly.Navigate(1);
+                Check(Find<CheckBox>(lightOnly, "grouped_borders").Checked &&
+                    Find<CheckBox>(lightOnly, "light_mode_borders").Checked &&
+                    Find<Button>(lightOnly, "light_stacked_focused_border_hex").Text == "#123456",
+                    "light_stacked_* alone enables grouped and light switches");
+            }
+            File.Delete(lightOnlyPath);
         }
     }
 }

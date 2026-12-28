@@ -741,6 +741,8 @@ namespace MotionWM.Desktop
                     selected = dialog.Color;
                     field.Text = "#" + (selected.ToArgb() & 0xffffff).ToString("X6");
                     Set(section, key, Document.Quote(field.Text));
+                    if (section == "appearance" && key.EndsWith("_border_hex") && IsHandleCreated)
+                        BeginInvoke((Action)delegate { Navigate(page); });
                 }
             };
             Row(label, field, 130);

@@ -933,7 +933,12 @@ impl View {
             0.0
         };
         let visual = unsafe { dev.dcomp.CreateVisual()? };
-        let color = colored(dev, tools.config.focused_border_bgra, whole)?;
+        let ring_bgra = if tools.known.is_stacked(focused.pane.window) {
+            tools.config.stacked_focused_border_bgra
+        } else {
+            tools.config.focused_border_bgra
+        };
+        let color = colored(dev, ring_bgra, whole)?;
         let clip = round_clip(dev, whole, &Glide::rest(corner))?;
         unsafe {
             visual.SetOffsetX2(-width as f32)?;

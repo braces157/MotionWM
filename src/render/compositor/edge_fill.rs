@@ -1123,6 +1123,14 @@ mod active {
             self.stacked = stacked;
         }
 
+        pub fn set_stacked_state(&mut self, window: WindowId, stacked: bool) {
+            if stacked {
+                self.stacked.insert(window);
+            } else {
+                self.stacked.remove(&window);
+            }
+        }
+
         pub fn is_stacked(&self, window: WindowId) -> bool {
             self.stacked.contains(&window)
         }

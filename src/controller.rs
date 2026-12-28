@@ -765,6 +765,9 @@ impl<B: PlatformBackend> Controller<B> {
             .timeline
             .start_timed(transition.generation, now_ns, kind, &tracks, duration_ms);
         preview.timeline.set_on_top(|id| self.model.is_on_top(id));
+        preview
+            .timeline
+            .set_stacked(|id| self.model.stack_members(id).is_some_and(|s| s.len() > 1));
         adjust(&mut preview.timeline);
         let _ = preview
             .lifecycle

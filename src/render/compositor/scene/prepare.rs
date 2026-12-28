@@ -367,6 +367,8 @@ impl HybridCompositor {
             let mut attached_count = 0usize;
 
             for &target in targets {
+                self.edge_fills
+                    .set_stacked_state(target.window, timeline.is_stacked(target.window));
                 let hwnd = hwnd_by_window.get(&target.window).copied();
                 let active = focused_window == Some(target.window);
                 let mut look = frame_look(

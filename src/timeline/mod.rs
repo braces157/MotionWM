@@ -300,6 +300,8 @@ struct MotionTrack {
     has_tile: bool,
     /// It floats above the tiles.
     is_on_top: bool,
+    /// It belongs to a multi-window stack after this transition.
+    is_stacked: bool,
     /// The display that its strip belongs to.
     strip: Option<Rect>,
     /// It came into the motion on the way, and keeps its distance to this one.
@@ -713,6 +715,19 @@ impl MotionTimeline {
         tracks.any(|t| t.window == window && t.is_on_top)
     }
 
+    /// Tells which windows of this motion belong to a multi-window stack.
+    pub(crate) fn set_stacked(&mut self, stacked: impl Fn(WindowId) -> bool) {
+        for track in &mut self.tracks {
+            track.is_stacked = stacked(track.window);
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn is_stacked(&self, window: WindowId) -> bool {
+        let mut tracks = self.tracks.iter();
+        tracks.any(|t| t.window == window && t.is_stacked)
+    }
+
     /// Where the windows of an unfinished motion are now, and where they are going.
     pub(crate) fn unfinished(
         &self,
@@ -960,6 +975,7 @@ impl MotionTimeline {
             curve: SlideCurve::Preset(Easing::EaseOut),
             has_tile: false,
             is_on_top: false,
+            is_stacked: false,
             strip: None,
             leader: None,
         }; 32];
@@ -1009,6 +1025,7 @@ impl MotionTimeline {
                 curve,
                 has_tile: true,
                 is_on_top: false,
+                is_stacked: false,
                 strip: None,
                 leader: None,
             });

@@ -94,29 +94,42 @@ struct BorderSurface {
     painted: Option<PaintedState>,
 }
 
-/// Returns `true` if `rect` overlaps `bounds` and extends outside `bounds` (e.g. a context
-/// menu or dropdown crossing the window frame edge). Popups strictly contained within `bounds`
-/// (e.g. Chrome's URL status bubble) return `false`.
-fn crosses_frame_edge(rect: Rect, bounds: Rect) -> bool {
-    if !rect.overlaps(bounds) {
+/// Returns `true` if `rect` intersects the inward-painted border ring of thickness
+/// `thickness_px` inside `bounds` (or extends outside `bounds`). Popups wholly inside the
+/// transparent interior return `false`.
+fn intersects_painted_ring(rect: Rect, bounds: Rect, thickness_px: i32) -> bool {
+    if !rect.overlaps(bounds) || thickness_px <= 0 {
         return false;
     }
-    !(rect.left() >= bounds.left()
-        && rect.top() >= bounds.top()
-        && rect.right() <= bounds.right()
-        && rect.bottom() <= bounds.bottom())
+    let inner = Rect::new(
+        bounds.x + thickness_px,
+        bounds.y + thickness_px,
+        (bounds.width - thickness_px * 2).max(0),
+        (bounds.height - thickness_px * 2).max(0),
+    );
+    !(inner.width > 0
+        && inner.height > 0
+        && rect.left() >= inner.left()
+        && rect.top() >= inner.top()
+        && rect.right() <= inner.right()
+        && rect.bottom() <= inner.bottom())
 }
 
-fn is_visible_covering_window(hwnd: isize, target_hwnd: isize, bounds: Rect) -> bool {
+fn is_visible_covering_window(
+    hwnd: isize,
+    target_hwnd: isize,
+    bounds: Rect,
+    thickness_px: i32,
+) -> bool {
     Win32Backend::is_shown(hwnd)
         && !Win32Backend::is_cloaked(hwnd)
         && Win32Backend::opacity(hwnd) > 0
         && Win32Backend::raw_window_rect(hwnd).is_some_and(|r| {
-            // Owned interior popups (e.g. Chrome's URL status bubble) stay above their owner even
-            // when the owner is foreground; only demote if they extend across the window frame.
+            // Owned interior popups stay above their owner even when the owner is foreground;
+            // only demote if they intersect the opaque painted ring (or cross outside bounds).
             // Any unrelated window overlapping the target's bounds covers it and must sit above it.
             if Win32Backend::root_owner(hwnd) == target_hwnd {
-                crosses_frame_edge(r, bounds)
+                intersects_painted_ring(r, bounds, thickness_px)
             } else {
                 r.overlaps(bounds)
             }
@@ -126,6 +139,7 @@ fn is_visible_covering_window(hwnd: isize, target_hwnd: isize, bounds: Rect) -> 
 fn is_covered_in_normal_band(
     target_hwnd: isize,
     bounds: Rect,
+    thickness_px: i32,
     normal: &[isize],
     own_overlays: &HashSet<isize>,
 ) -> bool {
@@ -135,7 +149,7 @@ fn is_covered_in_normal_band(
     normal[..target_idx].iter().copied().any(|h| {
         !own_overlays.contains(&h)
             && !Win32Backend::is_decoration(h)
-            && is_visible_covering_window(h, target_hwnd, bounds)
+            && is_visible_covering_window(h, target_hwnd, bounds, thickness_px)
     })
 }
 
@@ -235,6 +249,7 @@ impl BorderSurface {
         &mut self,
         target_hwnd: isize,
         bounds: Rect,
+        thickness_px: i32,
         order: &WindowOrder,
         own_overlays: &HashSet<isize>,
     ) -> bool {
@@ -244,10 +259,16 @@ impl BorderSurface {
         }
         let topmost = order.on_top();
         let normal = &order.all()[topmost.len()..];
-        if is_covered_in_normal_band(target_hwnd, bounds, normal, own_overlays) {
+        if is_covered_in_normal_band(target_hwnd, bounds, thickness_px, normal, own_overlays) {
             self.place_above_in_band(target_hwnd, false, own_overlays)
         } else {
-            self.place_at_bottom_of_topmost(target_hwnd, bounds, topmost, own_overlays)
+            self.place_at_bottom_of_topmost(
+                target_hwnd,
+                bounds,
+                thickness_px,
+                topmost,
+                own_overlays,
+            )
         }
     }
 
@@ -258,6 +279,7 @@ impl BorderSurface {
         &mut self,
         target_hwnd: isize,
         bounds: Rect,
+        thickness_px: i32,
         topmost: &[isize],
         own_overlays: &HashSet<isize>,
     ) -> bool {
@@ -313,7 +335,7 @@ impl BorderSurface {
             }
             // `anchor` rejected placement (e.g. an elevated Always-on-Top window). If it visibly
             // overlaps our border ring, never jump above it: demote below it into the normal band.
-            if is_visible_covering_window(anchor, target_hwnd, bounds) {
+            if is_visible_covering_window(anchor, target_hwnd, bounds, thickness_px) {
                 return self.place_above_in_band(target_hwnd, false, own_overlays);
             }
         }
@@ -476,7 +498,7 @@ impl BorderOverlays {
             let thickness_px = (f32::from(target.width_logical_px) * scale)
                 .round()
                 .max(1.0) as i32;
-            if target.bounds.width <= thickness_px * 2 || target.bounds.height <= thickness_px * 2 {
+            if target.bounds.width <= 0 || target.bounds.height <= 0 {
                 self.remove(target.fp);
                 continue;
             }
@@ -504,7 +526,13 @@ impl BorderOverlays {
             };
 
             if surface.update_image(state)
-                && surface.place_for_target(target.fp.hwnd, target.bounds, &order, &self.own_hwnds)
+                && surface.place_for_target(
+                    target.fp.hwnd,
+                    target.bounds,
+                    thickness_px,
+                    &order,
+                    &self.own_hwnds,
+                )
             {
                 order = WindowOrder::now();
             }
@@ -764,17 +792,44 @@ mod tests {
     }
 
     #[test]
-    fn crosses_frame_edge_ignores_contained_and_disjoint_popups() {
+    fn intersects_painted_ring_exempts_transparent_interior_only() {
         let bounds = Rect::new(100, 100, 200, 150);
+        let t = 12;
         // Strictly outside.
-        assert!(!crosses_frame_edge(Rect::new(320, 100, 100, 100), bounds));
-        // Strictly contained inside target bounds (e.g. Chrome status bubble).
-        assert!(!crosses_frame_edge(Rect::new(100, 100, 200, 150), bounds));
-        assert!(!crosses_frame_edge(Rect::new(101, 225, 150, 24), bounds));
-        // Crossing any frame edge (e.g. context menu or dropdown).
-        assert!(crosses_frame_edge(Rect::new(96, 120, 40, 40), bounds));
-        assert!(crosses_frame_edge(Rect::new(120, 95, 40, 40), bounds));
-        assert!(crosses_frame_edge(Rect::new(280, 120, 40, 40), bounds));
+        assert!(!intersects_painted_ring(
+            Rect::new(320, 100, 100, 100),
+            bounds,
+            t
+        ));
+        // Wholly inside the transparent interior (x=112..288, y=112..238).
+        assert!(!intersects_painted_ring(
+            Rect::new(112, 112, 176, 126),
+            bounds,
+            t
+        ));
+        assert!(!intersects_painted_ring(
+            Rect::new(120, 210, 150, 24),
+            bounds,
+            t
+        ));
+        // Inside outer bounds but intersecting the inward-painted 12px ring.
+        assert!(intersects_painted_ring(
+            Rect::new(105, 220, 100, 20),
+            bounds,
+            t
+        ));
+        // Crossing outer frame edge.
+        assert!(intersects_painted_ring(
+            Rect::new(96, 120, 40, 40),
+            bounds,
+            t
+        ));
+        // Small target whose interior is zero -> any overlapping popup intersects the ring.
+        assert!(intersects_painted_ring(
+            Rect::new(102, 102, 4, 4),
+            Rect::new(100, 100, 10, 10),
+            12
+        ));
     }
 
     #[test]
@@ -890,19 +945,18 @@ mod tests {
         );
         drop(float_layer);
 
-        // An owned interior popup (e.g. Chrome's URL status bubble) inside host's frame must NOT
-        // demote host's border out of topmost (otherwise clicking Chrome while hovering a link
-        // would re-introduce click flicker).
+        // An owned popup wholly inside the transparent interior must NOT demote host's border
+        // out of topmost, while an owned popup intersecting the painted ring MUST demote it.
         let bubble = unsafe {
             CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 w!("STATIC"),
                 w!("border-overlay-test-bubble"),
                 WS_POPUP,
-                30_005,
-                30_120,
+                30_030,
+                30_040,
                 100,
-                20,
+                40,
                 Some(host),
                 None,
                 None,
@@ -917,6 +971,36 @@ mod tests {
             "owned interior popup must keep host's border at bottom of topmost"
         );
         let _ = unsafe { DestroyWindow(bubble) };
+
+        let ring_popup = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!("border-overlay-test-ring-popup"),
+                WS_POPUP,
+                30_001,
+                30_040,
+                100,
+                40,
+                Some(host),
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let _ = unsafe { ShowWindow(ring_popup, SW_SHOWNOACTIVATE) };
+        overlays.sync(&[target]);
+        assert!(
+            !Win32Backend::is_topmost(overlay_hwnd.0 as isize),
+            "owned popup intersecting painted ring must demote host's border below it"
+        );
+        let _ = unsafe { DestroyWindow(ring_popup) };
+        overlays.sync(&[target]);
+        assert!(
+            Win32Backend::is_topmost(overlay_hwnd.0 as isize),
+            "removing ring-intersecting popup must promote host's border back"
+        );
 
         // When a covering non-topmost window sits above host, syncing host's overlay must demote
         // it out of topmost and place it below the covering window and above host.

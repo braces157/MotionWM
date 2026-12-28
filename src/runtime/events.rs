@@ -76,6 +76,7 @@ impl PendingHides {
 impl LiveSession {
     pub(super) fn system_events(&mut self, sys_rx: &Receiver<SystemEvent>, now_ns: u64) {
         let now_ms = now_ns / 1_000_000;
+        let mut sync_borders = false;
         while let Some(ev) = self
             .pending_hides
             .next_event(sys_rx, &self.windows.by_hwnd, now_ms)
@@ -91,6 +92,25 @@ impl LiveSession {
                 }
             }
             self.handle_system_event(ev, now_ns);
+            // Refresh border Z-order promptly when an unmanaged window or popup moves, shows,
+            // or hides without changing foreground so promoted borders never linger over it.
+            if let SystemEvent::WindowShown { hwnd }
+            | SystemEvent::WindowUncloaked { hwnd }
+            | SystemEvent::WindowHidden { hwnd }
+            | SystemEvent::WindowDestroyed { hwnd }
+            | SystemEvent::LocationChanged { hwnd } = ev
+                && !self.windows.by_hwnd.contains_key(&hwnd)
+            {
+                sync_borders = true;
+            }
+        }
+        if sync_borders
+            && self.config.appearance.borders_enabled
+            && self.config.appearance.border_width > 0
+            && !self.controller.model().is_paused()
+            && !self.renderer.is_actively_visible()
+        {
+            self.sync_border_overlays();
         }
     }
 

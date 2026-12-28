@@ -795,6 +795,14 @@ impl HybridCompositor {
         self.stages.iter().any(|s| s.visible)
     }
 
+    /// True while any stage is visible and still actively covering the desktop (i.e. not
+    /// already dissolving back onto resting native windows).
+    pub fn is_actively_visible(&self) -> bool {
+        self.stages
+            .iter()
+            .any(|s| s.visible && s.dissolve_until_ns.is_none())
+    }
+
     pub fn has_post_slide_hold(&self) -> bool {
         self.stages.iter().any(MonitorStage::has_post_slide_hold)
     }

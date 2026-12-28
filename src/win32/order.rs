@@ -57,7 +57,7 @@ impl WindowOrder {
     }
 
     /// The windows that are always on top.
-    fn on_top(&self) -> &[isize] {
+    pub(super) fn on_top(&self) -> &[isize] {
         let is_on_top = |h: &&isize| Win32Backend::is_topmost(**h);
         &self.0[..self.0.iter().take_while(is_on_top).count()]
     }
@@ -86,7 +86,9 @@ impl WindowOrder {
             // as well. If there are none, it hides as little as possible.
             let (above, below) = front.split_at(lowest.unwrap_or(0));
             let after = below.iter().chain(above.iter().rev()).copied();
-            let mut after = after.filter(|&h| h != own && !not_matter(h));
+            let mut after = after.filter(|&h| {
+                h != own && !not_matter(h) && !super::border_overlay::is_border_overlay_hwnd(h)
+            });
             if !after.any(|h| Self::put(own, HWND(h as *mut _))) {
                 Self::put(own, HWND_TOPMOST);
             }
@@ -268,7 +270,8 @@ impl Win32Backend {
 
     /// Whether any part of this window is on a display, even if one can see through it.
     fn is_in_sight(hwnd: isize, area: Rect) -> bool {
-        Self::is_shown(hwnd)
+        !super::border_overlay::is_border_overlay_hwnd(hwnd)
+            && Self::is_shown(hwnd)
             && Self::raw_window_rect(hwnd).is_some_and(|r| r.overlaps(area))
             && !Self::is_cloaked(hwnd)
     }

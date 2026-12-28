@@ -696,6 +696,7 @@ pub mod live {
                                 self.focus.decorations.schedule(meta.window_id, now_ms);
                             }
                         }
+                        self.sync_border_overlays();
                     }
                     self.focus.last_foreground = foreground;
                 }
@@ -818,7 +819,7 @@ pub mod live {
                 return;
             }
             if self.controller.model().is_paused()
-                || self.renderer.is_visible()
+                || self.renderer.is_actively_visible()
                 || self.overview.is_shown()
                 || self.edge_drag.is_some()
             {

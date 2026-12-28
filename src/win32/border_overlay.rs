@@ -1,12 +1,14 @@
 //! Native click-through layered border overlays with smooth rounded corners.
 //!
 //! Draws thick custom borders (`border_width` 1..=12 logical px) directly from the engine
-//! using per-pixel alpha (`UpdateLayeredWindow`) as unowned `WS_POPUP` surfaces outset
-//! around each managed window's visible frame (`extended_frame_bounds`). Keeping overlays
-//! unowned avoids cross-thread `AttachThreadInput` input-queue coupling while the outset
-//! geometry ensures raising a window on mouse click never covers the border ring, and
-//! relative Z-order placement keeps each border immediately above its own target and below
-//! any covering window.
+//! using per-pixel alpha (`UpdateLayeredWindow`) as unowned `WS_POPUP` surfaces aligned
+//! flush with each managed window's visible frame (`extended_frame_bounds`) so resting
+//! borders match the compositor's `FrameLook` with zero pixel shift across transitions.
+//! Keeping overlays unowned avoids cross-thread `AttachThreadInput` input-queue coupling;
+//! placing uncovered tiled-window borders at the bottom of `WS_EX_TOPMOST` (below bars,
+//! menus, and `FloatLayer`, above all non-topmost windows) prevents mouse clicks and Alt+Tab
+//! from raising a window over its own border, while covered windows demote their border
+//! below any covering non-topmost window.
 
 use std::collections::{HashMap, HashSet};
 use std::ptr::null_mut;
@@ -32,6 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use super::Win32Backend;
+use super::order::WindowOrder;
 use crate::layout::Rect;
 use crate::model::HandleFingerprint;
 
@@ -89,6 +92,51 @@ struct BorderSurface {
     hwnd: HWND,
     visible: bool,
     painted: Option<PaintedState>,
+}
+
+/// Returns `true` if `rect` overlaps `bounds` and extends outside `bounds` (e.g. a context
+/// menu or dropdown crossing the window frame edge). Popups strictly contained within `bounds`
+/// (e.g. Chrome's URL status bubble) return `false`.
+fn crosses_frame_edge(rect: Rect, bounds: Rect) -> bool {
+    if !rect.overlaps(bounds) {
+        return false;
+    }
+    !(rect.left() >= bounds.left()
+        && rect.top() >= bounds.top()
+        && rect.right() <= bounds.right()
+        && rect.bottom() <= bounds.bottom())
+}
+
+fn is_visible_covering_window(hwnd: isize, target_hwnd: isize, bounds: Rect) -> bool {
+    Win32Backend::is_shown(hwnd)
+        && !Win32Backend::is_cloaked(hwnd)
+        && Win32Backend::opacity(hwnd) > 0
+        && Win32Backend::raw_window_rect(hwnd).is_some_and(|r| {
+            // Owned interior popups (e.g. Chrome's URL status bubble) stay above their owner even
+            // when the owner is foreground; only demote if they extend across the window frame.
+            // Any unrelated window overlapping the target's bounds covers it and must sit above it.
+            if Win32Backend::root_owner(hwnd) == target_hwnd {
+                crosses_frame_edge(r, bounds)
+            } else {
+                r.overlaps(bounds)
+            }
+        })
+}
+
+fn is_covered_in_normal_band(
+    target_hwnd: isize,
+    bounds: Rect,
+    normal: &[isize],
+    own_overlays: &HashSet<isize>,
+) -> bool {
+    let Some(target_idx) = normal.iter().position(|&h| h == target_hwnd) else {
+        return true;
+    };
+    normal[..target_idx].iter().copied().any(|h| {
+        !own_overlays.contains(&h)
+            && !Win32Backend::is_decoration(h)
+            && is_visible_covering_window(h, target_hwnd, bounds)
+    })
 }
 
 impl BorderSurface {
@@ -183,16 +231,114 @@ impl BorderSurface {
         ok
     }
 
-    fn place_above(&mut self, target_hwnd: isize, own_overlays: &HashSet<isize>) {
-        let target = HWND(target_hwnd as *mut _);
+    fn place_for_target(
+        &mut self,
+        target_hwnd: isize,
+        bounds: Rect,
+        order: &WindowOrder,
+        own_overlays: &HashSet<isize>,
+    ) -> bool {
         let target_topmost = Win32Backend::is_topmost(target_hwnd);
+        if target_topmost {
+            return self.place_above_in_band(target_hwnd, true, own_overlays);
+        }
+        let topmost = order.on_top();
+        let normal = &order.all()[topmost.len()..];
+        if is_covered_in_normal_band(target_hwnd, bounds, normal, own_overlays) {
+            self.place_above_in_band(target_hwnd, false, own_overlays)
+        } else {
+            self.place_at_bottom_of_topmost(target_hwnd, bounds, topmost, own_overlays)
+        }
+    }
+
+    /// Places an uncovered non-topmost window's border at the bottom of the `WS_EX_TOPMOST` band
+    /// (below bars, menus, tooltips, `FloatLayer`, and floating windows, and above all non-topmost
+    /// windows) so clicking or Alt+Tabbing the target never raises it over its own border.
+    fn place_at_bottom_of_topmost(
+        &mut self,
+        target_hwnd: isize,
+        bounds: Rect,
+        topmost: &[isize],
+        own_overlays: &HashSet<isize>,
+    ) -> bool {
+        let own = self.hwnd.0 as isize;
+        let last_other_idx = topmost.iter().rposition(|h| !own_overlays.contains(h));
+        let own_is_topmost = Win32Backend::is_topmost(own);
+        if self.visible && own_is_topmost {
+            let own_idx = topmost.iter().position(|&h| h == own);
+            if own_idx.is_some_and(|idx| last_other_idx.is_none_or(|last| idx > last)) {
+                return false;
+            }
+        }
+
+        let base_flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOMOVE | SWP_NOSIZE;
+        let show_flags = base_flags | SWP_SHOWWINDOW;
+        for &anchor in topmost.iter().rev() {
+            if own_overlays.contains(&anchor) {
+                continue;
+            }
+            // Attempt placement directly below `anchor` in one atomic call. If `anchor` is in a
+            // higher privilege/shell band, SetWindowPos returns Err without altering `self.hwnd`.
+            if unsafe {
+                SetWindowPos(
+                    self.hwnd,
+                    Some(HWND(anchor as *mut _)),
+                    0,
+                    0,
+                    0,
+                    0,
+                    show_flags,
+                )
+            }
+            .is_ok()
+            {
+                if !Win32Backend::is_topmost(own) {
+                    let _ = unsafe {
+                        SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, base_flags)
+                    };
+                    let _ = unsafe {
+                        SetWindowPos(
+                            self.hwnd,
+                            Some(HWND(anchor as *mut _)),
+                            0,
+                            0,
+                            0,
+                            0,
+                            show_flags,
+                        )
+                    };
+                }
+                self.visible = true;
+                return true;
+            }
+            // `anchor` rejected placement (e.g. an elevated Always-on-Top window). If it visibly
+            // overlaps our border ring, never jump above it: demote below it into the normal band.
+            if is_visible_covering_window(anchor, target_hwnd, bounds) {
+                return self.place_above_in_band(target_hwnd, false, own_overlays);
+            }
+        }
+
+        if unsafe { SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, show_flags) }.is_ok() {
+            self.visible = true;
+            return true;
+        }
+        false
+    }
+
+    fn place_above_in_band(
+        &mut self,
+        target_hwnd: isize,
+        target_topmost: bool,
+        own_overlays: &HashSet<isize>,
+    ) -> bool {
+        let target = HWND(target_hwnd as *mut _);
 
         // If already visible and immediately above target with matching topmost band, avoid churn.
         if self.visible
             && Win32Backend::is_topmost(self.hwnd.0 as isize) == target_topmost
             && unsafe { GetWindow(self.hwnd, GW_HWNDNEXT) }.ok() == Some(target)
         {
-            return;
+            return false;
         }
 
         // `self.hwnd` belongs to MotionWM's own UI thread, so synchronous placement never blocks
@@ -222,7 +368,7 @@ impl BorderSurface {
             }
             if unsafe { SetWindowPos(self.hwnd, Some(prev), 0, 0, 0, 0, flags) }.is_ok() {
                 self.visible = true;
-                return;
+                return true;
             }
         }
         let top = if target_topmost {
@@ -232,7 +378,9 @@ impl BorderSurface {
         };
         if unsafe { SetWindowPos(self.hwnd, Some(top), 0, 0, 0, 0, flags) }.is_ok() {
             self.visible = true;
+            return true;
         }
+        false
     }
 }
 
@@ -317,6 +465,7 @@ impl BorderOverlays {
             keep
         });
 
+        let mut order = WindowOrder::now();
         for target in targets {
             if target.width_logical_px == 0 {
                 self.remove(target.fp);
@@ -327,28 +476,17 @@ impl BorderOverlays {
             let thickness_px = (f32::from(target.width_logical_px) * scale)
                 .round()
                 .max(1.0) as i32;
-            if target.bounds.width <= 0 || target.bounds.height <= 0 {
+            if target.bounds.width <= thickness_px * 2 || target.bounds.height <= thickness_px * 2 {
                 self.remove(target.fp);
                 continue;
             }
-            // Outset the border ring outside the target window's visible frame so raising the
-            // target on click never covers the ring pixels even for a single composition frame.
-            let outset_bounds = Rect::new(
-                target.bounds.x - thickness_px,
-                target.bounds.y - thickness_px,
-                target.bounds.width + thickness_px * 2,
-                target.bounds.height + thickness_px * 2,
-            );
-            let inner_radius_tenths_px = (f32::from(target.radius_logical_px) * scale * 10.0)
+            // Align flush with the target's visible frame (`extended_frame_bounds`) so resting
+            // borders match the compositor's `FrameLook` with zero pixel shift on transitions.
+            let radius_tenths_px = (f32::from(target.radius_logical_px) * scale * 10.0)
                 .round()
                 .max(0.0) as i32;
-            let radius_tenths_px = if inner_radius_tenths_px == 0 {
-                0
-            } else {
-                inner_radius_tenths_px + thickness_px * 10
-            };
             let state = PaintedState {
-                bounds: outset_bounds,
+                bounds: target.bounds,
                 thickness_px,
                 radius_tenths_px,
                 rgb: target.rgb,
@@ -365,8 +503,10 @@ impl BorderOverlays {
                 }
             };
 
-            if surface.update_image(state) {
-                surface.place_above(target.fp.hwnd, &self.own_hwnds);
+            if surface.update_image(state)
+                && surface.place_for_target(target.fp.hwnd, target.bounds, &order, &self.own_hwnds)
+            {
+                order = WindowOrder::now();
             }
         }
     }
@@ -624,6 +764,20 @@ mod tests {
     }
 
     #[test]
+    fn crosses_frame_edge_ignores_contained_and_disjoint_popups() {
+        let bounds = Rect::new(100, 100, 200, 150);
+        // Strictly outside.
+        assert!(!crosses_frame_edge(Rect::new(320, 100, 100, 100), bounds));
+        // Strictly contained inside target bounds (e.g. Chrome status bubble).
+        assert!(!crosses_frame_edge(Rect::new(100, 100, 200, 150), bounds));
+        assert!(!crosses_frame_edge(Rect::new(101, 225, 150, 24), bounds));
+        // Crossing any frame edge (e.g. context menu or dropdown).
+        assert!(crosses_frame_edge(Rect::new(96, 120, 40, 40), bounds));
+        assert!(crosses_frame_edge(Rect::new(120, 95, 40, 40), bounds));
+        assert!(crosses_frame_edge(Rect::new(280, 120, 40, 40), bounds));
+    }
+
+    #[test]
     fn native_border_overlay_creates_updates_hides_and_cleans_up() {
         let host = unsafe {
             CreateWindowExW(
@@ -643,6 +797,29 @@ mod tests {
             .unwrap()
         };
         let _ = unsafe { ShowWindow(host, SW_SHOWNOACTIVATE) };
+        let z_flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER;
+
+        // A topmost bar/float must always remain above an uncovered tiled window's border.
+        let bar = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!("border-overlay-test-bar"),
+                WS_POPUP,
+                30_000,
+                30_000,
+                200,
+                30,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let _ = unsafe { ShowWindow(bar, SW_SHOWNOACTIVATE) };
+        unsafe { SetWindowPos(bar, Some(HWND_TOPMOST), 0, 0, 0, 0, z_flags) }.unwrap();
+
         let fp = HandleFingerprint {
             hwnd: host.0 as isize,
             pid: std::process::id(),
@@ -672,21 +849,77 @@ mod tests {
             .is_none_or(|owner| owner.0.is_null()),
             "border overlay must stay unowned"
         );
-        // The ring is outset around target.bounds so raising target never hides the border ring.
+        // The ring is aligned flush with target.bounds so resting borders match FrameLook.
         let painted = overlays.surfaces[&fp].painted.unwrap();
-        assert_eq!(painted.bounds.x, target.bounds.x - painted.thickness_px);
-        assert_eq!(painted.bounds.y, target.bounds.y - painted.thickness_px);
-        assert_eq!(
-            painted.bounds.width,
-            target.bounds.width + painted.thickness_px * 2
-        );
-        assert_eq!(
-            painted.bounds.height,
-            target.bounds.height + painted.thickness_px * 2
-        );
+        assert_eq!(painted.bounds, target.bounds);
 
-        // When a covering window sits above host, syncing host's overlay must place the overlay
-        // below the covering window and above host rather than jumping above the covering window.
+        // Uncovered non-topmost target: border sits at bottom of topmost (below `bar`, above
+        // `host`), so raising `host` on mouse click or Alt+Tab can never push `host` above its
+        // own border or cast a DWM drop shadow over the ring.
+        let check_order = |bar_h: HWND, ov_h: HWND, host_h: HWND| {
+            let order = WindowOrder::now();
+            let bp = order.all().iter().position(|&h| h == bar_h.0 as isize);
+            let op = order.all().iter().position(|&h| h == ov_h.0 as isize);
+            let hp = order.all().iter().position(|&h| h == host_h.0 as isize);
+            (bp, op, hp)
+        };
+        let (bp, op, hp) = check_order(bar, overlay_hwnd, host);
+        assert!(
+            matches!((bp, op, hp), (Some(b), Some(o), Some(h)) if b < o && o < h),
+            "uncovered border must sit below topmost bar and above host (bar={bp:?}, overlay={op:?}, host={hp:?})"
+        );
+        // Simulate mouse click / Alt+Tab raising `host` to top of non-topmost band WITHOUT re-syncing.
+        unsafe { SetWindowPos(host, Some(HWND::default()), 0, 0, 0, 0, z_flags) }.unwrap();
+        let (bp, op, hp) = check_order(bar, overlay_hwnd, host);
+        assert!(
+            matches!((bp, op, hp), (Some(b), Some(o), Some(h)) if b < o && o < h),
+            "raising host on click/Alt+Tab must never raise host above its border (bar={bp:?}, overlay={op:?}, host={hp:?})"
+        );
+        // FloatLayer must never sink below a tiled window's border overlay.
+        let float_layer = super::super::order::FloatLayer::new(target.bounds).unwrap();
+        let mut order = WindowOrder::now();
+        let (layer_hwnd, _) = float_layer.arrange(&mut order, &[], target.bounds);
+        let lp = order.all().iter().position(|&h| h == layer_hwnd);
+        let op = order
+            .all()
+            .iter()
+            .position(|&h| h == overlay_hwnd.0 as isize);
+        assert!(
+            matches!((lp, op), (Some(l), Some(o)) if l < o),
+            "FloatLayer must stay above tiled window borders (layer={lp:?}, overlay={op:?})"
+        );
+        drop(float_layer);
+
+        // An owned interior popup (e.g. Chrome's URL status bubble) inside host's frame must NOT
+        // demote host's border out of topmost (otherwise clicking Chrome while hovering a link
+        // would re-introduce click flicker).
+        let bubble = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!("border-overlay-test-bubble"),
+                WS_POPUP,
+                30_005,
+                30_120,
+                100,
+                20,
+                Some(host),
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let _ = unsafe { ShowWindow(bubble, SW_SHOWNOACTIVATE) };
+        overlays.sync(&[target]);
+        assert!(
+            Win32Backend::is_topmost(overlay_hwnd.0 as isize),
+            "owned interior popup must keep host's border at bottom of topmost"
+        );
+        let _ = unsafe { DestroyWindow(bubble) };
+
+        // When a covering non-topmost window sits above host, syncing host's overlay must demote
+        // it out of topmost and place it below the covering window and above host.
         let cover = unsafe {
             CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
@@ -705,12 +938,14 @@ mod tests {
             .unwrap()
         };
         let _ = unsafe { ShowWindow(cover, SW_SHOWNOACTIVATE) };
-        let z_flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER;
         unsafe { SetWindowPos(cover, Some(HWND::default()), 0, 0, 0, 0, z_flags) }.unwrap();
-        overlays.remove(fp);
         overlays.sync(&[target]);
         let overlay_hwnd = overlays.surfaces[&fp].hwnd;
-        let order = super::super::order::WindowOrder::now();
+        assert!(
+            !Win32Backend::is_topmost(overlay_hwnd.0 as isize),
+            "covered host's border must demote out of topmost"
+        );
+        let order = WindowOrder::now();
         let cover_pos = order.all().iter().position(|&h| h == cover.0 as isize);
         let overlay_pos = order
             .all()
@@ -729,14 +964,29 @@ mod tests {
             [0x31, 0x32, 0x44]
         );
 
-        // Promoting and demoting the target must promote and clear WS_EX_TOPMOST on the overlay.
+        // Promoting host to topmost must keep overlay above host; demoting host back must place
+        // overlay back below topmost `bar` and above `host`.
         unsafe { SetWindowPos(host, Some(HWND_TOPMOST), 0, 0, 0, 0, z_flags) }.unwrap();
         overlays.sync(&[target]);
         assert!(Win32Backend::is_topmost(overlay_hwnd.0 as isize));
+        let order = WindowOrder::now();
+        let op = order
+            .all()
+            .iter()
+            .position(|&h| h == overlay_hwnd.0 as isize);
+        let hp = order.all().iter().position(|&h| h == host.0 as isize);
+        assert!(
+            matches!((op, hp), (Some(o), Some(h)) if o < h),
+            "topmost host's overlay must sit above host (overlay={op:?}, host={hp:?})"
+        );
 
         unsafe { SetWindowPos(host, Some(HWND_NOTOPMOST), 0, 0, 0, 0, z_flags) }.unwrap();
         overlays.sync(&[target]);
-        assert!(!Win32Backend::is_topmost(overlay_hwnd.0 as isize));
+        let (bp, op, hp) = check_order(bar, overlay_hwnd, host);
+        assert!(
+            matches!((bp, op, hp), (Some(b), Some(o), Some(h)) if b < o && o < h),
+            "demoted host's border must return below topmost bar and above host (bar={bp:?}, overlay={op:?}, host={hp:?})"
+        );
 
         overlays.hide_all();
         assert!(!unsafe { IsWindowVisible(overlay_hwnd) }.as_bool());
@@ -744,6 +994,7 @@ mod tests {
         overlays.remove(fp);
         assert!(!is_border_overlay_hwnd(overlay_hwnd.0 as isize));
         assert!(!unsafe { IsWindow(Some(overlay_hwnd)) }.as_bool());
+        let _ = unsafe { DestroyWindow(bar) };
         let _ = unsafe { DestroyWindow(host) };
     }
 }

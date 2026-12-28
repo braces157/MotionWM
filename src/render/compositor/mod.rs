@@ -363,6 +363,14 @@ mod active {
             }
         }
 
+        pub fn is_actively_visible(&self) -> bool {
+            match self {
+                Self::Native { .. } => false,
+                Self::Legacy { overlays, .. } => overlays.is_visible(),
+                Self::Hybrid { compositor, .. } => compositor.is_actively_visible(),
+            }
+        }
+
         pub fn can_warm_cache(&self) -> bool {
             matches!(self, Self::Hybrid { compositor, .. } if compositor.can_warm_cache())
         }

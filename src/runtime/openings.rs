@@ -14,6 +14,9 @@ use crate::win32::DiscoveredWindow;
 
 /// The overlay waits this long for a new window to show up.
 const COVER_NS: u64 = 300_000_000;
+/// Grace window after Alt+Tab / Task View closes so Windows cannot flash an
+/// uncloaked window from another workspace before the workspace slide starts.
+const SWITCHER_COVER_NS: u64 = 250_000_000;
 /// How long it stays after that, until the motion takes over.
 const TAKE_OVER_NS: u64 = 150_000_000;
 /// After this time, Windows may fade and zoom the window again when it closes.
@@ -103,6 +106,14 @@ fn app_of(win: &DiscoveredWindow) -> (String, String) {
     (identity.process_name.clone(), identity.class_name.clone())
 }
 
+/// WinUI 3 / Windows App SDK top-level windows (e.g. Apple Music) finish XAML host
+/// initialization inside `Window.Activate()` right before showing. Mutating bounds or
+/// sending `WM_GETMINMAXINFO` on `EVENT_OBJECT_CREATE` can trigger `0xc000027b` inside
+/// `Microsoft.UI.Xaml.dll`, so defer tiling until `EVENT_OBJECT_SHOW`.
+fn is_deferred_opening_class(class_name: &str) -> bool {
+    class_name.eq_ignore_ascii_case("WinUIDesktopWin32WindowClass")
+}
+
 /// Asks a window how small it can get. Its app may be busy, so nobody waits here.
 fn ask_minimum_size(fp: HandleFingerprint) -> Option<Receiver<Option<(i32, i32)>>> {
     let (tx, rx) = mpsc::channel();
@@ -168,6 +179,9 @@ impl LiveSession {
         let Some(win) = backend.describe_window(hwnd) else {
             return;
         };
+        if is_deferred_opening_class(&win.identity.class_name) {
+            return;
+        }
         // A game that fills the display belongs there, and not into a tile.
         let focused = self.controller.model().focused_monitor();
         if is_managed_window_fullscreen(&self.controller, hwnd, focused) {
@@ -278,11 +292,20 @@ impl LiveSession {
 
     /// Puts an overlay above a display that looks like it.
     fn cover_display(&mut self, monitor: usize, now_ns: u64) -> bool {
+        self.cover_display_until(monitor, now_ns, COVER_NS)
+    }
+
+    fn cover_display_until(&mut self, monitor: usize, now_ns: u64, duration_ns: u64) -> bool {
         let model = self.controller.model();
         let Some(area) = model.monitor_spec(monitor).map(|s| s.work_rect) else {
             return false;
         };
-        if self.overview.is_shown() || self.renderer.covers(area) {
+        if self.overview.is_shown() {
+            return true;
+        }
+        let until_ns = now_ns.saturating_add(duration_ns);
+        if self.renderer.covers(area) {
+            self.renderer.extend_stand_by(area, until_ns);
             return true;
         }
         let focused = model.focused_window();
@@ -302,9 +325,45 @@ impl LiveSession {
             );
         }
         let away = self.windows_away(monitor);
-        let until_ns = now_ns.saturating_add(COVER_NS);
         self.renderer
             .stand_by(area, &windows, &away, focused, now_ns, until_ns)
+    }
+
+    /// Keeps monitors that have hidden workspaces/columns covered with a live standby
+    /// overlay while Alt+Tab / Task View is open. When the user picks a cloaked window on
+    /// another workspace, Windows uncloaks it before emitting `EVENT_SYSTEM_FOREGROUND`;
+    /// covering the display ahead of time hides that uncloak behind the standby overlay so
+    /// the workspace slide starts cleanly without a double-exposed flash.
+    pub(super) fn cover_for_switcher(&mut self, now_ns: u64) {
+        if !self.controller.backend().previews_open() {
+            return;
+        }
+        self.cover_displays_with_away(now_ns);
+    }
+
+    fn cover_displays_with_away(&mut self, now_ns: u64) {
+        if self.controller.model().is_paused()
+            || !self.config.motion.uses_compositor_slides()
+            || self.overview.is_shown()
+            || self.controller.model().dragging_window().is_some()
+            || self.edge_drag.is_some()
+            || self.controller.has_active_previews()
+        {
+            return;
+        }
+        let mut covered_any = false;
+        let monitor_count = self.controller.model().monitor_count();
+        for monitor in 0..monitor_count {
+            if self.windows_away(monitor).is_empty() {
+                continue;
+            }
+            if self.cover_display_until(monitor, now_ns, SWITCHER_COVER_NS) {
+                covered_any = true;
+            }
+        }
+        if covered_any {
+            self.controller.backend_mut().hide_border_overlays();
+        }
     }
 
     /// A window has shown up. Returns where it was before it got its tile, if that was a
@@ -879,5 +938,121 @@ mod tests {
             session.window_created(next.id(), session.now());
             assert_eq!(next.rect(), before);
         }
+    }
+
+    #[test]
+    fn winui3_windows_defer_pre_show_opening_until_shown() {
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SW_SHOWNOACTIVATE,
+            ShowWindow, WNDCLASSW, WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW,
+        };
+        use windows::core::w;
+
+        assert!(is_deferred_opening_class("WinUIDesktopWin32WindowClass"));
+        assert!(is_deferred_opening_class("winuidesktopwin32windowclass"));
+        assert!(!is_deferred_opening_class("Chrome_WidgetWin_1"));
+
+        let mut session = session("tile");
+        let area = session.area();
+        let own = Rect::new(area.x + 200, area.y + 100, 420, 260);
+        let first = App::new(own);
+        first.show();
+        session.window_shown(first.id(), false, session.now());
+        session.turn_for(1_200);
+        let rule_toml = "[[rules]]\nname = \"winui-test\"\nclass_equals = \"WinUIDesktopWin32WindowClass\"\naction = \"tile\"\n";
+        let extra = MotionConfig::from_toml_str(rule_toml).unwrap();
+        session.rules = RuleEngine::with_builtin_defaults(extra.rules.clone()).unwrap();
+
+        unsafe extern "system" fn test_wnd_proc(
+            hwnd: windows::Win32::Foundation::HWND,
+            msg: u32,
+            wp: windows::Win32::Foundation::WPARAM,
+            lp: windows::Win32::Foundation::LPARAM,
+        ) -> windows::Win32::Foundation::LRESULT {
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+
+        let class = w!("WinUIDesktopWin32WindowClass");
+        let instance: windows::Win32::Foundation::HINSTANCE =
+            unsafe { GetModuleHandleW(None) }.unwrap().into();
+        let _ = unsafe {
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(test_wnd_proc),
+                hInstance: instance,
+                lpszClassName: class,
+                ..Default::default()
+            })
+        };
+        let hwnd = unsafe {
+            CreateWindowExW(
+                windows::Win32::UI::WindowsAndMessaging::WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                class,
+                w!("Apple Music"),
+                WS_OVERLAPPEDWINDOW,
+                own.x,
+                own.y,
+                own.width,
+                own.height,
+                None,
+                None,
+                Some(instance),
+                None,
+            )
+        }
+        .unwrap();
+        let raw = hwnd.0 as isize;
+        let before = Win32Backend::raw_window_rect(raw).unwrap();
+
+        // Pre-show EVENT_OBJECT_CREATE must not touch bounds, cover the display, or track opening.
+        session.window_created(raw, session.now());
+        assert!(!session.openings.windows.contains_key(&raw));
+        assert!(!session.renderer.covers(area));
+        assert_eq!(Win32Backend::raw_window_rect(raw), Some(before));
+
+        // Once shown, the window is managed and tiled normally.
+        let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+        session.window_shown(raw, false, session.now());
+        assert_eq!(session.controller.model().all_windows().count(), 2);
+        session.turn_for(1_200);
+
+        session.unmanage_window(raw, false, session.now());
+        let _ = unsafe { DestroyWindow(hwnd) };
+    }
+
+    #[test]
+    fn switcher_cover_only_covers_displays_with_hidden_windows() {
+        let (_turn, mut session) = session_beside();
+        let area = session.area();
+        let place = Rect::new(area.x + 200, area.y + 100, 420, 260);
+        let first = App::normal(place);
+        assert_eq!(session.opens(&first), WindowMode::Tiling);
+        session.turn_for(900);
+
+        // No hidden workspaces or off-screen columns -> switcher cover leaves display uncovered.
+        session.cover_displays_with_away(session.now());
+        assert!(!session.renderer.covers(area));
+
+        // Switch to workspace 2 so `first` becomes an away window on workspace 1, open `second`.
+        assert!(session.execute_and_animate(
+            ManagerCommand::SwitchWorkspace {
+                monitor: None,
+                workspace: 2,
+            },
+            session.now(),
+        ));
+        session.turn_for(900);
+        let second = App::normal(place);
+        assert_eq!(session.opens(&second), WindowMode::Tiling);
+        session.turn_for(900);
+        second.come_to_front();
+
+        // Now workspace 1 has a hidden window -> switcher cover raises standby overlay.
+        session.cover_displays_with_away(session.now());
+        assert!(session.renderer.covers(area));
+
+        // Once the grace window expires without a workspace switch, the overlay retires cleanly.
+        session.turn_for(500);
+        assert!(!session.renderer.covers(area));
     }
 }

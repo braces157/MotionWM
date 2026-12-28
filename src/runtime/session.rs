@@ -242,6 +242,7 @@ impl LiveSession {
             let now_ns = self.origin.elapsed().as_nanos() as u64;
 
             let foreground = self.sync_foreground(now_ns);
+            self.cover_for_switcher(now_ns);
             let keyboard_reload = self.keyboard(&inbox.input, foreground, now_ns);
             let bar_reload = self.bar_commands(&inbox.bar, now_ns);
             self.system_events(&inbox.system, now_ns);
@@ -701,6 +702,8 @@ impl LiveSession {
                 .tick_post_slide_hold(self.origin.elapsed().as_nanos() as u64);
             if !self.renderer.is_visible() {
                 self.finish_capture();
+            } else if !self.renderer.is_actively_visible() {
+                self.sync_border_overlays();
             }
         }
         if tick_rx.try_recv().is_ok() {
@@ -720,6 +723,8 @@ impl LiveSession {
             }
             if !self.renderer.is_visible() {
                 self.finish_capture();
+            } else if !self.renderer.is_actively_visible() {
+                self.sync_border_overlays();
             }
         }
     }
@@ -813,7 +818,11 @@ impl LiveSession {
                 }
             }
             if self.renderer.is_visible() {
-                self.controller.backend_mut().hide_border_overlays();
+                if self.renderer.is_actively_visible() {
+                    self.controller.backend_mut().hide_border_overlays();
+                } else {
+                    self.sync_border_overlays();
+                }
                 self.activity.last_wm_tick = unsafe { GetTickCount64() };
                 self.activity.last_input = last_input_tick_ms();
                 self.controller

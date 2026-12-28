@@ -220,7 +220,8 @@ static class SettingsSmoke
                 "gpu_surface_cache", "adaptive_repaint_protection" });
             f.Navigate(3);
             checkTips(new[] { "focus_follows_cursor", "mouse_follows_focus", "drag_with_win",
-                "resize_step_percent", "route_launcher_to_cursor_monitor", "bare_win_message",
+                "resize_step_percent", "floating_move_step_percent",
+                "route_launcher_to_cursor_monitor", "bare_win_message",
                 "check_on_startup" });
             f.Navigate(4);
             checkTips(new[] { "shown_style", "Win+Q", "reset_shortcuts" });
@@ -362,6 +363,7 @@ static class SettingsSmoke
             Find<CheckBox>(f, "mouse_follows_focus").Checked = true;
             Find<CheckBox>(f, "drag_with_win").Checked = false;
             Find<NumericUpDown>(f, "resize_step_percent").Value = 4;
+            Find<NumericUpDown>(f, "floating_move_step_percent").Value = 8;
             Find<CheckBox>(f, "check_on_startup").Checked = false;
             Check(doc.Get("appearance","border_width","") == "3" &&
                 doc.Get("appearance","border_radius","") == "10" &&
@@ -373,7 +375,8 @@ static class SettingsSmoke
                 doc.Get("motion","workspace_switch_ms","") == "177" &&
                 doc.Get("layout","mouse_follows_focus","") == "true" &&
                 doc.Get("input","drag_with_win","") == "false" &&
-                doc.Get("input","resize_step_percent","") == "4", "appearance, motion and input controls edit the expected fields");
+                doc.Get("input","resize_step_percent","") == "4" &&
+                doc.Get("input","floating_move_step_percent","") == "8", "appearance, motion and input controls edit the expected fields");
             int updates = doc.Text.IndexOf("[updates]");
             int toggled = updates < 0 ? -1 : doc.Text.IndexOf("check_on_startup = false", updates);
             int next = updates < 0 ? -1 : doc.Text.IndexOf("\n[", updates + 1);

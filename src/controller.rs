@@ -468,6 +468,35 @@ impl<B: PlatformBackend> Controller<B> {
             {
                 ManagerCommand::EndUserDrag
             }
+            ManagerCommand::Resize {
+                axis,
+                delta_percent,
+            } if delta_percent != 0
+                && !self.model.is_paused()
+                && self.model.dragging_window().is_none() =>
+            {
+                if let Some(focused) = self.model.focused_window()
+                    && let Some(managed) = self.model.window(focused).copied()
+                    && matches!(managed.mode, WindowMode::Floating { .. })
+                    && let Some(fp) = managed.handle
+                {
+                    if self.backend.fixed_size(fp.hwnd) {
+                        ManagerCommand::Resize {
+                            axis,
+                            delta_percent: 0,
+                        }
+                    } else {
+                        if managed.min_size.is_none()
+                            && let Some(min) = self.backend.minimum_size(fp)
+                        {
+                            let _ = self.model.set_min_size(focused, Some(min));
+                        }
+                        command
+                    }
+                } else {
+                    command
+                }
+            }
             _ => command,
         };
         let mut transition = CommandDispatcher::dispatch(&mut self.model, command, now_ns)?;
@@ -561,13 +590,17 @@ impl<B: PlatformBackend> Controller<B> {
         }
 
         let now_ms = now_ns / 1_000_000;
+        let focused_is_floating = transition
+            .focused_window_after
+            .and_then(|id| self.model.window(id))
+            .is_some_and(|w| matches!(w.mode, WindowMode::Floating { .. }));
         let kind = if slide.is_some() {
             TransitionKind::WorkspaceSwitch
         } else if resized.is_some() && transition.before != transition.after {
             // The neighbors have the whole way before them.
             TransitionKind::ReflowOrSwap
         } else {
-            classify_transition(command, &transition)
+            classify_transition(command, &transition, focused_is_floating)
         };
         // Classify by assigned slots before replacing the dragged tile's
         // starting pose with the actual frame at mouse release.
@@ -1204,7 +1237,7 @@ impl<B: PlatformBackend> Controller<B> {
                             .monitor_usable_rect(p.monitor)
                             .map(|area| (area, p.rect))
                     });
-                let placement = if floating && transferred {
+                let placement = if floating {
                     self.backend.set_float_bounds(fp, after_p.rect)
                 } else {
                     self.backend.set_bounds(fp, after_p.rect)
@@ -2099,7 +2132,11 @@ fn add_leavers(
     tracks.splice(0..0, leavers);
 }
 
-fn classify_transition(command: ManagerCommand, transition: &ModelTransition) -> TransitionKind {
+fn classify_transition(
+    command: ManagerCommand,
+    transition: &ModelTransition,
+    focused_is_floating: bool,
+) -> TransitionKind {
     match command {
         ManagerCommand::DropTile { .. } if transition.before == transition.after => {
             TransitionKind::SmallAdjustment
@@ -2127,6 +2164,9 @@ fn classify_transition(command: ManagerCommand, transition: &ModelTransition) ->
             TransitionKind::MoveAndFollow
         }
         ManagerCommand::OpenWindow { .. } => TransitionKind::Open,
+        ManagerCommand::MoveDirection { .. } if focused_is_floating => {
+            TransitionKind::SmallAdjustment
+        }
         ManagerCommand::Resize { .. }
         | ManagerCommand::DragEdges { .. }
         | ManagerCommand::EndUserDrag => TransitionKind::SmallAdjustment,

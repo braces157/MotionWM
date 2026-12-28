@@ -70,7 +70,7 @@ On a portrait display, up and down follow the strip. So the workspaces lie side 
 
 ## More than one display
 
-Each display has its own strip and its own workspaces. A strip never goes on to the next display. At its end, **Win + Right** goes to the display on the right, and **Win + Shift + Right** takes the window there. A floating window goes to the edge of its display first, and from there to the next one. You can also drag a window to the other display. It goes to where the pointer is when you let go.
+Each display has its own strip and its own workspaces. A strip never goes on to the next display. At its end, **Win + Right** goes to the display on the right, and **Win + Shift + Right** takes the window there. A floating window moves in steps of `floating_move_step_percent` (5% by default) to the edge of its display first, and from there to the next one; the resize shortcuts resize it around its center. You can also drag a window to the other display. It goes to where the pointer is when you let go.
 
 Windows cannot show one half of a window with the scale of one display and the other half with another. So at an edge next to another display, you see a live picture of a column that does not fit. It ends at the edge, and a click on it brings the column in. At all other edges, the window itself goes on past the edge. The picture needs the animations and the `hybrid` renderer. Without them, that place stays empty until you go to the column.
 

@@ -23,7 +23,7 @@ Left Win passes through to Windows. MotionWM handles its assigned shortcuts and 
 
 **Win + arrow** swaps the focused app with its neighbor first. At a display boundary, the app enters the nearest side of the next display. For example, **Win + Right** from the left display puts the app in the leftmost column of the right display. Focus follows the app. **Win + Shift + arrow** uses the same rule and stops at the outer edge of the desktop.
 
-With three apps side by side and no display above, **Win + Up** gives the focused app the top half. The other two share the bottom half. A floating window moves to the requested edge without resizing.
+With three apps side by side and no display above, **Win + Up** gives the focused app the top half. The other two share the bottom half. A floating window moves by `floating_move_step_percent` (5% of the usable area by default; set `100` to snap straight to the edge) and can be resized around its center with **Alt + =/-**, **Alt + Shift + =/-**, or **Alt + Shift + E** resize mode.
 
 ## Rearrange tiles with the mouse
 

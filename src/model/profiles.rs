@@ -199,6 +199,7 @@ impl WorkspaceModel {
     }
 
     pub fn configure_profiles(&mut self, cfg: &MotionConfig, tabs: bool) {
+        self.floating_move_step_percent = cfg.input.floating_move_step_percent.clamp(1, 100);
         for (index, mon) in self.monitors.iter_mut().enumerate() {
             let old_options = std::mem::take(&mut mon.options);
             mon.options = MonitorOptions {

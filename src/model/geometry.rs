@@ -138,11 +138,14 @@ impl WorkspaceModel {
         let focused = self.monitors[m_idx].workspaces[ws_idx]
             .focused_window
             .ok_or(LayoutError::NoFocusedWindow)?;
-        if matches!(
-            self.windows.get(&focused).map(|w| w.mode),
-            Some(WindowMode::NativeFullscreen { .. } | WindowMode::Fullscreen { .. })
-        ) {
-            return Ok(());
+        match self.windows.get(&focused).map(|w| w.mode) {
+            Some(WindowMode::NativeFullscreen { .. } | WindowMode::Fullscreen { .. }) => {
+                return Ok(());
+            }
+            Some(WindowMode::Floating { .. }) => {
+                return self.resize_floating(focused, axis, delta_percent);
+            }
+            _ => {}
         }
 
         let ws = &self.monitors[m_idx].workspaces[ws_idx];
@@ -242,6 +245,75 @@ impl WorkspaceModel {
                 });
             }
         }
+        Ok(())
+    }
+
+    /// Resizes a floating window around its center by `delta_percent` of the display usable span,
+    /// clamping to minimum/maximum dimensions and keeping the window inside the display work area.
+    fn resize_floating(
+        &mut self,
+        window: WindowId,
+        axis: ResizeAxis,
+        delta_percent: i32,
+    ) -> Result<(), ModelError> {
+        let Some(managed) = self.windows.get_mut(&window) else {
+            return Ok(());
+        };
+        let monitor = managed.monitor;
+        let min_size = managed.min_size;
+        let WindowMode::Floating { rect, centered, .. } = &mut managed.mode else {
+            return Ok(());
+        };
+        let mon = &self.monitors[monitor];
+        let usable = mon.usable_rect;
+        if usable.is_empty() {
+            return Ok(());
+        }
+        let dpi = mon.spec.dpi;
+        let (pos, cur, usable_start, usable_span, app_min, floor) = match axis {
+            ResizeAxis::Width => (
+                rect.x,
+                rect.width,
+                usable.x,
+                usable.width,
+                min_size.map_or(0, |(w, _)| w),
+                crate::layout::scale_logical_px(120, dpi).max(1),
+            ),
+            ResizeAxis::Height => (
+                rect.y,
+                rect.height,
+                usable.y,
+                usable.height,
+                min_size.map_or(0, |(_, h)| h),
+                crate::layout::scale_logical_px(80, dpi).max(1),
+            ),
+        };
+        let min_span = app_min.max(floor).min(cur).max(1);
+        let max_span = usable_span.max(cur);
+        let sign = i64::from(delta_percent.signum());
+        let mag =
+            ((i64::from(usable_span) * i64::from(delta_percent.unsigned_abs()) + 50) / 100).max(1);
+        let next =
+            (i64::from(cur) + sign * mag).clamp(i64::from(min_span), i64::from(max_span)) as i32;
+        if next == cur {
+            return Ok(());
+        }
+        let desired_pos = pos - (next - cur) / 2;
+        let usable_end = usable_start + usable_span;
+        let low = usable_start.min(usable_end - next);
+        let high = usable_start.max(usable_end - next);
+        let next_pos = desired_pos.clamp(low, high);
+        match axis {
+            ResizeAxis::Width => {
+                rect.x = next_pos;
+                rect.width = next;
+            }
+            ResizeAxis::Height => {
+                rect.y = next_pos;
+                rect.height = next;
+            }
+        }
+        *centered = *centered && next_pos == desired_pos;
         Ok(())
     }
 

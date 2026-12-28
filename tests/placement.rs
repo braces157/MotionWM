@@ -4839,3 +4839,89 @@ mod strips {
         }
     }
 }
+
+#[test]
+fn controller_keyboard_floating_move_and_resize_respect_fixed_size_and_minimums() {
+    use motionwm::layout::Direction;
+
+    let mut ctrl = Controller::new(
+        WorkspaceModel::new(
+            vec![MonitorSpec {
+                id: "m0".into(),
+                monitor_rect: Rect::new(0, 0, 1000, 800),
+                work_rect: Rect::new(0, 0, 1000, 800),
+                dpi: 96,
+                inner_gap_logical_px: 0,
+                outer_gap_logical_px: 0,
+                initial_workspace: 1,
+            }],
+            0,
+        )
+        .unwrap(),
+        MockBackend::default(),
+        RecoveryJournal::in_memory(),
+    );
+    let fp = HandleFingerprint { hwnd: 401, pid: 40 };
+    let initial = Rect::new(300, 200, 400, 300);
+    ctrl.backend_mut().register(fp, initial);
+    ctrl.backend_mut().minimums.insert(fp.hwnd, (380, 260));
+    ctrl.execute_command(
+        ManagerCommand::OpenWindow {
+            window: WindowId(1),
+            handle: Some(fp),
+            monitor: Some(0),
+            workspace: Some(1),
+            floating: Some(initial),
+        },
+        0,
+    )
+    .unwrap();
+
+    // Same-monitor floating keyboard move uses SmallAdjustment and steps by 5% (50 px).
+    let mut moved_kind = None;
+    let moved = ctrl
+        .execute_with_preview_meta(
+            ManagerCommand::MoveDirection {
+                direction: Direction::Right,
+            },
+            1_000_000,
+            |_, _, kind, _| moved_kind = Some(kind),
+        )
+        .unwrap();
+    assert_eq!(moved_kind, Some(TransitionKind::SmallAdjustment));
+    assert_eq!(moved.after[0].rect, Rect::new(350, 200, 400, 300));
+
+    // Resizing lazily queries backend minimum_size and clamps cleanly to 380 px.
+    let resized = ctrl
+        .execute_command(
+            ManagerCommand::Resize {
+                axis: ResizeAxis::Width,
+                delta_percent: -5,
+            },
+            2_000_000,
+        )
+        .unwrap();
+    assert_eq!(resized.after[0].rect.width, 380);
+    assert_eq!(
+        ctrl.model().window(WindowId(1)).unwrap().min_size,
+        Some((380, 260))
+    );
+
+    // Fixed-size floating windows ignore keyboard resize requests without touching the backend.
+    ctrl.backend_mut().fixed_size = true;
+    let calls_before = ctrl.backend().windows[&fp.hwnd].set_bounds_calls;
+    let fixed = ctrl
+        .execute_command(
+            ManagerCommand::Resize {
+                axis: ResizeAxis::Width,
+                delta_percent: 10,
+            },
+            3_000_000,
+        )
+        .unwrap();
+    assert_eq!(fixed.before, fixed.after);
+    assert_eq!(
+        ctrl.backend().windows[&fp.hwnd].set_bounds_calls,
+        calls_before
+    );
+}

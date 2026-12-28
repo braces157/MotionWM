@@ -136,6 +136,8 @@ border_ms = 250
 bare_win_message = "Wincast_Toggle"
 route_launcher_to_cursor_monitor = true
 resize_step_percent = 2
+# Percentage of the display usable area moved per keyboard step for floating windows (1..=100; 100 snaps to the edge).
+floating_move_step_percent = 5
 # Hold Left Win and drag from anywhere inside a window: the left mouse button moves it, the
 # right one resizes it.
 drag_with_win = true

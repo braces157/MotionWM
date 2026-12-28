@@ -918,7 +918,7 @@ fn a_window_from_another_display_gets_its_place_on_the_strip() {
 }
 
 #[test]
-fn a_floating_window_goes_to_the_edge_and_then_to_the_next_display() {
+fn a_floating_window_steps_to_the_edge_and_then_to_the_next_display() {
     let portrait = Rect::new(-1000, 0, 1000, 1900);
     for (style, goes_on) in [(NIRI, true), (HYPRLAND, false)] {
         let mut desk = Desk::new(style, &[wide(), portrait]);
@@ -932,17 +932,32 @@ fn a_floating_window_goes_to_the_edge_and_then_to_the_next_display() {
             };
             (window.monitor, rect.x, rect.right())
         };
+        // Centered on wide() (usable x=10..1010, width=1000): x starts at 177, steps by 50 px.
+        assert_eq!(moved(Left).1, 127);
+        assert_eq!(moved(Left).1, 77);
+        assert_eq!(moved(Left).1, 27);
         assert_eq!(moved(Left).1, 10);
         let next = moved(Left);
         if !goes_on {
             assert_eq!((next.0, next.1), (0, 10));
             continue;
         }
-        // It comes in at the near side there.
+        // It comes in at the near side of portrait (usable x=-990..-10, width=980, step=49 px).
         assert_eq!((next.0, next.2), (1, -10));
-        assert_eq!(moved(Left).1, -990);
-        assert_eq!(moved(Left), moved(Left), "nothing comes after this display");
-        assert_eq!(moved(Right).2, -10);
+        let mut cur = next;
+        while cur.1 > -990 {
+            let prev_x = cur.1;
+            cur = moved(Left);
+            assert_eq!(cur.0, 1);
+            assert!(cur.1 < prev_x);
+        }
+        assert_eq!(cur.1, -990);
+        assert_eq!(moved(Left), cur, "nothing comes after this display");
+        while cur.2 < -10 {
+            cur = moved(Right);
+            assert_eq!(cur.0, 1);
+        }
+        assert_eq!(cur.2, -10);
         let back = moved(Right);
         assert_eq!((back.0, back.1), (0, 10));
     }

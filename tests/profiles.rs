@@ -253,7 +253,7 @@ fn stack_resize_grows_the_focused_side_and_enforces_minimums() {
 }
 
 #[test]
-fn floating_window_aligns_to_an_edge_without_moving_its_sibling() {
+fn floating_window_moves_by_step_and_can_snap_at_100_percent_without_moving_its_sibling() {
     let mut model = setup(LayoutMode::Rows, 1);
     model
         .open_window(
@@ -265,10 +265,73 @@ fn floating_window_aligns_to_an_edge_without_moving_its_sibling() {
         )
         .unwrap();
     let before = tile(&model, 1);
+    // Usable rect on main is (5, 5, 1210, 810); default 5% step is 61x41 px.
     model.move_direction(Direction::Up).unwrap();
+    model.move_direction(Direction::Right).unwrap();
+    assert_eq!(tile(&model, 2), Rect::new(151, 59, 300, 200));
+    assert_eq!(tile(&model, 1), before);
+
+    // Repeated moves clamp cleanly at the usable edge.
+    model.move_direction(Direction::Up).unwrap();
+    assert_eq!(tile(&model, 2), Rect::new(151, 18, 300, 200));
+    model.move_direction(Direction::Up).unwrap();
+    assert_eq!(tile(&model, 2), Rect::new(151, 5, 300, 200));
+    model.move_direction(Direction::Up).unwrap();
+    assert_eq!(tile(&model, 2), Rect::new(151, 5, 300, 200));
+
+    // Setting 100% restores edge-snapping in a single step.
+    model.set_floating_move_step_percent(100);
     model.move_direction(Direction::Right).unwrap();
     assert_eq!(tile(&model, 2), Rect::new(915, 5, 300, 200));
     assert_eq!(tile(&model, 1), before);
+}
+
+#[test]
+fn floating_window_resizes_around_center_and_respects_bounds_and_minimums() {
+    let mut model = setup(LayoutMode::EqualColumns, 1);
+    model
+        .open_window(
+            WindowId(2),
+            None,
+            None,
+            None,
+            Some(Rect::new(410, 210, 400, 400)),
+        )
+        .unwrap();
+    let sibling_before = tile(&model, 1);
+
+    // Main usable rect is (5, 5, 1210, 810): 10% is 121x81 px.
+    model.resize_focused(ResizeAxis::Width, 10).unwrap();
+    assert_eq!(tile(&model, 2), Rect::new(350, 210, 521, 400));
+    model.resize_focused(ResizeAxis::Width, -10).unwrap();
+    assert_eq!(tile(&model, 2), Rect::new(410, 210, 400, 400));
+
+    model.resize_focused(ResizeAxis::Height, 10).unwrap();
+    assert_eq!(tile(&model, 2), Rect::new(410, 170, 400, 481));
+    model.resize_focused(ResizeAxis::Height, -10).unwrap();
+    assert_eq!(tile(&model, 2), Rect::new(410, 210, 400, 400));
+    assert_eq!(tile(&model, 1), sibling_before);
+
+    // Respects native minimum size and clamps cleanly rather than refusing the partial step.
+    model.set_min_size(WindowId(2), Some((360, 350))).unwrap();
+    model.resize_focused(ResizeAxis::Width, -10).unwrap();
+    assert_eq!(tile(&model, 2).width, 360);
+    let at_min = tile(&model, 2);
+    model.resize_focused(ResizeAxis::Width, -10).unwrap();
+    assert_eq!(tile(&model, 2), at_min);
+
+    // Growing near an edge keeps the window inside usable_rect without overflowing off-screen.
+    model.set_floating_move_step_percent(100);
+    model.move_direction(Direction::Left).unwrap();
+    model.move_direction(Direction::Up).unwrap();
+    assert_eq!((tile(&model, 2).x, tile(&model, 2).y), (5, 5));
+    model.resize_focused(ResizeAxis::Width, 50).unwrap();
+    assert_eq!(tile(&model, 2).x, 5);
+    assert_eq!(tile(&model, 2).width, 360 + 605);
+    model.resize_focused(ResizeAxis::Width, 50).unwrap();
+    assert_eq!(tile(&model, 2).x, 5);
+    assert_eq!(tile(&model, 2).width, 1210);
+    assert_eq!(tile(&model, 1), sibling_before);
 }
 
 #[test]

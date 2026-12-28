@@ -101,6 +101,7 @@ namespace MotionWM.Desktop
             { "layout.mouse_follows_focus", "Move the mouse pointer to the center of a window whenever focus changes via keyboard." },
             { "input.drag_with_win", "Hold Left Win and drag anywhere inside a window: left mouse button moves it, right button resizes it." },
             { "input.resize_step_percent", "Percentage of the display added or removed on each keyboard resize step (1\u201325%)." },
+            { "input.floating_move_step_percent", "Percentage of the display moved on each keyboard move step for floating windows (1\u2013100%; 100 snaps to the edge)." },
             { "input.route_launcher_to_cursor_monitor", "Open your launcher on the display where the mouse pointer currently sits." },
             { "input.bare_win_message", "Registered Windows message sent on a bare Left Win tap when a compatible launcher (such as Wincast) is running." },
             { "updates.check_on_startup", "Check GitHub Releases for a newer MotionWM version when the tray icon starts." }
@@ -614,6 +615,7 @@ namespace MotionWM.Desktop
                     Toggle("layout", "mouse_follows_focus", "Move pointer to focused window", false);
                     Toggle("input", "drag_with_win", "Hold Win and drag to move or resize windows", true);
                     Number("input", "resize_step_percent", "Keyboard resize step (%)", 1, 25, 2);
+                    Number("input", "floating_move_step_percent", "Floating window move step (%)", 1, 100, 5);
                     Toggle("input", "route_launcher_to_cursor_monitor", "Open launcher on pointer display", true);
                     var launcher = new TextBox { Name = "bare_win_message", Text = document.Get("input", "bare_win_message", "Wincast_Toggle") };
                     launcher.TextChanged += delegate { Set("input", "bare_win_message", Document.Quote(launcher.Text)); };

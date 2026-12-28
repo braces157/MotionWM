@@ -458,6 +458,8 @@ pub struct ModelTransition {
     pub reflow_suppressed_by_drag: bool,
 }
 
+pub const DEFAULT_FLOATING_MOVE_STEP_PERCENT: i32 = 5;
+
 /// The workspace model. It owns monitors, persistent local workspaces,
 /// window modes, handle fingerprints, focus history, drag state, and layout modes.
 #[derive(Clone, Debug)]
@@ -470,6 +472,7 @@ pub struct WorkspaceModel {
     /// Strips stay where they are, see [`Self::hold_views`].
     holds_views: bool,
     dragging_window: Option<WindowId>,
+    floating_move_step_percent: i32,
     generation: u64,
 }
 
@@ -521,6 +524,7 @@ impl WorkspaceModel {
             paused: false,
             holds_views: false,
             dragging_window: None,
+            floating_move_step_percent: DEFAULT_FLOATING_MOVE_STEP_PERCENT,
             generation: 0,
         };
         model.settle_strips();
@@ -537,6 +541,14 @@ impl WorkspaceModel {
 
     pub fn set_paused(&mut self, paused: bool) {
         self.paused = paused;
+    }
+
+    pub fn set_floating_move_step_percent(&mut self, percent: i32) {
+        self.floating_move_step_percent = percent.clamp(1, 100);
+    }
+
+    pub fn floating_move_step_percent(&self) -> i32 {
+        self.floating_move_step_percent
     }
 
     pub fn dragging_window(&self) -> Option<WindowId> {

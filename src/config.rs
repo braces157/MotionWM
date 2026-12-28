@@ -503,6 +503,9 @@ pub struct InputSection {
     pub route_launcher_to_cursor_monitor: bool,
     #[serde(default = "default_resize_step")]
     pub resize_step_percent: i32,
+    /// Percentage of the display usable area moved per keyboard step for floating windows (1..=100).
+    #[serde(default = "default_floating_move_step")]
+    pub floating_move_step_percent: i32,
     /// Win and a mouse button move and resize windows from anywhere inside them.
     #[serde(default = "default_true")]
     pub drag_with_win: bool,
@@ -516,12 +519,17 @@ const fn default_resize_step() -> i32 {
     2
 }
 
+const fn default_floating_move_step() -> i32 {
+    crate::model::DEFAULT_FLOATING_MOVE_STEP_PERCENT
+}
+
 impl Default for InputSection {
     fn default() -> Self {
         Self {
             bare_win_message: default_wincast_msg(),
             route_launcher_to_cursor_monitor: true,
             resize_step_percent: default_resize_step(),
+            floating_move_step_percent: default_floating_move_step(),
             drag_with_win: true,
         }
     }
@@ -960,6 +968,11 @@ impl MotionConfig {
                 "input.resize_step_percent must be in 1..=25".to_owned(),
             ));
         }
+        if !(1..=100).contains(&self.input.floating_move_step_percent) {
+            return Err(ConfigError::Validation(
+                "input.floating_move_step_percent must be in 1..=100".to_owned(),
+            ));
+        }
         let bindings = Bindings::compile(self).map_err(ConfigError::Validation)?;
         let mut seen = std::collections::HashSet::new();
         for r in &self.auto_layouts {
@@ -1279,5 +1292,28 @@ mod tests {
         assert!(!disabled.updates.check_on_startup);
 
         assert!(MotionConfig::from_toml_str("[updates]\nunknown_option = true").is_err());
+    }
+
+    #[test]
+    fn floating_move_step_percent_defaults_and_validates_bounds() {
+        let default = MotionConfig::from_toml_str("").expect("empty config parses");
+        assert_eq!(default.input.floating_move_step_percent, 5);
+
+        for valid in [1, 5, 100] {
+            let parsed = MotionConfig::from_toml_str(&format!(
+                "[input]\nfloating_move_step_percent = {valid}"
+            ))
+            .expect("valid floating_move_step_percent parses");
+            assert_eq!(parsed.input.floating_move_step_percent, valid);
+        }
+
+        for invalid in [0, -5, 101] {
+            assert!(
+                MotionConfig::from_toml_str(&format!(
+                    "[input]\nfloating_move_step_percent = {invalid}"
+                ))
+                .is_err()
+            );
+        }
     }
 }

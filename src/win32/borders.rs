@@ -23,21 +23,24 @@ struct Border {
     shown: Rgb,
     since: Instant,
     lasts: Duration,
+    paint_dwm: bool,
 }
 
 impl Border {
-    fn new(color: Rgb, now: Instant) -> Self {
+    fn new(color: Rgb, now: Instant, paint_dwm: bool) -> Self {
         Self {
             from: color,
             to: color,
             shown: color,
             since: now,
             lasts: Duration::ZERO,
+            paint_dwm,
         }
     }
 
     /// Starts from the color that it has right now. One that is on its way there goes on.
-    fn turn(&mut self, to: Rgb, now: Instant, lasts: Duration) {
+    fn turn(&mut self, to: Rgb, now: Instant, lasts: Duration, paint_dwm: bool) {
+        self.paint_dwm = paint_dwm;
         if self.to != to {
             *self = Self {
                 from: self.at(now),
@@ -45,6 +48,7 @@ impl Border {
                 shown: self.shown,
                 since: now,
                 lasts,
+                paint_dwm,
             };
         }
     }
@@ -70,14 +74,28 @@ impl Borders {
         self.0.remove(&fp);
     }
 
-    fn turn(&mut self, fp: HandleFingerprint, to: Rgb, now: Instant, lasts: Duration) -> Rgb {
+    pub(super) fn shown_rgb(&self, fp: HandleFingerprint) -> Option<Rgb> {
+        self.0.get(&fp).map(|b| b.shown)
+    }
+
+    fn turn(
+        &mut self,
+        fp: HandleFingerprint,
+        to: Rgb,
+        now: Instant,
+        lasts: Duration,
+        paint_dwm: bool,
+    ) -> Rgb {
         if !self.0.contains_key(&fp) {
             // Windows that are gone would stay in here forever.
             self.0
                 .retain(|fp, _| Win32Backend::current_pid(fp.hwnd) == Some(fp.pid));
         }
-        let border = self.0.entry(fp).or_insert_with(|| Border::new(to, now));
-        border.turn(to, now, lasts);
+        let border = self
+            .0
+            .entry(fp)
+            .or_insert_with(|| Border::new(to, now, paint_dwm));
+        border.turn(to, now, lasts, paint_dwm);
         border.shown = border.at(now);
         border.shown
     }
@@ -100,14 +118,27 @@ fn color_ref([r, g, b]: Rgb) -> u32 {
 
 impl Win32Backend {
     /// Gives a window a border of this color, or none. It fades there from the color that
-    /// this window has. Apps overwrite it now and then, so this always sets it.
-    pub(super) fn set_border(&mut self, fp: HandleFingerprint, hex: Option<&str>, lasts: Duration) {
+    /// this window has. Apps overwrite it now and then, so this always sets it. When custom
+    /// border overlays are active (`paint_dwm == false`), the native 1 px DWM border is
+    /// suppressed with `DWMWA_COLOR_NONE` so it never double-paints behind the overlay.
+    pub(super) fn set_border(
+        &mut self,
+        fp: HandleFingerprint,
+        hex: Option<&str>,
+        lasts: Duration,
+        paint_dwm: bool,
+    ) {
         let Some(to) = hex.and_then(parse_hex_rgb) else {
             self.borders.forget(fp);
             return paint(fp.hwnd, DWMWA_COLOR_NONE);
         };
-        let color = self.borders.turn(fp, to, Instant::now(), lasts);
-        paint(fp.hwnd, color_ref(color));
+        let color = self.borders.turn(fp, to, Instant::now(), lasts, paint_dwm);
+        if paint_dwm {
+            paint(fp.hwnd, color_ref(color));
+        } else {
+            paint(fp.hwnd, DWMWA_COLOR_NONE);
+            self.border_overlays.recolor(fp, color);
+        }
     }
 
     pub fn has_fading_borders(&self) -> bool {
@@ -124,7 +155,10 @@ impl Win32Backend {
             let color = if at_once { border.to } else { border.at(now) };
             if border.shown != color {
                 border.shown = color;
-                paint(fp.hwnd, color_ref(color));
+                if border.paint_dwm {
+                    paint(fp.hwnd, color_ref(color));
+                }
+                self.border_overlays.recolor(*fp, color);
             }
         }
     }
@@ -145,9 +179,9 @@ mod tests {
     #[test]
     fn a_border_fades_and_turns_around_where_it_is() {
         let start = Instant::now();
-        let mut border = Border::new(DARK, start);
+        let mut border = Border::new(DARK, start, true);
         assert_eq!(border.at(start), DARK);
-        border.turn(LIGHT, start, LASTS);
+        border.turn(LIGHT, start, LASTS, true);
         let reds: Vec<_> = (0..=20)
             .map(|i| border.at(after(start, i * 10))[0])
             .collect();
@@ -158,11 +192,11 @@ mod tests {
         );
         // The same wish again does not start over.
         let halfway = after(start, 50);
-        border.turn(LIGHT, halfway, LASTS);
+        border.turn(LIGHT, halfway, LASTS, true);
         assert_eq!(border.at(halfway)[0], reds[5]);
         assert_eq!(border.at(after(start, 200)), LIGHT);
 
-        border.turn(DARK, halfway, LASTS);
+        border.turn(DARK, halfway, LASTS, true);
         assert_eq!(border.at(halfway)[0], reds[5], "no jump");
         assert!(border.at(after(start, 80))[0] < reds[5]);
         assert_eq!(border.at(after(start, 250)), DARK);
@@ -173,12 +207,19 @@ mod tests {
         let (start, mut borders) = (Instant::now(), Borders::default());
         // No window has this handle.
         let fp = HandleFingerprint { hwnd: -2, pid: 1 };
-        assert_eq!(borders.turn(fp, DARK, start, LASTS), DARK);
-        assert_eq!(borders.turn(fp, LIGHT, start, Duration::ZERO), LIGHT);
-        assert_eq!(borders.turn(fp, DARK, start, LASTS), LIGHT);
+        assert_eq!(borders.turn(fp, DARK, start, LASTS, true), DARK);
+        assert_eq!(borders.turn(fp, LIGHT, start, Duration::ZERO, true), LIGHT);
+        assert_eq!(borders.turn(fp, DARK, start, LASTS, false), LIGHT);
         assert!(borders.0[&fp].shown != borders.0[&fp].to);
+        assert!(!borders.0[&fp].paint_dwm);
         // Another window comes, and this one is gone.
-        borders.turn(HandleFingerprint { hwnd: -3, pid: 1 }, DARK, start, LASTS);
+        borders.turn(
+            HandleFingerprint { hwnd: -3, pid: 1 },
+            DARK,
+            start,
+            LASTS,
+            true,
+        );
         assert!(!borders.0.contains_key(&fp));
     }
 }

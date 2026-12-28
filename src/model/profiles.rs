@@ -15,6 +15,7 @@ pub(super) struct MonitorOptions {
     profiles: Vec<WorkspaceProfile>,
     layout: LayoutSection,
     tabs: bool,
+    stack_bar_height: u8,
     /// So many workspaces stay, also while they are empty: something refers to their numbers.
     pub(super) fixed_workspaces: usize,
 }
@@ -64,7 +65,11 @@ impl MonitorOptions {
 impl AuthoritativeMonitor {
     fn tab_height(&self, ws: &AuthoritativeWorkspace, id: WindowId) -> i32 {
         if self.options.tabs && ws.stacks.iter().any(|s| s[0] == id) {
-            scale_logical_px(26, self.spec.dpi)
+            let logical = match self.options.stack_bar_height {
+                0 => 26,
+                h => u32::from(h.clamp(18, 48)),
+            };
+            scale_logical_px(logical, self.spec.dpi)
         } else {
             0
         }
@@ -172,6 +177,7 @@ impl WorkspaceModel {
                     .collect(),
                 layout: cfg.layout.clone(),
                 tabs,
+                stack_bar_height: cfg.appearance.stack_bar_height,
                 fixed_workspaces: cfg.fixed_workspaces(index),
             };
             mon.spec.inner_gap_logical_px = cfg.gaps.inner_logical_px;

@@ -1233,8 +1233,35 @@ mod live {
         m.switch_workspace(None, 1).unwrap();
         m.unstack().unwrap();
         assert!(!m.has_any_stack());
+        // Native border overlays run inside the engine and do not need the bars helper.
         config.appearance.border_width = 2;
-        assert!(model_needs_bars(&m, &config));
+        assert!(!model_needs_bars(&m, &config));
+    }
+
+    #[test]
+    fn windows_theme_switch_updates_appearance_state_without_mutating_saved_colors() {
+        let mut config = Arc::new(MotionConfig::default());
+        {
+            let a = &mut Arc::make_mut(&mut config).appearance;
+            a.focused_border_hex = "#112233".into();
+            a.light_focused_border_hex = Some("#445566".into());
+        }
+        assert!(!config.appearance.windows_light_theme);
+        assert_eq!(
+            config.appearance.active_border_hex(true, false),
+            Some("#112233")
+        );
+        assert!(follow_windows_theme(&mut config, true));
+        assert!(!follow_windows_theme(&mut config, true));
+        assert_eq!(
+            config.appearance.active_border_hex(true, false),
+            Some("#445566")
+        );
+        assert!(follow_windows_theme(&mut config, false));
+        assert_eq!(
+            config.appearance.active_border_hex(true, false),
+            Some("#112233")
+        );
     }
 
     #[test]

@@ -266,13 +266,92 @@ namespace MotionWM.Desktop
                     Number("gaps", "outer_logical_px", "Space around the layout (px)", 0, 128, 8);
                     break;
                 case 1:
-                    Swatch("appearance", "focused_border_hex", "Focused border", "#ceb8f8");
-                    Swatch("appearance", "unfocused_border_hex", "Unfocused border", "#47434f");
-                    Number("appearance", "border_width", "Border width (px, 0 uses Windows)", 0, 12, 0);
+                    bool bordersOn = document.Get("appearance", "borders_enabled", "true") == "true";
+                    bool customRadius = document.Get("appearance", "border_radius", "") != "";
+                    bool groupedBorders = document.Get("appearance", "stacked_focused_border_hex", "") != ""
+                        || document.Get("appearance", "stacked_unfocused_border_hex", "") != "";
+                    bool lightBorders = document.Get("appearance", "light_focused_border_hex", "") != ""
+                        || document.Get("appearance", "light_unfocused_border_hex", "") != "";
+                    bool tabsOn = document.Get("appearance", "stack_tabs", "true") == "true";
+                    ToggleRefresh("appearance", "borders_enabled", "Show window borders", true);
+                    if (bordersOn)
+                    {
+                        Swatch("appearance", "focused_border_hex", "Focused border", "#ceb8f8");
+                        Swatch("appearance", "unfocused_border_hex", "Unfocused border", "#47434f");
+                        Number("appearance", "border_width", "Border width (px, 0 uses Windows)", 0, 12, 0);
+                    }
+                    Toggle("appearance", "rounded_corners", "Rounded corners", true);
+                    if (bordersOn)
+                    {
+                        OptionalToggle("custom_border_radius", "Custom border radius", customRadius, on =>
+                        {
+                            if (on)
+                            {
+                                string def = document.Get("appearance", "rounded_corners", "true") == "true" ? "8" : "0";
+                                document.Set("appearance", "border_radius", def);
+                            }
+                            else document.Remove("appearance", "border_radius");
+                        });
+                        if (customRadius)
+                            Number("appearance", "border_radius", "Border radius (px)", 0, 24, 8);
+                        OptionalToggle("grouped_borders", "Different borders for stacked windows", groupedBorders, on =>
+                        {
+                            if (on)
+                            {
+                                document.Set("appearance", "stacked_focused_border_hex", Document.Quote("#f9e2af"));
+                                document.Set("appearance", "stacked_unfocused_border_hex", Document.Quote("#585b70"));
+                            }
+                            else
+                            {
+                                document.Remove("appearance", "stacked_focused_border_hex");
+                                document.Remove("appearance", "stacked_unfocused_border_hex");
+                                document.Remove("appearance", "light_stacked_focused_border_hex");
+                                document.Remove("appearance", "light_stacked_unfocused_border_hex");
+                            }
+                        });
+                        if (groupedBorders)
+                        {
+                            Swatch("appearance", "stacked_focused_border_hex", "Stacked focused border", "#f9e2af");
+                            Swatch("appearance", "stacked_unfocused_border_hex", "Stacked unfocused border", "#585b70");
+                        }
+                        OptionalToggle("light_mode_borders", "Different borders in Windows light mode", lightBorders, on =>
+                        {
+                            if (on)
+                            {
+                                document.Set("appearance", "light_focused_border_hex", Document.Quote("#1e66f5"));
+                                document.Set("appearance", "light_unfocused_border_hex", Document.Quote("#acb0be"));
+                            }
+                            else
+                            {
+                                document.Remove("appearance", "light_focused_border_hex");
+                                document.Remove("appearance", "light_unfocused_border_hex");
+                                document.Remove("appearance", "light_stacked_focused_border_hex");
+                                document.Remove("appearance", "light_stacked_unfocused_border_hex");
+                            }
+                        });
+                        if (lightBorders)
+                        {
+                            Swatch("appearance", "light_focused_border_hex", "Light mode focused border", "#1e66f5");
+                            Swatch("appearance", "light_unfocused_border_hex", "Light mode unfocused border", "#acb0be");
+                            if (groupedBorders)
+                            {
+                                Swatch("appearance", "light_stacked_focused_border_hex", "Light mode stacked focused", "#df8e1d");
+                                Swatch("appearance", "light_stacked_unfocused_border_hex", "Light mode stacked unfocused", "#bcc0cc");
+                            }
+                        }
+                    }
+                    ToggleRefresh("appearance", "stack_tabs", "Show tabs for stacked windows", true);
+                    if (tabsOn)
+                    {
+                        Number("appearance", "stack_bar_height", "Stacked bar height (px)", 18, 48, 26);
+                        Toggle("appearance", "stack_bar_rounded", "Round stacked bar corners", true);
+                        Swatch("appearance", "stack_bar_bg_hex", "Stacked bar background", "#0f172a");
+                        Swatch("appearance", "stack_bar_active_bg_hex", "Active tab background", "#25354d");
+                        Swatch("appearance", "stack_bar_hover_bg_hex", "Hover tab background", "#364662");
+                        Swatch("appearance", "stack_bar_text_hex", "Stacked bar text", "#ffffff");
+                    }
                     Number("appearance", "focused_opacity", "Focused opacity (%)", 10, 100, 100);
                     Number("appearance", "unfocused_opacity", "Unfocused opacity (%)", 10, 100, 100);
-                    Toggle("appearance", "stack_tabs", "Show tabs for stacked windows", true);
-                    Toggle("appearance", "rounded_corners", "Rounded corners", true);
                     Toggle("appearance", "hover_highlight", "Highlight the tile under the pointer", true);
                     Toggle("appearance", "hide_title_bars", "Hide title bars", false);
                     Toggle("appearance", "hide_taskbar", "Hide Windows taskbar", false);
@@ -471,6 +550,30 @@ namespace MotionWM.Desktop
             var field = new Switch { Name = key, Height = Px(29), Checked =
                 document.Get(section, key, fallback ? "true" : "false") == "true" };
             field.CheckedChanged += delegate { Set(section, key, field.Checked ? "true" : "false"); };
+            Row(label, field, 50);
+        }
+
+        void ToggleRefresh(string section, string key, string label, bool fallback)
+        {
+            var field = new Switch { Name = key, Height = Px(29), Checked =
+                document.Get(section, key, fallback ? "true" : "false") == "true" };
+            field.CheckedChanged += delegate
+            {
+                Set(section, key, field.Checked ? "true" : "false");
+                if (IsHandleCreated) BeginInvoke((Action)delegate { Navigate(page); });
+            };
+            Row(label, field, 50);
+        }
+
+        void OptionalToggle(string name, string label, bool initial, Action<bool> apply)
+        {
+            var field = new Switch { Name = name, Height = Px(29), Checked = initial };
+            field.CheckedChanged += delegate
+            {
+                apply(field.Checked);
+                Changed();
+                if (IsHandleCreated) BeginInvoke((Action)delegate { Navigate(page); });
+            };
             Row(label, field, 50);
         }
 

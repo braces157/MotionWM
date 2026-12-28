@@ -290,8 +290,8 @@ impl Win32Backend {
         let mut class = [0u16; 64];
         let len = unsafe { GetClassNameW(HWND(hwnd as *mut _), &mut class) }.max(0) as usize;
         let class = String::from_utf16_lossy(&class[..len]);
-        // The desktop.
-        !["Progman", "WorkerW"].contains(&class.as_str())
+        // The desktop and our own click-through border overlays.
+        !["Progman", "WorkerW", "MotionWM.WindowBorder"].contains(&class.as_str())
     }
 
     /// Whether clicks go through this window.

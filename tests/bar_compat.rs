@@ -499,3 +499,60 @@ fn live_win32_window_title_and_cloak_state_reflect_real_hwnd_changes() {
     assert_eq!(backend.cloak_state(raw), Some(CloakState::NONE));
     assert!(backend.is_uncloaked(raw));
 }
+
+#[test]
+fn appearance_query_exposes_theme_stacked_borders_and_stack_bar_customization() {
+    use motionwm::config::MotionConfig;
+    use motionwm::layout::Direction;
+
+    let mut config = MotionConfig::default();
+    config.appearance.focused_border_hex = "#111111".into();
+    config.appearance.unfocused_border_hex = "#222222".into();
+    config.appearance.stacked_focused_border_hex = Some("#333333".into());
+    config.appearance.light_focused_border_hex = Some("#444444".into());
+    config.appearance.light_stacked_focused_border_hex = Some("#555555".into());
+    config.appearance.border_width = 4;
+    config.appearance.border_radius = Some(10);
+    config.appearance.stack_bar_height = 34;
+    config.appearance.stack_bar_bg_hex = "#101010".into();
+    config.appearance.light_stack_bar_bg_hex = Some("#eeeeee".into());
+    config.appearance.stack_bar_rounded = false;
+
+    let mut model = WorkspaceModel::new(dual_specs(), 0).unwrap();
+    model.configure_profiles(&config, true);
+    model
+        .open_window(WindowId(1), None, Some(0), Some(1), None)
+        .unwrap();
+    model
+        .open_window(WindowId(2), None, Some(0), Some(1), None)
+        .unwrap();
+    model.stack(Direction::Left).unwrap();
+    // Monitor 0 in `dual_specs()` is 120 DPI (125%), so 34 logical px -> 43 physical px.
+    assert_eq!(model.stack_bar_height(WindowId(2)), 43);
+
+    let snap = BarStateSnapshot::from_model(&model, false, &|_| None);
+    let server = CompatWsServer::start("127.0.0.1:0", snap, None).expect("start ws");
+    server.set_appearance(&config.appearance);
+
+    let url = format!("ws://{}", server.local_addr());
+    let (mut client, _) = connect(bar_request(&url, server.session_token())).expect("connect");
+
+    let dark = ws_roundtrip(&mut client, "query appearance");
+    assert_eq!(dark["data"]["bordersEnabled"], true);
+    assert_eq!(dark["data"]["borderWidth"], 4);
+    assert_eq!(dark["data"]["borderRadius"], 10);
+    assert_eq!(dark["data"]["isLightTheme"], false);
+    assert_eq!(dark["data"]["focusedBorder"], "#111111");
+    assert_eq!(dark["data"]["stackedFocusedBorder"], "#333333");
+    assert_eq!(dark["data"]["stackBarHeight"], 34);
+    assert_eq!(dark["data"]["stackBarBg"], "#101010");
+    assert_eq!(dark["data"]["stackBarRounded"], false);
+
+    config.appearance.windows_light_theme = true;
+    server.set_appearance(&config.appearance);
+    let light = ws_roundtrip(&mut client, "query appearance");
+    assert_eq!(light["data"]["isLightTheme"], true);
+    assert_eq!(light["data"]["focusedBorder"], "#444444");
+    assert_eq!(light["data"]["stackedFocusedBorder"], "#555555");
+    assert_eq!(light["data"]["stackBarBg"], "#eeeeee");
+}

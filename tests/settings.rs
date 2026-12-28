@@ -19,14 +19,26 @@ fn default_of(section: &str, key: &str) -> Option<String> {
 #[test]
 fn the_settings_window_shows_the_real_defaults() {
     let field = Regex::new(
-        r#"(?:Number|Toggle|Swatch|Choice)\("(\w+)", "(\w+)", "[^"]*",(?:[^;]*,)?\s*"?([\w#]+)"?\);"#,
+        r#"(?:Number|Toggle|ToggleRefresh|Swatch|Choice)\("(\w+)", "(\w+)", "[^"]*",(?:[^;]*,)?\s*"?([\w#]+)"?\);"#,
     )
     .unwrap();
     let mut seen = Vec::new();
     for found in field.captures_iter(WINDOW) {
         let (section, key, shown) = (&found[1], &found[2], &found[3]);
-        // Both are options that follow another one until they are set.
-        if matches!(key, "swap_ms" | "renderer") {
+        // Options that follow another setting until explicitly enabled/set.
+        if matches!(
+            key,
+            "swap_ms"
+                | "renderer"
+                | "border_radius"
+                | "stacked_focused_border_hex"
+                | "stacked_unfocused_border_hex"
+                | "light_focused_border_hex"
+                | "light_unfocused_border_hex"
+                | "light_stacked_focused_border_hex"
+                | "light_stacked_unfocused_border_hex"
+        ) {
+            assert_eq!(default_of(section, key), None, "{section}.{key}");
             continue;
         }
         assert_eq!(

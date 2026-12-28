@@ -42,7 +42,7 @@ impl FrameLook {
     /// shine through one that is not opaque, so there it ends just before the next pixel.
     pub fn inset_px(self) -> f32 {
         match (self.framed, self.border_bgra[3]) {
-            (false, _) => 0.0,
+            (false, _) | (_, 0) => 0.0,
             (true, u8::MAX) => self.border_px() as f32 / 2.0,
             (true, _) => self.border_px() as f32 - 0.25,
         }
@@ -798,8 +798,9 @@ mod visuals {
 
         pub fn place(&self, device: &IDCompositionDesktopDevice, size: (f32, f32)) -> Result<()> {
             let framed = self.look.is_some_and(|look| look.framed);
+            let bordered = framed && self.look.is_some_and(|look| look.border_bgra[3] > 0);
             self.shadow.place(device, size, size, None, framed)?;
-            self.border.place(device, size, size, None, framed)?;
+            self.border.place(device, size, size, None, bordered)?;
             let shares = framed && self.shares.get();
             self.shared.place(device, size, size, None, shares)
         }
@@ -841,8 +842,9 @@ mod visuals {
         ) -> Result<()> {
             let curve = Some((timing, begin));
             let framed = self.look.is_some_and(|look| look.framed);
+            let bordered = framed && self.look.is_some_and(|look| look.border_bgra[3] > 0);
             self.shadow.place(device, from, to, curve, framed)?;
-            self.border.place(device, from, to, curve, framed)?;
+            self.border.place(device, from, to, curve, bordered)?;
             let shares = framed && self.shares.get();
             self.shared.place(device, from, to, curve, shares)
         }

@@ -1,4 +1,6 @@
 #[cfg(windows)]
+pub(crate) mod border_overlay;
+#[cfg(windows)]
 pub(crate) mod borders;
 #[cfg(windows)]
 mod compatibility;
@@ -203,14 +205,15 @@ pub trait PlatformBackend {
     /// fall back to an unrelated monitor.
     fn focus_desktop(&mut self) {}
 
-    /// Applies Windows 11 DWM border color (`#RRGGBB`) and rounded corner preference.
+    /// Applies Windows 11 DWM border color (`#RRGGBB`) and corner clipping preference.
     /// Default implementation is a no-op for mock backends.
     fn apply_decorations(
         &mut self,
         _fp: HandleFingerprint,
         _border_hex: Option<&str>,
         _fade: std::time::Duration,
-        _rounded_corners: bool,
+        _paint_dwm_border: bool,
+        _corners: crate::config::WindowCornerStyle,
     ) -> Result<(), PlatformError> {
         Ok(())
     }
@@ -227,6 +230,7 @@ pub struct Win32Backend {
     styled: std::collections::HashSet<HandleFingerprint>,
     preview_sign: Option<previews::PreviewSign>,
     borders: borders::Borders,
+    border_overlays: border_overlay::BorderOverlays,
     /// Windows that have not answered yet, whether they were asked to show up, and when.
     unanswered: std::collections::HashMap<HandleFingerprint, (bool, std::time::Instant)>,
     /// When the current command began to wait for apps, and how long it has waited.
@@ -683,6 +687,7 @@ impl Win32Backend {
 
         self.restore_style(fp);
         self.borders.forget(fp);
+        self.border_overlays.remove(fp);
         if !self.is_window_valid(fp) {
             return Err(PlatformError::HandleInvalidOrReused(fp));
         }
@@ -755,6 +760,54 @@ impl Win32Backend {
         let _ =
             unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, at, Default::default()) };
         on.as_bool()
+    }
+
+    /// Whether Windows is currently set to Light mode (`AppsUseLightTheme == 1`, falling back
+    /// to `SystemUsesLightTheme` if absent, defaulting to dark).
+    pub fn is_light_theme() -> bool {
+        use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+        use windows::core::w;
+
+        let subkey = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+        for name in [w!("AppsUseLightTheme"), w!("SystemUsesLightTheme")] {
+            let mut val: u32 = 0;
+            let mut size = size_of::<u32>() as u32;
+            let err = unsafe {
+                RegGetValueW(
+                    HKEY_CURRENT_USER,
+                    subkey,
+                    name,
+                    RRF_RT_REG_DWORD,
+                    None,
+                    Some((&raw mut val).cast()),
+                    Some(&mut size),
+                )
+            };
+            if err.is_ok() {
+                return val != 0;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn sync_border_overlays(&mut self, targets: &[border_overlay::BorderOverlayTarget]) {
+        self.border_overlays.sync(targets);
+    }
+
+    pub(crate) fn hide_border_overlays(&mut self) {
+        self.border_overlays.hide_all();
+    }
+
+    pub(crate) fn clear_border_overlays(&mut self) {
+        self.border_overlays.clear();
+    }
+
+    pub(crate) fn remove_border_overlay(&mut self, fp: HandleFingerprint) {
+        self.border_overlays.remove(fp);
+    }
+
+    pub(crate) fn border_rgb(&self, fp: HandleFingerprint) -> Option<[u8; 3]> {
+        self.borders.shown_rgb(fp)
     }
 
     /// Inspects a single native `HWND` to gather its fingerprint, process/class/title metadata,
@@ -1421,24 +1474,26 @@ impl PlatformBackend for Win32Backend {
         fp: HandleFingerprint,
         border_hex: Option<&str>,
         fade: std::time::Duration,
-        rounded_corners: bool,
+        paint_dwm_border: bool,
+        corners: crate::config::WindowCornerStyle,
     ) -> Result<(), PlatformError> {
+        use crate::config::WindowCornerStyle;
         use windows::Win32::Foundation::HWND;
         use windows::Win32::Graphics::Dwm::{
             DWM_WINDOW_CORNER_PREFERENCE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
-            DWMWCP_ROUND, DwmSetWindowAttribute,
+            DWMWCP_ROUND, DWMWCP_ROUNDSMALL, DwmSetWindowAttribute,
         };
 
         if !self.is_window_valid(fp) {
             return Err(PlatformError::HandleInvalidOrReused(fp));
         }
         let h = HWND(fp.hwnd as *mut _);
-        self.set_border(fp, border_hex, fade);
+        self.set_border(fp, border_hex, fade, paint_dwm_border);
 
-        let corner_pref: DWM_WINDOW_CORNER_PREFERENCE = if rounded_corners {
-            DWMWCP_ROUND
-        } else {
-            DWMWCP_DONOTROUND
+        let corner_pref: DWM_WINDOW_CORNER_PREFERENCE = match corners {
+            WindowCornerStyle::Square => DWMWCP_DONOTROUND,
+            WindowCornerStyle::RoundSmall => DWMWCP_ROUNDSMALL,
+            WindowCornerStyle::Round => DWMWCP_ROUND,
         };
         let _ = unsafe {
             DwmSetWindowAttribute(

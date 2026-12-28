@@ -39,14 +39,38 @@ inner_logical_px = 12
 outer_logical_px = 8
 
 [appearance]
+borders_enabled = true
 focused_border_hex = "#ceb8f8"
 unfocused_border_hex = "#47434f"
+# Optional border colors for grouped (stacked) windows.
+# stacked_focused_border_hex = "#f9e2af"
+# stacked_unfocused_border_hex = "#585b70"
+# Optional border colors used automatically when Windows is in Light mode.
+# light_focused_border_hex = "#1e66f5"
+# light_unfocused_border_hex = "#acb0be"
+# light_stacked_focused_border_hex = "#df8e1d"
+# light_stacked_unfocused_border_hex = "#bcc0cc"
 rounded_corners = true
 hover_highlight = true
-# Tabs and custom frames use the desktop helper with a loopback bar connection.
+# Stacked window tab bars use the desktop helper with a loopback bar connection.
 stack_tabs = true
-# Width 0 keeps native borders. Other values are logical pixels from 1 to 12.
+stack_bar_height = 26
+stack_bar_rounded = true
+stack_bar_bg_hex = "#0f172a"
+stack_bar_active_bg_hex = "#25354d"
+stack_bar_hover_bg_hex = "#364662"
+stack_bar_text_hex = "#ffffff"
+# Optional active tab text/indicator and Windows Light mode stacked bar overrides:
+# stack_bar_active_text_hex = "#ffffff"
+# stack_bar_indicator_hex = "#ceb8f8"
+# light_stack_bar_bg_hex = "#eff1f5"
+# light_stack_bar_active_bg_hex = "#dce0e8"
+# light_stack_bar_hover_bg_hex = "#ccd0da"
+# light_stack_bar_text_hex = "#4c4f69"
+# Width 0 keeps native Windows borders. 1 to 12 renders native anti-aliased custom borders.
 border_width = 0
+# Optional custom corner radius (0 to 24 logical px) for custom borders (defaults to 8 when rounded_corners = true).
+# border_radius = 8
 # Percent. Lower values let the wallpaper show through, for example 94 and 82.
 focused_opacity = 100
 unfocused_opacity = 100

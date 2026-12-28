@@ -134,6 +134,13 @@ static class SettingsSmoke
             Check(doc.Get("hyprland.bindings","Win+Alt+X","") == "swap --direction left", "and has a list of its own");
             f.Navigate(1);
             Find<NumericUpDown>(f, "border_width").Value = 3;
+            Find<CheckBox>(f, "custom_border_radius").Checked = true;
+            f.Navigate(1);
+            Find<NumericUpDown>(f, "border_radius").Value = 10;
+            Find<CheckBox>(f, "grouped_borders").Checked = true;
+            Find<CheckBox>(f, "light_mode_borders").Checked = true;
+            Find<NumericUpDown>(f, "stack_bar_height").Value = 30;
+            Find<CheckBox>(f, "stack_bar_rounded").Checked = false;
             Find<CheckBox>(f, "hide_taskbar").Checked = true;
             f.Navigate(2);
             Find<NumericUpDown>(f, "workspace_switch_ms").Value = 177;
@@ -142,6 +149,11 @@ static class SettingsSmoke
             Find<CheckBox>(f, "drag_with_win").Checked = false;
             Find<NumericUpDown>(f, "resize_step_percent").Value = 4;
             Check(doc.Get("appearance","border_width","") == "3" &&
+                doc.Get("appearance","border_radius","") == "10" &&
+                doc.Get("appearance","stacked_focused_border_hex","") == "#f9e2af" &&
+                doc.Get("appearance","light_focused_border_hex","") == "#1e66f5" &&
+                doc.Get("appearance","stack_bar_height","") == "30" &&
+                doc.Get("appearance","stack_bar_rounded","") == "false" &&
                 doc.Get("appearance","hide_taskbar","") == "true" &&
                 doc.Get("motion","workspace_switch_ms","") == "177" &&
                 doc.Get("layout","mouse_follows_focus","") == "true" &&

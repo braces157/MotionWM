@@ -184,6 +184,15 @@ pub(super) fn follow_animation_switch(config: &mut Arc<MotionConfig>, animates: 
     changed
 }
 
+/// Looks at the light/dark mode switch of Windows. Returns whether that changes anything.
+pub(super) fn follow_windows_theme(config: &mut Arc<MotionConfig>, is_light: bool) -> bool {
+    let changed = config.appearance.windows_light_theme != is_light;
+    if changed {
+        Arc::make_mut(config).appearance.windows_light_theme = is_light;
+    }
+    changed
+}
+
 pub(super) fn load_or_default_config(path: Option<&Path>) -> Result<PreparedConfig, String> {
     match path {
         Some(p) => PreparedConfig::load_file(p),
@@ -422,6 +431,7 @@ impl LiveSession {
         };
         self.follow_explorer(Win32Backend::shell_window(), now_ms);
         self.follow_animations(Win32Backend::has_animations());
+        self.follow_theme(Win32Backend::is_light_theme());
         self.follow_displays(report.displays, now_ns);
     }
 
@@ -433,6 +443,30 @@ impl LiveSession {
             self.renderer
                 .reconfigure_or_switch(&self.desktop.displays, &self.config);
             sync_visible_windows(self.controller.model(), &mut self.renderer);
+        }
+    }
+
+    /// The user can switch Windows between light and dark mode at any time.
+    pub(super) fn follow_theme(&mut self, is_light: bool) {
+        if follow_windows_theme(&mut self.config, is_light) {
+            let highlighted = self.focus.hover.highlighted(
+                self.controller.model().focused_window(),
+                self.config.appearance.hover_highlight,
+            );
+            apply_all_decorations(
+                &mut self.controller,
+                &self.windows.by_hwnd,
+                highlighted,
+                &self.config,
+            );
+            self.renderer
+                .reconfigure_or_switch(&self.desktop.displays, &self.config);
+            sync_visible_windows(self.controller.model(), &mut self.renderer);
+            if let Some(ws) = &self.bars.server {
+                ws.set_appearance(&self.config.appearance);
+                self.tell_bars("workspace_updated");
+            }
+            self.sync_border_overlays();
         }
     }
 
@@ -649,6 +683,9 @@ impl LiveSession {
             );
             self.tell_bars("workspace_updated");
         }
+        if ipc_outcome.reloaded || previous_paused != self.controller.model().is_paused() {
+            self.sync_border_overlays();
+        }
 
         reset_previews
     }
@@ -740,6 +777,7 @@ impl LiveSession {
                             return IpcResponse::err(err);
                         }
                         follow_animation_switch(&mut new.config, Win32Backend::has_animations());
+                        follow_windows_theme(&mut new.config, Win32Backend::is_light_theme());
                         self.controller.set_motion(new.config.motion);
                         self.config = new.config;
                         self.rules = new.rules;
@@ -848,7 +886,7 @@ pub(super) fn active_layout(model: &WorkspaceModel) -> crate::model::LayoutMode 
 }
 
 pub(super) fn model_needs_bars(model: &WorkspaceModel, config: &MotionConfig) -> bool {
-    config.appearance.border_width > 0 || (config.appearance.stack_tabs && model.has_any_stack())
+    config.appearance.stack_tabs && model.has_any_stack()
 }
 
 fn bars_executable(server: &CompatWsServer) -> Option<PathBuf> {

@@ -42,18 +42,64 @@ impl Default for GapsSection {
 
 #[derive(Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
 pub struct AppearanceSection {
+    #[serde(default = "default_true")]
+    pub borders_enabled: bool,
     #[serde(default = "default_focused_border")]
     pub focused_border_hex: String,
     #[serde(default = "default_unfocused_border")]
     pub unfocused_border_hex: String,
+    /// Optional border colors for grouped (stacked) windows. Fall back to normal borders when omitted.
+    #[serde(default)]
+    pub stacked_focused_border_hex: Option<String>,
+    #[serde(default)]
+    pub stacked_unfocused_border_hex: Option<String>,
+    /// Optional border colors used automatically when Windows is in light mode.
+    #[serde(default)]
+    pub light_focused_border_hex: Option<String>,
+    #[serde(default)]
+    pub light_unfocused_border_hex: Option<String>,
+    #[serde(default)]
+    pub light_stacked_focused_border_hex: Option<String>,
+    #[serde(default)]
+    pub light_stacked_unfocused_border_hex: Option<String>,
     #[serde(default = "default_true")]
     pub rounded_corners: bool,
     #[serde(default = "default_true")]
     pub hover_highlight: bool,
     #[serde(default = "default_true")]
     pub stack_tabs: bool,
+    /// Height of the stacked window tab bar in logical pixels (18..=48, default 26).
+    #[serde(default = "default_stack_bar_height")]
+    pub stack_bar_height: u8,
+    #[serde(default = "default_stack_bar_bg")]
+    pub stack_bar_bg_hex: String,
+    #[serde(default = "default_stack_bar_active_bg")]
+    pub stack_bar_active_bg_hex: String,
+    #[serde(default = "default_stack_bar_hover_bg")]
+    pub stack_bar_hover_bg_hex: String,
+    #[serde(default = "default_stack_bar_text")]
+    pub stack_bar_text_hex: String,
+    #[serde(default)]
+    pub stack_bar_active_text_hex: Option<String>,
+    #[serde(default)]
+    pub stack_bar_indicator_hex: Option<String>,
+    #[serde(default = "default_true")]
+    pub stack_bar_rounded: bool,
+    /// Optional Windows light-mode overrides for stacked bar colors.
+    #[serde(default)]
+    pub light_stack_bar_bg_hex: Option<String>,
+    #[serde(default)]
+    pub light_stack_bar_active_bg_hex: Option<String>,
+    #[serde(default)]
+    pub light_stack_bar_hover_bg_hex: Option<String>,
+    #[serde(default)]
+    pub light_stack_bar_text_hex: Option<String>,
     #[serde(default)]
     pub border_width: u8,
+    /// Optional corner radius (0..=24 logical px) for custom border overlays.
+    /// When omitted, follows `rounded_corners` (8 px when true, 0 when false).
+    #[serde(default)]
+    pub border_radius: Option<u8>,
     #[serde(default = "opaque")]
     pub focused_opacity: u8,
     #[serde(default = "opaque")]
@@ -62,10 +108,35 @@ pub struct AppearanceSection {
     pub hide_title_bars: bool,
     #[serde(default)]
     pub hide_taskbar: bool,
+    /// Detected live from Windows (`AppsUseLightTheme`). Not read from the file.
+    #[serde(skip)]
+    pub windows_light_theme: bool,
+}
+
+/// Native Windows 11 DWM corner clipping style matching the user's corner and radius config.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum WindowCornerStyle {
+    Square,
+    RoundSmall,
+    Round,
+}
+
+/// Resolved stacked tab bar colors for the active OS theme.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct StackBarColors<'a> {
+    pub bg: &'a str,
+    pub active_bg: &'a str,
+    pub hover_bg: &'a str,
+    pub text: &'a str,
+    pub active_text: &'a str,
+    pub indicator: Option<&'a str>,
 }
 
 const fn opaque() -> u8 {
     100
+}
+const fn default_stack_bar_height() -> u8 {
+    26
 }
 fn default_focused_border() -> String {
     "#ceb8f8".to_owned()
@@ -75,23 +146,186 @@ fn default_unfocused_border() -> String {
     "#47434f".to_owned()
 }
 
+fn default_stack_bar_bg() -> String {
+    "#0f172a".to_owned()
+}
+
+fn default_stack_bar_active_bg() -> String {
+    "#25354d".to_owned()
+}
+
+fn default_stack_bar_hover_bg() -> String {
+    "#364662".to_owned()
+}
+
+fn default_stack_bar_text() -> String {
+    "#ffffff".to_owned()
+}
+
 const fn default_true() -> bool {
     true
+}
+
+impl AppearanceSection {
+    /// Resolves the active border hex color for a window, accounting for borders being
+    /// disabled, Windows light/dark theme, grouped (stacked) membership, and focus/hover.
+    pub fn effective_border_hex(
+        &self,
+        highlighted: bool,
+        stacked: bool,
+        is_light: bool,
+    ) -> Option<&str> {
+        if !self.borders_enabled {
+            return None;
+        }
+        let base = if highlighted {
+            if is_light {
+                self.light_focused_border_hex
+                    .as_deref()
+                    .unwrap_or(&self.focused_border_hex)
+            } else {
+                &self.focused_border_hex
+            }
+        } else if is_light {
+            self.light_unfocused_border_hex
+                .as_deref()
+                .unwrap_or(&self.unfocused_border_hex)
+        } else {
+            &self.unfocused_border_hex
+        };
+        if !stacked {
+            return Some(base);
+        }
+        let grouped = if highlighted {
+            if is_light {
+                self.light_stacked_focused_border_hex
+                    .as_deref()
+                    .or(self.stacked_focused_border_hex.as_deref())
+            } else {
+                self.stacked_focused_border_hex.as_deref()
+            }
+        } else if is_light {
+            self.light_stacked_unfocused_border_hex
+                .as_deref()
+                .or(self.stacked_unfocused_border_hex.as_deref())
+        } else {
+            self.stacked_unfocused_border_hex.as_deref()
+        };
+        Some(grouped.unwrap_or(base))
+    }
+
+    /// Resolves the active border color using the detected Windows light/dark theme.
+    pub fn active_border_hex(&self, highlighted: bool, stacked: bool) -> Option<&str> {
+        self.effective_border_hex(highlighted, stacked, self.windows_light_theme)
+    }
+
+    /// Resolved stacked tab bar colors using the detected Windows light/dark theme.
+    pub fn active_stack_bar_colors(&self) -> StackBarColors<'_> {
+        self.effective_stack_bar_colors(self.windows_light_theme)
+    }
+
+    /// Corner radius in logical pixels for custom border overlays.
+    pub const fn effective_border_radius_logical_px(&self) -> u8 {
+        match self.border_radius {
+            Some(r) => r,
+            None if self.rounded_corners => 8,
+            None => 0,
+        }
+    }
+
+    /// Native Windows 11 DWM corner preference so the window's clipped corner matches the
+    /// configured border radius instead of leaving an 8 px curved gap behind a sharper border.
+    pub const fn effective_window_corner_style(&self) -> WindowCornerStyle {
+        if !self.rounded_corners {
+            return WindowCornerStyle::Square;
+        }
+        if !self.borders_enabled {
+            return WindowCornerStyle::Round;
+        }
+        match self.border_radius {
+            Some(0) => WindowCornerStyle::Square,
+            Some(1..=5) => WindowCornerStyle::RoundSmall,
+            None | Some(6..) => WindowCornerStyle::Round,
+        }
+    }
+
+    /// Resolved stacked tab bar colors for the active Windows theme.
+    pub fn effective_stack_bar_colors(&self, is_light: bool) -> StackBarColors<'_> {
+        let bg = if is_light {
+            self.light_stack_bar_bg_hex
+                .as_deref()
+                .unwrap_or(&self.stack_bar_bg_hex)
+        } else {
+            &self.stack_bar_bg_hex
+        };
+        let active_bg = if is_light {
+            self.light_stack_bar_active_bg_hex
+                .as_deref()
+                .unwrap_or(&self.stack_bar_active_bg_hex)
+        } else {
+            &self.stack_bar_active_bg_hex
+        };
+        let hover_bg = if is_light {
+            self.light_stack_bar_hover_bg_hex
+                .as_deref()
+                .unwrap_or(&self.stack_bar_hover_bg_hex)
+        } else {
+            &self.stack_bar_hover_bg_hex
+        };
+        let text = if is_light {
+            self.light_stack_bar_text_hex
+                .as_deref()
+                .unwrap_or(&self.stack_bar_text_hex)
+        } else {
+            &self.stack_bar_text_hex
+        };
+        let active_text = self.stack_bar_active_text_hex.as_deref().unwrap_or(text);
+        let indicator = self.stack_bar_indicator_hex.as_deref();
+        StackBarColors {
+            bg,
+            active_bg,
+            hover_bg,
+            text,
+            active_text,
+            indicator,
+        }
+    }
 }
 
 impl Default for AppearanceSection {
     fn default() -> Self {
         Self {
+            borders_enabled: true,
             focused_border_hex: default_focused_border(),
             unfocused_border_hex: default_unfocused_border(),
+            stacked_focused_border_hex: None,
+            stacked_unfocused_border_hex: None,
+            light_focused_border_hex: None,
+            light_unfocused_border_hex: None,
+            light_stacked_focused_border_hex: None,
+            light_stacked_unfocused_border_hex: None,
             rounded_corners: true,
             hover_highlight: true,
             stack_tabs: true,
+            stack_bar_height: default_stack_bar_height(),
+            stack_bar_bg_hex: default_stack_bar_bg(),
+            stack_bar_active_bg_hex: default_stack_bar_active_bg(),
+            stack_bar_hover_bg_hex: default_stack_bar_hover_bg(),
+            stack_bar_text_hex: default_stack_bar_text(),
+            stack_bar_active_text_hex: None,
+            stack_bar_indicator_hex: None,
+            stack_bar_rounded: true,
+            light_stack_bar_bg_hex: None,
+            light_stack_bar_active_bg_hex: None,
+            light_stack_bar_hover_bg_hex: None,
+            light_stack_bar_text_hex: None,
             border_width: 0,
+            border_radius: None,
             focused_opacity: 100,
             unfocused_opacity: 100,
             hide_title_bars: false,
             hide_taskbar: false,
+            windows_light_theme: false,
         }
     }
 }
@@ -638,6 +872,17 @@ impl MotionConfig {
                 "border width must be 0..12 and opacity 10..100".into(),
             ));
         }
+        if self.appearance.border_radius.is_some_and(|r| r > 24) {
+            return Err(ConfigError::Validation(
+                "appearance.border_radius must be in 0..=24".into(),
+            ));
+        }
+        if !(18..=48).contains(&self.appearance.stack_bar_height) {
+            return Err(ConfigError::Validation(format!(
+                "appearance.stack_bar_height must be in 18..=48 (got {})",
+                self.appearance.stack_bar_height
+            )));
+        }
         if !(1..=8).contains(&self.layout.scrolling_columns) {
             return Err(ConfigError::Validation(
                 "scrolling_columns must be 1..8".into(),
@@ -696,13 +941,84 @@ impl MotionConfig {
             ));
         }
         for (label, hex) in [
-            ("focused_border_hex", &self.appearance.focused_border_hex),
+            (
+                "focused_border_hex",
+                Some(self.appearance.focused_border_hex.as_str()),
+            ),
             (
                 "unfocused_border_hex",
-                &self.appearance.unfocused_border_hex,
+                Some(self.appearance.unfocused_border_hex.as_str()),
+            ),
+            (
+                "stacked_focused_border_hex",
+                self.appearance.stacked_focused_border_hex.as_deref(),
+            ),
+            (
+                "stacked_unfocused_border_hex",
+                self.appearance.stacked_unfocused_border_hex.as_deref(),
+            ),
+            (
+                "light_focused_border_hex",
+                self.appearance.light_focused_border_hex.as_deref(),
+            ),
+            (
+                "light_unfocused_border_hex",
+                self.appearance.light_unfocused_border_hex.as_deref(),
+            ),
+            (
+                "light_stacked_focused_border_hex",
+                self.appearance.light_stacked_focused_border_hex.as_deref(),
+            ),
+            (
+                "light_stacked_unfocused_border_hex",
+                self.appearance
+                    .light_stacked_unfocused_border_hex
+                    .as_deref(),
+            ),
+            (
+                "stack_bar_bg_hex",
+                Some(self.appearance.stack_bar_bg_hex.as_str()),
+            ),
+            (
+                "stack_bar_active_bg_hex",
+                Some(self.appearance.stack_bar_active_bg_hex.as_str()),
+            ),
+            (
+                "stack_bar_hover_bg_hex",
+                Some(self.appearance.stack_bar_hover_bg_hex.as_str()),
+            ),
+            (
+                "stack_bar_text_hex",
+                Some(self.appearance.stack_bar_text_hex.as_str()),
+            ),
+            (
+                "stack_bar_active_text_hex",
+                self.appearance.stack_bar_active_text_hex.as_deref(),
+            ),
+            (
+                "stack_bar_indicator_hex",
+                self.appearance.stack_bar_indicator_hex.as_deref(),
+            ),
+            (
+                "light_stack_bar_bg_hex",
+                self.appearance.light_stack_bar_bg_hex.as_deref(),
+            ),
+            (
+                "light_stack_bar_active_bg_hex",
+                self.appearance.light_stack_bar_active_bg_hex.as_deref(),
+            ),
+            (
+                "light_stack_bar_hover_bg_hex",
+                self.appearance.light_stack_bar_hover_bg_hex.as_deref(),
+            ),
+            (
+                "light_stack_bar_text_hex",
+                self.appearance.light_stack_bar_text_hex.as_deref(),
             ),
         ] {
-            if !is_valid_hex_color(hex) {
+            if let Some(hex) = hex
+                && !is_valid_hex_color(hex)
+            {
                 return Err(ConfigError::Validation(format!(
                     "appearance.{label} must be #RRGGBB (got '{hex}')"
                 )));
@@ -807,4 +1123,82 @@ pub(crate) fn parse_hex_rgb(s: &str) -> Option<[u8; 3]> {
     let g = u8::from_str_radix(&s[3..5], 16).ok()?;
     let b = u8::from_str_radix(&s[5..7], 16).ok()?;
     Some([r, g, b])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effective_border_hex_resolves_disabled_light_and_stacked_fallbacks() {
+        let mut a = AppearanceSection {
+            focused_border_hex: "#111111".into(),
+            unfocused_border_hex: "#222222".into(),
+            stacked_focused_border_hex: Some("#333333".into()),
+            stacked_unfocused_border_hex: Some("#444444".into()),
+            light_focused_border_hex: Some("#555555".into()),
+            light_unfocused_border_hex: Some("#666666".into()),
+            light_stacked_focused_border_hex: Some("#777777".into()),
+            light_stacked_unfocused_border_hex: None,
+            ..Default::default()
+        };
+
+        assert_eq!(a.effective_border_hex(true, false, false), Some("#111111"));
+        assert_eq!(a.effective_border_hex(false, false, false), Some("#222222"));
+        assert_eq!(a.effective_border_hex(true, true, false), Some("#333333"));
+        assert_eq!(a.effective_border_hex(false, true, false), Some("#444444"));
+        assert_eq!(a.effective_border_hex(true, false, true), Some("#555555"));
+        assert_eq!(a.effective_border_hex(false, false, true), Some("#666666"));
+        assert_eq!(a.effective_border_hex(true, true, true), Some("#777777"));
+        // Falls back to dark stacked unfocused when light stacked unfocused is omitted.
+        assert_eq!(a.effective_border_hex(false, true, true), Some("#444444"));
+
+        // Falls back to light normal unfocused when both stacked unfocused colors are omitted.
+        a.stacked_unfocused_border_hex = None;
+        assert_eq!(a.effective_border_hex(false, true, true), Some("#666666"));
+
+        // Disabling borders turns every variant into None.
+        a.borders_enabled = false;
+        assert_eq!(a.effective_border_hex(true, false, false), None);
+        assert_eq!(a.effective_border_hex(true, true, true), None);
+    }
+
+    #[test]
+    fn border_radius_and_stack_bar_validation() {
+        let mut a = AppearanceSection::default();
+        assert_eq!(a.effective_border_radius_logical_px(), 8);
+        assert_eq!(a.effective_window_corner_style(), WindowCornerStyle::Round);
+        a.border_radius = Some(3);
+        assert_eq!(
+            a.effective_window_corner_style(),
+            WindowCornerStyle::RoundSmall
+        );
+        a.border_radius = Some(0);
+        assert_eq!(a.effective_window_corner_style(), WindowCornerStyle::Square);
+        a.border_radius = None;
+        a.rounded_corners = false;
+        assert_eq!(a.effective_border_radius_logical_px(), 0);
+        assert_eq!(a.effective_window_corner_style(), WindowCornerStyle::Square);
+        a.border_radius = Some(14);
+        assert_eq!(a.effective_border_radius_logical_px(), 14);
+        assert_eq!(a.effective_window_corner_style(), WindowCornerStyle::Square);
+
+        let bad_radius = MotionConfig::from_toml_str("[appearance]\nborder_radius = 25");
+        assert!(bad_radius.is_err());
+
+        let bad_height = MotionConfig::from_toml_str("[appearance]\nstack_bar_height = 10");
+        assert!(bad_height.is_err());
+
+        let bad_light =
+            MotionConfig::from_toml_str("[appearance]\nlight_focused_border_hex = \"nope\"");
+        assert!(bad_light.is_err());
+
+        let ok = MotionConfig::from_toml_str(
+            "[appearance]\nborders_enabled = false\nborder_radius = 10\nstack_bar_height = 30\nlight_focused_border_hex = \"#1e66f5\"\nstacked_focused_border_hex = \"#f9e2af\"\n",
+        )
+        .unwrap();
+        assert!(!ok.appearance.borders_enabled);
+        assert_eq!(ok.appearance.border_radius, Some(10));
+        assert_eq!(ok.appearance.stack_bar_height, 30);
+    }
 }

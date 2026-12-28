@@ -22,6 +22,7 @@ pub fn run_live_session(config_path: Option<PathBuf>) -> Result<(), String> {
     if follow_animation_switch(&mut config, Win32Backend::has_animations()) {
         println!("Windows has its animations switched off, so nothing moves here either.");
     }
+    follow_windows_theme(&mut config, Win32Backend::is_light_theme());
 
     let session_path = config_path
         .as_ref()
@@ -211,6 +212,7 @@ impl LiveSession {
             highlighted,
             &self.config,
         );
+        self.sync_border_overlays();
         self.tell_bars("workspace_updated");
         self.focus.last_foreground = self.controller.backend().foreground_hwnd();
         Ok(())
@@ -354,6 +356,7 @@ impl LiveSession {
             window_identities(&self.windows.by_hwnd),
         )
         .with_detached(&self.desktop.disconnected);
+        self.controller.backend_mut().clear_border_overlays();
         let unrestored_styles = self.controller.backend_mut().restore_styles();
         self.renderer.show_cut_offs(&[], &[]);
         if let Err(err) = self.taskbar.restore() {
@@ -639,6 +642,7 @@ impl LiveSession {
     fn finish_capture(&mut self) {
         self.pacer.set_active(false);
         self.renderer.finish_capture();
+        self.sync_border_overlays();
         self.activity.last_wm_tick = unsafe { GetTickCount64() };
         self.activity.last_input = last_input_tick_ms();
         warm_visible_cache(
@@ -806,6 +810,7 @@ impl LiveSession {
                 }
             }
             if self.renderer.is_visible() {
+                self.controller.backend_mut().hide_border_overlays();
                 self.activity.last_wm_tick = unsafe { GetTickCount64() };
                 self.activity.last_input = last_input_tick_ms();
                 self.controller
@@ -813,8 +818,10 @@ impl LiveSession {
                 if !self.renderer.is_visible() {
                     self.pacer.set_active(false);
                     self.renderer.clear_capture();
+                    self.sync_border_overlays();
                 }
             } else if !self.controller.has_active_previews() {
+                self.sync_border_overlays();
                 self.tidy_workspaces();
                 self.poll_idle(foreground, mouse_moved, now_ns);
             }
@@ -1259,5 +1266,6 @@ impl LiveSession {
             self.renderer.finish_capture();
         }
         self.show_cut_offs();
+        self.sync_border_overlays();
     }
 }

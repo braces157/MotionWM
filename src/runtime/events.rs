@@ -134,6 +134,7 @@ impl LiveSession {
         let fp = meta.fingerprint;
 
         self.focus.decorations.remove(id);
+        self.controller.backend_mut().remove_border_overlay(fp);
         self.renderer
             .remove_source(id, |area| self.controller.cancel_preview(Some(area)));
         self.controller.backend_mut().restore_style(fp);
@@ -226,12 +227,14 @@ impl LiveSession {
                 if !self.grab_edge(hwnd) {
                     self.begin_native_drag(hwnd, now_ns);
                 }
+                self.sync_border_overlays();
             }
             SystemEvent::MoveSizeEnd { hwnd } => {
                 self.check_floats(now_ns / 1_000_000);
                 if !self.take_edge(hwnd) {
                     self.end_native_drag(hwnd, now_ns);
                 }
+                self.sync_border_overlays();
             }
             SystemEvent::LocationChanged { hwnd } => {
                 if self.taskbar.is_hidden() && self.taskbar.rehide_tracked(hwnd) {
@@ -290,6 +293,9 @@ impl LiveSession {
                 }
             }
             SystemEvent::DisplayChanged => {}
+            SystemEvent::ThemeChanged => {
+                self.follow_theme(Win32Backend::is_light_theme());
+            }
             SystemEvent::PowerSuspend | SystemEvent::PowerResume => {
                 self.end_drags(now_ns);
                 self.renderer.cancel_and_hide();

@@ -43,6 +43,7 @@ pub enum SystemEvent {
         hwnd: isize,
     },
     DisplayChanged,
+    ThemeChanged,
     PowerSuspend,
     PowerResume,
 }
@@ -351,8 +352,23 @@ impl SystemEventWindow {
                 return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
             }
             let ev = match msg {
-                WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => {
-                    Some(SystemEvent::DisplayChanged)
+                WM_DISPLAYCHANGE | WM_DPICHANGED => Some(SystemEvent::DisplayChanged),
+                WM_SETTINGCHANGE => {
+                    let is_theme = lparam.0 != 0
+                        && unsafe {
+                            let ptr = lparam.0 as *const u16;
+                            let mut len = 0usize;
+                            while len < 32 && *ptr.add(len) != 0 {
+                                len += 1;
+                            }
+                            String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+                                .eq_ignore_ascii_case("ImmersiveColorSet")
+                        };
+                    if is_theme {
+                        Some(SystemEvent::ThemeChanged)
+                    } else {
+                        Some(SystemEvent::DisplayChanged)
+                    }
                 }
                 _ if msg == taskbar_created() => Some(SystemEvent::DisplayChanged),
                 WM_POWERBROADCAST => match wparam.0 as u32 {

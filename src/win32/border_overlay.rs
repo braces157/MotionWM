@@ -1,0 +1,625 @@
+//! Native click-through layered border overlays with smooth rounded corners.
+//!
+//! Draws thick custom borders (`border_width` 1..=12 logical px) directly from the engine
+//! using per-pixel alpha (`UpdateLayeredWindow`) so borders work independently of the
+//! optional bar WebSocket helper, never couple cross-thread input queues via `GWLP_HWNDPARENT`,
+//! and follow smooth border color fades, hover highlights, grouped window colors, and light/dark
+//! theme switches in lockstep with native DWM borders.
+
+use std::collections::{HashMap, HashSet};
+use std::ptr::null_mut;
+use std::sync::OnceLock;
+
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_EXCLUDED_FROM_PEEK, DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute,
+};
+use windows::Win32::Graphics::Gdi::{
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
+    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, SelectObject,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GW_HWNDNEXT, GW_HWNDPREV, GetWindow,
+    HTTRANSPARENT, HWND_TOP, HWND_TOPMOST, IsWindow, MA_NOACTIVATE, RegisterClassW, SW_HIDE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos,
+    ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST,
+    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+};
+use windows::core::{PCWSTR, w};
+
+use super::Win32Backend;
+use crate::layout::Rect;
+use crate::model::HandleFingerprint;
+
+const CLASS: PCWSTR = w!("MotionWM.WindowBorder");
+static REGISTERED: OnceLock<bool> = OnceLock::new();
+
+type Rgb = [u8; 3];
+
+/// Specification for one visible window's custom border overlay.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct BorderOverlayTarget {
+    pub fp: HandleFingerprint,
+    pub bounds: Rect,
+    pub rgb: Rgb,
+    pub width_logical_px: u8,
+    pub radius_logical_px: u8,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+struct PaintedState {
+    bounds: Rect,
+    thickness_px: i32,
+    radius_tenths_px: i32,
+    rgb: Rgb,
+}
+
+struct BorderSurface {
+    hwnd: HWND,
+    visible: bool,
+    painted: Option<PaintedState>,
+}
+
+impl BorderSurface {
+    fn create() -> Option<Self> {
+        let instance: HINSTANCE = unsafe { GetModuleHandleW(None) }.ok()?.into();
+        if !*REGISTERED.get_or_init(|| unsafe {
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(wnd_proc),
+                hInstance: instance,
+                lpszClassName: CLASS,
+                ..Default::default()
+            }) != 0
+        }) {
+            return None;
+        }
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+                CLASS,
+                PCWSTR::null(),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                Some(instance),
+                None,
+            )
+        }
+        .ok()?;
+        let enabled = 1u32;
+        let _ = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                (&raw const enabled).cast(),
+                size_of::<u32>() as u32,
+            )
+        };
+        let _ = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_EXCLUDED_FROM_PEEK,
+                (&raw const enabled).cast(),
+                size_of::<u32>() as u32,
+            )
+        };
+        Some(Self {
+            hwnd,
+            visible: false,
+            painted: None,
+        })
+    }
+
+    fn is_alive(&self) -> bool {
+        unsafe { IsWindow(Some(self.hwnd)) }.as_bool()
+    }
+
+    fn hide(&mut self) {
+        if self.visible && self.is_alive() {
+            let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+        }
+        self.visible = false;
+    }
+
+    fn update_image(&mut self, state: PaintedState) -> bool {
+        if self.painted == Some(state) {
+            return true;
+        }
+        let (w, h) = (state.bounds.width, state.bounds.height);
+        if w <= 0 || h <= 0 || state.thickness_px <= 0 {
+            return false;
+        }
+        let radius_px = state.radius_tenths_px as f32 / 10.0;
+        let ok = unsafe {
+            upload_ring_bitmap(
+                self.hwnd,
+                state.bounds,
+                state.thickness_px,
+                radius_px,
+                state.rgb,
+            )
+        };
+        if ok {
+            self.painted = Some(state);
+        }
+        ok
+    }
+
+    fn place_above(&mut self, target_hwnd: isize, own_overlays: &HashSet<isize>) {
+        let target = HWND(target_hwnd as *mut _);
+        let target_topmost = Win32Backend::is_topmost(target_hwnd);
+
+        // If already visible and immediately above target with matching topmost band, avoid churn.
+        if self.visible
+            && Win32Backend::is_topmost(self.hwnd.0 as isize) == target_topmost
+            && unsafe { GetWindow(self.hwnd, GW_HWNDNEXT) }.ok() == Some(target)
+        {
+            return;
+        }
+
+        // `self.hwnd` belongs to MotionWM's own UI thread, so synchronous placement never blocks
+        // on a foreign process and guarantees `WS_VISIBLE` and Z-order take effect immediately.
+        // An elevated window rejects being used as `hWndInsertAfter`, so walk upward until a
+        // window in the same band accepts placement, then fall back to the top of that band.
+        let flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+        let mut cursor = target;
+        for _ in 0..64 {
+            let Ok(prev) = (unsafe { GetWindow(cursor, GW_HWNDPREV) }) else {
+                break;
+            };
+            if prev.0.is_null() {
+                break;
+            }
+            cursor = prev;
+            if prev == self.hwnd || own_overlays.contains(&(prev.0 as isize)) {
+                continue;
+            }
+            if Win32Backend::is_topmost(prev.0 as isize) != target_topmost {
+                break;
+            }
+            if unsafe { SetWindowPos(self.hwnd, Some(prev), 0, 0, 0, 0, flags) }.is_ok() {
+                self.visible = true;
+                return;
+            }
+        }
+        let top = if target_topmost {
+            HWND_TOPMOST
+        } else {
+            HWND_TOP
+        };
+        if unsafe { SetWindowPos(self.hwnd, Some(top), 0, 0, 0, 0, flags) }.is_ok() {
+            self.visible = true;
+        }
+    }
+}
+
+impl Drop for BorderSurface {
+    fn drop(&mut self) {
+        if self.is_alive() {
+            let _ = unsafe { DestroyWindow(self.hwnd) };
+        }
+    }
+}
+
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        WM_ERASEBKGND => LRESULT(1),
+        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+/// Manages native click-through border overlays for all visible managed windows.
+#[derive(Default)]
+pub(crate) struct BorderOverlays {
+    surfaces: HashMap<HandleFingerprint, BorderSurface>,
+    own_hwnds: HashSet<isize>,
+}
+
+impl BorderOverlays {
+    #[cfg(test)]
+    pub(crate) fn is_overlay(&self, hwnd: isize) -> bool {
+        self.own_hwnds.contains(&hwnd)
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.surfaces.clear();
+        self.own_hwnds.clear();
+    }
+
+    pub(crate) fn hide_all(&mut self) {
+        for surface in self.surfaces.values_mut() {
+            surface.hide();
+        }
+    }
+
+    pub(crate) fn remove(&mut self, fp: HandleFingerprint) {
+        if let Some(surface) = self.surfaces.remove(&fp) {
+            self.own_hwnds.remove(&(surface.hwnd.0 as isize));
+        }
+    }
+
+    /// Updates only the RGB color of an already-active border overlay (used during smooth border
+    /// color fades without walking all windows).
+    pub(crate) fn recolor(&mut self, fp: HandleFingerprint, rgb: Rgb) {
+        let Some(surface) = self.surfaces.get_mut(&fp) else {
+            return;
+        };
+        if !surface.visible || !surface.is_alive() {
+            return;
+        }
+        if let Some(mut state) = surface.painted
+            && state.rgb != rgb
+        {
+            state.rgb = rgb;
+            let _ = surface.update_image(state);
+        }
+    }
+
+    /// Synchronizes all active border overlays to match `targets`. Any window not in `targets`
+    /// has its overlay removed so stale/hidden/minimized windows never leave ghost borders.
+    pub(crate) fn sync(&mut self, targets: &[BorderOverlayTarget]) {
+        if targets.is_empty() {
+            self.clear();
+            return;
+        }
+        let wanted: HashSet<HandleFingerprint> = targets.iter().map(|t| t.fp).collect();
+        self.surfaces.retain(|fp, surface| {
+            let keep = wanted.contains(fp) && surface.is_alive();
+            if !keep {
+                self.own_hwnds.remove(&(surface.hwnd.0 as isize));
+            }
+            keep
+        });
+
+        for target in targets {
+            if target.width_logical_px == 0 {
+                self.remove(target.fp);
+                continue;
+            }
+            let dpi = unsafe { GetDpiForWindow(HWND(target.fp.hwnd as *mut _)) }.max(96);
+            let scale = dpi as f32 / 96.0;
+            let thickness_px = (f32::from(target.width_logical_px) * scale)
+                .round()
+                .max(1.0) as i32;
+            if target.bounds.width <= thickness_px * 2 || target.bounds.height <= thickness_px * 2 {
+                self.remove(target.fp);
+                continue;
+            }
+            let radius_tenths_px = (f32::from(target.radius_logical_px) * scale * 10.0)
+                .round()
+                .max(0.0) as i32;
+            let state = PaintedState {
+                bounds: target.bounds,
+                thickness_px,
+                radius_tenths_px,
+                rgb: target.rgb,
+            };
+
+            let surface = match self.surfaces.entry(target.fp) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let Some(created) = BorderSurface::create() else {
+                        continue;
+                    };
+                    self.own_hwnds.insert(created.hwnd.0 as isize);
+                    entry.insert(created)
+                }
+            };
+
+            if surface.update_image(state) {
+                surface.place_above(target.fp.hwnd, &self.own_hwnds);
+            }
+        }
+    }
+}
+
+/// Renders an anti-aliased premultiplied BGRA rounded-rectangle border ring into `pixels`.
+/// `pixels` must be zero-initialized and have length `width * height * 4`.
+pub(crate) fn render_border_ring(
+    pixels: &mut [u8],
+    width: i32,
+    height: i32,
+    thickness: i32,
+    radius: f32,
+    rgb: Rgb,
+) {
+    if width <= 0 || height <= 0 || thickness <= 0 {
+        return;
+    }
+    let (w, h) = (width as usize, height as usize);
+    if pixels.len() < w * h * 4 {
+        return;
+    }
+
+    let hw = width as f32 * 0.5;
+    let hh = height as f32 * 0.5;
+    let t = (thickness as f32).min(hw).min(hh);
+    let r_out = radius.clamp(0.0, hw.min(hh));
+    let ihw = (hw - t).max(0.0);
+    let ihh = (hh - t).max(0.0);
+    let r_in = (r_out - t).max(0.0).min(ihw.min(ihh));
+
+    let solid = [rgb[2], rgb[1], rgb[0], 255u8];
+    let premul = |a: u8| -> [u8; 4] {
+        if a == 255 {
+            return solid;
+        }
+        let a16 = u16::from(a);
+        [
+            ((u16::from(rgb[2]) * a16 + 127) / 255) as u8,
+            ((u16::from(rgb[1]) * a16 + 127) / 255) as u8,
+            ((u16::from(rgb[0]) * a16 + 127) / 255) as u8,
+            a,
+        ]
+    };
+
+    let sample_alpha = |x: i32, y: i32| -> u8 {
+        let px = (x as f32 + 0.5 - hw).abs();
+        let py = (y as f32 + 0.5 - hh).abs();
+        let out_dx = px - (hw - r_out);
+        let out_dy = py - (hh - r_out);
+        let dist_out = out_dx.max(0.0).hypot(out_dy.max(0.0)) + out_dx.max(out_dy).min(0.0) - r_out;
+        let cov_out = (0.5 - dist_out).clamp(0.0, 1.0);
+        if cov_out <= 0.0 {
+            return 0;
+        }
+        let in_dx = px - (ihw - r_in);
+        let in_dy = py - (ihh - r_in);
+        let dist_in = in_dx.max(0.0).hypot(in_dy.max(0.0)) + in_dx.max(in_dy).min(0.0) - r_in;
+        let cov_in = (dist_in + 0.5).clamp(0.0, 1.0);
+        (cov_out * cov_in * 255.0).round() as u8
+    };
+
+    // Fast path for sharp square corners: fill exact 4 rectangular edges without SDF math.
+    if r_out < 0.01 {
+        let t_px = (thickness as usize).min(w).min(h);
+        for y in 0..t_px {
+            let row = y * w * 4;
+            for x in 0..w {
+                let idx = row + x * 4;
+                pixels[idx..idx + 4].copy_from_slice(&solid);
+            }
+        }
+        for y in (h.saturating_sub(t_px)).max(t_px)..h {
+            let row = y * w * 4;
+            for x in 0..w {
+                let idx = row + x * 4;
+                pixels[idx..idx + 4].copy_from_slice(&solid);
+            }
+        }
+        let right_start = w.saturating_sub(t_px).max(t_px);
+        for y in t_px..h.saturating_sub(t_px) {
+            let row = y * w * 4;
+            for x in 0..t_px {
+                let idx = row + x * 4;
+                pixels[idx..idx + 4].copy_from_slice(&solid);
+            }
+            for x in right_start..w {
+                let idx = row + x * 4;
+                pixels[idx..idx + 4].copy_from_slice(&solid);
+            }
+        }
+        return;
+    }
+
+    // Rounded corners: evaluate SDF only on the top/bottom corner bands, and fill the straight
+    // left/right side runs directly.
+    let band = ((thickness + 1).max(r_out.ceil() as i32 + 2) as usize).min(h);
+    let bottom_start = h.saturating_sub(band).max(band);
+    for y in (0..band).chain(bottom_start..h) {
+        let row = y * w * 4;
+        for x in 0..w {
+            let a = sample_alpha(x as i32, y as i32);
+            if a > 0 {
+                let idx = row + x * 4;
+                pixels[idx..idx + 4].copy_from_slice(&premul(a));
+            }
+        }
+    }
+
+    let t_px = (thickness as usize).min(w);
+    let right_start = w.saturating_sub(t_px).max(t_px);
+    for y in band..bottom_start {
+        let row = y * w * 4;
+        for x in 0..t_px {
+            let idx = row + x * 4;
+            pixels[idx..idx + 4].copy_from_slice(&solid);
+        }
+        for x in right_start..w {
+            let idx = row + x * 4;
+            pixels[idx..idx + 4].copy_from_slice(&solid);
+        }
+    }
+}
+
+unsafe fn upload_ring_bitmap(
+    hwnd: HWND,
+    bounds: Rect,
+    thickness_px: i32,
+    radius_px: f32,
+    rgb: Rgb,
+) -> bool {
+    let mem_dc = unsafe { CreateCompatibleDC(None) };
+    if mem_dc.is_invalid() {
+        return false;
+    }
+
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: bounds.width,
+            // Negative height creates a top-down DIB matching (x, y) row order.
+            biHeight: -bounds.height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let mut bits: *mut std::ffi::c_void = null_mut();
+    let Ok(bitmap) =
+        (unsafe { CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) })
+    else {
+        let _ = unsafe { DeleteDC(mem_dc) };
+        return false;
+    };
+    if bits.is_null() {
+        let _ = unsafe { DeleteObject(bitmap.into()) };
+        let _ = unsafe { DeleteDC(mem_dc) };
+        return false;
+    }
+
+    let len = (bounds.width as usize) * (bounds.height as usize) * 4;
+    let slice = unsafe { std::slice::from_raw_parts_mut(bits.cast::<u8>(), len) };
+    render_border_ring(
+        slice,
+        bounds.width,
+        bounds.height,
+        thickness_px,
+        radius_px,
+        rgb,
+    );
+
+    let old = unsafe { SelectObject(mem_dc, bitmap.into()) };
+    let pt_dst = POINT {
+        x: bounds.x,
+        y: bounds.y,
+    };
+    let size = SIZE {
+        cx: bounds.width,
+        cy: bounds.height,
+    };
+    let pt_src = POINT { x: 0, y: 0 };
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+
+    let updated = unsafe {
+        UpdateLayeredWindow(
+            hwnd,
+            None,
+            Some(&pt_dst),
+            Some(&size),
+            Some(mem_dc),
+            Some(&pt_src),
+            COLORREF(0),
+            Some(&blend),
+            ULW_ALPHA,
+        )
+    }
+    .is_ok();
+
+    let _ = unsafe { SelectObject(mem_dc, old) };
+    let _ = unsafe { DeleteObject(bitmap.into()) };
+    let _ = unsafe { DeleteDC(mem_dc) };
+    updated
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, IsWindowVisible, SW_SHOWNOACTIVATE, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+
+    fn pixel(buf: &[u8], width: usize, x: usize, y: usize) -> [u8; 4] {
+        let idx = (y * width + x) * 4;
+        [buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3]]
+    }
+
+    #[test]
+    fn sharp_ring_fills_edges_and_leaves_interior_transparent() {
+        let (w, h, t) = (40, 30, 4);
+        let mut buf = vec![0u8; w * h * 4];
+        render_border_ring(&mut buf, w as i32, h as i32, t, 0.0, [0x89, 0xB4, 0xFA]);
+
+        // Corners and edges are solid premultiplied BGRA.
+        assert_eq!(pixel(&buf, w, 0, 0), [0xFA, 0xB4, 0x89, 255]);
+        assert_eq!(pixel(&buf, w, w - 1, h - 1), [0xFA, 0xB4, 0x89, 255]);
+        assert_eq!(pixel(&buf, w, 3, h / 2), [0xFA, 0xB4, 0x89, 255]);
+
+        // Interior is completely transparent.
+        assert_eq!(pixel(&buf, w, 4, 4), [0, 0, 0, 0]);
+        assert_eq!(pixel(&buf, w, w / 2, h / 2), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn rounded_ring_cuts_outer_corner_and_keeps_straight_edges_solid() {
+        let (w, h, t) = (60, 60, 4);
+        let mut buf = vec![0u8; w * h * 4];
+        render_border_ring(&mut buf, w as i32, h as i32, t, 10.0, [0xCE, 0xB8, 0xF8]);
+
+        // Extreme outer corner is outside the rounded arc -> transparent.
+        assert_eq!(pixel(&buf, w, 0, 0)[3], 0);
+        // Straight middle of top and left edges -> fully opaque.
+        assert_eq!(pixel(&buf, w, w / 2, 1), [0xF8, 0xB8, 0xCE, 255]);
+        assert_eq!(pixel(&buf, w, 1, h / 2), [0xF8, 0xB8, 0xCE, 255]);
+        // Center -> transparent.
+        assert_eq!(pixel(&buf, w, w / 2, h / 2)[3], 0);
+    }
+
+    #[test]
+    fn native_border_overlay_creates_updates_hides_and_cleans_up() {
+        let host = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!("border-overlay-test-host"),
+                WS_POPUP,
+                30_000,
+                30_000,
+                200,
+                150,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let _ = unsafe { ShowWindow(host, SW_SHOWNOACTIVATE) };
+        let fp = HandleFingerprint {
+            hwnd: host.0 as isize,
+            pid: std::process::id(),
+        };
+        let mut overlays = BorderOverlays::default();
+        let target = BorderOverlayTarget {
+            fp,
+            bounds: Rect::new(30_000, 30_000, 200, 150),
+            rgb: [0x89, 0xB4, 0xFA],
+            width_logical_px: 4,
+            radius_logical_px: 8,
+        };
+        overlays.sync(&[target]);
+        let overlay_hwnd = overlays.surfaces[&fp].hwnd;
+        assert!(overlays.is_overlay(overlay_hwnd.0 as isize));
+        assert!(unsafe { IsWindowVisible(overlay_hwnd) }.as_bool());
+
+        overlays.recolor(fp, [0x31, 0x32, 0x44]);
+        assert_eq!(
+            overlays.surfaces[&fp].painted.unwrap().rgb,
+            [0x31, 0x32, 0x44]
+        );
+
+        overlays.hide_all();
+        assert!(!unsafe { IsWindowVisible(overlay_hwnd) }.as_bool());
+
+        overlays.remove(fp);
+        assert!(!unsafe { IsWindow(Some(overlay_hwnd)) }.as_bool());
+        let _ = unsafe { DestroyWindow(host) };
+    }
+}

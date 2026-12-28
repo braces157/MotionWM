@@ -605,7 +605,35 @@ impl CompatWsServer {
 
     pub fn set_appearance(&self, a: &crate::config::AppearanceSection) {
         if let Ok(mut value) = self.hub.appearance.write() {
-            *value = json!({"stackTabs":a.stack_tabs,"borderWidth":a.border_width,"focusedBorder":a.focused_border_hex,"unfocusedBorder":a.unfocused_border_hex});
+            let bar = a.active_stack_bar_colors();
+            let focused = a
+                .active_border_hex(true, false)
+                .unwrap_or(&a.focused_border_hex);
+            let unfocused = a
+                .active_border_hex(false, false)
+                .unwrap_or(&a.unfocused_border_hex);
+            let stacked_focused = a.active_border_hex(true, true).unwrap_or(focused);
+            let stacked_unfocused = a.active_border_hex(false, true).unwrap_or(unfocused);
+            *value = json!({
+                "bordersEnabled": a.borders_enabled,
+                "stackTabs": a.stack_tabs,
+                "borderWidth": a.border_width,
+                "roundedCorners": a.rounded_corners,
+                "borderRadius": a.effective_border_radius_logical_px(),
+                "isLightTheme": a.windows_light_theme,
+                "focusedBorder": focused,
+                "unfocusedBorder": unfocused,
+                "stackedFocusedBorder": stacked_focused,
+                "stackedUnfocusedBorder": stacked_unfocused,
+                "stackBarHeight": a.stack_bar_height,
+                "stackBarBg": bar.bg,
+                "stackBarActiveBg": bar.active_bg,
+                "stackBarHoverBg": bar.hover_bg,
+                "stackBarText": bar.text,
+                "stackBarActiveText": bar.active_text,
+                "stackBarIndicator": bar.indicator,
+                "stackBarRounded": a.stack_bar_rounded,
+            });
         }
     }
     pub fn update_snapshot(&self, snapshot: BarStateSnapshot) {

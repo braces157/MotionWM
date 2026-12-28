@@ -91,7 +91,7 @@ namespace MotionWM.Desktop
             { "motion.move_and_follow_ms", "Duration in milliseconds when moving a window to another workspace and following it (0 skips animation)." },
             { "motion.monitor_transfer_ms", "Duration in milliseconds when moving a window to another display (0 skips animation)." },
             { "motion.open_ms", "Duration in milliseconds for newly opened windows animating into place (0 skips animation)." },
-            { "motion.small_adjustment_ms", "Duration in milliseconds for incremental keyboard or drag resizes (0 skips animation)." },
+            { "motion.small_adjustment_ms", "Duration in milliseconds for incremental keyboard resizes, floating window moves, or drag returns (0 skips animation)." },
             { "motion.reflow_or_swap_ms", "Duration in milliseconds when tiles reflow after opening, closing, or changing layout (0 skips animation)." },
             { "motion.swap_ms", "Duration in milliseconds when swapping two tiles of the same size (0 skips animation)." },
             { "motion.border_ms", "Duration in milliseconds for fading the border color when focus changes (0 skips animation)." },
@@ -601,7 +601,7 @@ namespace MotionWM.Desktop
                     Number("motion", "move_and_follow_ms", "Move and follow (ms)", 0, 2000, 145);
                     Number("motion", "monitor_transfer_ms", "Move across displays (ms)", 0, 2000, 220);
                     Number("motion", "open_ms", "Open a window (ms)", 0, 2000, 170);
-                    Number("motion", "small_adjustment_ms", "Resize (ms)", 0, 2000, 75);
+                    Number("motion", "small_adjustment_ms", "Resize and floating move (ms)", 0, 2000, 75);
                     Number("motion", "reflow_or_swap_ms", "Reflow or swap (ms)", 0, 2000, 180);
                     int reflow;
                     if (!Int32.TryParse(document.Get("motion", "reflow_or_swap_ms", "180"), out reflow)) reflow = 180;

@@ -22,6 +22,7 @@ struct MockWindow {
     minimized: bool,
     maximized: bool,
     set_bounds_calls: usize,
+    set_float_bounds_calls: usize,
     refuse_resize_override: Option<Rect>,
 }
 
@@ -65,6 +66,7 @@ impl MockBackend {
                 minimized: false,
                 maximized: false,
                 set_bounds_calls: 0,
+                set_float_bounds_calls: 0,
                 refuse_resize_override: None,
             },
         );
@@ -128,9 +130,37 @@ impl PlatformBackend for MockBackend {
             return Err(PlatformError::AccessDenied(fp.hwnd));
         }
         w.set_bounds_calls += 1;
+        w.maximized = false;
         self.event_log.push(format!("bounds:{}", fp.hwnd));
         self.changes.set(self.changes.get() + 1);
         w.bounds = w.refuse_resize_override.unwrap_or(target_extended);
+        Ok(())
+    }
+
+    fn set_float_bounds(
+        &mut self,
+        fp: HandleFingerprint,
+        target: Rect,
+    ) -> Result<(), PlatformError> {
+        let Some(w) = self.windows.get_mut(&fp.hwnd) else {
+            return Err(PlatformError::HandleInvalidOrReused(fp));
+        };
+        if w.pid != fp.pid {
+            return Err(PlatformError::HandleInvalidOrReused(fp));
+        }
+        if self.reject_bounds {
+            return Err(PlatformError::AccessDenied(fp.hwnd));
+        }
+        w.set_bounds_calls += 1;
+        w.set_float_bounds_calls += 1;
+        self.event_log.push(format!("float_bounds:{}", fp.hwnd));
+        self.changes.set(self.changes.get() + 1);
+        let applied = if self.fixed_size {
+            Rect::new(target.x, target.y, w.bounds.width, w.bounds.height)
+        } else {
+            target
+        };
+        w.bounds = w.refuse_resize_override.unwrap_or(applied);
         Ok(())
     }
 
@@ -4924,4 +4954,364 @@ fn controller_keyboard_floating_move_and_resize_respect_fixed_size_and_minimums(
         ctrl.backend().windows[&fp.hwnd].set_bounds_calls,
         calls_before
     );
+}
+
+#[test]
+fn floating_same_monitor_settle_retries_once_then_reconciles_and_idle_late_resize_stays_skipped() {
+    use motionwm::layout::Direction;
+
+    let mut ctrl = Controller::new(
+        WorkspaceModel::new(
+            vec![MonitorSpec {
+                id: "m0".into(),
+                monitor_rect: Rect::new(0, 0, 1000, 800),
+                work_rect: Rect::new(0, 0, 1000, 800),
+                dpi: 96,
+                inner_gap_logical_px: 0,
+                outer_gap_logical_px: 0,
+                initial_workspace: 1,
+            }],
+            0,
+        )
+        .unwrap(),
+        MockBackend::default(),
+        RecoveryJournal::in_memory(),
+    );
+    let fp = HandleFingerprint { hwnd: 402, pid: 40 };
+    let initial = Rect::new(300, 200, 400, 300);
+    ctrl.backend_mut().register(fp, initial);
+    ctrl.execute_command(
+        ManagerCommand::OpenWindow {
+            window: WindowId(1),
+            handle: Some(fp),
+            monitor: Some(0),
+            workspace: Some(1),
+            floating: Some(initial),
+        },
+        0,
+    )
+    .unwrap();
+    ctrl.poll_settle_checks(500);
+
+    // Simulate an app that clamps keyboard resize to width 370 (while model asks for 350).
+    let clamped = Rect::new(325, 200, 370, 300);
+    ctrl.backend_mut()
+        .windows
+        .get_mut(&fp.hwnd)
+        .unwrap()
+        .refuse_resize_override = Some(clamped);
+    ctrl.execute_command(
+        ManagerCommand::Resize {
+            axis: ResizeAxis::Width,
+            delta_percent: -5,
+        },
+        1_000_000_000,
+    )
+    .unwrap();
+    let retry = ctrl.poll_settle_checks(1_000 + NORMAL_SETTLE_DELAY_MS);
+    assert!(matches!(retry.as_slice(), [SettleAction::Corrected { .. }]));
+    let reconcile = ctrl.poll_settle_checks(1_000 + 2 * NORMAL_SETTLE_DELAY_MS);
+    assert!(matches!(
+        reconcile.as_slice(),
+        [SettleAction::FloatAdjusted {
+            window: WindowId(1)
+        }]
+    ));
+    let mut visible = Vec::new();
+    ctrl.model().collect_visible_placements(&mut visible);
+    assert_eq!(visible[0].rect, clamped);
+
+    // A spontaneous LateAppResize on an idle float stays skipped and does not snap the app back.
+    let self_resized = Rect::new(310, 190, 420, 340);
+    let w = ctrl.backend_mut().windows.get_mut(&fp.hwnd).unwrap();
+    w.refuse_resize_override = None;
+    w.bounds = self_resized;
+    let calls_before = w.set_bounds_calls;
+    ctrl.handle_external_event(
+        ExternalWindowEvent::LateAppResize {
+            window: WindowId(1),
+        },
+        2_000,
+    );
+    let idle = ctrl.poll_settle_checks(2_000 + NORMAL_SETTLE_DELAY_MS);
+    assert!(matches!(
+        idle.as_slice(),
+        [SettleAction::SkippedMode {
+            window: WindowId(1)
+        }]
+    ));
+    assert_eq!(ctrl.backend().windows[&fp.hwnd].bounds, self_resized);
+    assert_eq!(
+        ctrl.backend().windows[&fp.hwnd].set_bounds_calls,
+        calls_before
+    );
+
+    // Same-monitor pure move on a fixed-size float uses set_float_bounds (SWP_NOSIZE) on both
+    // initial placement and bounded retry.
+    ctrl.backend_mut().fixed_size = true;
+    ctrl.backend_mut().windows.get_mut(&fp.hwnd).unwrap().bounds = clamped;
+    let float_calls_before = ctrl.backend().windows[&fp.hwnd].set_float_bounds_calls;
+    ctrl.execute_command(
+        ManagerCommand::MoveDirection {
+            direction: Direction::Right,
+        },
+        3_000_000_000,
+    )
+    .unwrap();
+    assert_eq!(
+        ctrl.backend().windows[&fp.hwnd].set_float_bounds_calls,
+        float_calls_before + 1
+    );
+    ctrl.backend_mut()
+        .windows
+        .get_mut(&fp.hwnd)
+        .unwrap()
+        .bounds
+        .x -= 10;
+    let move_retry = ctrl.poll_settle_checks(3_000 + NORMAL_SETTLE_DELAY_MS);
+    assert!(matches!(
+        move_retry.as_slice(),
+        [SettleAction::Corrected { .. }]
+    ));
+    assert_eq!(
+        ctrl.backend().windows[&fp.hwnd].set_float_bounds_calls,
+        float_calls_before + 2
+    );
+}
+
+#[test]
+fn fixed_size_float_restores_dimensions_when_exiting_manager_fullscreen() {
+    let mut ctrl = Controller::new(
+        WorkspaceModel::new(
+            vec![MonitorSpec {
+                id: "m0".into(),
+                monitor_rect: Rect::new(0, 0, 1000, 800),
+                work_rect: Rect::new(0, 0, 1000, 800),
+                dpi: 96,
+                inner_gap_logical_px: 0,
+                outer_gap_logical_px: 0,
+                initial_workspace: 1,
+            }],
+            0,
+        )
+        .unwrap(),
+        MockBackend::default(),
+        RecoveryJournal::in_memory(),
+    );
+    ctrl.backend_mut().fixed_size = true;
+    let fp = HandleFingerprint { hwnd: 403, pid: 40 };
+    let initial = Rect::new(200, 150, 400, 300);
+    ctrl.backend_mut().register(fp, initial);
+    ctrl.execute_command(
+        ManagerCommand::OpenWindow {
+            window: WindowId(1),
+            handle: Some(fp),
+            monitor: Some(0),
+            workspace: Some(1),
+            floating: Some(initial),
+        },
+        0,
+    )
+    .unwrap();
+    ctrl.execute_command(ManagerCommand::ToggleFullscreen, 1_000_000_000)
+        .unwrap();
+    assert_eq!(
+        ctrl.backend().windows[&fp.hwnd].bounds,
+        Rect::new(0, 0, 1000, 800)
+    );
+    let float_calls_before = ctrl.backend().windows[&fp.hwnd].set_float_bounds_calls;
+    let exited = ctrl
+        .execute_command(ManagerCommand::ToggleFullscreen, 2_000_000_000)
+        .unwrap();
+    let expected = exited.after[0].rect;
+    assert!(expected.width < 1000 && expected.height < 800);
+    assert_eq!(ctrl.backend().windows[&fp.hwnd].bounds, expected);
+    assert_eq!(
+        ctrl.backend().windows[&fp.hwnd].set_float_bounds_calls,
+        float_calls_before
+    );
+}
+
+#[test]
+fn maximized_floating_window_unmaximizes_on_keyboard_move_and_resize() {
+    use motionwm::layout::Direction;
+
+    let mut ctrl = Controller::new(
+        WorkspaceModel::new(
+            vec![MonitorSpec {
+                id: "m0".into(),
+                monitor_rect: Rect::new(0, 0, 1000, 800),
+                work_rect: Rect::new(0, 0, 1000, 800),
+                dpi: 96,
+                inner_gap_logical_px: 0,
+                outer_gap_logical_px: 0,
+                initial_workspace: 1,
+            }],
+            0,
+        )
+        .unwrap(),
+        MockBackend::default(),
+        RecoveryJournal::in_memory(),
+    );
+    let fp = HandleFingerprint { hwnd: 404, pid: 40 };
+    let initial = Rect::new(250, 200, 400, 300);
+    ctrl.backend_mut().register(fp, initial);
+    ctrl.execute_command(
+        ManagerCommand::OpenWindow {
+            window: WindowId(1),
+            handle: Some(fp),
+            monitor: Some(0),
+            workspace: Some(1),
+            floating: Some(initial),
+        },
+        0,
+    )
+    .unwrap();
+    ctrl.poll_settle_checks(500);
+
+    // Maximized float moved via keyboard must restore via set_bounds (not set_float_bounds).
+    ctrl.backend_mut()
+        .windows
+        .get_mut(&fp.hwnd)
+        .unwrap()
+        .maximized = true;
+    let float_calls_before = ctrl.backend().windows[&fp.hwnd].set_float_bounds_calls;
+    ctrl.execute_command(
+        ManagerCommand::MoveDirection {
+            direction: Direction::Right,
+        },
+        1_000_000_000,
+    )
+    .unwrap();
+    assert!(!ctrl.backend().windows[&fp.hwnd].maximized);
+    assert_eq!(
+        ctrl.backend().windows[&fp.hwnd].bounds,
+        Rect::new(300, 200, 400, 300)
+    );
+    assert_eq!(
+        ctrl.backend().windows[&fp.hwnd].set_float_bounds_calls,
+        float_calls_before
+    );
+    let settle_move = ctrl.poll_settle_checks(1_000 + NORMAL_SETTLE_DELAY_MS);
+    assert!(matches!(
+        settle_move.as_slice(),
+        [SettleAction::Matched {
+            window: WindowId(1)
+        }]
+    ));
+
+    // Maximized float resized via keyboard also restores via set_bounds and settles.
+    ctrl.backend_mut()
+        .windows
+        .get_mut(&fp.hwnd)
+        .unwrap()
+        .maximized = true;
+    ctrl.execute_command(
+        ManagerCommand::Resize {
+            axis: ResizeAxis::Width,
+            delta_percent: 10,
+        },
+        2_000_000_000,
+    )
+    .unwrap();
+    assert!(!ctrl.backend().windows[&fp.hwnd].maximized);
+    assert_eq!(ctrl.backend().windows[&fp.hwnd].bounds.width, 500);
+    let settle_resize = ctrl.poll_settle_checks(2_000 + NORMAL_SETTLE_DELAY_MS);
+    assert!(matches!(
+        settle_resize.as_slice(),
+        [SettleAction::Matched {
+            window: WindowId(1)
+        }]
+    ));
+}
+
+#[test]
+fn floating_resize_refreshes_minimum_after_mixed_dpi_transfer() {
+    use motionwm::layout::Direction;
+
+    let mut ctrl = Controller::new(
+        WorkspaceModel::new(
+            vec![
+                MonitorSpec {
+                    id: "low_dpi".into(),
+                    monitor_rect: Rect::new(0, 0, 1000, 800),
+                    work_rect: Rect::new(0, 0, 1000, 800),
+                    dpi: 96,
+                    inner_gap_logical_px: 0,
+                    outer_gap_logical_px: 0,
+                    initial_workspace: 1,
+                },
+                MonitorSpec {
+                    id: "high_dpi".into(),
+                    monitor_rect: Rect::new(1000, 0, 2000, 1600),
+                    work_rect: Rect::new(1000, 0, 2000, 1600),
+                    dpi: 192,
+                    inner_gap_logical_px: 0,
+                    outer_gap_logical_px: 0,
+                    initial_workspace: 1,
+                },
+            ],
+            0,
+        )
+        .unwrap(),
+        MockBackend::default(),
+        RecoveryJournal::in_memory(),
+    );
+    let fp = HandleFingerprint { hwnd: 405, pid: 40 };
+    let initial = Rect::new(150, 100, 700, 500);
+    ctrl.backend_mut().register(fp, initial);
+    ctrl.backend_mut().minimums.insert(fp.hwnd, (300, 200));
+    ctrl.execute_command(
+        ManagerCommand::OpenWindow {
+            window: WindowId(1),
+            handle: Some(fp),
+            monitor: Some(0),
+            workspace: Some(1),
+            floating: Some(initial),
+        },
+        0,
+    )
+    .unwrap();
+
+    // Cache the 96-DPI minimum on monitor 0.
+    ctrl.execute_command(
+        ManagerCommand::Resize {
+            axis: ResizeAxis::Width,
+            delta_percent: -5,
+        },
+        1_000_000_000,
+    )
+    .unwrap();
+    assert_eq!(
+        ctrl.model().window(WindowId(1)).unwrap().min_size,
+        Some((300, 200))
+    );
+
+    // Transfer to the 192-DPI monitor; cached physical minimum must be invalidated.
+    ctrl.execute_command(
+        ManagerCommand::SwapDirection {
+            direction: Direction::Right,
+        },
+        2_000_000_000,
+    )
+    .unwrap();
+    assert_eq!(ctrl.model().window(WindowId(1)).unwrap().monitor, 1);
+    assert_eq!(ctrl.model().window(WindowId(1)).unwrap().min_size, None);
+
+    // Backend now reports the scaled 192-DPI minimum (600x400); shrinking enforces 600, not 300.
+    ctrl.backend_mut().minimums.insert(fp.hwnd, (600, 400));
+    let resized = ctrl
+        .execute_command(
+            ManagerCommand::Resize {
+                axis: ResizeAxis::Width,
+                delta_percent: -10,
+            },
+            3_000_000_000,
+        )
+        .unwrap();
+    assert_eq!(
+        ctrl.model().window(WindowId(1)).unwrap().min_size,
+        Some((600, 400))
+    );
+    assert_eq!(resized.after[0].rect.width, 600);
 }

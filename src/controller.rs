@@ -78,6 +78,11 @@ struct SettleTarget {
     corrected_once: bool,
     transferred: bool,
     rechecked_transfer: bool,
+    /// Set for manager-initiated floating placements so settle checks verify and reconcile them,
+    /// while spontaneous `LateAppResize` events on idle floats remain untouched.
+    verify_float: bool,
+    /// Use `set_float_bounds` (`SWP_NOSIZE` for fixed-size windows) on bounded retries.
+    preserve_float_size: bool,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -1230,6 +1235,16 @@ impl<B: PlatformBackend> Controller<B> {
                     continue;
                 }
                 let floating = matches!(managed.mode, WindowMode::Floating { .. });
+                // Keep `SWP_NOSIZE` for fixed-size windows on transfers and same-size floating
+                // moves, but use `set_bounds` when a floating window must unmaximize or change
+                // size (such as keyboard resize or exiting manager fullscreen).
+                let preserve_float_size = floating
+                    && (transferred
+                        || (!self.backend.is_window_maximized(fp.hwnd)
+                            && before_p.is_some_and(|b| {
+                                b.rect.width == after_p.rect.width
+                                    && b.rect.height == after_p.rect.height
+                            })));
                 let float_origin = before_p
                     .filter(|_| transferred && floating && self.backend.fixed_size(fp.hwnd))
                     .and_then(|p| {
@@ -1237,7 +1252,7 @@ impl<B: PlatformBackend> Controller<B> {
                             .monitor_usable_rect(p.monitor)
                             .map(|area| (area, p.rect))
                     });
-                let placement = if floating {
+                let placement = if preserve_float_size {
                     self.backend.set_float_bounds(fp, after_p.rect)
                 } else {
                     self.backend.set_bounds(fp, after_p.rect)
@@ -1259,6 +1274,8 @@ impl<B: PlatformBackend> Controller<B> {
                         corrected_once: false,
                         transferred,
                         rechecked_transfer: false,
+                        verify_float: floating,
+                        preserve_float_size,
                     },
                 );
             }
@@ -1604,6 +1621,8 @@ impl<B: PlatformBackend> Controller<B> {
                             corrected_once: false,
                             transferred: false,
                             rechecked_transfer: false,
+                            verify_float: false,
+                            preserve_float_size: false,
                         });
                 }
             }
@@ -1688,7 +1707,7 @@ impl<B: PlatformBackend> Controller<B> {
     fn observed_placement(
         &self,
         window: WindowId,
-        transfer: bool,
+        allow_float: bool,
     ) -> Result<(HandleFingerprint, Rect), SettleAction> {
         let invalid = SettleAction::SkippedHandleInvalid { window };
         let managed = self.model.window(window).ok_or(invalid)?;
@@ -1697,7 +1716,7 @@ impl<B: PlatformBackend> Controller<B> {
             return Err(invalid);
         }
         let eligible = matches!(managed.mode, WindowMode::Tiling)
-            || (transfer && matches!(managed.mode, WindowMode::Floating { .. }));
+            || (allow_float && matches!(managed.mode, WindowMode::Floating { .. }));
         if !eligible
             || self.model.active_workspace(managed.monitor) != Some(managed.workspace)
             || self.recovery.contains(fp)
@@ -1802,7 +1821,7 @@ impl<B: PlatformBackend> Controller<B> {
             let Some(mut entry) = self.settle_queue.remove(&id) else {
                 continue;
             };
-            let (fp, observed) = match self.observed_placement(id, entry.transferred) {
+            let (fp, observed) = match self.observed_placement(id, entry.verify_float) {
                 Ok(observation) => observation,
                 // The overlay still stands in for it. It has to be right once it shows up.
                 Err(_) if self.late.contains(id) => {
@@ -1865,9 +1884,9 @@ impl<B: PlatformBackend> Controller<B> {
             }
 
             if entry.corrected_once {
-                // Some fixed-size windows enforce their own size after WM_DPICHANGED.
-                // Remember the actual frame without requesting another resize.
-                if entry.transferred && self.model.accept_float_bounds(id, observed) {
+                // Floating windows can enforce their own frame (DPI scaling, cell snapping,
+                // or app-enforced minimums). Remember the actual frame instead of looping.
+                if entry.verify_float && self.model.accept_float_bounds(id, observed) {
                     actions.push(SettleAction::FloatAdjusted { window: id });
                     continue;
                 }
@@ -1891,7 +1910,7 @@ impl<B: PlatformBackend> Controller<B> {
             }
 
             // Bounded single retry: apply final bounds once and mark `corrected_once = true`.
-            let result = if entry.transferred
+            let result = if entry.preserve_float_size
                 && matches!(
                     self.model.window(id).map(|w| w.mode),
                     Some(WindowMode::Floating { .. })

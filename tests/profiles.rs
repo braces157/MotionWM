@@ -279,11 +279,26 @@ fn floating_window_moves_by_step_and_can_snap_at_100_percent_without_moving_its_
     model.move_direction(Direction::Up).unwrap();
     assert_eq!(tile(&model, 2), Rect::new(151, 5, 300, 200));
 
-    // Setting 100% restores edge-snapping in a single step.
+    // Setting 100% restores edge-snapping in a single step, including for oversized floats.
     model.set_floating_move_step_percent(100);
     model.move_direction(Direction::Right).unwrap();
     assert_eq!(tile(&model, 2), Rect::new(915, 5, 300, 200));
     assert_eq!(tile(&model, 1), before);
+
+    model
+        .open_window(
+            WindowId(3),
+            None,
+            None,
+            None,
+            Some(Rect::new(5, 5, 2500, 200)),
+        )
+        .unwrap();
+    // Usable x = 5..1215; float_to_edge keeps Left at 5 and snaps Right to 1215 - 2500 = -1285.
+    model.move_direction(Direction::Left).unwrap();
+    assert_eq!(tile(&model, 3).x, 5);
+    model.move_direction(Direction::Right).unwrap();
+    assert_eq!(tile(&model, 3).x, 1215 - 2500);
 }
 
 #[test]
@@ -332,6 +347,28 @@ fn floating_window_resizes_around_center_and_respects_bounds_and_minimums() {
     assert_eq!(tile(&model, 2).x, 5);
     assert_eq!(tile(&model, 2).width, 1210);
     assert_eq!(tile(&model, 1), sibling_before);
+
+    // Tiny window below both floor and app minimum: shrinking stays a no-op, while growing
+    // reaches at least the known app minimum instead of leaving an unreachable intermediate size.
+    model
+        .open_window(
+            WindowId(3),
+            None,
+            None,
+            None,
+            Some(Rect::new(400, 300, 100, 70)),
+        )
+        .unwrap();
+    model.set_min_size(WindowId(3), Some((260, 180))).unwrap();
+    model.resize_focused(ResizeAxis::Width, -5).unwrap();
+    model.resize_focused(ResizeAxis::Height, -5).unwrap();
+    assert_eq!(tile(&model, 3), Rect::new(400, 300, 100, 70));
+    // 5% of 1210 = 61 px (100 + 61 = 161 < 260), so growing clamps directly up to 260.
+    model.resize_focused(ResizeAxis::Width, 5).unwrap();
+    assert_eq!(tile(&model, 3).width, 260);
+    // 5% of 810 = 41 px (70 + 41 = 111 < 180), so growing clamps directly up to 180.
+    model.resize_focused(ResizeAxis::Height, 5).unwrap();
+    assert_eq!(tile(&model, 3).height, 180);
 }
 
 #[test]

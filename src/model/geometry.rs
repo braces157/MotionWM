@@ -288,13 +288,16 @@ impl WorkspaceModel {
                 crate::layout::scale_logical_px(80, dpi).max(1),
             ),
         };
-        let min_span = app_min.max(floor).min(cur).max(1);
         let max_span = usable_span.max(cur);
-        let sign = i64::from(delta_percent.signum());
         let mag =
             ((i64::from(usable_span) * i64::from(delta_percent.unsigned_abs()) + 50) / 100).max(1);
-        let next =
-            (i64::from(cur) + sign * mag).clamp(i64::from(min_span), i64::from(max_span)) as i32;
+        let next = if delta_percent > 0 {
+            let grow_min = app_min.min(max_span).max(1);
+            (i64::from(cur) + mag).clamp(i64::from(grow_min), i64::from(max_span)) as i32
+        } else {
+            let min_span = app_min.max(floor).min(cur).max(1);
+            (i64::from(cur) - mag).clamp(i64::from(min_span), i64::from(max_span)) as i32
+        };
         if next == cur {
             return Ok(());
         }

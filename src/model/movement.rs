@@ -225,6 +225,9 @@ impl WorkspaceModel {
         if let Some(entry) = self.windows.get_mut(&id) {
             if managed.monitor != dst_mon {
                 entry.mode.relocate_float(src_usable, dst_usable);
+                if matches!(entry.mode, WindowMode::Floating { .. }) {
+                    entry.min_size = None;
+                }
             }
             if let Some(mode) = demoted {
                 entry.mode = mode;
@@ -590,9 +593,15 @@ impl WorkspaceModel {
             WindowMode::NativeFullscreen { .. } => return Ok(()),
             _ => {
                 // In the style of Niri, one key does both: step toward the edge, and from there
-                // to the next display.
+                // to the next display. Setting 100% preserves exact single-step edge snapping.
                 let stays = !self.monitors[monitor].options.is_niri();
-                if promote && (self.step_float(focused, direction) || stays) {
+                let moved = promote
+                    && if self.floating_move_step_percent >= 100 {
+                        self.float_to_edge(focused, direction)
+                    } else {
+                        self.step_float(focused, direction)
+                    };
+                if promote && (moved || stays) {
                     return Ok(());
                 }
                 if let Some(adj) = self.adjacent_monitor(monitor, direction) {
@@ -778,6 +787,7 @@ impl WorkspaceModel {
                 dst_ws.floating.push(fl);
                 if let Some(w) = self.windows.get_mut(&fl) {
                     w.mode.relocate_float(removed.usable_rect, fallback_usable);
+                    w.min_size = None;
                     w.monitor = fallback_idx;
                 }
                 migrated += 1;

@@ -286,6 +286,14 @@ impl Session {
                         return false;
                     }
                     mode.relocate_float(screen.area, mon.usable_rect);
+                    if matches!(mode, WindowMode::Floating { .. })
+                        && live
+                            .monitors
+                            .get(win.monitor)
+                            .is_none_or(|old_mon| old_mon.spec.dpi != mon.spec.dpi)
+                    {
+                        win.min_size = None;
+                    }
                     win.mode = mode;
                     win.monitor = index;
                     win.workspace = (i + 1) as u8;
@@ -423,12 +431,17 @@ impl Disconnected {
             .copied()
             .collect();
         extra.sort_by_key(|w| (w.monitor, w.workspace, w.id));
-        for w in extra {
+        for mut w in extra {
             let index = keys
                 .iter()
                 .position(|k| k == &old_keys[w.monitor])
                 .unwrap_or(primary);
             let home = &old.monitors[w.monitor];
+            if matches!(w.mode, WindowMode::Floating { .. })
+                && home.spec.dpi != next.monitors[index].spec.dpi
+            {
+                w.min_size = None;
+            }
             let ws = home.workspaces.get(usize::from(w.workspace - 1));
             let above = ws.is_some_and(|ws| ws.above_fullscreen.contains(&w.id));
             next.append_unmatched(w, index, w.workspace, home.usable_rect, above);

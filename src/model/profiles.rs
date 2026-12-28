@@ -350,6 +350,9 @@ impl WorkspaceModel {
                 self.monitors[w.monitor].usable_rect,
                 self.monitors[target].usable_rect,
             );
+            if matches!(w.mode, WindowMode::Floating { .. }) {
+                w.min_size = None;
+            }
             w.monitor = target;
             w.workspace = (ws + 1) as u8;
         }

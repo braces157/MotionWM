@@ -17,7 +17,7 @@ Edit the existing `[motion]` section in the [configuration](../config.example.to
 | `move_and_follow_ms` | 145 | Moving an app to another workspace on the same display |
 | `monitor_transfer_ms` | 220 | Moving an app to another display |
 | `open_ms` | 170 | Opening an app |
-| `small_adjustment_ms` | 75 | Keyboard resize and return after dragging a tiled app. The steps of a key that stays down take at least 110 ms, so that they [run into each other](#while-a-resize-key-stays-down). |
+| `small_adjustment_ms` | 75 | Keyboard resize, keyboard floating window moves, and return after dragging a tiled app. The steps of a key that stays down take at least 110 ms, so that they [run into each other](#while-a-resize-key-stays-down). |
 | `swap_ms` | Inherits `reflow_or_swap_ms`; example sets 165 | Same-size tile exchanges on one workspace. A one-pixel rounding difference is allowed. |
 | `reflow_or_swap_ms` | 180 | Rearranging tiles, changing profiles, and expanding the remaining tiles after a close. Also when a bar takes or gives back room, after a pause, after a reload with other gaps, and when MotionWM starts |
 | `border_ms` | 250 | The color of the borders when the focus moves to another window |

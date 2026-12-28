@@ -1022,12 +1022,13 @@ mod tests {
 
     #[test]
     fn switcher_cover_only_covers_displays_with_hidden_windows() {
-        let (_turn, mut session) = session_beside();
+        let mut session = session("tile");
         let area = session.area();
         let place = Rect::new(area.x + 200, area.y + 100, 420, 260);
-        let first = App::normal(place);
-        assert_eq!(session.opens(&first), WindowMode::Tiling);
-        session.turn_for(900);
+        let first = App::new(place);
+        first.show();
+        session.window_shown(first.id(), false, session.now());
+        session.turn_for(1_200);
 
         // No hidden workspaces or off-screen columns -> switcher cover leaves display uncovered.
         session.cover_displays_with_away(session.now());
@@ -1041,11 +1042,11 @@ mod tests {
             },
             session.now(),
         ));
-        session.turn_for(900);
-        let second = App::normal(place);
-        assert_eq!(session.opens(&second), WindowMode::Tiling);
-        session.turn_for(900);
-        second.come_to_front();
+        session.turn_for(1_200);
+        let second = App::new(place);
+        second.show();
+        session.window_shown(second.id(), false, session.now());
+        session.turn_for(1_200);
 
         // Now workspace 1 has a hidden window -> switcher cover raises standby overlay.
         session.cover_displays_with_away(session.now());

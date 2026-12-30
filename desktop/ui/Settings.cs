@@ -384,20 +384,44 @@ namespace MotionWM.Desktop
 
         async void ReloadAppClick()
         {
+            await ReloadAppWithPromptAsync(
+                delegate
+                {
+                    return MessageBox.Show(this,
+                        "Save and apply your unsaved changes before reloading MotionWM?\n\nChoose No to discard them and reload.",
+                        Text, MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
+                },
+                ConfigStore.Validate,
+                ConfigStore.ReloadApp);
+        }
+
+        internal async Task ReloadAppWithPromptAsync(
+            Func<DialogResult> confirmUnsaved,
+            Func<string, string, string, bool, Task<string>> validator,
+            Func<Task<string>> reloader)
+        {
             if (busy) return;
             if (Dirty)
             {
-                DialogResult answer = MessageBox.Show(this,
-                    "Save and apply your unsaved changes before reloading MotionWM?",
-                    Text, MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
+                DialogResult answer = confirmUnsaved();
                 if (answer == DialogResult.Cancel) return;
                 if (answer == DialogResult.Yes)
                 {
-                    await ValidateAndSaveAsync(true, ConfigStore.Validate);
+                    await ValidateAndSaveAsync(true, validator);
                     if (Dirty) return;
                 }
+                else if (answer == DialogResult.No)
+                {
+                    try
+                    {
+                        original = document.Text = ConfigStore.Read(path);
+                        Navigate(page);
+                    }
+                    catch (Exception ex) { Error(ex); return; }
+                }
+                else return;
             }
-            await ReloadAppAsync(ConfigStore.ReloadApp);
+            await ReloadAppAsync(reloader);
         }
 
         internal async Task ReloadAppAsync(Func<Task<string>> reloader)

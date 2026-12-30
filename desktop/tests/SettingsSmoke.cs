@@ -1,9 +1,11 @@
 using System;
+using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using MotionWM.Desktop;
@@ -11,8 +13,64 @@ using MotionWM.Desktop;
 static class SettingsSmoke
 {
     const int EM_GETCUEBANNER = 0x1502;
+    const int WM_CLOSE = 0x0010;
+    delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr lParam);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     static extern IntPtr SendMessage(IntPtr hwnd, int msg, StringBuilder wParam, int lParam);
+    [DllImport("user32.dll")]
+    static extern bool EnumWindows(EnumWindowsProc proc, IntPtr lParam);
+    [DllImport("user32.dll")]
+    static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint processId);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern int GetClassName(IntPtr hwnd, StringBuilder buffer, int maxCount);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern int GetWindowText(IntPtr hwnd, StringBuilder buffer, int maxCount);
+    [DllImport("user32.dll")]
+    static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")]
+    static extern bool PostMessage(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam);
+
+    static bool CloseModalWithTitle(uint targetPid, string expectedTitle)
+    {
+        bool closed = false;
+        EnumWindows(delegate(IntPtr hwnd, IntPtr lParam)
+        {
+            uint pid;
+            GetWindowThreadProcessId(hwnd, out pid);
+            if (pid != targetPid || !IsWindowVisible(hwnd)) return true;
+            var cls = new StringBuilder(64);
+            GetClassName(hwnd, cls, cls.Capacity);
+            if (cls.ToString() != "#32770") return true;
+            var title = new StringBuilder(256);
+            GetWindowText(hwnd, title, title.Capacity);
+            if (title.ToString() != expectedTitle) return true;
+            PostMessage(hwnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+            closed = true;
+            return false;
+        }, IntPtr.Zero);
+        return closed;
+    }
+
+    static bool RunDismissingErrorDialog(string expectedTitle, Action action)
+    {
+        uint pid = (uint)Process.GetCurrentProcess().Id;
+        int dismissed = 0;
+        int ticking = 0;
+        using (var timer = new System.Threading.Timer(delegate(object state)
+        {
+            if (Interlocked.CompareExchange(ref ticking, 1, 0) != 0) return;
+            try
+            {
+                if (CloseModalWithTitle(pid, expectedTitle))
+                    Interlocked.Increment(ref dismissed);
+            }
+            finally { Interlocked.Exchange(ref ticking, 0); }
+        }, null, 25, 25))
+        {
+            action();
+        }
+        return Volatile.Read(ref dismissed) > 0;
+    }
 
     static string CueOf(TextBox box)
     {
@@ -294,6 +352,101 @@ static class SettingsSmoke
                 saveBtn.Enabled &&
                 f.Controls.Find("border_radius", true).Length == 1,
                 "in-flight edit stays dirty against submitted snapshot and deferred same-page refresh executes");
+            origField.SetValue(f, original);
+            doc.Text = original;
+
+            // ReloadAppWithPromptAsync handles Cancel, No (discard), Yes (save succeeds), and Yes (save fails).
+            f.Navigate(1);
+            var promptBorder = Find<NumericUpDown>(f, "border_width");
+            promptBorder.Controls[1].Text = "5";
+            Check(saveBtn.Enabled && doc.Text != original, "setup dirty state for ReloadAppWithPromptAsync tests");
+
+            bool cancelValidatorRan = false;
+            bool cancelReloaderRan = false;
+            f.ReloadAppWithPromptAsync(
+                delegate { return DialogResult.Cancel; },
+                delegate(string p, string oldText, string newText, bool apply)
+                {
+                    cancelValidatorRan = true;
+                    return Task.FromResult<string>(null);
+                },
+                delegate
+                {
+                    cancelReloaderRan = true;
+                    return Task.FromResult<string>(null);
+                }).GetAwaiter().GetResult();
+            Check(!cancelValidatorRan && !cancelReloaderRan &&
+                doc.Get("appearance", "border_width", "") == "5" && saveBtn.Enabled,
+                "ReloadAppWithPromptAsync Cancel skips validator and reloader and keeps edits dirty");
+
+            bool noValidatorRan = false;
+            bool noReloaderRan = false;
+            f.ReloadAppWithPromptAsync(
+                delegate { return DialogResult.No; },
+                delegate(string p, string oldText, string newText, bool apply)
+                {
+                    noValidatorRan = true;
+                    return Task.FromResult<string>(null);
+                },
+                delegate
+                {
+                    noReloaderRan = true;
+                    return Task.FromResult<string>(null);
+                }).GetAwaiter().GetResult();
+            Check(!noValidatorRan && noReloaderRan &&
+                doc.Text == original && !saveBtn.Enabled,
+                "ReloadAppWithPromptAsync No discards unsaved edits, reloads from disk, and runs reloader");
+
+            f.Navigate(1);
+            Find<NumericUpDown>(f, "border_width").Controls[1].Text = "6";
+            bool yesValidatorRan = false;
+            bool yesApply = false;
+            bool yesReloaderRan = false;
+            f.ReloadAppWithPromptAsync(
+                delegate { return DialogResult.Yes; },
+                delegate(string p, string oldText, string newText, bool apply)
+                {
+                    yesValidatorRan = true;
+                    yesApply = apply;
+                    return Task.FromResult<string>(null);
+                },
+                delegate
+                {
+                    yesReloaderRan = true;
+                    return Task.FromResult<string>(null);
+                }).GetAwaiter().GetResult();
+            Check(yesValidatorRan && yesApply && yesReloaderRan && !saveBtn.Enabled,
+                "ReloadAppWithPromptAsync Yes with valid save applies, clears dirty state, and runs reloader");
+
+            origField.SetValue(f, original);
+            doc.Text = original;
+            f.Navigate(1);
+            Find<NumericUpDown>(f, "border_width").Controls[1].Text = "8";
+            string dirtyBeforeFail = doc.Text;
+            bool failValidatorRan = false;
+            bool failReloaderRan = false;
+            bool dismissedError = RunDismissingErrorDialog(f.Text, delegate
+            {
+                f.ReloadAppWithPromptAsync(
+                    delegate { return DialogResult.Yes; },
+                    delegate(string p, string oldText, string newText, bool apply)
+                    {
+                        failValidatorRan = true;
+                        var failed = new TaskCompletionSource<string>();
+                        failed.SetException(new InvalidDataException("simulated reload save failure"));
+                        return failed.Task;
+                    },
+                    delegate
+                    {
+                        failReloaderRan = true;
+                        return Task.FromResult<string>(null);
+                    }).GetAwaiter().GetResult();
+            });
+            Check(failValidatorRan && !failReloaderRan &&
+                doc.Text == dirtyBeforeFail && saveBtn.Enabled &&
+                (string)origField.GetValue(f) == original && dismissedError,
+                "ReloadAppWithPromptAsync Yes with failing validator skips reloader and keeps edits dirty");
+
             origField.SetValue(f, original);
             doc.Text = original;
 

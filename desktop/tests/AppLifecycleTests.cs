@@ -1,7 +1,10 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Reflection;
 using System.Text;
+using System.Threading;
 
 static class AppLifecycleTests
 {
@@ -26,6 +29,9 @@ static class AppLifecycleTests
         Check(AppLifecycle.StartSignal == @"Local\MotionWMTray.Start", "start signal constant");
         Check(AppLifecycle.ExitSignal == @"Local\MotionWMTray.Exit", "exit signal constant");
         Check(AppLifecycle.ReloadSignal == @"Local\MotionWMTray.Reload", "reload signal constant");
+        Check(AppLifecycle.ExitCodeAccessDenied == 2, "exit code access denied constant");
+        Check(AppLifecycle.ExitCodeAccountMismatch == 3, "exit code account mismatch constant");
+        Check(AppLifecycle.ExitCodeCancelled == 4, "exit code cancelled constant");
 
         Check(!AppLifecycle.ReadAlwaysRunAsAdmin(Path.Combine(root, "missing.toml")), "missing file defaults to false");
         Check(!AppLifecycle.ReadAlwaysRunAsAdmin(null) && !AppLifecycle.ReadAlwaysRunAsAdmin(""), "empty path defaults to false");
@@ -217,46 +223,214 @@ static class AppLifecycleTests
         Check(threw, "WriteAlwaysRunAsAdmin rejects null path");
     }
 
+    static void AdminSafetyTests(string root)
+    {
+        string[] supported = {
+            null,
+            "",
+            "[app]\nalways_run_as_admin = false\n",
+            "app.always_run_as_admin = false\n",
+            "app = { always_run_as_admin = false }\n",
+            "[bar_compat]\ntrusted_clients = [\n  \"a.exe\",\n]\n[app]\nalways_run_as_admin = false\n"
+        };
+        for (int i = 0; i < supported.Length; ++i)
+            Check(AppLifecycle.CanSafelyEditAdmin(supported[i]), "CanSafelyEditAdmin accepts supported sample " + i);
+
+        string[][] rejected = {
+            new string[] { "multiline literal string with fake [app]",
+                "[input]\nbare_win_message = '''\n[app]\nalways_run_as_admin = false\n'''\n" },
+            new string[] { "multiline basic string with fake [app]",
+                "[input]\nbare_win_message = \"\"\"\n[app]\nalways_run_as_admin = false\n\"\"\"\n" },
+            new string[] { "escaped quoted table header",
+                "[\"a\\u0070p\"]\nalways_run_as_admin = true\n" },
+            new string[] { "double-quoted table header",
+                "[\"app\"]\nalways_run_as_admin = false\n" },
+            new string[] { "single-quoted table header",
+                "['app']\nalways_run_as_admin = false\n" },
+            new string[] { "escaped quoted key",
+                "[app]\n\"always\\u005frun_as_admin\" = false\n" },
+            new string[] { "duplicate empty [app] sections",
+                "[app]\n[app]\n" },
+            new string[] { "duplicate [app] sections with key",
+                "[app]\nalways_run_as_admin = false\n[app]\n" },
+            new string[] { "conflicting dotted and [app] table",
+                "app.always_run_as_admin = false\n[app]\n" },
+            new string[] { "unclosed bracket array",
+                "[bar_compat]\ntrusted_clients = [\n  \"a.exe\",\n" }
+        };
+
+        for (int i = 0; i < rejected.Length; ++i)
+        {
+            string label = rejected[i][0];
+            string toml = rejected[i][1];
+            Check(!AppLifecycle.CanSafelyEditAdmin(toml), "CanSafelyEditAdmin rejects " + label);
+            bool threw = false;
+            try { AppLifecycle.SetAlwaysRunAsAdminText(toml, true); }
+            catch (InvalidOperationException) { threw = true; }
+            Check(threw, "SetAlwaysRunAsAdminText throws for " + label);
+        }
+
+        string safetyDir = Path.Combine(root, "safety");
+        Directory.CreateDirectory(safetyDir);
+        string unsupportedPath = ConfigFile(safetyDir, "unsupported.toml", rejected[0][1]);
+        bool writeThrew = false;
+        try { AppLifecycle.WriteAlwaysRunAsAdmin(unsupportedPath, true); }
+        catch (InvalidOperationException) { writeThrew = true; }
+        Check(writeThrew, "WriteAlwaysRunAsAdmin rejects unsupported TOML");
+        Check(File.ReadAllText(unsupportedPath, Encoding.UTF8) == rejected[0][1],
+            "WriteAlwaysRunAsAdmin leaves unsupported file untouched");
+        Check(Directory.GetFiles(safetyDir, "*.tmp").Length == 0,
+            "WriteAlwaysRunAsAdmin leaves no .tmp file on rejected TOML");
+
+        string fallbackPath = ConfigFile(safetyDir, "fallback.toml", "[app]\nalways_run_as_admin = false\n");
+        AppLifecycle.WriteAlwaysRunAsAdmin(fallbackPath, true, null);
+        Check(AppLifecycle.ReadAlwaysRunAsAdmin(fallbackPath), "WriteAlwaysRunAsAdmin succeeds with null enginePath");
+        AppLifecycle.WriteAlwaysRunAsAdmin(fallbackPath, false, Path.Combine(safetyDir, "missing-motionwm.exe"));
+        Check(!AppLifecycle.ReadAlwaysRunAsAdmin(fallbackPath), "WriteAlwaysRunAsAdmin succeeds with missing enginePath");
+        Check(Directory.GetFiles(safetyDir, "*.tmp").Length == 0, "no .tmp left after missing-engine fallback");
+
+        string selfExe = Assembly.GetExecutingAssembly().Location;
+        string badValidatedContent = "[app]\nalways_run_as_admin = false\n[layout]\nstyle = \"invalid_marker\"\n";
+        string stubFailPath = ConfigFile(safetyDir, "stub-fail.toml", badValidatedContent);
+        string stubError = null;
+        try { AppLifecycle.WriteAlwaysRunAsAdmin(stubFailPath, true, selfExe); }
+        catch (InvalidOperationException ex) { stubError = ex.Message; }
+        Check(stubError != null && stubError.IndexOf("simulated validation error", StringComparison.Ordinal) >= 0,
+            "WriteAlwaysRunAsAdmin surfaces engine config-check failure");
+        Check(File.ReadAllText(stubFailPath, Encoding.UTF8) == badValidatedContent,
+            "WriteAlwaysRunAsAdmin leaves original file untouched when config-check fails");
+        Check(Directory.GetFiles(safetyDir, "*.tmp").Length == 0,
+            "WriteAlwaysRunAsAdmin removes .tmp file when config-check fails");
+
+        string stubPassPath = ConfigFile(safetyDir, "stub-pass.toml", "[app]\nalways_run_as_admin = false\n");
+        AppLifecycle.WriteAlwaysRunAsAdmin(stubPassPath, true, selfExe);
+        Check(AppLifecycle.ReadAlwaysRunAsAdmin(stubPassPath),
+            "WriteAlwaysRunAsAdmin replaces file when config-check succeeds");
+        Check(Directory.GetFiles(safetyDir, "*.tmp").Length == 0,
+            "WriteAlwaysRunAsAdmin leaves no .tmp file when config-check succeeds");
+
+        string enginePath = FindEngineBinary();
+        if (enginePath != null)
+        {
+            string badEngineToml = "[layout]\nstyle = \"bogus\"\n";
+            string badEnginePath = ConfigFile(safetyDir, "engine-fail.toml", badEngineToml);
+            bool engineRejected = false;
+            try { AppLifecycle.WriteAlwaysRunAsAdmin(badEnginePath, true, enginePath); }
+            catch (InvalidOperationException) { engineRejected = true; }
+            Check(engineRejected, "WriteAlwaysRunAsAdmin rejects invalid TOML via real motionwm.exe config-check");
+            Check(File.ReadAllText(badEnginePath, Encoding.UTF8) == badEngineToml,
+                "WriteAlwaysRunAsAdmin leaves original file untouched on real config-check failure");
+            Check(Directory.GetFiles(safetyDir, "*.tmp").Length == 0,
+                "WriteAlwaysRunAsAdmin removes .tmp file on real config-check failure");
+        }
+    }
+
+    static string FindEngineBinary()
+    {
+        string[] bases = {
+            Directory.GetCurrentDirectory(),
+            Path.GetDirectoryName(Directory.GetCurrentDirectory())
+        };
+        string[] relative = {
+            Path.Combine("target", "release", "motionwm.exe"),
+            Path.Combine("target", "debug", "motionwm.exe")
+        };
+        for (int b = 0; b < bases.Length; ++b)
+        {
+            if (String.IsNullOrEmpty(bases[b])) continue;
+            for (int r = 0; r < relative.Length; ++r)
+            {
+                string candidate = Path.Combine(bases[b], relative[r]);
+                if (File.Exists(candidate)) return candidate;
+            }
+        }
+        return null;
+    }
+
+    static string[] SplitCommandLine(string commandLine)
+    {
+        var parts = new List<string>();
+        var current = new StringBuilder();
+        bool inQuotes = false;
+        bool hasToken = false;
+        for (int i = 0; i < commandLine.Length; ++i)
+        {
+            char c = commandLine[i];
+            if (c == '"')
+            {
+                inQuotes = !inQuotes;
+                hasToken = true;
+            }
+            else if (!inQuotes && Char.IsWhiteSpace(c))
+            {
+                if (hasToken)
+                {
+                    parts.Add(current.ToString());
+                    current.Length = 0;
+                    hasToken = false;
+                }
+            }
+            else
+            {
+                current.Append(c);
+                hasToken = true;
+            }
+        }
+        if (hasToken) parts.Add(current.ToString());
+        return parts.ToArray();
+    }
+
     static void ArgsTests()
     {
         TrayLaunchOptions empty = AppLifecycle.ParseArgs(null);
         Check(!empty.Exit && !empty.Reload && empty.WaitPid == 0 && !empty.ElevatedRelaunch
-            && !empty.SyncStartup && !empty.InstallStartupTask && empty.ExpectedSid == null,
+            && !empty.SyncStartup && !empty.InstallStartupTask && empty.ExpectedSid == null
+            && empty.HandoffEvent == null,
             "ParseArgs handles null array");
 
         empty = AppLifecycle.ParseArgs(new string[0]);
         Check(!empty.Exit && !empty.Reload && empty.WaitPid == 0 && !empty.ElevatedRelaunch
-            && !empty.SyncStartup && !empty.InstallStartupTask && empty.ExpectedSid == null,
+            && !empty.SyncStartup && !empty.InstallStartupTask && empty.ExpectedSid == null
+            && empty.HandoffEvent == null,
             "ParseArgs handles empty array");
 
         TrayLaunchOptions all = AppLifecycle.ParseArgs(new string[] {
             "--exit", "--reload", "--wait-pid", "4321",
             "--elevated-relaunch", "--sync-startup",
-            "--install-startup-task", "--expected-sid", "S-1-5-21-123-456-789-1001"
+            "--install-startup-task", "--expected-sid", "S-1-5-21-123-456-789-1001",
+            "--handoff-event", @"Local\MotionWMTray.Handoff.abc"
         });
         Check(all.Exit && all.Reload && all.WaitPid == 4321 && all.ElevatedRelaunch
             && all.SyncStartup && all.InstallStartupTask
-            && all.ExpectedSid == "S-1-5-21-123-456-789-1001",
+            && all.ExpectedSid == "S-1-5-21-123-456-789-1001"
+            && all.HandoffEvent == @"Local\MotionWMTray.Handoff.abc",
             "ParseArgs parses all supported flags");
 
         TrayLaunchOptions bad = AppLifecycle.ParseArgs(new string[] {
             "--unknown", null, "", "--wait-pid", "0", "--reload",
-            "--wait-pid", "-9", "--wait-pid", "abc", "--expected-sid"
+            "--wait-pid", "-9", "--wait-pid", "abc", "--expected-sid", "--handoff-event"
         });
-        Check(bad.WaitPid == 0 && bad.Reload && bad.ExpectedSid == null,
+        Check(bad.WaitPid == 0 && bad.Reload && bad.ExpectedSid == null && bad.HandoffEvent == null,
             "ParseArgs ignores invalid/malformed args without throwing");
 
         TrayLaunchOptions dangling = AppLifecycle.ParseArgs(new string[] { "--wait-pid", "--sync-startup" });
         Check(dangling.WaitPid == 0 && dangling.SyncStartup, "ParseArgs does not swallow flag after --wait-pid");
 
+        TrayLaunchOptions danglingHandoff = AppLifecycle.ParseArgs(new string[] { "--handoff-event", "--sync-startup" });
+        Check(danglingHandoff.HandoffEvent == null && danglingHandoff.SyncStartup,
+            "ParseArgs does not swallow flag after --handoff-event");
+
         Check(AppLifecycle.BuildRelaunchArgs(0, false, false) == "", "BuildRelaunchArgs empty when nothing set");
         Check(AppLifecycle.BuildRelaunchArgs(-5, false, false) == "", "BuildRelaunchArgs ignores negative pid");
+        Check(AppLifecycle.BuildRelaunchArgs(0, false, false, null, "") == "",
+            "5-arg BuildRelaunchArgs omits empty expectedSid and handoffEvent");
 
         string built = AppLifecycle.BuildRelaunchArgs(1234, true, true);
         Check(built == "--wait-pid 1234 --elevated-relaunch --sync-startup", "BuildRelaunchArgs formats all flags");
         TrayLaunchOptions roundTrip = AppLifecycle.ParseArgs(built.Split(' '));
         Check(roundTrip.WaitPid == 1234 && roundTrip.ElevatedRelaunch && roundTrip.SyncStartup
-            && !roundTrip.Exit && !roundTrip.Reload && !roundTrip.InstallStartupTask,
+            && !roundTrip.Exit && !roundTrip.Reload && !roundTrip.InstallStartupTask
+            && roundTrip.ExpectedSid == null && roundTrip.HandoffEvent == null,
             "BuildRelaunchArgs round-trips through ParseArgs");
 
         string builtPartial = AppLifecycle.BuildRelaunchArgs(99, false, true);
@@ -264,6 +438,41 @@ static class AppLifecycleTests
         TrayLaunchOptions rtPartial = AppLifecycle.ParseArgs(builtPartial.Split(' '));
         Check(rtPartial.WaitPid == 99 && !rtPartial.ElevatedRelaunch && rtPartial.SyncStartup,
             "partial BuildRelaunchArgs round-trips through ParseArgs");
+
+        string sid = "S-1-5-21-123-456-789-1001";
+        string handoff = @"Local\MotionWMTray.Handoff." + Guid.NewGuid().ToString("N");
+        string builtFull = AppLifecycle.BuildRelaunchArgs(5678, true, true, sid, handoff);
+        Check(builtFull == "--wait-pid 5678 --elevated-relaunch --sync-startup --expected-sid \"" + sid + "\" --handoff-event \"" + handoff + "\"",
+            "5-arg BuildRelaunchArgs formats expectedSid and handoffEvent");
+        TrayLaunchOptions rtFull = AppLifecycle.ParseArgs(SplitCommandLine(builtFull));
+        Check(rtFull.WaitPid == 5678 && rtFull.ElevatedRelaunch && rtFull.SyncStartup
+            && rtFull.ExpectedSid == sid && rtFull.HandoffEvent == handoff,
+            "5-arg BuildRelaunchArgs round-trips through ParseArgs");
+    }
+
+    static void SidAndHandoffTests()
+    {
+        string sid = AppLifecycle.CurrentUserSid();
+        Check(!String.IsNullOrEmpty(sid) && sid.StartsWith("S-", StringComparison.Ordinal),
+            "CurrentUserSid returns non-empty Windows SID");
+        Check(AppLifecycle.MatchesExpectedSid(null), "MatchesExpectedSid(null) returns true");
+        Check(AppLifecycle.MatchesExpectedSid(""), "MatchesExpectedSid(\"\") returns true");
+        Check(AppLifecycle.MatchesExpectedSid(sid), "MatchesExpectedSid(CurrentUserSid()) returns true");
+        Check(!AppLifecycle.MatchesExpectedSid("S-1-5-21-0-0-0-999999"),
+            "MatchesExpectedSid rejects mismatched SID");
+
+        Check(!AppLifecycle.SignalHandoffEvent(null), "SignalHandoffEvent(null) returns false");
+        Check(!AppLifecycle.SignalHandoffEvent(""), "SignalHandoffEvent(\"\") returns false");
+        string missingEvent = @"Local\MotionWMTray.Missing." + Guid.NewGuid().ToString("N");
+        Check(!AppLifecycle.SignalHandoffEvent(missingEvent), "SignalHandoffEvent returns false for missing event");
+
+        string realEvent = @"Local\MotionWMTray.TestHandoff." + Guid.NewGuid().ToString("N");
+        using (var handle = new EventWaitHandle(false, EventResetMode.ManualReset, realEvent))
+        {
+            Check(!handle.WaitOne(0), "temporary handoff event starts unsignaled");
+            Check(AppLifecycle.SignalHandoffEvent(realEvent), "SignalHandoffEvent returns true for live event");
+            Check(handle.WaitOne(0), "SignalHandoffEvent signals live EventWaitHandle");
+        }
     }
 
     static void WaitAndLaunchTests(string root)
@@ -307,6 +516,19 @@ static class AppLifecycleTests
 
     public static void Main(string[] args)
     {
+        if (args != null && args.Length >= 2 && String.Equals(args[0], "config-check", StringComparison.Ordinal))
+        {
+            string cfg = File.ReadAllText(args[1], Encoding.UTF8);
+            if (cfg.IndexOf("invalid_marker", StringComparison.Ordinal) >= 0)
+            {
+                Console.Error.WriteLine("simulated validation error");
+                Environment.ExitCode = 1;
+                return;
+            }
+            Environment.ExitCode = 0;
+            return;
+        }
+
         string root = Path.Combine(Path.GetTempPath(), "MotionWM-LifecycleTests-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
         try
@@ -314,7 +536,9 @@ static class AppLifecycleTests
             ReadTests(root);
             SetTextTests();
             WriteTests(root);
+            AdminSafetyTests(root);
             ArgsTests();
+            SidAndHandoffTests();
             WaitAndLaunchTests(root);
             Console.WriteLine("All " + passed + " lifecycle checks passed.");
         }

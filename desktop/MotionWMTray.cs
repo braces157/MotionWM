@@ -53,6 +53,7 @@ sealed class MotionWMTray : ApplicationContext
     bool reloading;
     bool disposed;
     bool updateBalloonShown;
+    bool lastAlwaysRunAsAdmin;
 
     [STAThread]
     static int Main(string[] args)
@@ -77,14 +78,29 @@ sealed class MotionWMTray : ApplicationContext
             int reloadResult = ReloadRunning();
             if (reloadResult >= 0) return reloadResult;
             bool reloadAdmin = AppLifecycle.ReadAlwaysRunAsAdmin(Config);
-            LaunchResult startResult = AppLifecycle.LaunchTrayProcess(
-                Application.ExecutablePath,
-                Application.StartupPath,
-                "",
-                reloadAdmin,
-                AutoUpdater.IsElevated());
-            return startResult.Status == LaunchStatus.Started ? 0 : 1;
+            bool reloadElevated = AutoUpdater.IsElevated();
+            LaunchResult startResult = reloadAdmin && !reloadElevated
+                ? AppLifecycle.LaunchElevatedWithHandoff(
+                    Application.ExecutablePath,
+                    Application.StartupPath,
+                    0,
+                    false,
+                    AppLifecycle.CurrentUserSid(),
+                    5000)
+                : AppLifecycle.LaunchTrayProcess(
+                    Application.ExecutablePath,
+                    Application.StartupPath,
+                    "",
+                    reloadAdmin,
+                    reloadElevated);
+            if (startResult.Status == LaunchStatus.Started) return 0;
+            if (startResult.Status == LaunchStatus.Cancelled) return AppLifecycle.ExitCodeCancelled;
+            return 1;
         }
+        if (!String.IsNullOrEmpty(opts.ExpectedSid) && !AppLifecycle.MatchesExpectedSid(opts.ExpectedSid))
+            return AppLifecycle.ExitCodeAccountMismatch;
+        if (!String.IsNullOrEmpty(opts.HandoffEvent))
+            AppLifecycle.SignalHandoffEvent(opts.HandoffEvent);
         PreferInteractivePriority();
         if (opts.WaitPid > 0)
             AppLifecycle.WaitForProcessExit(opts.WaitPid, 15000);
@@ -106,12 +122,16 @@ sealed class MotionWMTray : ApplicationContext
             {
                 if (wantAdmin && !isElevated && !opts.ElevatedRelaunch)
                 {
-                    LaunchResult signalLaunch = AppLifecycle.LaunchTrayProcess(
+                    string expectedSid = !String.IsNullOrEmpty(opts.ExpectedSid)
+                        ? opts.ExpectedSid
+                        : AppLifecycle.CurrentUserSid();
+                    LaunchResult signalLaunch = AppLifecycle.LaunchElevatedWithHandoff(
                         Application.ExecutablePath,
                         Application.StartupPath,
-                        AppLifecycle.BuildRelaunchArgs(opts.WaitPid, true, opts.SyncStartup),
-                        true,
-                        false);
+                        0,
+                        opts.SyncStartup,
+                        expectedSid,
+                        5000);
                     return signalLaunch.Status == LaunchStatus.Started ? 0 : 1;
                 }
                 return 0;
@@ -121,12 +141,13 @@ sealed class MotionWMTray : ApplicationContext
         string startupWarning = null;
         if (wantAdmin && !isElevated && !opts.ElevatedRelaunch)
         {
-            LaunchResult result = AppLifecycle.LaunchTrayProcess(
+            LaunchResult result = AppLifecycle.LaunchElevatedWithHandoff(
                 Application.ExecutablePath,
                 Application.StartupPath,
-                AppLifecycle.BuildRelaunchArgs(opts.WaitPid, true, opts.SyncStartup),
-                true,
-                false);
+                opts.WaitPid,
+                opts.SyncStartup,
+                AppLifecycle.CurrentUserSid(),
+                5000);
             if (result.Status == LaunchStatus.Started) return 0;
             if (result.Status == LaunchStatus.Cancelled) return 1;
             startupWarning = result.ErrorMessage ?? "MotionWM could not open as administrator and started normally instead.";
@@ -201,7 +222,7 @@ sealed class MotionWMTray : ApplicationContext
         }
         catch (UnauthorizedAccessException)
         {
-            return 2;
+            return AppLifecycle.ExitCodeAccessDenied;
         }
     }
 
@@ -258,6 +279,7 @@ sealed class MotionWMTray : ApplicationContext
     {
         this.syncStartup = syncStartup;
         this.startupWarning = startupWarning;
+        lastAlwaysRunAsAdmin = AppLifecycle.ReadAlwaysRunAsAdmin(Config);
         rest.Tick += delegate { GiveMemoryBack(); };
         tiling.Click += delegate { if (session == null) StartSession(); else StopSession(false); };
         pause.Click += delegate { Command("pause"); };
@@ -287,7 +309,7 @@ sealed class MotionWMTray : ApplicationContext
         {
             startup.Checked = File.Exists(StartupLink) || IsStartupTaskEnabled();
             runAsAdmin.Checked = AppLifecycle.ReadAlwaysRunAsAdmin(Config);
-            reloadApp.Enabled = !exiting && !reloading && tiling.Enabled;
+            reloadApp.Enabled = !exiting && !reloading && tiling.Enabled && !IsInstallerAlive();
             rest.Start();
         };
         menu.MenuItems.Add("Exit", delegate { StopSession(true); });
@@ -697,7 +719,7 @@ sealed class MotionWMTray : ApplicationContext
 
     async void ReloadApp(bool syncStartup)
     {
-        if (exiting || reloading || !tiling.Enabled) return;
+        if (exiting || reloading || !tiling.Enabled || IsInstallerAlive()) return;
         reloading = true;
         bool hadSession = session != null;
         tiling.Enabled = false;
@@ -734,11 +756,7 @@ sealed class MotionWMTray : ApplicationContext
             catch (Exception ex)
             {
                 reloading = false;
-                if (exiting)
-                {
-                    ExitThread();
-                    return;
-                }
+                exiting = false;
                 ResetUpdateCancellation();
                 RefreshUpdateMenu();
                 tiling.Enabled = true;
@@ -755,11 +773,7 @@ sealed class MotionWMTray : ApplicationContext
             if (session != null)
             {
                 reloading = false;
-                if (exiting)
-                {
-                    ExitThread();
-                    return;
-                }
+                exiting = false;
                 ResetUpdateCancellation();
                 RefreshUpdateMenu();
                 tiling.Enabled = true;
@@ -779,12 +793,43 @@ sealed class MotionWMTray : ApplicationContext
 
         bool wantAdmin = AppLifecycle.ReadAlwaysRunAsAdmin(Config);
         bool isElevated = AutoUpdater.IsElevated();
+        if (lastAlwaysRunAsAdmin && !wantAdmin && isElevated)
+        {
+            try
+            {
+                if (QueryStartupTaskState() == StartupTaskState.Enabled)
+                {
+                    SetStartupTaskEnabled(false);
+                    if (!File.Exists(StartupLink))
+                        EnsureStartupLink();
+                }
+                lastAlwaysRunAsAdmin = false;
+            }
+            catch (Exception ex)
+            {
+                ShowBalloon(5000, "MotionWM", "Could not update startup task: " + ex.Message, ToolTipIcon.Warning, false);
+            }
+        }
         int pid;
         using (var self = Process.GetCurrentProcess())
             pid = self.Id;
-        string relaunchArgs = AppLifecycle.BuildRelaunchArgs(pid, wantAdmin && !isElevated, syncStartup);
-        LaunchResult result = AppLifecycle.LaunchTrayProcess(
-            Application.ExecutablePath, Application.StartupPath, relaunchArgs, wantAdmin, isElevated);
+        LaunchResult result;
+        if (wantAdmin && !isElevated)
+        {
+            result = AppLifecycle.LaunchElevatedWithHandoff(
+                Application.ExecutablePath,
+                Application.StartupPath,
+                pid,
+                syncStartup,
+                AppLifecycle.CurrentUserSid(),
+                5000);
+        }
+        else
+        {
+            string relaunchArgs = AppLifecycle.BuildRelaunchArgs(pid, false, syncStartup);
+            result = AppLifecycle.LaunchTrayProcess(
+                Application.ExecutablePath, Application.StartupPath, relaunchArgs, wantAdmin, isElevated);
+        }
         if (result.Status == LaunchStatus.Started)
         {
             exiting = true;
@@ -1020,7 +1065,8 @@ sealed class MotionWMTray : ApplicationContext
             EnsureConfig();
             bool current = AppLifecycle.ReadAlwaysRunAsAdmin(Config);
             bool next = !current;
-            AppLifecycle.WriteAlwaysRunAsAdmin(Config, next);
+            AppLifecycle.WriteAlwaysRunAsAdmin(Config, next, Path.Combine(Application.StartupPath, "motionwm.exe"));
+            lastAlwaysRunAsAdmin = next;
             bool linkExists = File.Exists(StartupLink);
             StartupTaskState taskState = QueryStartupTaskState();
             bool startupEnabled = linkExists || taskState == StartupTaskState.Enabled;

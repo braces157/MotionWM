@@ -552,14 +552,12 @@ namespace MotionWM.Desktop
             };
             using (var p = Process.Start(info))
             {
-                if (!await Task.Run(() => p.WaitForExit(10000)))
-                {
-                    p.Kill();
-                    throw new TimeoutException("MotionWMTray.exe did not respond within 10 seconds.");
-                }
+                await Task.Run(() => p.WaitForExit());
                 if (p.ExitCode == 0) return null;
                 if (p.ExitCode == 2)
                     throw new UnauthorizedAccessException("MotionWM is running as administrator. Use Reload app from the tray icon.");
+                if (p.ExitCode == 4)
+                    throw new OperationCanceledException("Administrator elevation was cancelled.");
                 throw new InvalidOperationException("MotionWMTray.exe exited with code " + p.ExitCode + ".");
             }
         }

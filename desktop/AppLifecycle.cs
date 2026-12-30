@@ -8,6 +8,7 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text;
+using System.Threading;
 
 enum LaunchStatus { Started, Cancelled, Failed }
 
@@ -26,6 +27,7 @@ sealed class TrayLaunchOptions
     public bool SyncStartup { get; set; }
     public bool InstallStartupTask { get; set; }
     public string ExpectedSid { get; set; }
+    public string HandoffEvent { get; set; }
 }
 
 static class AppLifecycle
@@ -33,6 +35,9 @@ static class AppLifecycle
     public const string StartSignal = @"Local\MotionWMTray.Start";
     public const string ExitSignal = @"Local\MotionWMTray.Exit";
     public const string ReloadSignal = @"Local\MotionWMTray.Reload";
+    public const int ExitCodeAccessDenied = 2;
+    public const int ExitCodeAccountMismatch = 3;
+    public const int ExitCodeCancelled = 4;
 
     const int ErrorCancelled = 1223;
     const uint ProcessQueryInformation = 0x0400;
@@ -201,8 +206,159 @@ static class AppLifecycle
         return result;
     }
 
+    public static bool CanSafelyEditAdmin(string tomlText)
+    {
+        string reason;
+        return CanSafelyEditAdmin(tomlText, out reason);
+    }
+
+    static bool CanSafelyEditAdmin(string tomlText, out string reason)
+    {
+        reason = null;
+        if (String.IsNullOrEmpty(tomlText)) return true;
+        string source = tomlText[0] == '\uFEFF' ? tomlText.Substring(1) : tomlText;
+        if (source.IndexOf("'''", StringComparison.Ordinal) >= 0 ||
+            source.IndexOf("\"\"\"", StringComparison.Ordinal) >= 0)
+        {
+            reason = "This configuration uses multiline strings. Edit [app].always_run_as_admin in config.toml directly.";
+            return false;
+        }
+
+        List<TextLine> lines = SplitLines(source);
+        bool topLevel = true;
+        bool inApp = false;
+        int appTables = 0;
+        bool hasDottedApp = false;
+        bool hasInlineApp = false;
+        int bracketDepth = 0;
+
+        for (int i = 0; i < lines.Count; ++i)
+        {
+            string line = StripComment(lines[i].Text).Trim();
+            if (line.Length == 0) continue;
+            if (bracketDepth > 0)
+            {
+                bracketDepth = UpdateBracketDepth(line, bracketDepth);
+                continue;
+            }
+            if (line[0] == '[')
+            {
+                topLevel = false;
+                if (line.IndexOf('"') >= 0 || line.IndexOf('\'') >= 0)
+                {
+                    reason = "This configuration uses quoted table headers. Edit [app].always_run_as_admin in config.toml directly.";
+                    return false;
+                }
+                int close = line.IndexOf(']');
+                if (close != line.Length - 1)
+                {
+                    inApp = false;
+                    continue;
+                }
+                string inner = line.Substring(1, close - 1).Trim();
+                inApp = String.Equals(inner, "app", StringComparison.OrdinalIgnoreCase);
+                if (inApp) ++appTables;
+                continue;
+            }
+            int equals = FindUnquoted(line, '=');
+            if (equals < 0)
+            {
+                bracketDepth = UpdateBracketDepth(line, 0);
+                continue;
+            }
+            string rawKey = line.Substring(0, equals).Trim();
+            string rawValue = line.Substring(equals + 1).Trim();
+            if ((inApp || topLevel) && HasEscapedQuotedKey(rawKey))
+            {
+                reason = "This configuration uses escaped quoted keys. Edit [app].always_run_as_admin in config.toml directly.";
+                return false;
+            }
+            if (topLevel)
+            {
+                int dot = FindUnquoted(rawKey, '.');
+                if (dot >= 0)
+                {
+                    string prefix = Unquote(rawKey.Substring(0, dot).Trim());
+                    if (String.Equals(prefix, "app", StringComparison.OrdinalIgnoreCase))
+                        hasDottedApp = true;
+                }
+                else if (String.Equals(Unquote(rawKey), "app", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (rawValue.Length < 2 || rawValue[0] != '{' || rawValue[rawValue.Length - 1] != '}')
+                    {
+                        reason = "This configuration defines [app] in an unsupported form. Edit [app].always_run_as_admin in config.toml directly.";
+                        return false;
+                    }
+                    hasInlineApp = true;
+                }
+            }
+            bracketDepth = UpdateBracketDepth(rawValue, 0);
+        }
+
+        if (bracketDepth != 0)
+        {
+            reason = "This configuration has an unclosed array or inline table. Edit [app].always_run_as_admin in config.toml directly.";
+            return false;
+        }
+        int forms = (appTables > 0 ? 1 : 0) + (hasDottedApp ? 1 : 0) + (hasInlineApp ? 1 : 0);
+        if (appTables > 1 || forms > 1)
+        {
+            reason = "This configuration defines [app] in multiple places. Edit [app].always_run_as_admin in config.toml directly.";
+            return false;
+        }
+        return true;
+    }
+
+    static bool HasEscapedQuotedKey(string rawKey)
+    {
+        bool inDouble = false;
+        for (int i = 0; i < rawKey.Length; ++i)
+        {
+            char c = rawKey[i];
+            if (!inDouble)
+            {
+                if (c == '"') inDouble = true;
+            }
+            else
+            {
+                if (c == '\\') return true;
+                if (c == '"') inDouble = false;
+            }
+        }
+        return false;
+    }
+
+    static int UpdateBracketDepth(string line, int depth)
+    {
+        bool inBasic = false, inLiteral = false, escape = false;
+        for (int i = 0; i < line.Length; ++i)
+        {
+            char c = line[i];
+            if (inBasic)
+            {
+                if (escape) { escape = false; continue; }
+                if (c == '\\') escape = true;
+                else if (c == '"') inBasic = false;
+            }
+            else if (inLiteral)
+            {
+                if (c == '\'') inLiteral = false;
+            }
+            else if (c == '#') break;
+            else if (c == '"') inBasic = true;
+            else if (c == '\'') inLiteral = true;
+            else if (c == '[') ++depth;
+            else if (c == ']' && depth > 0) --depth;
+        }
+        return depth;
+    }
+
     public static string SetAlwaysRunAsAdminText(string tomlText, bool value)
     {
+        string reason;
+        if (!CanSafelyEditAdmin(tomlText, out reason))
+            throw new InvalidOperationException(reason);
+
         string boolLit = value ? "true" : "false";
         string source = tomlText ?? "";
         string defaultNl = source.IndexOf("\r\n", StringComparison.Ordinal) >= 0 ? "\r\n" : "\n";
@@ -335,6 +491,11 @@ static class AppLifecycle
 
     public static void WriteAlwaysRunAsAdmin(string configPath, bool value)
     {
+        WriteAlwaysRunAsAdmin(configPath, value, null);
+    }
+
+    public static void WriteAlwaysRunAsAdmin(string configPath, bool value, string enginePath)
+    {
         if (String.IsNullOrWhiteSpace(configPath))
             throw new ArgumentException("Config path must not be empty.", "configPath");
         string fullPath = Path.GetFullPath(configPath);
@@ -348,6 +509,8 @@ static class AppLifecycle
         try
         {
             File.WriteAllText(tempPath, updated, utf8NoBom);
+            if (!String.IsNullOrEmpty(enginePath) && File.Exists(enginePath))
+                ValidateConfigWithEngine(enginePath, tempPath);
             if (File.Exists(fullPath))
                 File.Replace(tempPath, fullPath, null);
             else
@@ -360,6 +523,47 @@ static class AppLifecycle
                 if (File.Exists(tempPath)) File.Delete(tempPath);
             }
             catch (Exception) { }
+        }
+    }
+
+    static void ValidateConfigWithEngine(string enginePath, string configPath)
+    {
+        var info = new ProcessStartInfo(enginePath, "config-check \"" + configPath + "\"");
+        info.UseShellExecute = false;
+        info.CreateNoWindow = true;
+        info.RedirectStandardOutput = true;
+        info.RedirectStandardError = true;
+        info.StandardOutputEncoding = Encoding.UTF8;
+        info.StandardErrorEncoding = Encoding.UTF8;
+        using (Process p = Process.Start(info))
+        {
+            if (p == null)
+                throw new InvalidOperationException("Could not start motionwm.exe to validate configuration.");
+            var output = new StringBuilder();
+            var error = new StringBuilder();
+            p.OutputDataReceived += delegate(object s, DataReceivedEventArgs e)
+            {
+                if (e.Data != null) lock (output) { if (output.Length < 4096) output.AppendLine(e.Data); }
+            };
+            p.ErrorDataReceived += delegate(object s, DataReceivedEventArgs e)
+            {
+                if (e.Data != null) lock (error) { if (error.Length < 4096) error.AppendLine(e.Data); }
+            };
+            p.BeginOutputReadLine();
+            p.BeginErrorReadLine();
+            if (!p.WaitForExit(10000))
+            {
+                try { p.Kill(); }
+                catch (Exception) { }
+                throw new TimeoutException("motionwm.exe config-check timed out.");
+            }
+            p.WaitForExit();
+            if (p.ExitCode != 0)
+            {
+                string detail = (error.ToString() + output.ToString()).Trim();
+                throw new InvalidOperationException(
+                    String.IsNullOrEmpty(detail) ? "Updated configuration failed validation." : detail);
+            }
         }
     }
 
@@ -421,11 +625,33 @@ static class AppLifecycle
                     }
                 }
             }
+            else if (String.Equals(arg, "--handoff-event", StringComparison.Ordinal))
+            {
+                if (i + 1 < args.Length)
+                {
+                    string next = args[i + 1];
+                    if (next != null && !next.StartsWith("--", StringComparison.Ordinal))
+                    {
+                        if (next.Length > 0) options.HandoffEvent = next;
+                        ++i;
+                    }
+                }
+            }
         }
         return options;
     }
 
     public static string BuildRelaunchArgs(int waitPid, bool elevatedRelaunch, bool syncStartup)
+    {
+        return BuildRelaunchArgs(waitPid, elevatedRelaunch, syncStartup, null, null);
+    }
+
+    public static string BuildRelaunchArgs(
+        int waitPid,
+        bool elevatedRelaunch,
+        bool syncStartup,
+        string expectedSid,
+        string handoffEvent)
     {
         var parts = new List<string>();
         if (waitPid > 0)
@@ -434,7 +660,102 @@ static class AppLifecycle
             parts.Add("--elevated-relaunch");
         if (syncStartup)
             parts.Add("--sync-startup");
+        if (!String.IsNullOrEmpty(expectedSid))
+            parts.Add("--expected-sid \"" + expectedSid + "\"");
+        if (!String.IsNullOrEmpty(handoffEvent))
+            parts.Add("--handoff-event \"" + handoffEvent + "\"");
         return String.Join(" ", parts.ToArray());
+    }
+
+    public static string CurrentUserSid()
+    {
+        using (WindowsIdentity identity = WindowsIdentity.GetCurrent())
+            return identity != null && identity.User != null ? identity.User.Value : null;
+    }
+
+    public static bool MatchesExpectedSid(string expectedSid)
+    {
+        if (String.IsNullOrEmpty(expectedSid)) return true;
+        string actual = CurrentUserSid();
+        return !String.IsNullOrEmpty(actual) &&
+            String.Equals(actual, expectedSid, StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static bool SignalHandoffEvent(string eventName)
+    {
+        if (String.IsNullOrEmpty(eventName)) return false;
+        try
+        {
+            EventWaitHandle handle;
+            if (!EventWaitHandle.TryOpenExisting(eventName, out handle)) return false;
+            using (handle) handle.Set();
+            return true;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    public static LaunchResult LaunchElevatedWithHandoff(
+        string exePath,
+        string workingDir,
+        int waitPid,
+        bool syncStartup,
+        string expectedSid,
+        int handoffTimeoutMs)
+    {
+        if (String.IsNullOrEmpty(exePath) || !File.Exists(exePath))
+            return FailedResult("Executable not found: " + (exePath ?? ""));
+
+        string handoffName = @"Local\MotionWMTray.Handoff." + Guid.NewGuid().ToString("N");
+        string arguments = BuildRelaunchArgs(waitPid, true, syncStartup, expectedSid, handoffName);
+        int timeout = handoffTimeoutMs > 0 ? handoffTimeoutMs : 5000;
+
+        using (var handoff = new EventWaitHandle(false, EventResetMode.ManualReset, handoffName))
+        {
+            try
+            {
+                var info = new ProcessStartInfo(exePath, arguments);
+                if (!String.IsNullOrEmpty(workingDir))
+                    info.WorkingDirectory = workingDir;
+                info.UseShellExecute = true;
+                info.Verb = "runas";
+                using (Process process = Process.Start(info))
+                {
+                    if (process == null)
+                        return FailedResult("Could not start elevated process.");
+
+                    var deadline = Stopwatch.StartNew();
+                    while (deadline.ElapsedMilliseconds < timeout)
+                    {
+                        if (handoff.WaitOne(50))
+                            return StartedResult();
+                        if (process.HasExited)
+                        {
+                            if (handoff.WaitOne(0))
+                                return StartedResult();
+                            if (process.ExitCode == ExitCodeAccountMismatch)
+                                return FailedResult("Elevation switched Windows accounts. Sign in as an administrator account to run MotionWM elevated.");
+                            return FailedResult("Elevated MotionWM exited before handoff (code " + process.ExitCode + ").");
+                        }
+                    }
+                    if (handoff.WaitOne(0))
+                        return StartedResult();
+                    return FailedResult("Timed out waiting for elevated MotionWM to confirm account handoff.");
+                }
+            }
+            catch (Win32Exception ex)
+            {
+                if (ex.NativeErrorCode == ErrorCancelled)
+                    return CancelledResult("Administrator elevation was cancelled.");
+                return FailedResult(ex.Message);
+            }
+            catch (Exception ex)
+            {
+                return FailedResult(ex.Message);
+            }
+        }
     }
 
     public static void WaitForProcessExit(int pid, int timeoutMs)

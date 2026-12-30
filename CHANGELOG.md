@@ -6,7 +6,7 @@ New:
 
 - Added **Reload app** in the tray menu, CLI (`motionwm reload-app`), and bindings/IPC (`wm-reload-app`) to cleanly restart the MotionWM tray and tiling session.
 - Added **Always open as administrator** in the tray menu, **Settings → Input**, and config (`[app] always_run_as_admin = true`) to relaunch MotionWM elevated (and reconcile the elevated startup task when **Start with Windows** is enabled) so it can manage and capture shortcuts in elevated windows such as Task Manager.
-- Added tabbed columns and stacking in Niri / scrolling layouts: press **Win + Alt + T** (`column --tabbed`) to toggle a multi-window column between vertical tiles and a tabbed stack, **Win + Alt + Up / Down** (**Win + Alt + Left / Right** on portrait displays) to group adjacent tiles within a column into tabs, **Win + Alt + [ / ]** to switch tabs, **Win + Alt + Left / Right** to pull or expel tabs, and **Win + Alt + U** to detach the active tab.
+- Added tabbed columns and stacking in Niri / scrolling layouts: press **Win + Alt + T** (`column --tabbed`) to toggle a multi-window column between vertical tiles and a tabbed stack, **Win + Alt + Up / Down** (**Win + Alt + Left / Right** on portrait displays) to group adjacent tiles within a column into tabs, **Win + Alt + [ / ]** to switch tabs, **Win + Alt + Left / Right** (**Win + Alt + Up / Down** on portrait displays) to pull or expel tabs, and **Win + Alt + U** to detach the active tab.
 
 Changed:
 

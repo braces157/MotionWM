@@ -35,6 +35,7 @@ static class AppLifecycle
     public const string StartSignal = @"Local\MotionWMTray.Start";
     public const string ExitSignal = @"Local\MotionWMTray.Exit";
     public const string ReloadSignal = @"Local\MotionWMTray.Reload";
+    public const string TrayManagedTaskSource = "MotionWMTray";
     public const int ExitCodeAccessDenied = 2;
     public const int ExitCodeAccountMismatch = 3;
     public const int ExitCodeCancelled = 4;
@@ -932,8 +933,11 @@ static class AppLifecycle
 
             Type defType = def.GetType();
             regInfo = defType.InvokeMember("RegistrationInfo", BindingFlags.GetProperty, null, def, null);
-            regInfo.GetType().InvokeMember("Description", BindingFlags.SetProperty, null, regInfo,
+            Type regInfoType = regInfo.GetType();
+            regInfoType.InvokeMember("Description", BindingFlags.SetProperty, null, regInfo,
                 new object[] { "Start MotionWM elevated when this user signs in." });
+            regInfoType.InvokeMember("Source", BindingFlags.SetProperty, null, regInfo,
+                new object[] { TrayManagedTaskSource });
 
             principal = defType.InvokeMember("Principal", BindingFlags.GetProperty, null, def, null);
             Type principalType = principal.GetType();
@@ -974,6 +978,41 @@ static class AppLifecycle
             ReleaseComObject(principal);
             ReleaseComObject(regInfo);
             ReleaseComObject(def);
+            ReleaseComObject(folder);
+            ReleaseComObject(service);
+        }
+    }
+
+    public static bool IsTrayManagedStartupTask(string taskName)
+    {
+        if (String.IsNullOrWhiteSpace(taskName)) return false;
+        object service = null;
+        object folder = null;
+        object task = null;
+        object def = null;
+        object regInfo = null;
+        try
+        {
+            Type type = Type.GetTypeFromProgID("Schedule.Service");
+            if (type == null) return false;
+            service = Activator.CreateInstance(type);
+            type.InvokeMember("Connect", BindingFlags.InvokeMethod, null, service, null);
+            folder = type.InvokeMember("GetFolder", BindingFlags.InvokeMethod, null, service, new object[] { "\\" });
+            task = folder.GetType().InvokeMember("GetTask", BindingFlags.InvokeMethod, null, folder, new object[] { taskName });
+            def = task.GetType().InvokeMember("Definition", BindingFlags.GetProperty, null, task, null);
+            regInfo = def.GetType().InvokeMember("RegistrationInfo", BindingFlags.GetProperty, null, def, null);
+            string source = regInfo.GetType().InvokeMember("Source", BindingFlags.GetProperty, null, regInfo, null) as string;
+            return String.Equals(source, TrayManagedTaskSource, StringComparison.Ordinal);
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+        finally
+        {
+            ReleaseComObject(regInfo);
+            ReleaseComObject(def);
+            ReleaseComObject(task);
             ReleaseComObject(folder);
             ReleaseComObject(service);
         }

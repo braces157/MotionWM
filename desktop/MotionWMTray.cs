@@ -54,6 +54,7 @@ sealed class MotionWMTray : ApplicationContext
     bool disposed;
     bool updateBalloonShown;
     bool lastAlwaysRunAsAdmin;
+    bool dropElevationOnReload;
 
     [STAThread]
     static int Main(string[] args)
@@ -351,6 +352,10 @@ sealed class MotionWMTray : ApplicationContext
                 {
                     ShowBalloon(5000, "MotionWM", "Could not update startup task: " + ex.Message, ToolTipIcon.Warning, false);
                 }
+            }
+            else if (ReconcileDisabledAdminStartupTask(true))
+            {
+                dropElevationOnReload = true;
             }
             if (!String.IsNullOrEmpty(this.startupWarning))
                 ShowBalloon(5000, "MotionWM", this.startupWarning, ToolTipIcon.Warning, false);
@@ -671,6 +676,7 @@ sealed class MotionWMTray : ApplicationContext
         {
             CancelUpdates();
             RefreshUpdateMenu();
+            ReconcileDisabledAdminStartupTask(false);
         }
         if (session == null)
         {
@@ -793,23 +799,8 @@ sealed class MotionWMTray : ApplicationContext
 
         bool wantAdmin = AppLifecycle.ReadAlwaysRunAsAdmin(Config);
         bool isElevated = AutoUpdater.IsElevated();
-        if (lastAlwaysRunAsAdmin && !wantAdmin && isElevated)
-        {
-            try
-            {
-                if (QueryStartupTaskState() == StartupTaskState.Enabled)
-                {
-                    SetStartupTaskEnabled(false);
-                    if (!File.Exists(StartupLink))
-                        EnsureStartupLink();
-                }
-                lastAlwaysRunAsAdmin = false;
-            }
-            catch (Exception ex)
-            {
-                ShowBalloon(5000, "MotionWM", "Could not update startup task: " + ex.Message, ToolTipIcon.Warning, false);
-            }
-        }
+        bool reconciledDisabledTask = ReconcileDisabledAdminStartupTask(true);
+        bool dropElevation = dropElevationOnReload || reconciledDisabledTask || (lastAlwaysRunAsAdmin && !wantAdmin);
         int pid;
         using (var self = Process.GetCurrentProcess())
             pid = self.Id;
@@ -827,8 +818,9 @@ sealed class MotionWMTray : ApplicationContext
         else
         {
             string relaunchArgs = AppLifecycle.BuildRelaunchArgs(pid, false, syncStartup);
+            bool targetAdmin = wantAdmin || (isElevated && !dropElevation);
             result = AppLifecycle.LaunchTrayProcess(
-                Application.ExecutablePath, Application.StartupPath, relaunchArgs, wantAdmin, isElevated);
+                Application.ExecutablePath, Application.StartupPath, relaunchArgs, targetAdmin, isElevated);
         }
         if (result.Status == LaunchStatus.Started)
         {
@@ -1057,6 +1049,48 @@ sealed class MotionWMTray : ApplicationContext
         else CreateLink(StartupLink);
     }
 
+    static void DowngradeStartupTaskToShortcut()
+    {
+        bool createdLink = !File.Exists(StartupLink);
+        if (createdLink)
+            EnsureStartupLink();
+        try
+        {
+            SetStartupTaskEnabled(false);
+        }
+        catch
+        {
+            if (createdLink)
+            {
+                try { if (File.Exists(StartupLink)) File.Delete(StartupLink); }
+                catch (Exception) { }
+            }
+            throw;
+        }
+    }
+
+    bool ReconcileDisabledAdminStartupTask(bool warnOnError)
+    {
+        if (!AutoUpdater.IsElevated() || AppLifecycle.ReadAlwaysRunAsAdmin(Config))
+            return false;
+        try
+        {
+            if (QueryStartupTaskState() != StartupTaskState.Enabled)
+                return false;
+            if (!lastAlwaysRunAsAdmin && !AppLifecycle.IsTrayManagedStartupTask(StartupTask))
+                return false;
+            DowngradeStartupTaskToShortcut();
+            lastAlwaysRunAsAdmin = false;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            if (warnOnError)
+                ShowBalloon(5000, "MotionWM", "Could not update startup task: " + ex.Message, ToolTipIcon.Warning, false);
+            return false;
+        }
+    }
+
     void ToggleRunAsAdmin(object sender, EventArgs args)
     {
         if (exiting || reloading) return;
@@ -1065,14 +1099,16 @@ sealed class MotionWMTray : ApplicationContext
             EnsureConfig();
             bool current = AppLifecycle.ReadAlwaysRunAsAdmin(Config);
             bool next = !current;
-            AppLifecycle.WriteAlwaysRunAsAdmin(Config, next, Path.Combine(Application.StartupPath, "motionwm.exe"));
-            lastAlwaysRunAsAdmin = next;
+            string enginePath = Path.Combine(Application.StartupPath, "motionwm.exe");
             bool linkExists = File.Exists(StartupLink);
             StartupTaskState taskState = QueryStartupTaskState();
             bool startupEnabled = linkExists || taskState == StartupTaskState.Enabled;
             bool isElevated = AutoUpdater.IsElevated();
             if (next)
             {
+                AppLifecycle.WriteAlwaysRunAsAdmin(Config, true, enginePath);
+                lastAlwaysRunAsAdmin = true;
+                dropElevationOnReload = false;
                 if (isElevated)
                 {
                     if (startupEnabled)
@@ -1092,13 +1128,41 @@ sealed class MotionWMTray : ApplicationContext
             }
             else
             {
-                if (startupEnabled)
+                // Verify config is safely editable before touching the scheduled task.
+                string existing = File.Exists(Config) ? File.ReadAllText(Config, System.Text.Encoding.UTF8) : "";
+                AppLifecycle.SetAlwaysRunAsAdminText(existing, false);
+
+                bool downgradedTask = false;
+                if (startupEnabled && taskState == StartupTaskState.Enabled)
                 {
-                    if (taskState == StartupTaskState.Enabled)
-                        SetStartupTaskEnabled(false);
-                    if (!linkExists)
-                        EnsureStartupLink();
+                    DowngradeStartupTaskToShortcut();
+                    downgradedTask = true;
                 }
+
+                try
+                {
+                    AppLifecycle.WriteAlwaysRunAsAdmin(Config, false, enginePath);
+                }
+                catch
+                {
+                    if (downgradedTask)
+                    {
+                        try { SetStartupTaskEnabled(true); }
+                        catch (Exception) { }
+                        if (!linkExists)
+                        {
+                            try { if (File.Exists(StartupLink)) File.Delete(StartupLink); }
+                            catch (Exception) { }
+                        }
+                    }
+                    throw;
+                }
+                lastAlwaysRunAsAdmin = false;
+                dropElevationOnReload = isElevated;
+
+                if (startupEnabled && taskState != StartupTaskState.Enabled && !linkExists)
+                    EnsureStartupLink();
+
                 if (isElevated)
                 {
                     DialogResult answer = MessageBox.Show(
@@ -1133,10 +1197,6 @@ sealed class MotionWMTray : ApplicationContext
                     if (AutoUpdater.IsElevated())
                     {
                         AppLifecycle.RegisterElevatedStartupTask(StartupTask, Application.ExecutablePath, Application.StartupPath, null);
-                    }
-                    else if (taskState == StartupTaskState.Disabled)
-                    {
-                        SetStartupTaskEnabled(true);
                     }
                     else
                     {

@@ -29,6 +29,11 @@ static class AppLifecycleTests
         Check(AppLifecycle.StartSignal == @"Local\MotionWMTray.Start", "start signal constant");
         Check(AppLifecycle.ExitSignal == @"Local\MotionWMTray.Exit", "exit signal constant");
         Check(AppLifecycle.ReloadSignal == @"Local\MotionWMTray.Reload", "reload signal constant");
+        Check(AppLifecycle.TrayManagedTaskSource == "MotionWMTray", "tray managed startup task source constant");
+        Check(!AppLifecycle.IsTrayManagedStartupTask(null), "IsTrayManagedStartupTask(null) returns false");
+        Check(!AppLifecycle.IsTrayManagedStartupTask(""), "IsTrayManagedStartupTask(empty) returns false");
+        Check(!AppLifecycle.IsTrayManagedStartupTask("MotionWM - NonExistent-" + Guid.NewGuid().ToString("N")),
+            "IsTrayManagedStartupTask returns false for missing task");
         Check(AppLifecycle.ExitCodeAccessDenied == 2, "exit code access denied constant");
         Check(AppLifecycle.ExitCodeAccountMismatch == 3, "exit code account mismatch constant");
         Check(AppLifecycle.ExitCodeCancelled == 4, "exit code cancelled constant");

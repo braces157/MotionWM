@@ -56,7 +56,7 @@ static class SettingsSmoke
         uint pid = (uint)Process.GetCurrentProcess().Id;
         int dismissed = 0;
         int ticking = 0;
-        using (var timer = new System.Threading.Timer(delegate(object state)
+        var timer = new System.Threading.Timer(delegate(object state)
         {
             if (Interlocked.CompareExchange(ref ticking, 1, 0) != 0) return;
             try
@@ -65,9 +65,18 @@ static class SettingsSmoke
                     Interlocked.Increment(ref dismissed);
             }
             finally { Interlocked.Exchange(ref ticking, 0); }
-        }, null, 25, 25))
+        }, null, 25, 25);
+        try
         {
             action();
+        }
+        finally
+        {
+            using (var disposed = new ManualResetEvent(false))
+            {
+                timer.Dispose(disposed);
+                disposed.WaitOne();
+            }
         }
         return Volatile.Read(ref dismissed) > 0;
     }

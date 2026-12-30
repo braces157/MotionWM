@@ -153,6 +153,8 @@ pub enum InputAction {
     ToggleTaskbar,
     /// Reload TOML configuration (Alt + Shift + O).
     ReloadConfig,
+    /// Restart the MotionWM tray and tiling session (`wm-reload-app`).
+    ReloadApp,
     /// Exit MotionWM cleanly and restore all hidden windows (Alt + Shift + Q).
     ExitManager,
     /// Last step of a local binding, delivered only after its earlier actions.

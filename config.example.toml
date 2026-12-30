@@ -166,6 +166,11 @@ bind_addr = "127.0.0.1:6123"
 # Restart MotionWM after changing this section. The built-in bar needs no grant.
 # trusted_clients = ['C:\Program Files\glzr.io\Zebar\zebar.exe']
 
+[app]
+# Always open MotionWM as administrator so it can manage and capture shortcuts
+# in elevated windows such as Task Manager. Reload the app after changing.
+always_run_as_admin = false
+
 [updates]
 # Check GitHub Releases for a newer MotionWM when the tray starts.
 check_on_startup = true

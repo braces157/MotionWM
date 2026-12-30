@@ -7,7 +7,9 @@ use motionwm::config::MotionConfig;
 use motionwm::displays::{GapConfig, format_display_report, inspect_displays};
 #[cfg(windows)]
 use motionwm::ipc::{DEFAULT_INSTANCE_MUTEX, IpcError, SingleInstanceGuard};
-use motionwm::ipc::{DEFAULT_IPC_PIPE, IpcRequest, send_request};
+use motionwm::ipc::{
+    DEFAULT_IPC_PIPE, IpcRequest, TraySignalOutcome, send_request, signal_tray_reload,
+};
 use motionwm::layout::{ReplayFixture, Visibility, run_replay};
 use motionwm::recovery::{RecoveryJournal, signal_emergency_stop};
 use motionwm::win32::Win32Backend;
@@ -52,6 +54,7 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("reload-app") => cmd_reload_app(&args[1..]),
         Some("pause") => cmd_ipc(IpcRequest::TogglePause),
         Some("taskbar") => cmd_ipc(IpcRequest::ToggleTaskbar),
         Some("stop") => cmd_stop(),
@@ -87,6 +90,7 @@ Usage: motionwm <command>
   session --opt-in [--config <file>]  Start tiling. The tray icon does this for you
   status                              Show whether a session runs, and its state
   reload                              Read the configuration file again
+  reload-app                          Restart the MotionWM tray and tiling session
   pause                               Pause or resume tiling
   taskbar                             Show or hide the Windows taskbar
   stop                                Stop tiling and bring all windows back
@@ -325,6 +329,33 @@ fn cmd_ipc(request: IpcRequest) -> ExitCode {
 fn cmd_ipc(_request: IpcRequest) -> ExitCode {
     eprintln!("error: local IPC requires Windows");
     ExitCode::FAILURE
+}
+
+fn cmd_reload_app(args: &[String]) -> ExitCode {
+    if !args.is_empty() {
+        eprintln!("usage: motionwm reload-app");
+        return ExitCode::FAILURE;
+    }
+    match signal_tray_reload() {
+        Ok(TraySignalOutcome::Signaled) => {
+            println!("Reload app signal delivered to MotionWM tray.");
+            ExitCode::SUCCESS
+        }
+        Ok(TraySignalOutcome::NotRunning) => {
+            eprintln!("error: no running MotionWM tray detected");
+            ExitCode::FAILURE
+        }
+        Ok(TraySignalOutcome::AccessDenied) => {
+            eprintln!(
+                "error: MotionWM tray is running as administrator; use Reload app from the tray icon or run this command as administrator"
+            );
+            ExitCode::FAILURE
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn cmd_stop() -> ExitCode {

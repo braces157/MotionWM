@@ -8,6 +8,54 @@ pub const DEFAULT_IPC_PIPE: &str = r"\\.\pipe\motionwm-ipc-v1";
 /// Default named Win32 mutex preventing accidental duplicate MotionWM sessions.
 pub const DEFAULT_INSTANCE_MUTEX: &str = "Local\\MotionWM_SingleInstance_V1";
 
+/// Named Win32 event used to ask the running MotionWM tray to restart itself and its session.
+pub const TRAY_RELOAD_SIGNAL: &str = "Local\\MotionWMTray.Reload";
+
+/// Outcome of delivering a reload signal to the running MotionWM tray process.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum TraySignalOutcome {
+    Signaled,
+    NotRunning,
+    AccessDenied,
+}
+
+/// Signals the running MotionWM tray process to restart itself and its tiling session.
+pub fn signal_tray_reload() -> Result<TraySignalOutcome, IpcError> {
+    #[cfg(windows)]
+    {
+        signal_named_event(TRAY_RELOAD_SIGNAL)
+    }
+    #[cfg(not(windows))]
+    {
+        Err(IpcError::UnsupportedPlatform)
+    }
+}
+
+#[cfg(windows)]
+fn signal_named_event(name: &str) -> Result<TraySignalOutcome, IpcError> {
+    use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND};
+    use windows::Win32::System::Threading::{EVENT_MODIFY_STATE, OpenEventW, SetEvent};
+    use windows::core::PCWSTR;
+
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    match unsafe { OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(wide.as_ptr())) } {
+        Ok(handle) => {
+            let result = unsafe { SetEvent(handle) };
+            let _ = unsafe { CloseHandle(handle) };
+            result
+                .map(|()| TraySignalOutcome::Signaled)
+                .map_err(|e| IpcError::Io(format!("SetEvent failed: {e}")))
+        }
+        Err(e) if e.code() == ERROR_FILE_NOT_FOUND.to_hresult() => {
+            Ok(TraySignalOutcome::NotRunning)
+        }
+        Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => {
+            Ok(TraySignalOutcome::AccessDenied)
+        }
+        Err(e) => Err(IpcError::Io(format!("OpenEventW failed: {e}"))),
+    }
+}
+
 #[derive(Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum IpcRequest {
@@ -380,5 +428,37 @@ mod tests {
         assert!(!decoded_err.ok);
         assert!(decoded_err.message.starts_with("reload rejected: "));
         assert!(decoded_err.message.ends_with(TRUNCATED_RESPONSE_SUFFIX));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn signal_named_event_reports_absent_and_signals_present_event() {
+        use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+        use windows::core::PCWSTR;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock after epoch")
+            .as_nanos();
+        let name = format!(
+            "Local\\MotionWMTray.ReloadTest.{}.{nanos}",
+            std::process::id()
+        );
+        assert_eq!(
+            signal_named_event(&name).unwrap(),
+            TraySignalOutcome::NotRunning
+        );
+
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let handle = unsafe { CreateEventW(None, true, false, PCWSTR(wide.as_ptr())) }
+            .expect("create test event");
+        assert_eq!(
+            signal_named_event(&name).unwrap(),
+            TraySignalOutcome::Signaled
+        );
+        let wait = unsafe { WaitForSingleObject(handle, 0) };
+        let _ = unsafe { CloseHandle(handle) };
+        assert_eq!(wait, WAIT_OBJECT_0);
     }
 }

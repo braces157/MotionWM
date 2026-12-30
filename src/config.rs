@@ -819,6 +819,15 @@ impl Default for InputSection {
     }
 }
 
+/// Application-level tray and launch preferences.
+#[derive(Clone, Eq, PartialEq, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AppSection {
+    /// Relaunches MotionWM with administrator privileges so it can manage
+    /// and capture shortcuts in elevated windows.
+    pub always_run_as_admin: bool,
+}
+
 /// Automatic update checks of the tray.
 #[derive(Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -1070,6 +1079,8 @@ pub struct MotionConfig {
     pub input: InputSection,
     #[serde(default)]
     pub bar_compat: BarCompatSection,
+    #[serde(default)]
+    pub app: AppSection,
     #[serde(default)]
     pub updates: UpdatesSection,
     #[serde(default)]
@@ -1728,6 +1739,22 @@ mod tests {
         assert!(!ok.appearance.borders_enabled);
         assert_eq!(ok.appearance.border_radius, Some(10));
         assert_eq!(ok.appearance.stack_bar_height, 30);
+    }
+
+    #[test]
+    fn app_section_defaults_parses_and_rejects_unknown_fields() {
+        let default = MotionConfig::from_toml_str("").expect("empty config parses");
+        assert!(!default.app.always_run_as_admin);
+
+        let enabled = MotionConfig::from_toml_str("[app]\nalways_run_as_admin = true")
+            .expect("explicit true parses");
+        assert!(enabled.app.always_run_as_admin);
+
+        let disabled = MotionConfig::from_toml_str("[app]\nalways_run_as_admin = false")
+            .expect("explicit false parses");
+        assert!(!disabled.app.always_run_as_admin);
+
+        assert!(MotionConfig::from_toml_str("[app]\nunknown_option = true").is_err());
     }
 
     #[test]

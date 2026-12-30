@@ -89,7 +89,7 @@ namespace MotionWM.Desktop
 
         // Limit the form editor to sections we can safely locate and patch.
         // Quoted shortcuts under [bindings] and [modes.*] are unrelated.
-        static readonly Regex FormSection = new Regex(@"^\[\s*(layout|gaps|appearance|input|motion|updates)\s*\]");
+        static readonly Regex FormSection = new Regex(@"^\[\s*(layout|gaps|appearance|input|motion|updates|app)\s*\]");
         // A style has a table of shortcuts, [niri.bindings]. Written in another way, they stay hidden from the forms.
         static readonly Regex StyleSection = new Regex(@"^\[\s*(hyprland|niri)\s*\]");
         static readonly Regex SimpleKey = new Regex(@"^[\w-]+\s*=");
@@ -143,7 +143,7 @@ namespace MotionWM.Desktop
                         style = StyleSection.IsMatch(header);
                     }
                     else if (style || checkKeys && !SimpleKey.IsMatch(s)) return false;
-                    else if (root && Regex.IsMatch(s, @"^(layout|gaps|appearance|input|motion|updates|bar_compat|bindings|hyprland|niri)\s*=")) return false;
+                    else if (root && Regex.IsMatch(s, @"^(layout|gaps|appearance|input|motion|updates|app|bar_compat|bindings|hyprland|niri)\s*=")) return false;
                     else bracketDepth = UpdateBracketDepth(s, 0);
                 }
                 return bracketDepth == 0;
@@ -537,6 +537,30 @@ namespace MotionWM.Desktop
 
                 try { await reload("reload --expect \"" + path + "\" " + digest); return null; }
                 catch (Exception ex) { return ex.Message; }
+            }
+        }
+
+        public static async Task<string> ReloadApp()
+        {
+            string trayPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "MotionWMTray.exe");
+            if (!File.Exists(trayPath))
+                throw new FileNotFoundException("Missing " + trayPath);
+            var info = new ProcessStartInfo(trayPath, "--reload")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            using (var p = Process.Start(info))
+            {
+                if (!await Task.Run(() => p.WaitForExit(10000)))
+                {
+                    p.Kill();
+                    throw new TimeoutException("MotionWMTray.exe did not respond within 10 seconds.");
+                }
+                if (p.ExitCode == 0) return null;
+                if (p.ExitCode == 2)
+                    throw new UnauthorizedAccessException("MotionWM is running as administrator. Use Reload app from the tray icon.");
+                throw new InvalidOperationException("MotionWMTray.exe exited with code " + p.ExitCode + ".");
             }
         }
 

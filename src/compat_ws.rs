@@ -58,6 +58,7 @@ pub enum CompatCommand {
     ToggleMinimized,
     TogglePause,
     ReloadConfig,
+    ReloadApp,
     Redraw,
     /// All workspaces at once, or back to one.
     ToggleOverview,
@@ -1293,6 +1294,7 @@ impl CompatCommand {
                 Self::FocusWorkspace { .. }
                     | Self::TogglePause
                     | Self::ReloadConfig
+                    | Self::ReloadApp
                     | Self::Redraw
                     | Self::ToggleOverview
                     | Self::ToggleTaskbar
@@ -1430,6 +1432,7 @@ pub fn parse_compat_command(args: &[&str]) -> Option<CompatCommand> {
         }),
         ["wm-toggle-pause"] => Some(CompatCommand::TogglePause),
         ["wm-reload-config"] => Some(CompatCommand::ReloadConfig),
+        ["wm-reload-app"] => Some(CompatCommand::ReloadApp),
         ["wm-redraw"] => Some(CompatCommand::Redraw),
         ["toggle-overview"] => Some(CompatCommand::ToggleOverview),
         ["toggle-taskbar"] => Some(CompatCommand::ToggleTaskbar),
@@ -1693,5 +1696,14 @@ mod tests {
                 "expected {bad:?} to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn parse_wm_reload_app_command() {
+        assert_eq!(
+            parse_compat_command(&["wm-reload-app"]),
+            Some(CompatCommand::ReloadApp)
+        );
+        assert!(parse_compat_command(&["wm-reload-app", "extra"]).is_none());
     }
 }

@@ -11,5 +11,5 @@ $options = @(
     '/reference:System.Web.Extensions.dll'
     "/win32icon:$icon", "/out:$Destination"
 )
-& $compiler @options (Join-Path $PSScriptRoot 'MotionWMTray.cs') (Join-Path $PSScriptRoot 'AutoUpdater.cs') (Join-Path $PSScriptRoot 'WincastShortcut.cs') $info
+& $compiler @options (Join-Path $PSScriptRoot 'MotionWMTray.cs') (Join-Path $PSScriptRoot 'AppLifecycle.cs') (Join-Path $PSScriptRoot 'AutoUpdater.cs') (Join-Path $PSScriptRoot 'WincastShortcut.cs') $info
 if ($LASTEXITCODE -ne 0) { throw 'Tray compilation failed.' }

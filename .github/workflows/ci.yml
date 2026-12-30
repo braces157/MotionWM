@@ -74,3 +74,4 @@ jobs:
           .\desktop\build-settings.ps1 -Destination target\debug\MotionWMSettings.exe
           .\desktop\test-settings.ps1 -Target debug
           .\desktop\test-updater.ps1
+          .\desktop\test-lifecycle.ps1

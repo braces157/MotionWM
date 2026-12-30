@@ -84,6 +84,10 @@ static class SettingsSmoke
             !new Document("[updates]\n\"check_on_startup\" = false").CanEdit &&
             !new Document("updates.check_on_startup = false").CanEdit &&
             !new Document("updates = { check_on_startup = false }").CanEdit &&
+            !new Document("[app]\n\"always_run_as_admin\" = true").CanEdit &&
+            !new Document("app.always_run_as_admin = true").CanEdit &&
+            !new Document("app = { always_run_as_admin = true }").CanEdit &&
+            new Document("[app]\nalways_run_as_admin = true").CanEdit &&
             new Document("[appearance]\nupdates = false").CanEdit &&
             new Document("[updates]\ncheck_on_startup = false").CanEdit &&
             new Document("[niri]\n[niri.bindings]\n\"Win+O\" = \"close\"").CanEdit &&
@@ -143,6 +147,7 @@ static class SettingsSmoke
             var saveBtn = Find<Button>(f, "save");
             var checkBtn = Find<Button>(f, "validate");
             var reloadBtn = Find<Button>(f, "reload");
+            var reloadAppBtn = Find<Button>(f, "reload_app");
 
             // Initial placement stays centered inside both landscape and narrow portrait displays.
             Rectangle wide = Settings.CenteredBounds(new Rectangle(0, 0, 2880, 1752), new Size(1631, 1416), new Size(928, 770));
@@ -161,17 +166,30 @@ static class SettingsSmoke
             Check(allTabsTipped &&
                 !String.IsNullOrEmpty(chromeTip.GetToolTip(saveBtn)) &&
                 !String.IsNullOrEmpty(chromeTip.GetToolTip(checkBtn)) &&
-                !String.IsNullOrEmpty(chromeTip.GetToolTip(reloadBtn)),
-                "sidebar tabs and footer buttons have tooltips");
+                !String.IsNullOrEmpty(chromeTip.GetToolTip(reloadBtn)) &&
+                !String.IsNullOrEmpty(chromeTip.GetToolTip(reloadAppBtn)),
+                "sidebar tabs, header reload button and footer buttons have tooltips");
 
-            // Busy state disables footer actions without disabling the form itself (avoids focus/repaint blink).
+            // Busy state disables footer and reload actions without disabling the form itself (avoids focus/repaint blink).
             var setBusy = typeof(Settings).GetMethod("SetBusy", BindingFlags.Instance | BindingFlags.NonPublic);
             setBusy.Invoke(f, new object[] { true });
-            Check(f.Enabled && !saveBtn.Enabled && !checkBtn.Enabled && !reloadBtn.Enabled,
-                "busy state keeps form enabled while disabling footer actions");
+            Check(f.Enabled && !saveBtn.Enabled && !checkBtn.Enabled && !reloadBtn.Enabled && !reloadAppBtn.Enabled,
+                "busy state keeps form enabled while disabling footer and reload actions");
             setBusy.Invoke(f, new object[] { false });
-            Check(f.Enabled && !saveBtn.Enabled && checkBtn.Enabled && reloadBtn.Enabled,
-                "clearing busy state restores footer actions cleanly");
+            Check(f.Enabled && !saveBtn.Enabled && checkBtn.Enabled && reloadBtn.Enabled && reloadAppBtn.Enabled,
+                "clearing busy state restores footer and reload actions cleanly");
+
+            var reloadGate = new TaskCompletionSource<string>();
+            bool reloadCalled = false;
+            Task reloadTask = f.ReloadAppAsync(delegate
+            {
+                reloadCalled = true;
+                return reloadGate.Task;
+            });
+            Check(reloadCalled && !reloadAppBtn.Enabled, "ReloadAppAsync invokes delegate and disables reload_app while in flight");
+            reloadGate.SetResult(null);
+            reloadTask.GetAwaiter().GetResult();
+            Check(reloadAppBtn.Enabled, "ReloadAppAsync re-enables reload_app on completion");
 
             for (int i = 0; i < 6; i++) f.Navigate(i);
             Check(doc.Text == original, "opening all six pages is read-only");
@@ -242,7 +260,7 @@ static class SettingsSmoke
                 "tiled_resize_step", "floating_resize_step", "floating_move_step",
                 "tiled_resize_presets", "floating_resize_presets",
                 "route_launcher_to_cursor_monitor", "bare_win_message",
-                "check_on_startup" });
+                "check_on_startup", "always_run_as_admin" });
             f.Navigate(4);
             checkTips(new[] { "shown_style", "Win+Q", "reset_shortcuts" });
             var stylePicker = Find<Control>(f, "shown_style");
@@ -443,6 +461,7 @@ static class SettingsSmoke
             Find<TextBox>(f, "tiled_resize_presets").Text = "33%, 50%, 66%";
             Find<TextBox>(f, "floating_resize_presets").Text = "640px, 960px, 1280px";
             Find<CheckBox>(f, "check_on_startup").Checked = false;
+            Find<CheckBox>(f, "always_run_as_admin").Checked = true;
             Check(doc.Get("appearance","border_width","") == "3" &&
                 doc.Get("appearance","border_radius","") == "10" &&
                 doc.Get("appearance","stacked_focused_border_hex","") == "#f9e2af" &&
@@ -465,6 +484,11 @@ static class SettingsSmoke
             int next = updates < 0 ? -1 : doc.Text.IndexOf("\n[", updates + 1);
             Check(doc.Get("updates","check_on_startup","") == "false" && toggled > updates &&
                 (next < 0 || toggled < next), "the update toggle writes check_on_startup = false under [updates]");
+            int appSection = doc.Text.IndexOf("[app]");
+            int adminToggled = appSection < 0 ? -1 : doc.Text.IndexOf("always_run_as_admin = true", appSection);
+            int appNext = appSection < 0 ? -1 : doc.Text.IndexOf("\n[", appSection + 1);
+            Check(doc.Get("app","always_run_as_admin","") == "true" && adminToggled > appSection &&
+                (appNext < 0 || adminToggled < appNext), "the admin toggle writes always_run_as_admin = true under [app]");
             Check(doc.Text.Contains("[[rules]]") && doc.Text.Contains("#"), "preserve rules and comments");
             System.Threading.SynchronizationContext.SetSynchronizationContext(null);
             ConfigStore.Validate(path, original, doc.Text, false).GetAwaiter().GetResult();

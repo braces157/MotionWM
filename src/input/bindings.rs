@@ -177,6 +177,7 @@ impl Bindings {
                 }
                 ["launch", program, ..] => steps.push(launch_step(program, &words[2..])?),
                 ["wm-reload-config"] if !last => return None,
+                ["wm-reload-app"] if !last => return None,
                 _ => steps.push(Step::Dispatch(Self::dispatch_action(&args, cfg)?)),
             }
         }
@@ -241,6 +242,7 @@ impl Bindings {
                 C::ToggleMinimized => M::ToggleMinimized,
                 C::TogglePause => M::TogglePause,
                 C::ReloadConfig => return Some(InputAction::ReloadConfig),
+                C::ReloadApp => return Some(InputAction::ReloadApp),
                 C::Redraw => return Some(InputAction::Redraw),
                 C::ToggleOverview => return Some(InputAction::ToggleOverview),
                 C::ToggleTaskbar => return Some(InputAction::ToggleTaskbar),
@@ -801,5 +803,26 @@ mod tests {
                 "{config}"
             );
         }
+    }
+
+    #[test]
+    fn wm_reload_app_binds_cleanly_and_rejects_trailing_commands() {
+        let cfg = r#"
+            [bindings]
+            "Win+Alt+F12" = "wm-reload-app"
+        "#;
+        assert_eq!(press(cfg, "Win+Alt+F12"), (InputAction::ReloadApp, false));
+
+        let chained_tail = r#"
+            [bindings]
+            "Win+Alt+F12" = "wm-reload-app ; redraw"
+        "#;
+        assert!(MotionConfig::from_toml_str(chained_tail).is_err());
+
+        let chained_extra = r#"
+            [bindings]
+            "Win+Alt+F12" = "wm-reload-app ; launch wt"
+        "#;
+        assert!(MotionConfig::from_toml_str(chained_extra).is_err());
     }
 }

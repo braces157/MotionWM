@@ -910,6 +910,7 @@ impl LiveSession {
                         }
                     }
                     InputAction::ReloadConfig => reload_requested = true,
+                    InputAction::ReloadApp => request_tray_reload(),
                     InputAction::ExitManager => {
                         self.shutdown_flag.store(true, Ordering::Release);
                     }
@@ -1031,6 +1032,10 @@ impl LiveSession {
                     reload_requested = true;
                     continue;
                 }
+                CompatCommand::ReloadApp => {
+                    request_tray_reload();
+                    continue;
+                }
                 CompatCommand::ToggleOverview => {
                     self.toggle_overview(now_ns);
                     continue;
@@ -1139,6 +1144,23 @@ impl LiveSession {
             for payload in primary_payloads {
                 ws.publish_event(event_name, payload);
             }
+        }
+    }
+}
+
+fn request_tray_reload() {
+    match crate::ipc::signal_tray_reload() {
+        Ok(crate::ipc::TraySignalOutcome::Signaled) => {}
+        Ok(crate::ipc::TraySignalOutcome::NotRunning) => {
+            eprintln!("MotionWM reload-app failed: no running MotionWM tray detected");
+        }
+        Ok(crate::ipc::TraySignalOutcome::AccessDenied) => {
+            eprintln!(
+                "MotionWM reload-app failed: MotionWM tray is running as administrator; use Reload app from the tray icon or run MotionWM as administrator"
+            );
+        }
+        Err(err) => {
+            eprintln!("MotionWM reload-app failed: {err}");
         }
     }
 }

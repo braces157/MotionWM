@@ -34,7 +34,7 @@ namespace MotionWM.Desktop
             "Configure tiling style, default workspace layout, workspace counts, gaps, and bar margins.",
             "Customize window borders, opacity, rounded corners, stack tabs, taskbar visibility, and status bar access.",
             "Adjust animation renderer, easing curves, transition durations, and GPU caching.",
-            "Configure pointer focus behavior, Win-drag actions, keyboard resize step, launcher routing, and update checks.",
+            "Configure pointer focus behavior, Win-drag actions, keyboard resize step, launcher routing, administrator launch, and update checks.",
             "View and customize keyboard shortcuts for Hyprland and Niri styles.",
             "Edit the raw config.toml file directly for window rules, workspace overrides, modes, and advanced options."
         };
@@ -111,7 +111,8 @@ namespace MotionWM.Desktop
             { "input.floating_resize_presets", "Optional comma-separated preset list for floating windows, e.g. 40%, 60%, 80% or 640px, 960px, 1280px." },
             { "input.route_launcher_to_cursor_monitor", "Open your launcher on the display where the mouse pointer currently sits." },
             { "input.bare_win_message", "Registered Windows message sent on a bare Left Win tap when a compatible launcher (such as Wincast) is running." },
-            { "updates.check_on_startup", "Check GitHub Releases for a newer MotionWM version when the tray icon starts." }
+            { "updates.check_on_startup", "Check GitHub Releases for a newer MotionWM version when the tray icon starts." },
+            { "app.always_run_as_admin", "Always open MotionWM with administrator privileges so it can manage and capture shortcuts in elevated windows (such as Task Manager). Reload the app after changing." }
         };
 
         const int WM_SETREDRAW = 0x000B, EM_SETCUEBANNER = 0x1501;
@@ -126,7 +127,7 @@ namespace MotionWM.Desktop
         readonly Button[] tabs = new Button[Pages.Length];
         readonly Panel scroll = new BufferedPanel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = Canvas };
         readonly Label heading, description, status;
-        readonly Button save, revert, check;
+        readonly Button save, revert, check, reloadApp;
         readonly ToolTip chromeTip, pageTip;
         readonly Font small, bold, title, mono, navIcon;
         readonly float ratio;
@@ -305,8 +306,22 @@ namespace MotionWM.Desktop
             heading = LabelFor("", title, Ink, DockStyle.Top);
             heading.Height = Px(36);
             description = LabelFor("", small, Muted, DockStyle.Fill);
+            reloadApp = ButtonFor("Reload app", Color.White, Ink);
+            reloadApp.Name = "reload_app";
+            reloadApp.Width = Px(108);
+            reloadApp.Height = Px(34);
+            reloadApp.FlatAppearance.BorderSize = 1;
+            reloadApp.FlatAppearance.BorderColor = Color.FromArgb(203, 213, 225);
+            reloadApp.Anchor = AnchorStyles.Right;
+            Hint(chromeTip, reloadApp, "Restart the MotionWM tray and tiling session cleanly.");
+            reloadApp.Click += delegate { ReloadAppClick(); };
+            var headerRight = new BufferedPanel { Dock = DockStyle.Right, Width = Px(124) };
+            reloadApp.Left = headerRight.Width - reloadApp.Width;
+            reloadApp.Top = (header.Height - header.Padding.Top - header.Padding.Bottom - reloadApp.Height) / 2;
+            headerRight.Controls.Add(reloadApp);
             header.Controls.Add(description);
             header.Controls.Add(heading);
+            header.Controls.Add(headerRight);
             Controls.Add(scroll);
             Controls.Add(header);
             Controls.Add(footer);
@@ -357,6 +372,7 @@ namespace MotionWM.Desktop
             save.Enabled = !value && Dirty;
             check.Enabled = !value;
             revert.Enabled = !value;
+            reloadApp.Enabled = !value;
             if (shortcutStylePicker != null) shortcutStylePicker.Enabled = !value;
             Cursor = value ? Cursors.WaitCursor : Cursors.Default;
             if (!value && refreshPending)
@@ -364,6 +380,38 @@ namespace MotionWM.Desktop
                 refreshPending = false;
                 Navigate(page);
             }
+        }
+
+        async void ReloadAppClick()
+        {
+            if (busy) return;
+            if (Dirty)
+            {
+                DialogResult answer = MessageBox.Show(this,
+                    "Save and apply your unsaved changes before reloading MotionWM?",
+                    Text, MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
+                if (answer == DialogResult.Cancel) return;
+                if (answer == DialogResult.Yes)
+                {
+                    await ValidateAndSaveAsync(true, ConfigStore.Validate);
+                    if (Dirty) return;
+                }
+            }
+            await ReloadAppAsync(ConfigStore.ReloadApp);
+        }
+
+        internal async Task ReloadAppAsync(Func<Task<string>> reloader)
+        {
+            if (busy) return;
+            SetBusy(true);
+            status.Text = "Reloading MotionWM\u2026";
+            try
+            {
+                await reloader();
+                status.Text = "Reload requested";
+            }
+            catch (Exception ex) { Changed(); Error(ex); }
+            finally { SetBusy(false); }
         }
 
         async void ValidateAndSave(bool apply)
@@ -661,6 +709,7 @@ namespace MotionWM.Desktop
                     launcher.TextChanged += delegate { Set("input", "bare_win_message", Document.Quote(launcher.Text)); };
                     Row("Left Win launcher message", launcher, 205, TipFor("input", "bare_win_message"));
                     Toggle("updates", "check_on_startup", "Check for updates on startup", true);
+                    Toggle("app", "always_run_as_admin", "Always open as administrator", false);
                     break;
                 case ShortcutPage:
                     ShowShortcuts();

@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.2.6
+
+New:
+
+- Added **Reload app** in the tray menu, CLI (`motionwm reload-app`), and bindings/IPC (`wm-reload-app`) to cleanly restart the MotionWM tray and tiling session.
+- Added **Always open as administrator** in the tray menu, **Settings → Input**, and config (`[app] always_run_as_admin = true`) to relaunch MotionWM elevated (and reconcile the elevated startup task when **Start with Windows** is enabled) so it can manage and capture shortcuts in elevated windows such as Task Manager.
+- Added tabbed columns and stacking in Niri / scrolling layouts: press **Win + Alt + T** (`column --tabbed`) to toggle a multi-window column between vertical tiles and a tabbed stack, **Win + Alt + Up / Down** (**Win + Alt + Left / Right** on portrait displays) to group adjacent tiles within a column into tabs, **Win + Alt + [ / ]** to switch tabs, **Win + Alt + Left / Right** to pull or expel tabs, and **Win + Alt + U** to detach the active tab.
+
+Changed:
+
+- Switched the project license to **GPL-3.0-only**.
+
+Fixed:
+
+- Restricted monocle mode to Hyprland style so layout cycling skips `monocle` in Niri style and `toggle-monocle` only exits if a workspace is already in monocle.
+- Preserved dialog center alignment across even and odd window and tile sizes when restoring a dialog to its own size.
+
 ## 0.2.5
 
 New:

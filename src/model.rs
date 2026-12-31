@@ -788,7 +788,7 @@ impl WorkspaceModel {
         let has_pinned = self
             .windows
             .values()
-            .any(|w| w.monitor == monitor && w.mode.is_pinned());
+            .any(|w| w.monitor == monitor && self.is_pinned(w.id));
         let least = if mon.options.is_niri() {
             let niri_min = if used == 0 && has_pinned { 2 } else { used + 1 };
             niri_min
@@ -805,12 +805,14 @@ impl WorkspaceModel {
     }
 
     /// Whether a workspace has windows, also minimized ones, or a saved layout.
-    /// Pinned windows, stashed scratchpads, and special-workspace windows do not occupy a normal one.
+    /// Actively carried floating pins, stashed scratchpads, and special-workspace windows
+    /// do not occupy a normal workspace, whereas saved-pinned minimized/fullscreen windows
+    /// retain their workspace so restoration stays valid.
     fn is_used(&self, monitor: usize, i: usize) -> bool {
         let holds = |w: &ManagedWindow| {
             w.monitor == monitor
                 && usize::from(w.workspace) == i + 1
-                && !w.mode.is_pinned()
+                && !self.is_pinned(w.id)
                 && !self.is_scratchpad_hidden(w.id)
                 && !self.is_in_special_workspace(w.id)
         };
@@ -849,9 +851,8 @@ impl WorkspaceModel {
         let new_num = (ws_idx + 1) as u8;
         let dest = &mut self.monitors[monitor].workspaces[ws_idx];
         for &id in &pinned {
-            if !dest.floating.contains(&id) {
-                dest.floating.push(id);
-            }
+            dest.floating.retain(|&w| w != id);
+            dest.push_float(id, true);
             if let Some(win) = self.windows.get_mut(&id) {
                 win.workspace = new_num;
             }

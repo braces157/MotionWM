@@ -53,6 +53,8 @@ namespace MotionWM.Desktop
             { "layout.smart_gaps", "Hide inner and outer gaps when only a single tiled window is open on a workspace." },
             { "layout.deck_tabs", "Show clickable stack tabs above the right-hand card stack in the Deck layout." },
             { "scratchpad.special_mode", "Tiling layout used inside the special overlay workspace." },
+            { "scratchpad.special_width", "Width of the centered special overlay workspace (% or px; default 88%)." },
+            { "scratchpad.special_height", "Height of the centered special overlay workspace (% or px; default 88%)." },
             { "scratchpad.auto_hide_on_focus_loss", "Automatically stash popped-out scratchpad windows when focus moves to another window." },
             { "gaps.inner_logical_px", "Space between adjacent tiled windows in logical pixels (scales with display DPI)." },
             { "gaps.outer_logical_px", "Margin between tiled windows and the edges of the display in logical pixels (scales with display DPI)." },
@@ -574,6 +576,8 @@ namespace MotionWM.Desktop
                     Toggle("layout", "smart_gaps", "Remove gaps around a single tile", false);
                     Toggle("layout", "deck_tabs", "Show stack tabs in Deck layout", true);
                     Choice("scratchpad", "special_mode", "Special workspace layout", Layouts, "equal_columns");
+                    OptionalSizeAmount("scratchpad", "special_width", "Special workspace width (% or px)", () => "88%");
+                    OptionalSizeAmount("scratchpad", "special_height", "Special workspace height (% or px)", () => "88%");
                     Toggle("scratchpad", "auto_hide_on_focus_loss", "Auto-hide scratchpads on focus loss", false);
                     Number("gaps", "inner_logical_px", "Space between tiles (px)", 0, 128, 12);
                     Number("gaps", "outer_logical_px", "Space around the layout (px)", 0, 128, 8);
@@ -1023,7 +1027,7 @@ namespace MotionWM.Desktop
         void Choice(string section, string key, string label, string[] values, string fallback)
         {
             string value = document.Get(section, key, fallback);
-            if (key == "default_mode" && value == "columns") value = "equal_columns";
+            if ((key == "default_mode" || key == "special_mode") && value == "columns") value = "equal_columns";
             var field = new ComboBox { Name = key, DropDownStyle = ComboBoxStyle.DropDownList,
                 DrawMode = DrawMode.OwnerDrawFixed, ItemHeight = Px(23) };
             foreach (var v in values)

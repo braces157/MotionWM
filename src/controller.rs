@@ -1602,7 +1602,9 @@ impl<B: PlatformBackend> Controller<B> {
             !timeline.fades_workspaces() && residual.0 * toward.0 + residual.1 * toward.1 > 0;
         if continuing {
             for track in tracks.iter_mut() {
-                track.start = track.start.shifted(residual.0, residual.1);
+                if track.start != track.end {
+                    track.start = track.start.shifted(residual.0, residual.1);
+                }
             }
         }
         for (window, start, previous_end) in timeline.interrupted_slide(now_ns) {

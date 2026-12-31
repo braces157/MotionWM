@@ -154,6 +154,9 @@ static class SettingsSmoke
             !new Document("[app]\n\"always_run_as_admin\" = true").CanEdit &&
             !new Document("app.always_run_as_admin = true").CanEdit &&
             !new Document("app = { always_run_as_admin = true }").CanEdit &&
+            !new Document("scratchpad = { special_mode = \"deck\" }").CanEdit &&
+            !new Document("[scratchpad]\n\"special_mode\" = \"deck\"").CanEdit &&
+            new Document("[scratchpad]\nspecial_mode = \"deck\"").CanEdit &&
             new Document("[app]\nalways_run_as_admin = true").CanEdit &&
             new Document("[appearance]\nupdates = false").CanEdit &&
             new Document("[updates]\ncheck_on_startup = false").CanEdit &&

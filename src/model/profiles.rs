@@ -79,7 +79,7 @@ impl AuthoritativeMonitor {
         let is_deck_card = self.options.layout.deck_tabs
             && ws.mode == LayoutMode::Deck
             && ws.equal_tiles.len() >= 3
-            && ws.deck_active() == Some(id);
+            && ws.equal_tiles[1..].iter().any(|t| t.id == id);
         if self.options.tabs && (ws.stacks.iter().any(|s| s[0] == id) || is_deck_card) {
             let logical = match self.options.stack_bar_height {
                 0 => 26,
@@ -350,15 +350,16 @@ impl WorkspaceModel {
         }
         let a = self.monitors[src].active_workspace;
         let b = self.monitors[dest].active_workspace;
-        let moving = |w: &ManagedWindow| {
-            !w.mode.is_pinned()
+        let on_swapped_ws = |w: &ManagedWindow| {
+            !self.is_in_special_workspace(w.id)
+                && !self.is_stashed_scratchpad(w.id)
                 && ((w.monitor == src && usize::from(w.workspace) == a + 1)
                     || (w.monitor == dest && usize::from(w.workspace) == b + 1))
         };
         if self
             .windows
             .values()
-            .any(|w| moving(w) && matches!(w.mode, WindowMode::NativeFullscreen { .. }))
+            .any(|w| on_swapped_ws(w) && matches!(w.mode, WindowMode::NativeFullscreen { .. }))
         {
             return Ok(());
         }
@@ -374,32 +375,52 @@ impl WorkspaceModel {
             .copied()
             .filter(|&id| self.is_pinned(id))
             .collect();
-        for w in self.windows.values_mut().filter(|w| moving(w)) {
-            let (target, ws) = if w.monitor == src {
-                (dest, b)
-            } else {
-                (src, a)
-            };
-            w.mode.relocate_float(
-                self.monitors[w.monitor].usable_rect,
-                self.monitors[target].usable_rect,
-            );
-            if w.mode.has_float() {
-                w.min_size = None;
+        let moving_ids: Vec<WindowId> = self
+            .windows
+            .values()
+            .filter(|w| {
+                on_swapped_ws(w) && !pinned_src.contains(&w.id) && !pinned_dst.contains(&w.id)
+            })
+            .map(|w| w.id)
+            .collect();
+        for id in moving_ids {
+            if let Some(w) = self.windows.get_mut(&id) {
+                let (target, ws) = if w.monitor == src {
+                    (dest, b)
+                } else {
+                    (src, a)
+                };
+                w.mode.relocate_float(
+                    self.monitors[w.monitor].usable_rect,
+                    self.monitors[target].usable_rect,
+                );
+                if w.mode.has_float() {
+                    w.min_size = None;
+                }
+                w.monitor = target;
+                w.workspace = (ws + 1) as u8;
             }
-            w.monitor = target;
-            w.workspace = (ws + 1) as u8;
         }
         let [left, right] = self.monitors.get_disjoint_mut([src, dest]).unwrap();
         left.workspaces[a]
             .floating
             .retain(|id| !pinned_src.contains(id));
+        left.workspaces[a]
+            .above_fullscreen
+            .retain(|id| !pinned_src.contains(id));
         right.workspaces[b]
             .floating
             .retain(|id| !pinned_dst.contains(id));
+        right.workspaces[b]
+            .above_fullscreen
+            .retain(|id| !pinned_dst.contains(id));
         std::mem::swap(&mut left.workspaces[a], &mut right.workspaces[b]);
-        left.workspaces[a].floating.extend(pinned_src);
-        right.workspaces[b].floating.extend(pinned_dst);
+        for id in pinned_src {
+            left.workspaces[a].push_float(id, true);
+        }
+        for id in pinned_dst {
+            right.workspaces[b].push_float(id, true);
+        }
         left.workspaces[a].ensure_focus();
         right.workspaces[b].ensure_focus();
         for (monitor, slot) in [(left, a), (right, b)] {

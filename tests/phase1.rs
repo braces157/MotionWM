@@ -819,3 +819,540 @@ fn phase1_compat_commands_and_default_shortcuts_route_correctly() {
         InputAction::Command(ManagerCommand::Layout(Some(LayoutMode::Deck)))
     );
 }
+
+#[test]
+fn special_workspace_fullscreen_minimize_and_move_preserve_ownership_without_crashing() {
+    let mut model = WorkspaceModel::new(vec![monitor("m0", 0, 1200, 800)], 0).unwrap();
+    for id in 1..=3 {
+        model
+            .open_window(WindowId(id), Some(fp(id)), Some(0), Some(1), None)
+            .unwrap();
+    }
+    // Move window 2 into the special workspace first, then fullscreen normal window 1 beneath it,
+    // then open the special workspace so normal window 1 stays fullscreen underneath.
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::FocusWindow {
+            window: WindowId(2),
+        },
+        1,
+    )
+    .unwrap();
+    CommandDispatcher::dispatch(&mut model, ManagerCommand::MoveToSpecialWorkspace, 2).unwrap();
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::FocusWindow {
+            window: WindowId(1),
+        },
+        3,
+    )
+    .unwrap();
+    CommandDispatcher::dispatch(&mut model, ManagerCommand::ToggleFullscreen, 4).unwrap();
+    CommandDispatcher::dispatch(&mut model, ManagerCommand::ToggleSpecialWorkspace, 5).unwrap();
+    assert!(model.is_special_focused());
+    assert_eq!(model.focused_window(), Some(WindowId(2)));
+
+    // Pressing ToggleFullscreen inside the special workspace must fullscreen window 2 inside
+    // special.workspace without recursing on normal window 1.
+    CommandDispatcher::dispatch(&mut model, ManagerCommand::ToggleFullscreen, 6).unwrap();
+    assert!(matches!(
+        model.window(WindowId(2)).unwrap().mode,
+        WindowMode::Fullscreen { .. }
+    ));
+    assert!(model.is_in_special_workspace(WindowId(2)));
+    assert!(matches!(
+        model.window(WindowId(1)).unwrap().mode,
+        WindowMode::Fullscreen { .. }
+    ));
+    CommandDispatcher::dispatch(&mut model, ManagerCommand::ToggleFullscreen, 7).unwrap();
+    assert_eq!(model.window(WindowId(2)).unwrap().mode, WindowMode::Tiling);
+    assert!(model.is_in_special_workspace(WindowId(2)));
+
+    // Minimizing and restoring a special window keeps it inside the special workspace.
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::MinimizeWindow {
+            window: WindowId(2),
+        },
+        8,
+    )
+    .unwrap();
+    assert!(matches!(
+        model.window(WindowId(2)).unwrap().mode,
+        WindowMode::Minimized { .. }
+    ));
+    assert!(model.is_in_special_workspace(WindowId(2)));
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::FocusWindow {
+            window: WindowId(2),
+        },
+        9,
+    )
+    .unwrap();
+    assert_eq!(model.window(WindowId(2)).unwrap().mode, WindowMode::Tiling);
+    assert!(model.is_in_special_workspace(WindowId(2)));
+    assert!(model.is_special_focused());
+
+    // Sending a special window to workspace 2 detaches it cleanly from special.workspace.
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::MoveAndFollow {
+            window: None,
+            monitor: Some(0),
+            workspace: 2,
+        },
+        10,
+    )
+    .unwrap();
+    assert!(!model.is_in_special_workspace(WindowId(2)));
+    assert_eq!(model.special_workspace_count(), 0);
+    assert_eq!(model.window(WindowId(2)).unwrap().workspace, 2);
+    assert_eq!(model.focused_window(), Some(WindowId(2)));
+}
+
+#[test]
+fn move_workspace_excludes_special_windows_and_keeps_pin_and_native_fs_guards_consistent() {
+    let mut model = WorkspaceModel::new(
+        vec![monitor("m0", 0, 1200, 800), monitor("m1", 1200, 1200, 800)],
+        0,
+    )
+    .unwrap();
+    model
+        .open_window(WindowId(1), Some(fp(1)), Some(0), Some(1), None)
+        .unwrap();
+    model
+        .open_window(WindowId(2), Some(fp(2)), Some(0), Some(1), None)
+        .unwrap();
+    model
+        .open_window(WindowId(3), Some(fp(3)), Some(1), Some(1), None)
+        .unwrap();
+
+    // Move window 2 into special workspace and open on monitor 0.
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::FocusWindow {
+            window: WindowId(2),
+        },
+        1,
+    )
+    .unwrap();
+    CommandDispatcher::dispatch(&mut model, ManagerCommand::MoveToSpecialWorkspace, 2).unwrap();
+    CommandDispatcher::dispatch(&mut model, ManagerCommand::ToggleSpecialWorkspace, 3).unwrap();
+    assert_eq!(model.special_workspace_open_monitor(), Some(0));
+
+    // Swap monitor 0 and monitor 1 normal workspaces: special window 2 must stay on monitor 0.
+    CommandDispatcher::dispatch(&mut model, ManagerCommand::MoveWorkspace { monitor: 1 }, 4)
+        .unwrap();
+    assert_eq!(model.window(WindowId(1)).unwrap().monitor, 1);
+    assert_eq!(model.window(WindowId(3)).unwrap().monitor, 0);
+    assert_eq!(model.window(WindowId(2)).unwrap().monitor, 0);
+    assert_eq!(model.special_workspace_open_monitor(), Some(0));
+
+    // Saved-pinned NativeFullscreen window must still block move_workspace.
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::FocusWindow {
+            window: WindowId(1),
+        },
+        5,
+    )
+    .unwrap();
+    CommandDispatcher::dispatch(&mut model, ManagerCommand::TogglePin, 6).unwrap();
+    model.set_native_fullscreen(WindowId(1), true).unwrap();
+    CommandDispatcher::dispatch(&mut model, ManagerCommand::MoveWorkspace { monitor: 0 }, 7)
+        .unwrap();
+    assert_eq!(
+        model.window(WindowId(1)).unwrap().monitor,
+        1,
+        "native fullscreen saved-pinned window must block move_workspace"
+    );
+}
+
+#[test]
+fn carried_pins_stay_above_fullscreen_and_saved_pins_keep_workspace_alive() {
+    let cfg = MotionConfig::from_toml_str(
+        r#"
+        [layout]
+        persistent_empty_workspaces = false
+        local_workspaces_per_monitor = 1
+        "#,
+    )
+    .unwrap();
+    let mut model = WorkspaceModel::new(vec![monitor("m0", 0, 1200, 800)], 0).unwrap();
+    model.follow_config(None, &cfg, true);
+
+    model
+        .open_window(WindowId(1), Some(fp(1)), Some(0), Some(1), None)
+        .unwrap();
+    model
+        .open_window(WindowId(2), Some(fp(2)), Some(0), Some(2), None)
+        .unwrap();
+    // Fullscreen window 1 on workspace 1.
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::FocusWindow {
+            window: WindowId(1),
+        },
+        1,
+    )
+    .unwrap();
+    CommandDispatcher::dispatch(&mut model, ManagerCommand::ToggleFullscreen, 2).unwrap();
+
+    // Pin window 2 on workspace 2, then switch to workspace 1 (which has fullscreen window 1).
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::FocusWindow {
+            window: WindowId(2),
+        },
+        3,
+    )
+    .unwrap();
+    CommandDispatcher::dispatch(&mut model, ManagerCommand::TogglePin, 4).unwrap();
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::SwitchWorkspace {
+            monitor: Some(0),
+            workspace: 1,
+        },
+        5,
+    )
+    .unwrap();
+    assert!(
+        visible(&model).iter().any(|p| p.window == WindowId(2)),
+        "carried pinned window must remain visible above destination fullscreen window"
+    );
+    assert_eq!(model.focused_window(), Some(WindowId(2)));
+
+    // Move back to workspace 2, minimize saved-pinned window 2, then switch to workspace 1:
+    // workspace 2 must stay alive so restoring window 2 does not panic.
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::SwitchWorkspace {
+            monitor: Some(0),
+            workspace: 2,
+        },
+        6,
+    )
+    .unwrap();
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::MinimizeWindow {
+            window: WindowId(2),
+        },
+        7,
+    )
+    .unwrap();
+    // Bar snapshot still reports isPinned=true for minimized pinned window.
+    let snap = BarStateSnapshot::from_model(&model, false, &|_| None);
+    assert_eq!(snap.window_json(WindowId(2)).unwrap()["isPinned"], true);
+
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::SwitchWorkspace {
+            monitor: Some(0),
+            workspace: 1,
+        },
+        8,
+    )
+    .unwrap();
+    assert!(model.open_workspace_count(0) >= 2);
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::FocusWindow {
+            window: WindowId(2),
+        },
+        9,
+    )
+    .unwrap();
+    assert!(model.is_pinned(WindowId(2)));
+
+    // MoveAndFollow on a tiled window sharing a workspace with a pinned float keeps focus on the moved window.
+    model
+        .open_window(WindowId(3), Some(fp(3)), Some(0), Some(2), None)
+        .unwrap();
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::MoveAndFollow {
+            window: Some(WindowId(3)),
+            monitor: Some(0),
+            workspace: 3,
+        },
+        10,
+    )
+    .unwrap();
+    assert_eq!(model.focused_window(), Some(WindowId(3)));
+}
+
+#[test]
+fn named_scratchpad_reload_remapping_sizing_recentering_autohide_and_slot_displacement() {
+    let cfg1 = MotionConfig::from_toml_str(
+        r#"
+        [[scratchpads]]
+        name = "term"
+        process_equals = "wt"
+        width = "600px"
+        height = "400px"
+        centered = false
+        auto_hide_on_focus_loss = true
+
+        [[scratchpads]]
+        name = "music"
+        process_equals = "spotify"
+        centered = true
+        "#,
+    )
+    .unwrap();
+    let mut model = WorkspaceModel::new(
+        vec![monitor("m0", 0, 1200, 800), monitor("m1", 1200, 1200, 800)],
+        0,
+    )
+    .unwrap();
+    model.follow_config(None, &cfg1, true);
+
+    model
+        .open_window(
+            WindowId(1),
+            Some(fp(1)),
+            Some(0),
+            Some(1),
+            Some(Rect::new(40, 50, 900, 700)),
+        )
+        .unwrap();
+    model
+        .open_window(
+            WindowId(2),
+            Some(fp(2)),
+            Some(0),
+            Some(1),
+            Some(Rect::new(80, 90, 500, 350)),
+        )
+        .unwrap();
+
+    // Bind slot 0 (term, centered=false, width=600px, height=400px): keeps saved (x, y) while applying dimensions.
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::BindScratchpad {
+            slot: 0,
+            window: WindowId(1),
+            show: true,
+        },
+        1,
+    )
+    .unwrap();
+    let r1 = visible(&model)
+        .into_iter()
+        .find(|p| p.window == WindowId(1))
+        .unwrap()
+        .rect;
+    assert_eq!((r1.x, r1.y, r1.width, r1.height), (40, 50, 600, 400));
+
+    // Bind slot 1 (music, centered=true, no explicit width/height): showing it must auto-hide slot 0 (term).
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::BindScratchpad {
+            slot: 1,
+            window: WindowId(2),
+            show: true,
+        },
+        2,
+    )
+    .unwrap();
+    assert!(
+        model.is_stashed_scratchpad(WindowId(1)),
+        "showing scratchpad B must auto-hide scratchpad A when auto_hide_on_focus_loss is true"
+    );
+
+    // Summoning centered music scratchpad (implicit dimensions) on monitor 1 must recenter it onto monitor 1.
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::SwitchWorkspace {
+            monitor: Some(1),
+            workspace: 1,
+        },
+        3,
+    )
+    .unwrap();
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::ToggleScratchpad { slot: Some(1) },
+        4,
+    )
+    .unwrap();
+    let r2 = visible(&model)
+        .into_iter()
+        .find(|p| p.window == WindowId(2))
+        .unwrap()
+        .rect;
+    assert!(
+        r2.x >= 1200,
+        "centered named scratchpad should recenter on target monitor 1, got {r2:?}"
+    );
+    assert_eq!((r2.width, r2.height), (500, 350));
+
+    // Reorder rules in config: [music, term] -> bindings must follow rule names, not numeric indices.
+    let cfg2 = MotionConfig::from_toml_str(
+        r#"
+        [[scratchpads]]
+        name = "music"
+        process_equals = "spotify"
+        centered = true
+
+        [[scratchpads]]
+        name = "term"
+        process_equals = "wt"
+        width = "600px"
+        height = "400px"
+        centered = false
+        auto_hide_on_focus_loss = true
+        "#,
+    )
+    .unwrap();
+    model.follow_config(None, &cfg2, true);
+    assert_eq!(model.scratchpad_window(0), Some(WindowId(2)));
+    assert_eq!(model.scratchpad_window(1), Some(WindowId(1)));
+
+    // Replacing an occupied hidden slot (slot 1 = hidden term) must preserve displaced window in unnamed_stash.
+    model
+        .open_window(WindowId(3), Some(fp(3)), Some(0), Some(1), None)
+        .unwrap();
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::BindScratchpad {
+            slot: 1,
+            window: WindowId(3),
+            show: true,
+        },
+        5,
+    )
+    .unwrap();
+    assert_eq!(model.scratchpad_window(1), Some(WindowId(3)));
+    assert!(model.is_stashed_scratchpad(WindowId(1)));
+    assert_eq!(model.unnamed_scratchpad_count(), 1);
+}
+
+#[test]
+fn reverse_cycle_visits_all_scratchpads_and_special_workspace_deck_and_bar_json_work() {
+    let cfg = MotionConfig::from_toml_str(
+        r#"
+        [scratchpad]
+        special_mode = "deck"
+        "#,
+    )
+    .unwrap();
+    let mut model = WorkspaceModel::new(
+        vec![monitor("m0", 0, 1200, 800), monitor("m1", 1200, 1200, 800)],
+        0,
+    )
+    .unwrap();
+    model.follow_config(None, &cfg, true);
+
+    for id in 1..=3 {
+        model
+            .open_window(WindowId(id), Some(fp(id)), Some(0), Some(1), None)
+            .unwrap();
+        CommandDispatcher::dispatch(&mut model, ManagerCommand::MoveToScratchpad, u64::from(id))
+            .unwrap();
+    }
+    // Pop window 1, then reverse-cycle 3 times -> must visit 3, 2, 1 (never ping-ponging).
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::ToggleScratchpad { slot: None },
+        10,
+    )
+    .unwrap();
+    assert_eq!(model.focused_window(), Some(WindowId(1)));
+    let mut seen = Vec::new();
+    for step in 0..3 {
+        CommandDispatcher::dispatch(
+            &mut model,
+            ManagerCommand::CycleScratchpad { reverse: true },
+            11 + step,
+        )
+        .unwrap();
+        seen.push(model.focused_window().unwrap());
+    }
+    assert_eq!(seen, vec![WindowId(3), WindowId(2), WindowId(1)]);
+
+    // Special workspace in Deck mode with 3 tiled windows + 1 float: Deck navigation, BarStateSnapshot,
+    // and cross-monitor reopen relocation.
+    for id in 10..=12 {
+        model
+            .open_window(WindowId(id), Some(fp(id)), Some(0), Some(1), None)
+            .unwrap();
+        CommandDispatcher::dispatch(
+            &mut model,
+            ManagerCommand::MoveToSpecialWorkspace,
+            u64::from(id),
+        )
+        .unwrap();
+    }
+    model
+        .open_window(
+            WindowId(13),
+            Some(fp(13)),
+            Some(0),
+            Some(1),
+            Some(Rect::new(100, 100, 300, 200)),
+        )
+        .unwrap();
+    CommandDispatcher::dispatch(&mut model, ManagerCommand::MoveToSpecialWorkspace, 20).unwrap();
+    CommandDispatcher::dispatch(&mut model, ManagerCommand::ToggleSpecialWorkspace, 21).unwrap();
+
+    // Open special-workspace windows appear in BarStateSnapshot windows/focused/scratchpad_json.
+    let snap = BarStateSnapshot::from_model(&model, false, &|_| None);
+    let sp_json = snap.scratchpad_json();
+    assert_eq!(sp_json["scratchpadCount"], 3);
+    assert_eq!(sp_json["specialWorkspaceOpen"], "mon-0");
+    assert_eq!(sp_json["specialWorkspaceCount"], 4);
+    assert!(snap.window_json(WindowId(13)).is_some());
+    assert_eq!(snap.focused_json()["focused"]["id"], "win-13");
+
+    // Focus Deck card 11 and cycle via FocusDirection(Down) & CycleStack inside special workspace.
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::FocusWindow {
+            window: WindowId(11),
+        },
+        22,
+    )
+    .unwrap();
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::FocusDirection {
+            direction: Direction::Down,
+        },
+        23,
+    )
+    .unwrap();
+    assert_eq!(model.focused_window(), Some(WindowId(12)));
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::CycleStack { reverse: false },
+        24,
+    )
+    .unwrap();
+    assert_eq!(model.focused_window(), Some(WindowId(11)));
+
+    // Close on monitor 0, focus monitor 1, reopen -> floating member 13 relocates to monitor 1.
+    CommandDispatcher::dispatch(&mut model, ManagerCommand::ToggleSpecialWorkspace, 25).unwrap();
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::SwitchWorkspace {
+            monitor: Some(1),
+            workspace: 1,
+        },
+        26,
+    )
+    .unwrap();
+    CommandDispatcher::dispatch(&mut model, ManagerCommand::ToggleSpecialWorkspace, 27).unwrap();
+    let r13 = visible(&model)
+        .into_iter()
+        .find(|p| p.window == WindowId(13))
+        .unwrap()
+        .rect;
+    assert!(
+        r13.x >= 1200,
+        "reopened special workspace float must relocate onto monitor 1, got {r13:?}"
+    );
+}

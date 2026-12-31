@@ -1004,7 +1004,10 @@ pub mod live {
             appearance.unfocused_opacity
         };
         let floating = is_floating(controller.model(), meta.window_id);
-        if floating && let Some((center, above, _)) = meta.float_options {
+        if floating
+            && !controller.model().is_named_scratchpad(meta.window_id)
+            && let Some((center, above, _)) = meta.float_options
+        {
             controller
                 .model_mut()
                 .sync_float_rule_flags(meta.window_id, (center, above));
@@ -1151,6 +1154,9 @@ pub mod live {
                         ..
                     }
                     | ManagerCommand::DropOnWorkspace { .. }
+                    | ManagerCommand::Layout(_)
+                    | ManagerCommand::CycleLayout { .. }
+                    | ManagerCommand::SetLayoutMode { .. }
                     | ManagerCommand::LoadLayout
             ) {
                 let mut visible = Vec::new();

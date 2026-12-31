@@ -192,7 +192,6 @@ impl BarStateSnapshot {
                     if managed.monitor != m_idx
                         || managed.workspace != ws_num
                         || model.is_scratchpad_hidden(managed.id)
-                        || model.is_in_special_workspace(managed.id)
                     {
                         continue;
                     }
@@ -219,7 +218,7 @@ impl BarStateSnapshot {
                         has_focus: focused_win == Some(managed.id) && ws_has_focus,
                         stack_bar_height: model.stack_bar_height(managed.id),
                         is_visible: visible.iter().any(|p| p.window == managed.id),
-                        is_pinned: model.is_pinned(managed.id),
+                        is_pinned: model.has_pinned_state(managed.id),
                         stack: stack.iter().map(|id| format!("win-{}", id.0)).collect(),
                         state_type,
                         process_name: meta
@@ -283,6 +282,14 @@ impl BarStateSnapshot {
     pub fn monitors_json(&self) -> Value {
         let monitors: Vec<Value> = self.monitors.iter().map(monitor_to_json).collect();
         json!({ "monitors": monitors })
+    }
+
+    pub fn scratchpad_json(&self) -> Value {
+        json!({
+            "scratchpadCount": self.scratchpad_count,
+            "specialWorkspaceOpen": self.special_workspace_open.map(|m| format!("mon-{m}")),
+            "specialWorkspaceCount": self.special_workspace_count,
+        })
     }
 
     pub fn workspaces_json(&self) -> Value {
@@ -1243,6 +1250,7 @@ fn process_client_message(
                 ),
                 "tiling-direction" => client_ok(raw, snapshot().tiling_direction_json()),
                 "binding-modes" => client_ok(raw, snapshot().binding_modes_json()),
+                "scratchpad" => client_ok(raw, snapshot().scratchpad_json()),
                 "app-metadata" => client_ok(
                     raw,
                     json!({ "version": concat!("motionwm-", env!("CARGO_PKG_VERSION")) }),

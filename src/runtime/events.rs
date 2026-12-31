@@ -543,6 +543,9 @@ impl LiveSession {
                     .open_window(win_id, Some(fingerprint), mon_idx, None, floating)
                     .is_ok()
                 {
+                    if let Some(flags) = float_options {
+                        self.controller.model_mut().float_flags(win_id, flags);
+                    }
                     let _ = self
                         .controller
                         .model_mut()
@@ -587,10 +590,12 @@ impl LiveSession {
                         .iter()
                         .copied()
                         .find(|&(slot, _)| {
-                            self.config
-                                .scratchpads
-                                .get(usize::from(slot))
-                                .is_some_and(|rule| rule.matches(&identity_for_sp))
+                            self.controller.model().scratchpad_window(slot).is_none()
+                                && self
+                                    .config
+                                    .scratchpads
+                                    .get(usize::from(slot))
+                                    .is_some_and(|rule| rule.matches(&identity_for_sp))
                         })
                         .map(|(slot, _)| slot)
                         .or_else(|| {
@@ -639,6 +644,9 @@ impl LiveSession {
     }
 
     fn prepare_scratchpad_toggle(&mut self, slot: u16, now_ms: u64) -> Option<ManagerCommand> {
+        if self.controller.model().is_paused() {
+            return None;
+        }
         if self.controller.model().scratchpad_window(slot).is_some() {
             return Some(ManagerCommand::ToggleScratchpad { slot: Some(slot) });
         }
@@ -650,11 +658,16 @@ impl LiveSession {
             .find(|meta| rule.matches(&meta.identity()))
             .map(|meta| meta.window_id)
         {
+            self.pending_scratchpads.retain(|&(s, _)| s != slot);
             return Some(ManagerCommand::BindScratchpad {
                 slot,
                 window,
                 show: true,
             });
+        }
+        self.pending_scratchpads.retain(|&(_, exp)| exp > now_ms);
+        if self.pending_scratchpads.iter().any(|&(s, _)| s == slot) {
+            return None;
         }
         if let Some((program, args)) = rule.launch_parts() {
             if let Err(err) = std::process::Command::new(&program).args(&args).spawn() {
@@ -663,8 +676,6 @@ impl LiveSession {
                     rule.name
                 );
             } else {
-                self.pending_scratchpads
-                    .retain(|&(s, exp)| s != slot && exp > now_ms);
                 self.pending_scratchpads
                     .push((slot, now_ms.saturating_add(10_000)));
             }

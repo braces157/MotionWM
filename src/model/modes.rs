@@ -57,16 +57,24 @@ impl WindowMode {
     }
 
     pub(super) fn restore_float(saved: Option<SavedFloat>, usable: Rect) -> Self {
-        if let Some(saved) = saved
-            && !saved.rect.is_empty()
-            && (usable.is_empty() || saved.rect.overlaps(usable))
-        {
-            return Self::Floating {
-                rect: saved.rect,
-                centered: saved.centered,
-                topmost: saved.topmost,
-                pinned: saved.pinned,
-            };
+        if let Some(saved) = saved {
+            if !saved.rect.is_empty() && (usable.is_empty() || saved.rect.overlaps(usable)) {
+                return Self::Floating {
+                    rect: saved.rect,
+                    centered: saved.centered,
+                    topmost: saved.topmost,
+                    pinned: saved.pinned,
+                };
+            }
+            let mut fallback = Self::centered_float(usable);
+            if let Self::Floating {
+                topmost, pinned, ..
+            } = &mut fallback
+            {
+                *pinned = saved.pinned;
+                *topmost = saved.topmost || saved.pinned;
+            }
+            return fallback;
         }
         Self::centered_float(usable)
     }
@@ -132,6 +140,11 @@ impl WorkspaceModel {
         self.windows
             .get(&id)
             .is_some_and(|w| matches!(w.mode, WindowMode::Floating { pinned: true, .. }))
+    }
+
+    /// Whether this window is pinned or preserves a pinned flag across minimize/fullscreen.
+    pub fn has_pinned_state(&self, id: WindowId) -> bool {
+        self.windows.get(&id).is_some_and(|w| w.mode.is_pinned())
     }
 
     /// Toggles global pinning on the focused window. Tiled windows float first so they can stay
@@ -296,8 +309,17 @@ impl WorkspaceModel {
             return Ok(());
         }
         let ws_idx = (managed.workspace - 1) as usize;
-        if matches!(managed.mode, WindowMode::Floating { .. }) {
-            self.leave_fullscreen(managed.monitor, ws_idx)?;
+        if matches!(
+            managed.mode,
+            WindowMode::Floating { .. }
+                | WindowMode::Fullscreen {
+                    previous_was_floating: true,
+                    ..
+                }
+        ) {
+            if matches!(managed.mode, WindowMode::Floating { .. }) {
+                self.leave_fullscreen(managed.monitor, ws_idx)?;
+            }
             self.pinned_from_tiling.retain(|&w| w != id);
             self.scratchpad.unnamed_shown.retain(|&w| w != id);
         }
@@ -350,6 +372,23 @@ impl WorkspaceModel {
             .windows
             .get(&id)
             .ok_or(LayoutError::WindowNotFound(id))?;
+        if self.is_in_special_workspace(id) {
+            let area = self.special_area(managed.monitor);
+            let gap = self.monitors[managed.monitor].inner_gap_px;
+            if matches!(
+                managed.mode,
+                WindowMode::Floating { .. } | WindowMode::Tiling
+            ) {
+                self.leave_special_fullscreen(area, gap)?;
+            }
+            let ws = &mut self.scratchpad.special.workspace;
+            let new_mode = Self::apply_fullscreen_toggle(ws, id, managed.mode, area, gap)?;
+            ws.set_focus(Some(id));
+            if let Some(entry) = self.windows.get_mut(&id) {
+                entry.mode = new_mode;
+            }
+            return Ok(());
+        }
         let ws_idx = (managed.workspace - 1) as usize;
         if matches!(
             managed.mode,
@@ -361,7 +400,23 @@ impl WorkspaceModel {
         let gap = self.monitors[managed.monitor].inner_gap_px;
         let ws = &mut self.monitors[managed.monitor].workspaces[ws_idx];
 
-        let new_mode = match managed.mode {
+        let new_mode = Self::apply_fullscreen_toggle(ws, id, managed.mode, usable, gap)?;
+        ws.set_focus(Some(id));
+
+        if let Some(entry) = self.windows.get_mut(&id) {
+            entry.mode = new_mode;
+        }
+        Ok(())
+    }
+
+    fn apply_fullscreen_toggle(
+        ws: &mut AuthoritativeWorkspace,
+        id: WindowId,
+        mode: WindowMode,
+        usable: Rect,
+        gap: i32,
+    ) -> Result<WindowMode, ModelError> {
+        let new_mode = match mode {
             WindowMode::Fullscreen {
                 previous_was_floating,
                 floating,
@@ -407,37 +462,52 @@ impl WorkspaceModel {
                     floating: None,
                 }
             }
-            WindowMode::NativeFullscreen { .. } | WindowMode::Minimized { .. } => managed.mode,
+            WindowMode::NativeFullscreen { .. } | WindowMode::Minimized { .. } => mode,
         };
-        ws.set_focus(Some(id));
+        Ok(new_mode)
+    }
 
-        if let Some(entry) = self.windows.get_mut(&id) {
+    fn leave_special_fullscreen(&mut self, area: Rect, gap: i32) -> Result<(), ModelError> {
+        let Some(full) = self.scratchpad.special.workspace.fullscreen else {
+            return Ok(());
+        };
+        let Some(managed) = self.windows.get(&full).copied() else {
+            self.scratchpad.special.workspace.forget_fullscreen(full);
+            return Ok(());
+        };
+        let focused = self.scratchpad.special.workspace.focused_window;
+        let ws = &mut self.scratchpad.special.workspace;
+        let new_mode = Self::apply_fullscreen_toggle(ws, full, managed.mode, area, gap)?;
+        ws.set_focus(focused.or(Some(full)));
+        if let Some(entry) = self.windows.get_mut(&full) {
             entry.mode = new_mode;
         }
         Ok(())
     }
 
-    /// Puts the app that fills this workspace back into its tile.
+    /// Puts the app that fills this workspace back into its tile without relying on global focus.
     pub(super) fn leave_fullscreen(
         &mut self,
         monitor: usize,
         ws_idx: usize,
     ) -> Result<(), ModelError> {
-        let mon = &mut self.monitors[monitor];
-        let ws = &mut mon.workspaces[ws_idx];
-        let Some(full) = ws.fullscreen else {
+        let Some(full) = self.monitors[monitor].workspaces[ws_idx].fullscreen else {
             return Ok(());
         };
-        let focused = ws.focused_window;
-        let seen = (self.focused_monitor, mon.active_workspace);
-        ws.focused_window = Some(full);
-        mon.active_workspace = ws_idx;
-        self.focused_monitor = monitor;
-        let result = self.toggle_fullscreen();
-        self.focused_monitor = seen.0;
-        self.monitors[monitor].active_workspace = seen.1;
-        self.monitors[monitor].workspaces[ws_idx].set_focus(focused.or(Some(full)));
-        result
+        let Some(managed) = self.windows.get(&full).copied() else {
+            self.monitors[monitor].workspaces[ws_idx].forget_fullscreen(full);
+            return Ok(());
+        };
+        let focused = self.monitors[monitor].workspaces[ws_idx].focused_window;
+        let usable = self.monitors[monitor].usable_rect;
+        let gap = self.monitors[monitor].inner_gap_px;
+        let ws = &mut self.monitors[monitor].workspaces[ws_idx];
+        let new_mode = Self::apply_fullscreen_toggle(ws, full, managed.mode, usable, gap)?;
+        ws.set_focus(focused.or(Some(full)));
+        if let Some(entry) = self.windows.get_mut(&full) {
+            entry.mode = new_mode;
+        }
+        Ok(())
     }
 
     pub fn set_native_fullscreen(
@@ -527,7 +597,6 @@ impl WorkspaceModel {
             .windows
             .get(&id)
             .ok_or(LayoutError::WindowNotFound(id))?;
-        let ws_idx = (managed.workspace - 1) as usize;
         let returns_to_tile = matches!(
             managed.mode,
             WindowMode::Minimized {
@@ -535,6 +604,34 @@ impl WorkspaceModel {
                 ..
             }
         );
+        if self.is_in_special_workspace(id) {
+            let area = self.special_area(managed.monitor);
+            let gap = self.monitors[managed.monitor].inner_gap_px;
+            if returns_to_tile {
+                self.leave_special_fullscreen(area, gap)?;
+            }
+            let ws = &mut self.scratchpad.special.workspace;
+            let new_mode = Self::apply_minimize_toggle(ws, id, managed.mode, area, gap)?;
+            if matches!(new_mode, WindowMode::Minimized { .. }) {
+                if !self.scratchpad.special.minimized.contains(&id) {
+                    self.scratchpad.special.minimized.push(id);
+                }
+                if !self.scratchpad.has_visible_special() {
+                    self.scratchpad.special.focused = false;
+                }
+            } else {
+                self.scratchpad.special.minimized.retain(|&w| w != id);
+                if self.scratchpad.special.open_on == Some(managed.monitor) {
+                    self.scratchpad.special.focused = true;
+                }
+            }
+            if let Some(entry) = self.windows.get_mut(&id) {
+                entry.mode = new_mode;
+            }
+            return Ok(());
+        }
+
+        let ws_idx = (managed.workspace - 1) as usize;
         if returns_to_tile {
             self.leave_fullscreen(managed.monitor, ws_idx)?;
         }
@@ -542,7 +639,22 @@ impl WorkspaceModel {
         let gap = self.monitors[managed.monitor].inner_gap_px;
         let ws = &mut self.monitors[managed.monitor].workspaces[ws_idx];
 
-        let new_mode = match managed.mode {
+        let new_mode = Self::apply_minimize_toggle(ws, id, managed.mode, usable, gap)?;
+
+        if let Some(entry) = self.windows.get_mut(&id) {
+            entry.mode = new_mode;
+        }
+        Ok(())
+    }
+
+    fn apply_minimize_toggle(
+        ws: &mut AuthoritativeWorkspace,
+        id: WindowId,
+        mode: WindowMode,
+        usable: Rect,
+        gap: i32,
+    ) -> Result<WindowMode, ModelError> {
+        let new_mode = match mode {
             WindowMode::Minimized {
                 previous_was_floating,
                 floating,
@@ -626,11 +738,7 @@ impl WorkspaceModel {
                 }
             }
         };
-
-        if let Some(entry) = self.windows.get_mut(&id) {
-            entry.mode = new_mode;
-        }
-        Ok(())
+        Ok(new_mode)
     }
 
     pub fn toggle_split_axis(&mut self) {

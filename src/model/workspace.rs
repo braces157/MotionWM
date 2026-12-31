@@ -154,6 +154,16 @@ impl WorkspaceModel {
     }
 
     pub fn stack_members(&self, id: WindowId) -> Option<&[WindowId]> {
+        if self.is_in_special_workspace(id) {
+            return self
+                .scratchpad
+                .special
+                .workspace
+                .stacks
+                .iter()
+                .find(|s| s.contains(&id))
+                .map(Vec::as_slice);
+        }
         let w = self.window(id)?;
         self.monitors[w.monitor].workspaces[usize::from(w.workspace - 1)]
             .stacks
@@ -177,7 +187,11 @@ impl WorkspaceModel {
         if !mon.options.deck_tabs() {
             return Vec::new();
         }
-        let ws = &mon.workspaces[usize::from(w.workspace - 1)];
+        let ws = if self.is_in_special_workspace(id) {
+            &self.scratchpad.special.workspace
+        } else {
+            &mon.workspaces[usize::from(w.workspace - 1)]
+        };
         if ws.mode == LayoutMode::Deck
             && ws.equal_tiles.len() >= 3
             && ws.equal_tiles[1..].iter().any(|t| t.id == id)
@@ -306,8 +320,12 @@ impl WorkspaceModel {
             self.focus_window(stack[next])?;
             return Ok(());
         }
-        let mon = &self.monitors[self.focused_monitor];
-        let ws = &mon.workspaces[mon.active_workspace];
+        let ws = if self.is_special_focused() {
+            &self.scratchpad.special.workspace
+        } else {
+            let mon = &self.monitors[self.focused_monitor];
+            &mon.workspaces[mon.active_workspace]
+        };
         if ws.mode == LayoutMode::Deck && ws.fullscreen.is_none() && ws.equal_tiles.len() >= 3 {
             let deck = &ws.equal_tiles[1..];
             let cur = ws

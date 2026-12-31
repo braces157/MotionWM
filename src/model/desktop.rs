@@ -34,6 +34,12 @@ pub(crate) struct Session {
     scratchpads: scratchpad::ScratchpadState,
     #[serde(default)]
     scratchpad_modes: HashMap<WindowId, WindowMode>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    scratchpad_areas: HashMap<WindowId, Rect>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    named_scratchpad_names: std::collections::BTreeMap<u16, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    special_monitor_key: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pinned_from_tiling: Vec<WindowId>,
 }
@@ -72,6 +78,34 @@ impl Session {
             .filter(|w| model.is_stashed_scratchpad(w.id) || model.is_in_special_workspace(w.id))
             .map(|w| (w.id, w.mode))
             .collect();
+        let scratchpad_areas = model
+            .all_windows()
+            .filter(|w| model.is_stashed_scratchpad(w.id) || model.is_in_special_workspace(w.id))
+            .filter_map(|w| {
+                let area = if model.is_in_special_workspace(w.id) {
+                    model.special_area(w.monitor)
+                } else {
+                    model.monitors.get(w.monitor)?.usable_rect
+                };
+                (!area.is_empty()).then_some((w.id, area))
+            })
+            .collect();
+        let named_scratchpad_names = model
+            .scratchpad
+            .named
+            .keys()
+            .filter_map(|&slot| {
+                model
+                    .scratchpad_rules
+                    .get(usize::from(slot))
+                    .map(|rule| (slot, rule.name.clone()))
+            })
+            .collect();
+        let special_monitor_key = model
+            .scratchpad
+            .special
+            .open_on
+            .and_then(|idx| keys.get(idx).cloned());
         Self {
             version: 1,
             focused: keys[model.focused_monitor].clone(),
@@ -79,6 +113,9 @@ impl Session {
             identities,
             scratchpads: model.scratchpad.clone(),
             scratchpad_modes,
+            scratchpad_areas,
+            named_scratchpad_names,
+            special_monitor_key,
             pinned_from_tiling: model.pinned_from_tiling.clone(),
         }
     }
@@ -400,6 +437,7 @@ impl Session {
         }
         // Restore scratchpads and special workspace membership when matching live windows exist.
         let focus_mon = next.focused_monitor;
+        let focus_usable = next.monitors[focus_mon].usable_rect;
         let active_ws = (next.monitors[focus_mon].active_workspace + 1) as u8;
         let mut restored_sp = scratchpad::ScratchpadState::default();
         for old in self.scratchpads.unnamed_stash {
@@ -409,6 +447,11 @@ impl Session {
             {
                 if let Some(&mode) = self.scratchpad_modes.get(&old) {
                     win.mode = mode;
+                }
+                if let Some(&src_area) = self.scratchpad_areas.get(&old)
+                    && src_area != focus_usable
+                {
+                    win.mode.relocate_float(src_area, focus_usable);
                 }
                 win.monitor = focus_mon;
                 win.workspace = active_ws;
@@ -427,6 +470,21 @@ impl Session {
             let Some(&id) = ids.get(&state.window) else {
                 continue;
             };
+            let target_slot = self
+                .named_scratchpad_names
+                .get(&slot)
+                .and_then(|name| {
+                    next.scratchpad_rules
+                        .iter()
+                        .position(|r| r.name.eq_ignore_ascii_case(name))
+                        .map(|idx| idx as u16)
+                })
+                .or_else(|| {
+                    (!self.named_scratchpad_names.contains_key(&slot)
+                        && (next.scratchpad_rules.is_empty()
+                            || usize::from(slot) < next.scratchpad_rules.len()))
+                    .then_some(slot)
+                });
             if state.hidden {
                 if !next.windows.contains_key(&id)
                     && let Some(mut win) = live.window(id).copied()
@@ -434,24 +492,50 @@ impl Session {
                     if let Some(&mode) = self.scratchpad_modes.get(&state.window) {
                         win.mode = mode;
                     }
+                    if let Some(&src_area) = self.scratchpad_areas.get(&state.window)
+                        && src_area != focus_usable
+                    {
+                        win.mode.relocate_float(src_area, focus_usable);
+                        if let Some(saved_rect) = state.saved_rect {
+                            state.saved_rect = Some(float_destination(
+                                src_area,
+                                focus_usable,
+                                saved_rect,
+                                saved_rect,
+                            ));
+                        }
+                    }
                     win.monitor = focus_mon;
                     win.workspace = active_ws;
                     next.windows.insert(id, win);
-                    state.window = id;
-                    restored_sp.named.insert(slot, state);
+                    if let Some(resolved_slot) = target_slot {
+                        state.window = id;
+                        restored_sp.named.insert(resolved_slot, state);
+                    } else if !restored_sp.unnamed_stash.contains(&id) {
+                        restored_sp.unnamed_stash.push(id);
+                    }
                 }
-            } else if next.windows.contains_key(&id) {
+            } else if next.windows.contains_key(&id)
+                && let Some(resolved_slot) = target_slot
+            {
                 state.window = id;
-                restored_sp.named.insert(slot, state);
+                restored_sp.named.insert(resolved_slot, state);
             }
         }
         let mut sp_ws = self.scratchpads.special.workspace;
-        let sp_mon = self
-            .scratchpads
-            .special
-            .open_on
-            .filter(|&m| m < next.monitors.len());
+        let sp_mon = match &self.special_monitor_key {
+            Some(key) => keys
+                .iter()
+                .position(|k| k == key)
+                .or_else(|| self.scratchpads.special.open_on.map(|_| focus_mon)),
+            None => self
+                .scratchpads
+                .special
+                .open_on
+                .filter(|&m| m < next.monitors.len()),
+        };
         let target_sp_mon = sp_mon.unwrap_or(focus_mon);
+        let target_sp_area = next.special_area(target_sp_mon);
         let target_sp_ws = (next.monitors[target_sp_mon].active_workspace + 1) as u8;
         let mut sp_remap = HashMap::new();
         let sp_members: Vec<WindowId> = sp_ws
@@ -461,6 +545,7 @@ impl Session {
             .chain(sp_ws.stacks.iter().flat_map(|s| s.iter().skip(1).copied()))
             .chain(sp_ws.floating.iter().copied())
             .chain(sp_ws.fullscreen)
+            .chain(self.scratchpads.special.minimized.iter().copied())
             .collect();
         for old in sp_members {
             if let Some(&id) = ids.get(&old)
@@ -469,6 +554,11 @@ impl Session {
             {
                 if let Some(&mode) = self.scratchpad_modes.get(&old) {
                     win.mode = mode;
+                }
+                if let Some(&src_area) = self.scratchpad_areas.get(&old)
+                    && src_area != target_sp_area
+                {
+                    win.mode.relocate_float(src_area, target_sp_area);
                 }
                 win.monitor = target_sp_mon;
                 win.workspace = target_sp_ws;
@@ -500,10 +590,21 @@ impl Session {
                 .collect();
             sp_ws.dwindle.remap(&sp_remap);
             sp_ws.ensure_focus();
+            let sp_min: Vec<WindowId> = self
+                .scratchpads
+                .special
+                .minimized
+                .iter()
+                .filter_map(|w| sp_remap.get(w).copied())
+                .collect();
+            let has_visible = !sp_ws.equal_tiles.is_empty()
+                || !sp_ws.floating.is_empty()
+                || sp_ws.fullscreen.is_some();
             restored_sp.special = scratchpad::SpecialWorkspaceState {
                 open_on: sp_mon,
-                focused: sp_mon.is_some() && self.scratchpads.special.focused,
+                focused: sp_mon.is_some() && has_visible && self.scratchpads.special.focused,
                 workspace: sp_ws,
+                minimized: sp_min,
             };
         }
         next.scratchpad = restored_sp;
@@ -1274,5 +1375,133 @@ mod tests {
         fresh.toggle_pin().unwrap();
         assert!(!fresh.is_pinned(WindowId(12)));
         assert_eq!(fresh.window(WindowId(12)).unwrap().mode, WindowMode::Tiling);
+    }
+
+    #[test]
+    fn session_restore_remaps_named_scratchpads_special_key_and_disconnected_monitor_rects() {
+        let cfg1 = crate::config::MotionConfig::from_toml_str(
+            r#"
+            [[scratchpads]]
+            name = "term"
+            process_equals = "wt"
+            centered = false
+
+            [[scratchpads]]
+            name = "music"
+            process_equals = "spotify"
+            centered = false
+            "#,
+        )
+        .unwrap();
+        let mut original = screens();
+        original.follow_config(None, &cfg1, true);
+        // Monitor 0 is "portrait" (x=-1080..0), monitor 1 is "main" (x=0..2880).
+        open(&mut original, 1, 0, 1, Some(Rect::new(-900, 120, 400, 300)));
+        open(&mut original, 2, 0, 1, Some(Rect::new(-860, 150, 420, 310)));
+        open(&mut original, 3, 0, 1, None);
+        original
+            .bind_named_scratchpad(0, WindowId(1), false)
+            .unwrap();
+        original.focus_window(WindowId(2)).unwrap();
+        original.move_to_scratchpad().unwrap();
+        original.focus_window(WindowId(3)).unwrap();
+        original.move_to_special_workspace().unwrap();
+        original.toggle_special_workspace().unwrap();
+        assert_eq!(original.special_workspace_open_monitor(), Some(0));
+
+        let captured = Session::capture(&original, &keys(), ids(&original));
+        let json = serde_json::to_vec(&captured).unwrap();
+        let loaded: Session = serde_json::from_slice(&json).unwrap();
+
+        // Swap monitor order [main, portrait] and swap rule order [music, term] on restore.
+        let cfg2 = crate::config::MotionConfig::from_toml_str(
+            r#"
+            [[scratchpads]]
+            name = "music"
+            process_equals = "spotify"
+            centered = false
+
+            [[scratchpads]]
+            name = "term"
+            process_equals = "wt"
+            centered = false
+            "#,
+        )
+        .unwrap();
+        let mut swapped = WorkspaceModel::new(
+            vec![
+                spec("main", 0, 2880, 1800, 168),
+                spec("portrait", -1080, 1080, 1920, 120),
+            ],
+            0,
+        )
+        .unwrap();
+        swapped.follow_config(None, &cfg2, true);
+        for id in 1..=3 {
+            swapped
+                .open_window(
+                    WindowId(20 + id),
+                    original.window(WindowId(id)).unwrap().handle,
+                    Some(0),
+                    Some(1),
+                    None,
+                )
+                .unwrap();
+        }
+        let swapped_keys = vec!["main".to_owned(), "portrait".to_owned()];
+        let live = ids(&swapped);
+        assert!(loaded.restore(
+            &mut swapped,
+            &swapped_keys,
+            live,
+            &[],
+            &mut Disconnected::default()
+        ));
+        // Special workspace stays on display key "portrait" (now index 1), and "term" remaps to slot 1.
+        assert_eq!(swapped.special_workspace_open_monitor(), Some(1));
+        assert_eq!(swapped.scratchpad_window(1), Some(WindowId(21)));
+
+        // Now restore with "portrait" disconnected (only "main" connected): stashed scratchpad 22
+        // and named scratchpad 21 must relocate from "portrait" (x < 0) onto "main" (x >= 0).
+        let loaded_disc: Session = serde_json::from_slice(&json).unwrap();
+        let mut single = WorkspaceModel::new(vec![spec("main", 0, 2880, 1800, 168)], 0).unwrap();
+        single.follow_config(None, &cfg2, true);
+        for id in 1..=3 {
+            single
+                .open_window(
+                    WindowId(30 + id),
+                    original.window(WindowId(id)).unwrap().handle,
+                    Some(0),
+                    Some(1),
+                    None,
+                )
+                .unwrap();
+        }
+        let single_keys = vec!["main".to_owned()];
+        let live_single = ids(&single);
+        assert!(loaded_disc.restore(
+            &mut single,
+            &single_keys,
+            live_single,
+            &[],
+            &mut Disconnected::default()
+        ));
+        assert_eq!(single.special_workspace_open_monitor(), Some(0));
+        if let WindowMode::Floating { rect, .. } = single.window(WindowId(32)).unwrap().mode {
+            assert!(
+                rect.x >= 0,
+                "restored stashed scratchpad should relocate onto connected display, got {rect:?}"
+            );
+        } else {
+            panic!("expected floating mode on restored scratchpad");
+        }
+        if let WindowMode::Floating { rect, .. } = single.window(WindowId(31)).unwrap().mode {
+            assert!(
+                rect.x >= 0,
+                "restored named scratchpad should relocate onto connected display, got {rect:?}"
+            );
+        } else {
+            panic!("expected floating mode on restored named scratchpad");
+        }
     }
 }

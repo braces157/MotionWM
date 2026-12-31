@@ -19,7 +19,7 @@ enum Batch {
 pub struct KeyboardInput(Batch, Option<super::ModeChange>, Option<u64>);
 
 impl KeyboardInput {
-    pub(super) fn single(action: InputAction) -> Self {
+    pub(crate) fn single(action: InputAction) -> Self {
         Self(Batch::Single(action), None, None)
     }
 
@@ -32,7 +32,7 @@ impl KeyboardInput {
         self
     }
 
-    pub(super) fn with_switcher_epoch(mut self, epoch: Option<u64>) -> Self {
+    pub(crate) fn with_switcher_epoch(mut self, epoch: Option<u64>) -> Self {
         self.2 = epoch;
         self
     }

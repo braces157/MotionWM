@@ -1875,4 +1875,27 @@ mod live {
             "finish_placement must not cancel the closing/reflow preview for a closed window"
         );
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn taskbar_created_and_power_resume_schedule_refresh_and_preserve_resume_cleanup() {
+        let mut config = MotionConfig::default();
+        config.motion.renderer = Some(crate::config::RendererMode::Legacy);
+        let rules = RuleEngine::with_builtin_defaults(Vec::new()).unwrap();
+        let mut session = test_session::bare(room(LEFT, MAIN), config, rules);
+        let (tx, rx) = mpsc::channel();
+
+        // TaskbarCreated schedules the 150 ms desktop refresh without running suspend/resume teardown.
+        tx.send(SystemEvent::TaskbarCreated).unwrap();
+        session.system_events(&rx, 1_000 * 1_000_000);
+        assert_eq!(session.desktop.noticed_ms, 1_000);
+        assert_eq!(session.desktop.refresh_at, Some(1_150));
+
+        // PowerResume schedules the 150 ms desktop refresh and runs resume cleanup.
+        tx.send(SystemEvent::PowerResume).unwrap();
+        session.system_events(&rx, 2_000 * 1_000_000);
+        assert_eq!(session.desktop.noticed_ms, 2_000);
+        assert_eq!(session.desktop.refresh_at, Some(2_150));
+        assert!(!session.controller.has_active_previews());
+    }
 }

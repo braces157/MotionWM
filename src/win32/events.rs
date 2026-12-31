@@ -46,6 +46,7 @@ pub enum SystemEvent {
     ThemeChanged,
     PowerSuspend,
     PowerResume,
+    TaskbarCreated,
 }
 
 static EVENT_TX: Mutex<Option<Sender<SystemEvent>>> = Mutex::new(None);
@@ -336,16 +337,23 @@ impl SystemEventWindow {
                             GetMessageTime, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
                         };
                         let keyboard = unsafe { raw.data.keyboard };
-                        if keyboard.VKey == crate::input::vk::LWIN
-                            && matches!(
-                                keyboard.Message,
-                                WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP
-                            )
-                        {
-                            super::hooks::raw_left_win(
-                                matches!(keyboard.Message, WM_KEYDOWN | WM_SYSKEYDOWN),
-                                unsafe { GetMessageTime() } as u32,
-                            );
+                        if matches!(
+                            keyboard.Message,
+                            WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP
+                        ) {
+                            let is_key_down =
+                                matches!(keyboard.Message, WM_KEYDOWN | WM_SYSKEYDOWN);
+                            if keyboard.VKey == crate::input::vk::LWIN {
+                                super::hooks::raw_left_win(
+                                    is_key_down,
+                                    unsafe { GetMessageTime() } as u32,
+                                );
+                            } else if is_key_down
+                                && keyboard.VKey != crate::input::vk::RWIN
+                                && !raw.header.hDevice.is_invalid()
+                            {
+                                super::hooks::note_raw_key_down(keyboard.VKey);
+                            }
                         }
                     }
                 }
@@ -370,7 +378,7 @@ impl SystemEventWindow {
                         Some(SystemEvent::DisplayChanged)
                     }
                 }
-                _ if msg == taskbar_created() => Some(SystemEvent::DisplayChanged),
+                _ if msg == taskbar_created() => Some(SystemEvent::TaskbarCreated),
                 WM_POWERBROADCAST => match wparam.0 as u32 {
                     PBT_APMSUSPEND => Some(SystemEvent::PowerSuspend),
                     PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => Some(SystemEvent::PowerResume),
@@ -485,6 +493,6 @@ mod tests {
             unsafe { SendMessageW(hwnd, message, None, None) };
         }
         *EVENT_TX.lock().unwrap() = None;
-        assert_eq!(rx.iter().collect::<Vec<_>>(), [SystemEvent::DisplayChanged]);
+        assert_eq!(rx.iter().collect::<Vec<_>>(), [SystemEvent::TaskbarCreated]);
     }
 }

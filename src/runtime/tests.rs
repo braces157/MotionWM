@@ -1267,6 +1267,7 @@ mod live {
             drag_pointer: None,
             identity_at_open: WindowIdentity::default(),
             float_options: None,
+            rule_effects: crate::rules::RuleEffects::default(),
             had_caption: true,
             bar_meta: BarWindowMeta {
                 process_name: String::new(),

@@ -11,7 +11,7 @@ pub(crate) use policy::{FocusPolicy, MotionIntent};
 use strips::slide_offset;
 
 use crate::commands::{CommandDispatcher, DraggedEdges, ManagerCommand};
-use crate::config::MotionSection;
+use crate::config::{AnimationStyle, MotionSection};
 use crate::lab::{LifecycleAction, PreviewLifecycle};
 use crate::layout::{Direction, Rect, TilePlacement, Visibility, WindowId};
 use crate::model::{
@@ -182,6 +182,8 @@ pub struct Controller<B: PlatformBackend> {
     drag_start: Option<Rect>,
     last_command_generation: u64,
     hide_inactive_workspace_windows: bool,
+    /// Per-window rule overrides `(animation_style, no_anim)` supplied by the rule engine.
+    window_motion_overrides: HashMap<WindowId, (Option<AnimationStyle>, bool)>,
 }
 
 impl<B: PlatformBackend> Controller<B> {
@@ -202,6 +204,7 @@ impl<B: PlatformBackend> Controller<B> {
             drag_start: None,
             last_command_generation: 0,
             hide_inactive_workspace_windows: false,
+            window_motion_overrides: HashMap::new(),
         }
     }
 
@@ -250,6 +253,31 @@ impl<B: PlatformBackend> Controller<B> {
 
     pub fn set_hide_inactive_workspace_windows(&mut self, hide: bool) {
         self.hide_inactive_workspace_windows = hide;
+    }
+
+    pub fn set_window_motion_override(
+        &mut self,
+        window: WindowId,
+        animation_style: Option<AnimationStyle>,
+        no_anim: bool,
+    ) {
+        if animation_style.is_none() && !no_anim {
+            self.window_motion_overrides.remove(&window);
+        } else {
+            self.window_motion_overrides
+                .insert(window, (animation_style, no_anim));
+        }
+    }
+
+    pub fn remove_window_motion_override(&mut self, window: WindowId) {
+        self.window_motion_overrides.remove(&window);
+    }
+
+    fn motion_override(&self, window: WindowId) -> (Option<AnimationStyle>, bool) {
+        self.window_motion_overrides
+            .get(&window)
+            .copied()
+            .unwrap_or((None, false))
     }
 
     pub fn hide_inactive_workspace_windows(&self) -> bool {
@@ -709,9 +737,13 @@ impl<B: PlatformBackend> Controller<B> {
             self.remove_monitor_previews(monitor);
         }
 
+        let closing_override = closing
+            .and_then(|c| self.window_motion_overrides.get(&c.id).copied())
+            .unwrap_or((None, false));
         if let Some(closed) = closing
             && self.model.window(closed.id).is_none()
         {
+            self.window_motion_overrides.remove(&closed.id);
             self.retire_hidden_tile(closed.id);
             self.misplaced.remove(closed.id);
             self.settle_queue.remove(&closed.id);
@@ -790,11 +822,55 @@ impl<B: PlatformBackend> Controller<B> {
                             .handle
                             .is_some_and(|fp| self.backend.fixed_size(fp.hwnd))
                 });
-        let duration_ms = if native_float {
+        let motion = self.timeline().motion();
+        let is_overlay_toggle = matches!(
+            command,
+            ManagerCommand::ToggleScratchpad { .. }
+                | ManagerCommand::CycleScratchpad { .. }
+                | ManagerCommand::BindScratchpad { .. }
+                | ManagerCommand::ToggleSpecialWorkspace
+        ) && transition.before.iter().all(|b| {
+            transition
+                .after
+                .iter()
+                .find(|a| a.window == b.window)
+                .is_none_or(|a| a.rect == b.rect && a.monitor == b.monitor)
+        });
+        let closing_anim_active = closing.is_some()
+            && !closing_override.1
+            && closing_override.0.unwrap_or(motion.close_style) != AnimationStyle::None;
+        let ws_style = self.timeline().workspace_style();
+        let mut duration_ms = if native_float
+            || (slide.is_some() && ws_style == AnimationStyle::None)
+            || (is_overlay_toggle && motion.scratchpad_style == AnimationStyle::None)
+        {
             0
+        } else if is_overlay_toggle && motion.is_on() {
+            let has_reveal = transition
+                .after
+                .iter()
+                .any(|a| !transition.before.iter().any(|b| b.window == a.window));
+            if has_reveal {
+                motion.open_ms
+            } else {
+                motion.close_ms
+            }
         } else {
             let is_swap = kind == TransitionKind::ReflowOrSwap && is_position_swap(&transition);
-            pace::step_ms(self.timeline().duration_ms(kind, is_swap), held)
+            let base = pace::step_ms(self.timeline().duration_ms(kind, is_swap), held);
+            if closing_anim_active && motion.is_on() {
+                let only_closing = transition
+                    .after
+                    .iter()
+                    .all(|a| transition.before.contains(a));
+                if only_closing || base == 0 {
+                    motion.close_ms
+                } else {
+                    base
+                }
+            } else {
+                base
+            }
         };
         // A stack switch replaces the occupant of a stationary slot. A captured
         // preview would show the hidden window at its old size and delay focus.
@@ -818,21 +894,9 @@ impl<B: PlatformBackend> Controller<B> {
                 .all(|(a, b)| a.rect == b.rect && a.monitor == b.monitor)
             && !transition.visibility_changes.is_empty();
         // Scratchpad and special-workspace reveals/hides that leave every existing tile
-        // stationary should reveal synchronously rather than holding a static overlay over
-        // the monitor or deferring a switcher-hidden window in `late`.
-        let instant_overlay_toggle = matches!(
-            command,
-            ManagerCommand::ToggleScratchpad { .. }
-                | ManagerCommand::CycleScratchpad { .. }
-                | ManagerCommand::BindScratchpad { .. }
-                | ManagerCommand::ToggleSpecialWorkspace
-        ) && transition.before.iter().all(|b| {
-            transition
-                .after
-                .iter()
-                .find(|a| a.window == b.window)
-                .is_none_or(|a| a.rect == b.rect && a.monitor == b.monitor)
-        });
+        // stationary should reveal synchronously when `scratchpad_style = "none"`.
+        let instant_overlay_toggle =
+            is_overlay_toggle && motion.scratchpad_style == AnimationStyle::None;
         // Everything that the motion shows, also from outside of the displays.
         let (seen, mut strips) = self.with_strips(&transition, kind);
         let mut home = None;
@@ -847,6 +911,8 @@ impl<B: PlatformBackend> Controller<B> {
                 self.cancel_previews();
             }
             Vec::new()
+        } else if is_overlay_toggle {
+            scratchpad_tracks(&self.model, &seen, &motion, |id| self.motion_override(id))
         } else if let Some(slide) = slide {
             let monitor = slide.monitor;
             let area = self
@@ -855,16 +921,37 @@ impl<B: PlatformBackend> Controller<B> {
                 .expect("validated workspace monitor")
                 .work_rect;
             let offset = slide_offset(&seen, monitor, area, (slide.direction, slide.axis));
-            let fades = self.timeline().fades_workspaces();
-            let mut tracks = workspace_tracks(&seen, monitor, offset, fades, |id| {
-                self.model.is_pinned(id) || self.model.is_in_open_special(id)
-            });
-            if slide.direction != 0 {
+            let mut tracks = workspace_tracks(
+                &seen,
+                monitor,
+                offset,
+                ws_style,
+                motion.zoom_start_percent,
+                |id| {
+                    self.model.is_pinned(id)
+                        || self.model.is_in_open_special(id)
+                        || self.motion_override(id).1
+                },
+            );
+            if slide.direction != 0 && ws_style == AnimationStyle::Slide {
                 self.continue_slide(&mut tracks, monitor, area, offset, now_ns);
             }
             tracks
         } else {
-            let mut tracks = reflow_tracks(Some(&self.model), &seen, kind, closing.map(|w| w.id));
+            let mut tracks = reflow_tracks(
+                Some(&self.model),
+                &seen,
+                kind,
+                closing.map(|w| w.id),
+                &motion,
+                |id| {
+                    if closing.is_some_and(|c| c.id == id) {
+                        closing_override
+                    } else {
+                        self.motion_override(id)
+                    }
+                },
+            );
             let follows = kind == TransitionKind::MoveAndFollow;
             if matches!(command, ManagerCommand::ToggleFullscreen) {
                 stay_below_fullscreen(&mut tracks, &seen);
@@ -878,6 +965,10 @@ impl<B: PlatformBackend> Controller<B> {
             self.keep_strips_together(&mut tracks, &seen, &mut strips, now_ns);
             tracks
         };
+        if !tracks.is_empty() && tracks.iter().all(|t| t.start == t.end) {
+            duration_ms = 0;
+            tracks.clear();
+        }
         if duration_ms != 0
             && kind != TransitionKind::MonitorTransfer
             && self.previews[0].timeline.moves_workspaces()
@@ -929,7 +1020,45 @@ impl<B: PlatformBackend> Controller<B> {
                 }
             }
             let home = home.and_then(|m| Some(self.model.monitor_spec(m)?.work_rect));
+            let zoom_in: Vec<WindowId> = tracks
+                .iter()
+                .filter(|t| {
+                    t.start.alpha == 255
+                        && t.end.alpha == 255
+                        && (t.start.rect.width != t.end.rect.width
+                            || t.start.rect.height != t.end.rect.height)
+                })
+                .filter(|t| {
+                    let (ov, no_anim) = self.motion_override(t.window);
+                    if no_anim {
+                        return false;
+                    }
+                    if is_overlay_toggle {
+                        !seen.before.iter().any(|b| b.window == t.window)
+                            && ov.unwrap_or(motion.scratchpad_style) == AnimationStyle::Zoom
+                    } else if slide.is_some() {
+                        ws_style == AnimationStyle::Zoom
+                            && seen.after.iter().any(|a| a.window == t.window)
+                            && !seen.before.iter().any(|b| b.window == t.window)
+                    } else if kind == TransitionKind::Open
+                        && !seen.before.iter().any(|b| b.window == t.window)
+                    {
+                        ov.unwrap_or(motion.open_style) == AnimationStyle::Zoom
+                    } else if let Some(before) = seen.before.iter().find(|b| b.window == t.window)
+                        && let Some(after) = seen.after.iter().find(|a| a.window == t.window)
+                    {
+                        (before.rect != after.rect || before.monitor != after.monitor)
+                            && ov.unwrap_or(motion.move_style) == AnimationStyle::Zoom
+                    } else {
+                        false
+                    }
+                })
+                .map(|t| t.window)
+                .collect();
             let adjust = |timeline: &mut MotionTimeline| {
+                if !zoom_in.is_empty() {
+                    timeline.set_zoom_in(|id| zoom_in.contains(&id));
+                }
                 if held.is_some() {
                     timeline.start_softly();
                 }
@@ -1106,7 +1235,10 @@ impl<B: PlatformBackend> Controller<B> {
         if duration_ms == 0 || self.model.is_paused() || self.model.dragging_window().is_some() {
             return;
         }
-        let mut tracks = reflow_tracks(Some(&self.model), transition, kind, None);
+        let motion = self.timeline().motion();
+        let mut tracks = reflow_tracks(Some(&self.model), transition, kind, None, &motion, |id| {
+            self.motion_override(id)
+        });
         if self.previews[0].timeline.moves_workspaces() {
             self.keep_hidden_windows(&mut tracks, transition);
         }
@@ -2255,11 +2387,12 @@ fn workspace_tracks(
     transition: &ModelTransition,
     monitor: usize,
     offset: (i32, i32),
-    fade: bool,
+    style: AnimationStyle,
+    zoom_start_percent: u8,
     is_stationary: impl Fn(WindowId) -> bool,
 ) -> Vec<TrackTarget> {
     let here = (0, 0);
-    if offset == here {
+    if offset == here || style == AnimationStyle::None {
         return Vec::new();
     }
     let stays_put = |id: WindowId| {
@@ -2274,9 +2407,9 @@ fn workspace_tracks(
                 .any(|p| p.monitor == monitor && p.window == id)
     };
     let mut tracks = Vec::new();
-    for (tiles, from, to) in [
-        (&transition.before, here, (-offset.0, -offset.1)),
-        (&transition.after, offset, here),
+    for (tiles, is_outgoing, from, to) in [
+        (&transition.before, true, here, (-offset.0, -offset.1)),
+        (&transition.after, false, offset, here),
     ] {
         for tile in tiles.iter().filter(|p| p.monitor == monitor) {
             if stays_put(tile.window) {
@@ -2284,10 +2417,20 @@ fn workspace_tracks(
             }
             let base = Pose::opaque(tile.rect);
             let pose = |shift: (i32, i32)| {
-                if fade && shift != here {
-                    Pose::new(tile.rect, 0)
-                } else {
-                    base.shifted(shift.0, shift.1)
+                if shift == here {
+                    return base;
+                }
+                match style {
+                    AnimationStyle::Slide => base.shifted(shift.0, shift.1),
+                    AnimationStyle::Fade => Pose::new(tile.rect, 0),
+                    AnimationStyle::Zoom => {
+                        let alpha = if is_outgoing { 0 } else { 255 };
+                        Pose::scaled_from_center(tile.rect, zoom_start_percent, alpha)
+                    }
+                    AnimationStyle::PopIn => {
+                        Pose::scaled_from_center(tile.rect, zoom_start_percent, 0)
+                    }
+                    AnimationStyle::None => base,
                 }
             };
             tracks.push(TrackTarget {
@@ -2310,6 +2453,98 @@ fn workspace_tracks(
             end: pose,
             native_scale: false,
         });
+    }
+    tracks
+}
+
+fn scratchpad_tracks(
+    model: &WorkspaceModel,
+    transition: &ModelTransition,
+    motion: &MotionSection,
+    override_for: impl Fn(WindowId) -> (Option<AnimationStyle>, bool),
+) -> Vec<TrackTarget> {
+    let mut affected = Vec::new();
+    let mut mark = |m: usize| {
+        if !affected.contains(&m) {
+            affected.push(m);
+        }
+    };
+    for tile in &transition.after {
+        if !transition.before.iter().any(|b| b.window == tile.window) {
+            mark(tile.monitor);
+        }
+    }
+    for tile in &transition.before {
+        if !transition.after.iter().any(|a| a.window == tile.window) {
+            mark(tile.monitor);
+        }
+    }
+    if affected.is_empty() {
+        return Vec::new();
+    }
+    let area_of = |monitor: usize| {
+        model
+            .monitor_spec(monitor)
+            .map_or(Rect::default(), |s| s.work_rect)
+    };
+    let mut tracks = Vec::new();
+    // Keep stationary siblings visible on the stage while the scratchpad animates above them.
+    for tile in transition
+        .after
+        .iter()
+        .filter(|t| affected.contains(&t.monitor))
+    {
+        let was_visible = transition.before.iter().any(|b| b.window == tile.window);
+        let end = Pose::opaque(tile.rect);
+        let start = if was_visible {
+            end
+        } else {
+            let (ov, no_anim) = override_for(tile.window);
+            let style = if no_anim {
+                AnimationStyle::None
+            } else {
+                ov.unwrap_or(motion.scratchpad_style)
+            };
+            Pose::enter_for_style(
+                tile.rect,
+                area_of(tile.monitor),
+                style,
+                motion.zoom_start_percent,
+                true,
+            )
+            .unwrap_or(end)
+        };
+        tracks.push(TrackTarget {
+            window: tile.window,
+            start,
+            end,
+            native_scale: false,
+        });
+    }
+    // Hidden scratchpads animate out on top of stationary siblings.
+    for tile in transition.before.iter().filter(|t| {
+        affected.contains(&t.monitor) && !transition.after.iter().any(|a| a.window == t.window)
+    }) {
+        let (ov, no_anim) = override_for(tile.window);
+        let style = if no_anim {
+            AnimationStyle::None
+        } else {
+            ov.unwrap_or(motion.scratchpad_style)
+        };
+        if let Some(end) = Pose::exit_for_style(
+            tile.rect,
+            area_of(tile.monitor),
+            style,
+            motion.zoom_start_percent,
+            true,
+        ) {
+            tracks.push(TrackTarget {
+                window: tile.window,
+                start: Pose::opaque(tile.rect),
+                end,
+                native_scale: false,
+            });
+        }
     }
     tracks
 }
@@ -2360,6 +2595,8 @@ fn reflow_tracks(
     transition: &ModelTransition,
     kind: TransitionKind,
     closing_window: Option<WindowId>,
+    motion: &MotionSection,
+    override_for: impl Fn(WindowId) -> (Option<AnimationStyle>, bool),
 ) -> Vec<TrackTarget> {
     let mut changed = Vec::new();
     let mut mark = |monitor: usize| {
@@ -2398,28 +2635,60 @@ fn reflow_tracks(
     {
         mark(before.monitor);
     }
-    // Windows itself fades a window out that closes, above everything else.
+    let area_of = |monitor: usize| {
+        model
+            .and_then(|m| m.monitor_spec(monitor))
+            .map_or(Rect::default(), |s| s.work_rect)
+    };
     let mut tracks: Vec<_> = transition
         .after
         .iter()
         .filter(|p| changed.contains(&p.monitor))
         .map(|after| {
+            let (ov, no_anim) = override_for(after.window);
             let end = Pose::opaque(after.rect);
             let start = match transition.before.iter().find(|b| b.window == after.window) {
-                Some(before) => Pose::opaque(before.rect),
-                None if kind == TransitionKind::Open => Pose::enter_popin(after.rect),
+                Some(before) if before.rect == after.rect && before.monitor == after.monitor => end,
+                Some(before) => {
+                    let style = if no_anim {
+                        AnimationStyle::None
+                    } else {
+                        ov.unwrap_or(motion.move_style)
+                    };
+                    match style {
+                        AnimationStyle::Slide => Pose::opaque(before.rect),
+                        AnimationStyle::None => end,
+                        AnimationStyle::Fade => Pose::new(after.rect, 0),
+                        AnimationStyle::Zoom => {
+                            Pose::scaled_from_center(after.rect, motion.zoom_start_percent, 255)
+                        }
+                        AnimationStyle::PopIn => {
+                            Pose::scaled_from_center(after.rect, motion.zoom_start_percent, 0)
+                        }
+                    }
+                }
+                None if kind == TransitionKind::Open => {
+                    let style = if no_anim {
+                        AnimationStyle::None
+                    } else {
+                        ov.unwrap_or(motion.open_style)
+                    };
+                    Pose::enter_for_style(
+                        after.rect,
+                        area_of(after.monitor),
+                        style,
+                        motion.zoom_start_percent,
+                        false,
+                    )
+                    .unwrap_or(end)
+                }
                 None => end,
             };
             TrackTarget {
                 window: after.window,
                 start,
                 end,
-                // Existing apps reflow at native text size. A newly opened
-                // app keeps its intentional pop-in scale.
-                native_scale: kind.uses_native_scale_crop()
-                    || (start.alpha == 255
-                        && (start.rect.width != end.rect.width
-                            || start.rect.height != end.rect.height)),
+                native_scale: kind.uses_native_scale_crop(),
             }
         })
         .collect();
@@ -2431,6 +2700,32 @@ fn reflow_tracks(
             .position(|t| Some(t.window) == transition.focused_window_after)
     {
         tracks[index..].rotate_left(1);
+    }
+    // Optional GPU close animation using retained WGC still, rendered in front of reflowing
+    // neighbors so it fades/zooms/slides out smoothly above them.
+    if let Some(closed) = closing_window
+        && let Some(before) = transition.before.iter().find(|p| p.window == closed)
+    {
+        let (ov, no_anim) = override_for(closed);
+        let style = if no_anim {
+            AnimationStyle::None
+        } else {
+            ov.unwrap_or(motion.close_style)
+        };
+        if let Some(end) = Pose::exit_for_style(
+            before.rect,
+            area_of(before.monitor),
+            style,
+            motion.zoom_start_percent,
+            false,
+        ) {
+            tracks.push(TrackTarget {
+                window: closed,
+                start: Pose::opaque(before.rect),
+                end,
+                native_scale: false,
+            });
+        }
     }
     tracks
 }
@@ -2580,7 +2875,14 @@ mod tests {
             visibility_changes: Vec::new(),
             reflow_suppressed_by_drag: false,
         };
-        let mut tracks = reflow_tracks(None, &transition, TransitionKind::MoveAndFollow, None);
+        let mut tracks = reflow_tracks(
+            None,
+            &transition,
+            TransitionKind::MoveAndFollow,
+            None,
+            &MotionSection::DEFAULT,
+            |_| (None, false),
+        );
         assert_eq!(tracks.len(), 1);
         add_leavers(&mut tracks, &transition, |_| true);
         let ids: Vec<_> = tracks.iter().map(|t| t.window).collect();

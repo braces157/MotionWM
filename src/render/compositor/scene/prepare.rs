@@ -4,6 +4,8 @@ use crate::render::compositor::validation::shows_through;
 use crate::win32::order::WindowOrder;
 
 /// A window that leaves may have a fresh picture, which is there at once.
+/// When the HWND is already destroyed (closing animation), falls back to the latest retained
+/// GPU snapshot of matching size/scale since live DWM freeze is impossible.
 fn fresh_leaver(
     pool: &mut GpuTexturePool,
     stage: &MonitorStage,
@@ -11,10 +13,13 @@ fn fresh_leaver(
     hwnd: isize,
 ) -> Option<Leaver> {
     let rect = target.start.rect;
-    let title = query_window_title_hash(hwnd);
     let size = (rect.width, rect.height);
-    let (meta, picture) = pool
-        .lookup_detailed(
+    let alive =
+        unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(HWND(hwnd as *mut _))) }
+            .as_bool();
+    let (meta, picture) = if alive {
+        let title = query_window_title_hash(hwnd);
+        pool.lookup_detailed(
             target.window,
             size.0,
             size.1,
@@ -22,7 +27,10 @@ fn fresh_leaver(
             SOURCE_MAX_AGE,
             title,
         )
-        .ok()?;
+        .ok()?
+    } else {
+        pool.lookup_latest_for_close(target.window, size.0, size.1, stage.scale)?
+    };
     let size = (meta.content_width as i32, meta.content_height as i32);
     let is_it = meta.hwnd == hwnd && meta.monitor_id == stage.monitor_id;
     (is_it && fills_tile(size, rect)).then(|| Leaver {
@@ -406,13 +414,14 @@ impl HybridCompositor {
                         continue;
                     };
                     let content_size = leaver.size;
+                    let above_tiles = kind != TransitionKind::MoveAndFollow;
                     if stage
                         .attach_leaver(
                             &self.dev,
                             target,
                             leaver,
                             &mut self.frame_skins,
-                            look,
+                            (look, above_tiles),
                             now_ns,
                         )
                         .is_ok()
@@ -563,10 +572,22 @@ impl HybridCompositor {
 
                 let is_enter = local_path.is_some_and(|p| !p.leaving);
                 let is_leave = local_path.is_some_and(|p| p.leaving);
+                let ws_zoom = stage.is_workspace_slide
+                    && matches!(
+                        timeline.workspace_style(),
+                        crate::config::AnimationStyle::Zoom | crate::config::AnimationStyle::PopIn
+                    )
+                    && (start_pose.rect.width != end_pose.rect.width
+                        || start_pose.rect.height != end_pose.rect.height);
                 let is_popout = start_pose.alpha > end_pose.alpha
                     && end_pose.alpha == 0
-                    && !stage.is_workspace_slide;
-                let is_popin = start_pose.alpha < end_pose.alpha && !stage.is_workspace_slide;
+                    && (!stage.is_workspace_slide || ws_zoom);
+                let is_zoom_in = timeline.is_zoom_in(target.window)
+                    && (start_pose.rect.width != end_pose.rect.width
+                        || start_pose.rect.height != end_pose.rect.height);
+                let is_popin = (start_pose.alpha < end_pose.alpha
+                    && (!stage.is_workspace_slide || ws_zoom))
+                    || (is_zoom_in && (!stage.is_workspace_slide || ws_zoom));
                 let local_reflow = kind == TransitionKind::ReflowOrSwap
                     && self.config.gpu_surface_cache
                     && was_uncloaked

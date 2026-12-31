@@ -321,6 +321,9 @@ pub struct WindowNode {
     pub page_alpha: u8,
     /// The window floats above the tiles.
     pub is_on_top: bool,
+    /// Dead PopOut node (closing window / hiding scratchpad) that should paint above normal tiles
+    /// rather than fading underneath a moving focused tile.
+    pub popout_above: bool,
     motion: Option<NodeMotion>,
     /// The motion that a new command interrupts. It stays on screen until the first
     /// commit of the new one.
@@ -542,6 +545,7 @@ impl WindowNode {
             has_moved: false,
             see_through: (1.0, 1.0),
             is_on_top: false,
+            popout_above: false,
             is_opaque: false,
             page_alpha: u8::MAX,
             backdrop_visual,
@@ -689,6 +693,7 @@ impl WindowNode {
         self.validated_surface = None;
         self.plan = None;
         self.local_path = None;
+        self.popout_above = false;
         self.needs_snapshot_sync = false;
         self.validated_ready_at_ns = None;
         self.swap_after_ns = 0;

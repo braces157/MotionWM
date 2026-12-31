@@ -105,8 +105,15 @@ impl LiveSession {
             }
         }
         if sync_borders
-            && self.config.appearance.has_any_border()
-            && self.config.appearance.border_width > 0
+            && ((self.config.appearance.has_any_border()
+                && self.config.appearance.border_width > 0)
+                || self.config.appearance.shadows_enabled
+                || self.config.appearance.backdrop != crate::config::BackdropStyle::None
+                || self.windows.by_hwnd.values().any(|m| {
+                    m.rule_effects
+                        .backdrop
+                        .is_some_and(|b| b != crate::config::BackdropStyle::None)
+                }))
             && !self.controller.model().is_paused()
             && !self.renderer.is_actively_visible()
         {
@@ -129,6 +136,22 @@ impl LiveSession {
         }
         let wid = meta.window_id;
         meta.bar_meta.title = new_title;
+        let next_effects = self.rules.effects(&meta.identity());
+        let effects_changed = meta.rule_effects != next_effects;
+        if effects_changed {
+            meta.rule_effects = next_effects;
+        }
+        let meta_clone = effects_changed.then_some((meta.fingerprint, meta.rule_effects));
+        if let Some((fp, effects)) = meta_clone {
+            self.controller.set_window_motion_override(
+                wid,
+                effects.animation_style,
+                effects.no_anim,
+            );
+            let backdrop = effects.backdrop.unwrap_or(self.config.appearance.backdrop);
+            self.controller.backend_mut().apply_backdrop(fp, backdrop);
+            self.sync_border_overlays();
+        }
         self.renderer.invalidate_user_content(wid);
         if self.controller.model().focused_window() == Some(wid) {
             self.tell_bars("focus_changed");
@@ -155,21 +178,48 @@ impl LiveSession {
     }
 
     pub(super) fn unmanage_window(&mut self, hwnd: isize, restore_decorations: bool, now_ns: u64) {
-        let Some(meta) = self.windows.remove(hwnd) else {
+        let Some((id, fp, rule_effects)) = self
+            .windows
+            .by_hwnd
+            .get(&hwnd)
+            .map(|m| (m.window_id, m.fingerprint, m.rule_effects))
+        else {
             return;
         };
-        let id = meta.window_id;
-        let fp = meta.fingerprint;
+
+        let close_style = if rule_effects.no_anim {
+            crate::config::AnimationStyle::None
+        } else {
+            rule_effects
+                .animation_style
+                .unwrap_or(self.config.motion.close_style)
+        };
+        let use_close_anim = !restore_decorations
+            && self.config.motion.is_on()
+            && self.config.motion.close_ms > 0
+            && close_style != crate::config::AnimationStyle::None;
 
         self.focus.decorations.remove(id);
         self.controller.backend_mut().remove_border_overlay(fp);
-        self.renderer
-            .remove_source(id, |area| self.controller.cancel_preview(Some(area)));
+        self.controller.backend_mut().clear_backdrop(fp);
         self.controller.backend_mut().restore_style(fp);
         if restore_decorations && self.controller.backend().is_window_valid(fp) {
             let _ = self.controller.backend_mut().reset_decorations(fp);
         }
-        self.execute_and_animate(ManagerCommand::CloseWindow { window: Some(id) }, now_ns);
+
+        if use_close_anim {
+            // Keep `id` in `hwnd_by_win` and the GPU pool during `CloseWindow` transition
+            // preparation so `attach_leaver` can clone any retained WGC still into a PopOut node.
+            self.execute_and_animate(ManagerCommand::CloseWindow { window: Some(id) }, now_ns);
+            let _ = self.windows.remove(hwnd);
+            self.renderer.forget_closed_cache(id);
+        } else {
+            let _ = self.windows.remove(hwnd);
+            self.renderer
+                .remove_source(id, |area| self.controller.cancel_preview(Some(area)));
+            self.execute_and_animate(ManagerCommand::CloseWindow { window: Some(id) }, now_ns);
+        }
+        self.controller.remove_window_motion_override(id);
         if let Some(ws) = self.bars.server.as_ref() {
             ws.publish_event(
                 "window_unmanaged",
@@ -516,7 +566,14 @@ impl LiveSession {
             let fingerprint = win.fingerprint;
             let identity_for_sp = win.identity.clone();
             let float_options = self.rules.decide(&win.identity).float_options();
-            self.windows.register(hwnd, win_id, win, float_options);
+            let rule_effects = self.rules.effects(&win.identity);
+            self.controller.set_window_motion_override(
+                win_id,
+                rule_effects.animation_style,
+                rule_effects.no_anim,
+            );
+            self.windows
+                .register(hwnd, win_id, win, float_options, rule_effects);
             if already_fullscreen {
                 self.renderer.hide_preview(None);
                 self.controller.cancel_preview(None);

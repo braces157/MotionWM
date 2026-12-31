@@ -574,10 +574,22 @@ pub(super) fn discover_windows(
             .is_ok();
         if opened {
             let float_options = decision.float_options();
+            let rule_effects = rules.effects(&win.identity);
             if let Some(flags) = float_options {
                 controller.model_mut().float_flags(win_id, flags);
             }
-            windows.register(win.fingerprint.hwnd, win_id, win, float_options);
+            controller.set_window_motion_override(
+                win_id,
+                rule_effects.animation_style,
+                rule_effects.no_anim,
+            );
+            windows.register(
+                win.fingerprint.hwnd,
+                win_id,
+                win,
+                float_options,
+                rule_effects,
+            );
             if already_fullscreen {
                 let _ = controller.model_mut().set_native_fullscreen(win_id, true);
             }

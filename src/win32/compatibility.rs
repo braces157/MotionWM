@@ -519,6 +519,8 @@ impl Win32Backend {
     /// Gives all windows their own look and place back, because MotionWM leaves. Returns how
     /// many are still changed.
     pub fn restore_styles(&mut self) -> usize {
+        self.shadow_overlays.clear();
+        self.restore_backdrops();
         let begun = Instant::now();
         for fp in self.styled.iter().copied().collect::<Vec<_>>() {
             let left = LAST_ANSWERS.saturating_sub(begun.elapsed());

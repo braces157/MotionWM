@@ -523,6 +523,46 @@ impl<T> TexturePoolCore<T> {
             .ok()
     }
 
+    /// Looks up the freshest valid texture matching `(window, width, height, scale)` regardless
+    /// of age or content epoch. Used strictly as a fallback when a closing HWND is already
+    /// destroyed and live DWM freeze is impossible.
+    pub fn lookup_latest_for_close(
+        &mut self,
+        window: WindowId,
+        width: i32,
+        height: i32,
+        scale: SnapshotScale,
+    ) -> Option<(&GpuTextureMeta, &T)> {
+        let st = self.windows.get_mut(&window)?;
+        let mut best_idx: Option<usize> = None;
+        let mut best_key: Option<(i64, Instant)> = None;
+        for (i, slot) in st.variants.iter().enumerate() {
+            if slot.meta.validity != TextureValidity::Valid {
+                continue;
+            }
+            let size_ok = width > 0
+                && height > 0
+                && (slot.meta.content_width as i32).abs_diff(width)
+                    <= POOL_SIZE_TOLERANCE_PX as u32
+                && (slot.meta.content_height as i32).abs_diff(height)
+                    <= POOL_SIZE_TOLERANCE_PX as u32;
+            if !size_ok
+                || slot.meta.scale.dpi_x != scale.dpi_x
+                || slot.meta.scale.hdr_white_level != scale.hdr_white_level
+            {
+                continue;
+            }
+            let key = (slot.meta.captured_qpc_100ns, slot.meta.captured_at);
+            if best_key.is_none_or(|prev| key > prev) {
+                best_idx = Some(i);
+                best_key = Some(key);
+            }
+        }
+        let idx = best_idx?;
+        let slot = &st.variants[idx];
+        Some((&slot.meta, &slot.payload))
+    }
+
     /// Looks up the freshest validated, non-stale texture matching `(window, width, height, scale)`,
     /// returning the exact [`CacheMissReason`] on miss for diagnostics.
     #[allow(clippy::too_many_arguments)]

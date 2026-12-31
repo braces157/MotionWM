@@ -423,7 +423,7 @@ impl MonitorStage {
         target: TrackTarget,
         leaver: Leaver,
         skins: &mut FrameSkins,
-        look: FrameLook,
+        (look, above_tiles): (FrameLook, bool),
         now_ns: u64,
     ) -> Result<()> {
         let generation = self.active_generation;
@@ -432,6 +432,7 @@ impl MonitorStage {
         node.hwnd = 0;
         node.pid = 0;
         node.shape = TileTransitionShape::PopOut;
+        node.popout_above = above_tiles;
         node.local_path = None;
         node.source_dpi = self.scale.dpi_x;
         node.engine_hint = ClientEngineHint::Unknown;
@@ -486,6 +487,7 @@ impl MonitorStage {
             .map(|node| {
                 let level = match focused_window == Some(node.window) {
                     true => 4,
+                    false if is_dead_popout_node(node) && node.popout_above => 5,
                     false if is_dead_popout_node(node) => 1,
                     false if node.arrives() => 2,
                     false => 3,

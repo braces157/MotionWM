@@ -383,12 +383,16 @@ fn is_popout_target(target: &TrackTarget) -> bool {
     target.start.alpha > target.end.alpha && target.end.alpha == 0
 }
 
-/// Whether another tile lies over the place of one that leaves, before or after the motion.
+/// Whether another tile painted above `leaver` (later in `targets`, back-to-front order)
+/// lies over `leaver`'s starting rectangle before or after the motion.
 fn is_covered(leaver: &TrackTarget, targets: &[TrackTarget], at: fn(&TrackTarget) -> Pose) -> bool {
     let place = leaver.start.rect;
     let covers = |over: Pose| over.alpha == 255 && intersect_rect(over.rect, place) == Some(place);
-    let mut others = targets.iter().filter(|t| t.window != leaver.window);
-    others.any(|t| covers(at(t)))
+    let after_idx = targets
+        .iter()
+        .position(|t| t.window == leaver.window)
+        .map_or(0, |i| i + 1);
+    targets[after_idx..].iter().any(|t| covers(at(t)))
 }
 
 fn is_dead_popout_node(node: &WindowNode) -> bool {
@@ -896,6 +900,17 @@ impl HybridCompositor {
         self.stages
             .iter()
             .any(|s| s.visible && s.active_generation != generation && s.has_active_nodes())
+    }
+
+    /// Drops retained pool/cache entries for a closed window after its closing PopOut animation
+    /// has already cloned any retained GPU texture, leaving active PopOut visuals untouched.
+    pub fn forget_closed_cache(&mut self, window: WindowId) {
+        self.pending_hidden_paint.remove(&window);
+        self.pool.remove_window(window);
+        self.edge_fills.remove(window);
+        self.app_colors.remove(window);
+        self.paint_ns.remove(&window);
+        self.repaints.forget(window);
     }
 
     /// Safely removes a closed or minimized window without flashing active siblings.

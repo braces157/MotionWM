@@ -32,6 +32,8 @@ namespace MotionWM.Desktop
         static readonly string[] Styles = { "hyprland", "niri" };
         static readonly string[] Directions = { "auto", "right", "down" };
         static readonly string[] Curves = { "hyprland", "glide", "ease_out", "balanced", "smooth", "linear" };
+        static readonly string[] AnimStyles = { "slide", "zoom", "fade", "popin", "none" };
+        static readonly string[] Backdrops = { "none", "mica", "mica_alt", "acrylic", "legacy_blur" };
         static readonly string[] SwitcherScopes = { "all", "monitor", "workspace", "grouped" };
         static readonly string[] TabHints = {
             "Configure tiling style, default workspace layout, workspace counts, gaps, and bar margins.",
@@ -85,6 +87,15 @@ namespace MotionWM.Desktop
             { "appearance.stack_bar_active_bg_hex", "Background color for the currently active tab on the stacked window tab bar." },
             { "appearance.stack_bar_hover_bg_hex", "Background color when hovering over a tab on the stacked window tab bar." },
             { "appearance.stack_bar_text_hex", "Title text color for tabs on the stacked window tab bar." },
+            { "appearance.shadows_enabled", "Render soft drop shadows beneath managed windows. Works independently of custom borders." },
+            { "appearance.shadow_radius", "Drop shadow blur radius in logical pixels (4\u201364)." },
+            { "appearance.shadow_offset_x", "Horizontal drop shadow offset in logical pixels (\u221232 to 32)." },
+            { "appearance.shadow_offset_y", "Vertical drop shadow offset in logical pixels (\u221232 to 32)." },
+            { "appearance.focused_shadow_hex", "Drop shadow tint color for the focused window." },
+            { "appearance.focused_shadow_opacity", "Drop shadow opacity percentage for the focused window (0\u2013100%)." },
+            { "appearance.unfocused_shadow_hex", "Drop shadow tint color for unfocused windows." },
+            { "appearance.unfocused_shadow_opacity", "Drop shadow opacity percentage for unfocused windows (0\u2013100%)." },
+            { "appearance.backdrop", "Optional Windows DWM frosted-glass backdrop (Acrylic, Mica, Mica Alt, or Legacy Blur). Renders real behind-window blur for translucent windows (opacity < 100%) and applies native DWM backdrop to app frames; restored automatically on exit." },
             { "appearance.focused_opacity", "Opacity percentage for the focused window (10\u2013100%). Lower values let the desktop show through." },
             { "appearance.unfocused_opacity", "Opacity percentage for unfocused windows (10\u2013100%). Lower values help highlight the active window." },
             { "appearance.stack_tabs", "Show a clickable tab bar above stacked windows to identify and switch between grouped apps." },
@@ -99,10 +110,17 @@ namespace MotionWM.Desktop
             { "motion.renderer", "Hybrid uses the DirectComposition GPU compositor; Legacy uses the older DWM overlay; Native disables transition overlays." },
             { "motion.workspace_easing", "Easing curve for workspace switches. Glide fades workspaces in place instead of sliding." },
             { "motion.window_easing", "Easing curve for window moves, swaps, and resizes. Glide crosses tiles directly." },
+            { "motion.open_style", "Animation style when a new window opens: pop-in, zoom, fade, slide from edge, or none." },
+            { "motion.close_style", "Animation style when a window closes: none (instant vanish), fade, zoom, pop-in, or slide." },
+            { "motion.move_style", "Animation style for window reflows and moves: slide (default), fade, zoom, pop-in, or none." },
+            { "motion.workspace_style", "Animation style for workspace switches: slide (default), fade, zoom, pop-in, or none." },
+            { "motion.scratchpad_style", "Animation style when showing or hiding scratchpads and the special workspace: none (instant), pop-in, slide, zoom, or fade." },
+            { "motion.zoom_start_percent", "Starting scale percentage for zoom and pop-in transitions (50\u201399%)." },
             { "motion.workspace_switch_ms", "Duration in milliseconds for switching workspaces (0 skips animation)." },
             { "motion.move_and_follow_ms", "Duration in milliseconds when moving a window to another workspace and following it (0 skips animation)." },
             { "motion.monitor_transfer_ms", "Duration in milliseconds when moving a window to another display (0 skips animation)." },
             { "motion.open_ms", "Duration in milliseconds for newly opened windows animating into place (0 skips animation)." },
+            { "motion.close_ms", "Duration in milliseconds for window close animations when close style is not none (0\u20132000)." },
             { "motion.small_adjustment_ms", "Duration in milliseconds for incremental keyboard resizes, floating window moves, or drag returns (0 skips animation)." },
             { "motion.reflow_or_swap_ms", "Duration in milliseconds when tiles reflow after opening, closing, or changing layout (0 skips animation)." },
             { "motion.swap_ms", "Duration in milliseconds when swapping two tiles of the same size (0 skips animation)." },
@@ -609,6 +627,7 @@ namespace MotionWM.Desktop
                         || document.Get("appearance", "light_stacked_focused_border_hex", "\0") != "\0"
                         || document.Get("appearance", "light_stacked_unfocused_border_hex", "\0") != "\0";
                     bool tabsOn = document.Get("appearance", "stack_tabs", "true") == "true";
+                    bool shadowsOn = document.Get("appearance", "shadows_enabled", "false") == "true";
                     ToggleRefresh("appearance", "borders_enabled", "Show window borders", true);
                     if (bordersOn)
                     {
@@ -703,6 +722,18 @@ namespace MotionWM.Desktop
                         Swatch("appearance", "stack_bar_hover_bg_hex", "Hover tab background", "#364662");
                         Swatch("appearance", "stack_bar_text_hex", "Stacked bar text", "#ffffff");
                     }
+                    ToggleRefresh("appearance", "shadows_enabled", "Show drop shadows beneath windows", false);
+                    if (shadowsOn)
+                    {
+                        Number("appearance", "shadow_radius", "Shadow blur radius (px)", 4, 64, 18);
+                        Number("appearance", "shadow_offset_x", "Shadow horizontal offset (px)", -32, 32, 0);
+                        Number("appearance", "shadow_offset_y", "Shadow vertical offset (px)", -32, 32, 6);
+                        Swatch("appearance", "focused_shadow_hex", "Focused shadow color", "#000000");
+                        Number("appearance", "focused_shadow_opacity", "Focused shadow opacity (%)", 0, 100, 45);
+                        Swatch("appearance", "unfocused_shadow_hex", "Unfocused shadow color", "#000000");
+                        Number("appearance", "unfocused_shadow_opacity", "Unfocused shadow opacity (%)", 0, 100, 25);
+                    }
+                    Choice("appearance", "backdrop", "Window backdrop blur", Backdrops, "none");
                     Number("appearance", "focused_opacity", "Focused opacity (%)", 10, 100, 100);
                     Number("appearance", "unfocused_opacity", "Unfocused opacity (%)", 10, 100, 100);
                     Toggle("appearance", "hover_highlight", "Highlight the tile under the pointer", true);
@@ -719,10 +750,17 @@ namespace MotionWM.Desktop
                         document.Get("motion", "compositor_slides", "false") == "true" ? "hybrid" : "legacy");
                     Choice("motion", "workspace_easing", "Workspace easing", Curves, "hyprland");
                     Choice("motion", "window_easing", "Window easing", Curves, "hyprland");
+                    Choice("motion", "open_style", "Open animation style", AnimStyles, "popin");
+                    Choice("motion", "close_style", "Close animation style", AnimStyles, "none");
+                    Choice("motion", "move_style", "Move / reflow animation style", AnimStyles, "slide");
+                    Choice("motion", "workspace_style", "Workspace animation style", AnimStyles, "slide");
+                    Choice("motion", "scratchpad_style", "Scratchpad animation style", AnimStyles, "none");
+                    Number("motion", "zoom_start_percent", "Zoom / pop-in start size (%)", 50, 99, 87);
                     Number("motion", "workspace_switch_ms", "Switch workspace (ms)", 0, 2000, 165);
                     Number("motion", "move_and_follow_ms", "Move and follow (ms)", 0, 2000, 145);
                     Number("motion", "monitor_transfer_ms", "Move across displays (ms)", 0, 2000, 220);
                     Number("motion", "open_ms", "Open a window (ms)", 0, 2000, 170);
+                    Number("motion", "close_ms", "Close a window (ms)", 0, 2000, 140);
                     Number("motion", "small_adjustment_ms", "Resize and floating move (ms)", 0, 2000, 75);
                     Number("motion", "reflow_or_swap_ms", "Reflow or swap (ms)", 0, 2000, 180);
                     int reflow;
@@ -1047,10 +1085,11 @@ namespace MotionWM.Desktop
         {
             string value = document.Get(section, key, fallback);
             if ((key == "default_mode" || key == "special_mode") && value == "columns") value = "equal_columns";
+            if (Array.IndexOf(values, value) < 0 && value == "pop_in") value = "popin";
             var field = new ComboBox { Name = key, DropDownStyle = ComboBoxStyle.DropDownList,
                 DrawMode = DrawMode.OwnerDrawFixed, ItemHeight = Px(23) };
             foreach (var v in values)
-                field.Items.Add(Char.ToUpperInvariant(v[0]) + v.Substring(1).Replace('_', ' '));
+                field.Items.Add(v == "popin" ? "Pop-in" : Char.ToUpperInvariant(v[0]) + v.Substring(1).Replace('_', ' '));
             field.SelectedIndex = Array.IndexOf(values, value);
             field.DrawItem += delegate(object sender, DrawItemEventArgs e)
             {

@@ -2,6 +2,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::{AnimationStyle, BackdropStyle};
 use crate::lab::LAB_WINDOW_CLASS;
 
 #[derive(Clone, Eq, PartialEq, Debug, Default)]
@@ -98,6 +99,19 @@ impl Patterns {
     }
 }
 
+/// Optional per-window motion and appearance overrides attached to `[[rules]]`.
+#[derive(Copy, Clone, Default, Eq, PartialEq, Debug, Serialize, Deserialize)]
+pub struct RuleEffects {
+    #[serde(default)]
+    pub animation_style: Option<AnimationStyle>,
+    #[serde(default)]
+    pub no_anim: bool,
+    #[serde(default)]
+    pub no_shadow: bool,
+    #[serde(default)]
+    pub backdrop: Option<BackdropStyle>,
+}
+
 #[derive(Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
 pub struct WindowRule {
     #[serde(flatten)]
@@ -117,6 +131,8 @@ pub struct WindowRule {
     pub title_equals: Option<String>,
     #[serde(default)]
     pub title_contains: Option<String>,
+    #[serde(flatten, default)]
+    pub effects: RuleEffects,
     #[serde(flatten)]
     pub action: WindowRuleAction,
 }
@@ -275,6 +291,7 @@ impl WindowRule {
             title_equals: None,
             title_contains: None,
             patterns: Patterns::default(),
+            effects: RuleEffects::default(),
             action: WindowRuleAction::Ignore,
         }
     }
@@ -290,6 +307,7 @@ impl WindowRule {
             title_equals: None,
             title_contains: None,
             patterns: Patterns::default(),
+            effects: RuleEffects::default(),
             action: WindowRuleAction::Ignore,
         }
     }
@@ -390,6 +408,33 @@ impl RuleEngine {
     pub fn explain(&self, id: &WindowIdentity) -> (WindowRuleAction, &str) {
         let decision = self.decide(id);
         (decision.action, decision.reason)
+    }
+
+    /// Resolves per-window motion/shadow/backdrop overrides across matching rules.
+    /// Stops cleanly at `out_of_reach` or matching `Ignore` rules so excluded windows are
+    /// never modified.
+    pub fn effects(&self, id: &WindowIdentity) -> RuleEffects {
+        if id.out_of_reach {
+            return RuleEffects::default();
+        }
+        let mut out = RuleEffects::default();
+        for rule in &self.rules {
+            if !rule.matches(id) {
+                continue;
+            }
+            if matches!(rule.action, WindowRuleAction::Ignore) {
+                return RuleEffects::default();
+            }
+            if out.animation_style.is_none() {
+                out.animation_style = rule.effects.animation_style;
+            }
+            if out.backdrop.is_none() {
+                out.backdrop = rule.effects.backdrop;
+            }
+            out.no_anim |= rule.effects.no_anim;
+            out.no_shadow |= rule.effects.no_shadow;
+        }
+        out
     }
 
     pub fn decide(&self, id: &WindowIdentity) -> RuleDecision<'_> {

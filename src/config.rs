@@ -137,7 +137,7 @@ pub struct AppearanceSection {
     #[serde(default)]
     pub hide_taskbar: bool,
     /// Hide windows on inactive workspaces (including minimized windows) from the
-    /// Windows taskbar and Alt+Tab using Win32 `SWP_HIDEWINDOW`.
+    /// Windows taskbar and Alt+Tab while preserving live Overview thumbnails.
     #[serde(default)]
     pub hide_inactive_workspace_windows: bool,
     /// Detected live from Windows (`AppsUseLightTheme`). Not read from the file.

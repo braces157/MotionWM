@@ -18,6 +18,7 @@ struct MockWindow {
     app_cloaked: bool,
     shell_cloaked: bool,
     owns_shell_cloak: bool,
+    switcher_hidden: bool,
     hidden: bool,
     minimized: bool,
     maximized: bool,
@@ -63,6 +64,7 @@ impl MockBackend {
                 app_cloaked: false,
                 shell_cloaked: false,
                 owns_shell_cloak: false,
+                switcher_hidden: false,
                 hidden: false,
                 minimized: false,
                 maximized: false,
@@ -103,6 +105,12 @@ impl PlatformBackend for MockBackend {
         self.windows
             .get(&fp.hwnd)
             .is_some_and(|w| w.pid == fp.pid && w.owns_shell_cloak)
+    }
+
+    fn is_hidden_from_switcher(&self, fp: HandleFingerprint) -> bool {
+        self.windows
+            .get(&fp.hwnd)
+            .is_some_and(|w| w.pid == fp.pid && w.switcher_hidden)
     }
 
     fn is_window_maximized(&self, hwnd: isize) -> bool {
@@ -191,12 +199,15 @@ impl PlatformBackend for MockBackend {
             return Err(PlatformError::HandleInvalidOrReused(fp));
         }
         if cloaked {
+            w.switcher_hidden = false;
             w.shell_cloaked = true;
             w.owns_shell_cloak = true;
         } else if w.owns_shell_cloak {
+            w.switcher_hidden = false;
             w.shell_cloaked = false;
             w.owns_shell_cloak = false;
         } else {
+            w.switcher_hidden = false;
             w.shell_cloaked = false;
             w.hidden = false;
         }
@@ -233,14 +244,17 @@ impl PlatformBackend for MockBackend {
         }
         match mode {
             HideMode::Cloak => {
+                w.switcher_hidden = false;
                 w.hidden = false;
                 w.shell_cloaked = true;
                 w.owns_shell_cloak = true;
             }
             HideMode::Hide => {
-                w.shell_cloaked = false;
-                w.owns_shell_cloak = false;
-                w.hidden = true;
+                w.switcher_hidden = true;
+                if !w.minimized {
+                    w.shell_cloaked = true;
+                    w.owns_shell_cloak = true;
+                }
             }
         }
         Ok(())
@@ -5585,8 +5599,9 @@ fn hide_inactive_workspace_windows_hides_normal_minimized_and_stacked_tabs_and_r
         200_000_000,
     )
     .unwrap();
-    // Window 1 is hidden behind window 2 in the stack on active workspace 4: must stay shell-cloaked, not SWP_HIDEWINDOW.
+    // Window 1 is hidden behind window 2 in the stack on active workspace 4: must stay shell-cloaked & visible in switchers.
     assert!(ctrl.backend().windows[&1].shell_cloaked);
+    assert!(!ctrl.backend().windows[&1].switcher_hidden);
     assert!(!ctrl.backend().windows[&1].hidden);
 
     open(&mut ctrl, 3, 0, 300_000_000);
@@ -5598,7 +5613,7 @@ fn hide_inactive_workspace_windows_hides_normal_minimized_and_stacked_tabs_and_r
         350_000_000,
     )
     .unwrap();
-    assert!(!ctrl.backend().windows[&3].hidden);
+    assert!(!ctrl.backend().windows[&3].switcher_hidden);
 
     // Open windows on monitor 1's active workspace 4.
     open(&mut ctrl, 4, 1, 400_000_000);
@@ -5622,22 +5637,35 @@ fn hide_inactive_workspace_windows_hides_normal_minimized_and_stacked_tabs_and_r
     )
     .unwrap();
 
-    // Monitor 0 workspace 4 windows (normal 2, stacked tab 1, minimized 3) are ALL SWP_HIDEWINDOW hidden & journaled.
+    // Monitor 0 workspace 4 windows (normal 2, stacked tab 1, minimized 3) are ALL hidden from switchers
+    // while keeping WS_VISIBLE (hidden == false) so Overview DWM thumbnails stay live.
     for hwnd in [1, 2, 3] {
         let w = &ctrl.backend().windows[&hwnd];
-        assert!(w.hidden, "window {hwnd} should be SWP_HIDEWINDOW hidden");
         assert!(
-            !w.shell_cloaked && !w.owns_shell_cloak,
-            "window {hwnd} should not remain shell-cloaked"
+            w.switcher_hidden,
+            "window {hwnd} should be hidden from taskbar and Alt+Tab"
         );
+        assert!(
+            !w.hidden,
+            "window {hwnd} must keep WS_VISIBLE so Overview thumbnails stay live"
+        );
+        if hwnd == 3 {
+            assert!(w.minimized && !w.shell_cloaked);
+        } else {
+            assert!(w.shell_cloaked && w.owns_shell_cloak);
+        }
         assert!(ctrl.recovery().contains(HandleFingerprint {
             hwnd,
             pid: hwnd as u32
         }));
     }
     // Monitor 1 active workspace 4 windows (normal 4 and minimized 5) stay untouched.
-    assert!(!ctrl.backend().windows[&4].hidden && !ctrl.backend().windows[&4].shell_cloaked);
-    assert!(!ctrl.backend().windows[&5].hidden && !ctrl.backend().windows[&5].shell_cloaked);
+    assert!(
+        !ctrl.backend().windows[&4].switcher_hidden && !ctrl.backend().windows[&4].shell_cloaked
+    );
+    assert!(
+        !ctrl.backend().windows[&5].switcher_hidden && !ctrl.backend().windows[&5].shell_cloaked
+    );
 
     // Switch monitor 0 back to workspace 4.
     ctrl.execute_command(
@@ -5649,14 +5677,18 @@ fn hide_inactive_workspace_windows_hides_normal_minimized_and_stacked_tabs_and_r
     )
     .unwrap();
 
-    // Active tab (2) and minimized window (3) are revealed; stacked inactive tab (1) returns to shell-cloak.
-    assert!(!ctrl.backend().windows[&2].hidden && !ctrl.backend().windows[&2].shell_cloaked);
+    // Active tab (2) and minimized window (3) are revealed; stacked inactive tab (1) stays shell-cloaked in switchers.
     assert!(
-        !ctrl.backend().windows[&3].hidden
+        !ctrl.backend().windows[&2].switcher_hidden && !ctrl.backend().windows[&2].shell_cloaked
+    );
+    assert!(
+        !ctrl.backend().windows[&3].switcher_hidden
             && !ctrl.backend().windows[&3].shell_cloaked
             && ctrl.backend().windows[&3].minimized
     );
-    assert!(ctrl.backend().windows[&1].shell_cloaked && !ctrl.backend().windows[&1].hidden);
+    assert!(
+        ctrl.backend().windows[&1].shell_cloaked && !ctrl.backend().windows[&1].switcher_hidden
+    );
     assert!(
         !ctrl
             .recovery()
@@ -5689,24 +5721,36 @@ fn sync_inactive_window_hiding_toggles_between_cloak_and_hide_live_and_recovery_
 
     // Switch to workspace 2 while option is OFF: window 1 is shell-cloaked, minimized 2 stays visible on taskbar.
     ctrl.execute_command(switch(2), 200_000_000).unwrap();
-    assert!(ctrl.backend().windows[&1].shell_cloaked && !ctrl.backend().windows[&1].hidden);
-    assert!(!ctrl.backend().windows[&2].hidden);
+    assert!(
+        ctrl.backend().windows[&1].shell_cloaked && !ctrl.backend().windows[&1].switcher_hidden
+    );
+    assert!(!ctrl.backend().windows[&2].switcher_hidden);
 
-    // Live-enable hide_inactive_workspace_windows: 1 transitions Cloak -> Hide, minimized 2 becomes hidden.
+    // Live-enable hide_inactive_workspace_windows: 1 stays shell-cloaked + switcher-hidden, minimized 2 hides from switchers.
     ctrl.set_hide_inactive_workspace_windows(true);
     ctrl.sync_inactive_window_hiding(300);
-    assert!(ctrl.backend().windows[&1].hidden && !ctrl.backend().windows[&1].shell_cloaked);
-    assert!(ctrl.backend().windows[&2].hidden && ctrl.backend().windows[&2].minimized);
+    assert!(
+        ctrl.backend().windows[&1].shell_cloaked
+            && ctrl.backend().windows[&1].switcher_hidden
+            && !ctrl.backend().windows[&1].hidden
+    );
+    assert!(
+        ctrl.backend().windows[&2].switcher_hidden
+            && ctrl.backend().windows[&2].minimized
+            && !ctrl.backend().windows[&2].hidden
+    );
     assert!(
         ctrl.recovery()
             .contains(HandleFingerprint { hwnd: 2, pid: 2 })
     );
 
-    // Live-disable hide_inactive_workspace_windows: 1 transitions Hide -> Cloak, minimized 2 returns to taskbar.
+    // Live-disable hide_inactive_workspace_windows: 1 returns to switchers (still cloaked), minimized 2 returns to taskbar.
     ctrl.set_hide_inactive_workspace_windows(false);
     ctrl.sync_inactive_window_hiding(400);
-    assert!(ctrl.backend().windows[&1].shell_cloaked && !ctrl.backend().windows[&1].hidden);
-    assert!(!ctrl.backend().windows[&2].hidden && ctrl.backend().windows[&2].minimized);
+    assert!(
+        ctrl.backend().windows[&1].shell_cloaked && !ctrl.backend().windows[&1].switcher_hidden
+    );
+    assert!(!ctrl.backend().windows[&2].switcher_hidden && ctrl.backend().windows[&2].minimized);
     assert!(
         !ctrl
             .recovery()
@@ -5716,9 +5760,15 @@ fn sync_inactive_window_hiding_toggles_between_cloak_and_hide_live_and_recovery_
     // Re-enable and verify emergency recovery restores both normal and minimized windows.
     ctrl.set_hide_inactive_workspace_windows(true);
     ctrl.sync_inactive_window_hiding(500);
-    assert!(ctrl.backend().windows[&1].hidden && ctrl.backend().windows[&2].hidden);
+    assert!(
+        ctrl.backend().windows[&1].switcher_hidden && ctrl.backend().windows[&2].switcher_hidden
+    );
     let report = ctrl.recover_windows();
     assert_eq!(report.restored, 2);
-    assert!(!ctrl.backend().windows[&1].hidden && !ctrl.backend().windows[&2].hidden);
+    assert!(
+        !ctrl.backend().windows[&1].switcher_hidden
+            && !ctrl.backend().windows[&1].shell_cloaked
+            && !ctrl.backend().windows[&2].switcher_hidden
+    );
     assert!(ctrl.backend().windows[&2].minimized);
 }

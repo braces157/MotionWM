@@ -292,7 +292,7 @@ impl<B: PlatformBackend> Controller<B> {
                 if self.should_hide_minimized(win.id) {
                     if self.backend.is_window_valid(fp)
                         && !self.hidden_by_app(fp)
-                        && !self.backend.is_window_hidden(fp.hwnd)
+                        && !self.backend.is_hidden_from_switcher(fp)
                     {
                         to_hide.push((win.id, fp));
                     }
@@ -309,16 +309,12 @@ impl<B: PlatformBackend> Controller<B> {
             }
             match self.hide_mode_for(win.id) {
                 HideMode::Hide => {
-                    if self.backend.owns_shell_cloak(fp) || !self.backend.is_window_hidden(fp.hwnd)
-                    {
+                    if !self.backend.is_hidden_from_switcher(fp) {
                         to_hide.push((win.id, fp));
                     }
                 }
                 HideMode::Cloak => {
-                    if self.recovery.contains(fp)
-                        && !self.backend.owns_shell_cloak(fp)
-                        && self.backend.is_window_hidden(fp.hwnd)
-                    {
+                    if self.recovery.contains(fp) && self.backend.is_hidden_from_switcher(fp) {
                         to_cloak.push((win.id, fp));
                     }
                 }
@@ -1246,7 +1242,7 @@ impl<B: PlatformBackend> Controller<B> {
                 if self.should_hide_minimized(managed.id) {
                     if self.backend.is_window_valid(fp)
                         && !self.hidden_by_app(fp)
-                        && !self.backend.is_window_hidden(fp.hwnd)
+                        && !self.backend.is_hidden_from_switcher(fp)
                     {
                         outgoing.push((managed.id, fp));
                     }
@@ -1264,14 +1260,12 @@ impl<B: PlatformBackend> Controller<B> {
             }
             match self.hide_mode_for(managed.id) {
                 HideMode::Hide => {
-                    if self.backend.owns_shell_cloak(fp) || !self.backend.is_window_hidden(fp.hwnd)
-                    {
+                    if !self.backend.is_hidden_from_switcher(fp) {
                         outgoing.push((managed.id, fp));
                     }
                 }
                 HideMode::Cloak => {
-                    if !self.backend.owns_shell_cloak(fp) && self.backend.is_window_hidden(fp.hwnd)
-                    {
+                    if self.backend.is_hidden_from_switcher(fp) {
                         to_cloak.push((managed.id, fp));
                     }
                 }

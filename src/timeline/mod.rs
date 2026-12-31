@@ -379,6 +379,8 @@ struct MotionTrack {
     is_stacked: bool,
     /// Intentional opaque GPU zoom-in (`AnimationStyle::Zoom`) rather than a native reflow resize.
     is_zoom_in: bool,
+    /// Optional per-track duration override in nanoseconds (e.g. `close_ms` alongside sibling reflow).
+    duration_ns: Option<u64>,
     /// The display that its strip belongs to.
     strip: Option<Rect>,
     /// It came into the motion on the way, and keeps its distance to this one.
@@ -819,6 +821,27 @@ impl MotionTimeline {
             .any(|t| t.window == window && t.is_zoom_in)
     }
 
+    /// Snaps tracks marked instant (`AnimationStyle::None` / `no_anim`) directly to their target
+    /// pose so retargeting a mid-flight animation cannot keep animating them.
+    pub(crate) fn snap_instant(&mut self, is_instant: impl Fn(WindowId) -> bool) {
+        for track in &mut self.tracks {
+            if is_instant(track.window) {
+                track.start = track.end;
+                track.current = track.end;
+            }
+        }
+    }
+
+    /// Overrides the animation duration for a specific track (e.g. `close_ms` on a closing window
+    /// while neighboring siblings reflow with `reflow_or_swap_ms`).
+    pub(crate) fn set_track_duration_ns(&mut self, window: WindowId, duration_ns: u64) {
+        for track in &mut self.tracks {
+            if track.window == window {
+                track.duration_ns = Some(duration_ns);
+            }
+        }
+    }
+
     /// Where the windows of an unfinished motion are now, and where they are going.
     pub(crate) fn unfinished(
         &self,
@@ -843,7 +866,7 @@ impl MotionTimeline {
     }
 
     pub(crate) fn fades_workspaces(&self) -> bool {
-        self.workspace_style() != AnimationStyle::Slide
+        self.workspace_style() == AnimationStyle::Fade
     }
 
     #[cfg(windows)]
@@ -1079,6 +1102,7 @@ impl MotionTimeline {
             is_on_top: false,
             is_stacked: false,
             is_zoom_in: false,
+            duration_ns: None,
             strip: None,
             leader: None,
         }; 32];
@@ -1130,6 +1154,7 @@ impl MotionTimeline {
                 is_on_top: false,
                 is_stacked: false,
                 is_zoom_in: false,
+                duration_ns: None,
                 strip: None,
                 leader: None,
             });
@@ -1209,13 +1234,14 @@ impl MotionTimeline {
     pub(crate) fn track_resize_timing(&self, window: WindowId) -> Option<SlideTiming> {
         let base = self.resize_timing()?;
         let delay = base.start_ns.saturating_sub(self.started_ns);
-        let track_curve = self
-            .tracks
-            .iter()
-            .find(|track| track.window == window)
-            .map_or(self.slide_curve, |track| track.curve);
+        let track = self.tracks.iter().find(|track| track.window == window);
+        let track_curve = track.map_or(self.slide_curve, |t| t.curve);
+        let duration_ns = track
+            .and_then(|t| t.duration_ns)
+            .map_or(base.duration_ns, |d| d.saturating_sub(delay).max(1));
         Some(SlideTiming {
-            curve: self.adjusted_curve(track_curve, delay, base.duration_ns),
+            duration_ns,
+            curve: self.adjusted_curve(track_curve, delay, duration_ns),
             ..base
         })
     }
@@ -1370,22 +1396,36 @@ impl MotionTimeline {
     /// Performs ZERO heap allocations once `out` has capacity >= `tracks.len()`.
     pub fn evaluate_frame(&mut self, now_ns: u64, out: &mut Vec<EvaluatedTrack>) -> FrameStatus {
         out.clear();
-        let (t, done) = match self.phase {
+        let (sample, done) = match self.phase {
             Phase::Idle => return FrameStatus::Idle,
-            Phase::Deferred { .. } => (0.0, false),
+            Phase::Deferred { .. } => (0, false),
             Phase::Running => {
                 // Prediction changes the pose only. The actual clock controls completion.
                 let elapsed = now_ns.saturating_sub(self.started_ns);
                 let sample = elapsed.saturating_add(self.slide_lead_ns.unwrap_or(0));
-                let t = (sample as f64 / self.duration_ns as f64).min(1.0);
-                (t, elapsed >= self.duration_ns)
+                let max_dur = self
+                    .tracks
+                    .iter()
+                    .filter_map(|t| t.duration_ns)
+                    .fold(self.duration_ns, u64::max);
+                (sample, elapsed >= max_dur)
             }
         };
-        self.sampled_t = t;
+        self.sampled_t = if self.duration_ns == 0 {
+            1.0
+        } else {
+            (sample as f64 / self.duration_ns as f64).min(1.0)
+        };
 
         let mut dirty_count = 0usize;
         for track in &mut self.tracks {
-            let next_pose = Pose::interpolate(track.start, track.end, track.curve.sample(t));
+            let track_dur = track.duration_ns.unwrap_or(self.duration_ns);
+            let track_t = if track_dur == 0 {
+                1.0
+            } else {
+                (sample as f64 / track_dur as f64).min(1.0)
+            };
+            let next_pose = Pose::interpolate(track.start, track.end, track.curve.sample(track_t));
             let dirty = track.last_committed != Some(next_pose);
             track.current = next_pose;
             if dirty {

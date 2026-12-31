@@ -1757,4 +1757,88 @@ mod live {
             assert_eq!(seen, acted, "at {tick}");
         }
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn effective_backdrop_clears_for_managed_and_native_fullscreen_and_removed_windows() {
+        let mut model = WorkspaceModel::new(
+            vec![crate::layout::MonitorSpec {
+                id: "m0".into(),
+                monitor_rect: Rect::new(0, 0, 1920, 1080),
+                work_rect: Rect::new(0, 0, 1920, 1080),
+                dpi: 96,
+                inner_gap_logical_px: 10,
+                outer_gap_logical_px: 8,
+                initial_workspace: 1,
+            }],
+            0,
+        )
+        .unwrap();
+        let w = WindowId(1);
+        model.open_window(w, None, None, None, None).unwrap();
+        let mut meta = registered(1);
+        meta.rule_effects.backdrop = Some(crate::config::BackdropStyle::Acrylic);
+        let appearance = MotionConfig::default().appearance;
+
+        assert_eq!(
+            effective_backdrop_for_window(&model, w, meta.rule_effects.backdrop, &appearance),
+            crate::config::BackdropStyle::Acrylic
+        );
+
+        // Managed fullscreen suppresses backdrop.
+        model.toggle_fullscreen().unwrap();
+        assert_eq!(
+            effective_backdrop_for_window(&model, w, meta.rule_effects.backdrop, &appearance),
+            crate::config::BackdropStyle::None
+        );
+        model.toggle_fullscreen().unwrap();
+        assert_eq!(
+            effective_backdrop_for_window(&model, w, meta.rule_effects.backdrop, &appearance),
+            crate::config::BackdropStyle::Acrylic
+        );
+
+        // Native fullscreen suppresses backdrop.
+        model.set_native_fullscreen(w, true).unwrap();
+        assert_eq!(
+            effective_backdrop_for_window(&model, w, meta.rule_effects.backdrop, &appearance),
+            crate::config::BackdropStyle::None
+        );
+        model.set_native_fullscreen(w, false).unwrap();
+
+        // Removed window (closing/unmanaging) suppresses backdrop so close callbacks cannot reapply.
+        model.close_window(Some(w)).unwrap();
+        assert_eq!(
+            effective_backdrop_for_window(&model, w, meta.rule_effects.backdrop, &appearance),
+            crate::config::BackdropStyle::None
+        );
+
+        // A closed window still momentarily present in hwnd_by_win with IsWindowVisible == false
+        // must NOT trigger finish_placement's SWP_HIDEWINDOW preview cancellation, whereas a
+        // still-managed window hidden via SWP_HIDEWINDOW still triggers it.
+        let w2 = WindowId(2);
+        model.open_window(w2, None, None, None, None).unwrap();
+        let hwnd_by_win = HashMap::from([(w, 0x1001isize), (w2, 0x1002isize)]);
+        let closed_change = vec![crate::layout::VisibilityChange {
+            window: w,
+            before: crate::layout::Visibility::Visible,
+            after: crate::layout::Visibility::Hidden,
+        }];
+        assert!(!session::has_invisible_hidden_managed_window(
+            &model,
+            &hwnd_by_win,
+            &closed_change,
+            |_| false,
+        ));
+        let managed_change = vec![crate::layout::VisibilityChange {
+            window: w2,
+            before: crate::layout::Visibility::Visible,
+            after: crate::layout::Visibility::Hidden,
+        }];
+        assert!(session::has_invisible_hidden_managed_window(
+            &model,
+            &hwnd_by_win,
+            &managed_change,
+            |_| false,
+        ));
+    }
 }

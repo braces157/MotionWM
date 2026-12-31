@@ -71,7 +71,7 @@ mod win_impl {
         DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
         DWMWA_EXCLUDED_FROM_PEEK, DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_IMMERSIVE_DARK_MODE,
         DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND, DWMWCP_ROUNDSMALL,
-        DWMWINDOWATTRIBUTE, DwmSetWindowAttribute,
+        DWMWINDOWATTRIBUTE, DwmGetWindowAttribute, DwmSetWindowAttribute,
     };
     use windows::Win32::Graphics::Gdi::{
         BLACK_BRUSH, BeginPaint, EndPaint, FillRect, GetStockObject, HBRUSH, PAINTSTRUCT,
@@ -88,6 +88,7 @@ mod win_impl {
 
     use super::super::Win32Backend;
     use super::super::border_overlay::{register_overlay, unregister_overlay};
+    use crate::recovery::{BackdropRecovery, RecoveryJournal};
 
     const DWMWA_SYSTEMBACKDROP_TYPE: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(38);
     const DWMSBT_AUTO: u32 = 0;
@@ -169,6 +170,23 @@ mod win_impl {
         })
     }
 
+    fn get_system_backdrop(hwnd: HWND) -> Option<u32> {
+        if !supports_system_backdrop(windows_build_number()) {
+            return None;
+        }
+        let mut value = 0u32;
+        unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                (&raw mut value).cast(),
+                size_of::<u32>() as u32,
+            )
+            .ok()?;
+        }
+        Some(value)
+    }
+
     fn set_system_backdrop(hwnd: HWND, value: u32) -> bool {
         if !supports_system_backdrop(windows_build_number()) {
             return false;
@@ -221,44 +239,113 @@ mod win_impl {
         )
     }
 
-    fn reset_applied_style(hwnd: HWND, prev: BackdropStyle) {
-        match prev {
-            BackdropStyle::None => {}
-            BackdropStyle::LegacyBlur => {
-                let _ = set_legacy_blur(hwnd, false);
-            }
-            BackdropStyle::Mica | BackdropStyle::MicaAlt | BackdropStyle::Acrylic => {
-                let _ = set_system_backdrop(hwnd, DWMSBT_AUTO);
+    /// Restores the original native DWM backdrop / legacy blur recorded before MotionWM modified
+    /// `hwnd`. Used on clean unmanage/exit and during crash recovery (`motionwm recover`).
+    pub(crate) fn restore_backdrop_record(hwnd: isize, record: BackdropRecovery) -> bool {
+        let h = HWND(hwnd as *mut _);
+        let mut ok = true;
+        if record.restore_legacy_blur {
+            ok &= set_legacy_blur(h, false);
+        }
+        if let Some(original) = record.original_system_backdrop {
+            ok &= set_system_backdrop(h, original);
+        }
+        ok
+    }
+
+    #[derive(Copy, Clone, Eq, PartialEq, Debug)]
+    struct TrackedBackdrop {
+        applied: BackdropStyle,
+        /// Original `DWMWA_SYSTEMBACKDROP_TYPE` captured before MotionWM's first override.
+        original_system_backdrop: Option<u32>,
+        /// True if MotionWM applied `ACCENT_ENABLE_BLURBEHIND` (`legacy_blur`).
+        used_legacy_blur: bool,
+    }
+
+    impl TrackedBackdrop {
+        const fn to_recovery(self, fp: HandleFingerprint) -> BackdropRecovery {
+            BackdropRecovery {
+                hwnd: fp.hwnd,
+                pid: fp.pid,
+                original_system_backdrop: self.original_system_backdrop,
+                restore_legacy_blur: self.used_legacy_blur,
             }
         }
     }
 
-    /// Tracks every managed HWND whose native DWM backdrop MotionWM modified so every window
-    /// is restored cleanly on rule removal, unmanage, fullscreen, or exit.
+    /// Tracks every managed HWND whose native DWM backdrop MotionWM modified, saving its
+    /// original pre-MotionWM backdrop value so every window is restored cleanly on rule removal,
+    /// unmanage, fullscreen, exit, or crash recovery.
     #[derive(Default)]
     pub(crate) struct BackdropTracker {
-        styled: HashMap<HandleFingerprint, BackdropStyle>,
+        styled: HashMap<HandleFingerprint, TrackedBackdrop>,
     }
 
     impl BackdropTracker {
-        pub(crate) fn apply(&mut self, fp: HandleFingerprint, style: BackdropStyle, valid: bool) {
+        pub(crate) fn apply(
+            &mut self,
+            fp: HandleFingerprint,
+            style: BackdropStyle,
+            valid: bool,
+            recovery: Option<&RecoveryJournal>,
+        ) {
             if !valid {
                 self.styled.remove(&fp);
+                if let Some(journal) = recovery {
+                    journal.record_backdrop_restored(fp);
+                }
                 return;
             }
             if style == BackdropStyle::None {
-                self.clear_one(fp, true);
+                self.clear_one(fp, true, recovery);
                 return;
             }
-            if self.styled.get(&fp) == Some(&style) {
+            if self.styled.get(&fp).is_some_and(|t| t.applied == style) {
                 return;
             }
             let h = HWND(fp.hwnd as *mut _);
-            if let Some(prev) = self.styled.remove(&fp) {
-                let switching_mechanism =
-                    (prev == BackdropStyle::LegacyBlur) != (style == BackdropStyle::LegacyBlur);
+            let prev = self.styled.get(&fp).copied();
+            let mut original_system_backdrop = prev.and_then(|p| p.original_system_backdrop);
+            let mut used_legacy_blur = prev.is_some_and(|p| p.used_legacy_blur);
+
+            // Capture original system backdrop before our very first system-backdrop override.
+            let target_is_system = matches!(
+                style,
+                BackdropStyle::Mica | BackdropStyle::MicaAlt | BackdropStyle::Acrylic
+            );
+            if target_is_system && original_system_backdrop.is_none() {
+                if !supports_system_backdrop(windows_build_number()) {
+                    return;
+                }
+                original_system_backdrop = Some(get_system_backdrop(h).unwrap_or(DWMSBT_AUTO));
+            }
+            if style == BackdropStyle::LegacyBlur {
+                used_legacy_blur = true;
+            }
+
+            let pending_recovery = BackdropRecovery {
+                hwnd: fp.hwnd,
+                pid: fp.pid,
+                original_system_backdrop,
+                restore_legacy_blur: used_legacy_blur,
+            };
+            // Persist recovery obligation BEFORE mutating the HWND so crashes remain recoverable.
+            if let Some(journal) = recovery
+                && journal.record_backdrop(pending_recovery).is_err()
+            {
+                return;
+            }
+
+            if let Some(p) = prev {
+                let switching_mechanism = (p.applied == BackdropStyle::LegacyBlur)
+                    != (style == BackdropStyle::LegacyBlur);
                 if switching_mechanism {
-                    reset_applied_style(h, prev);
+                    if p.applied == BackdropStyle::LegacyBlur {
+                        let _ = set_legacy_blur(h, false);
+                        used_legacy_blur = false;
+                    } else if let Some(orig) = p.original_system_backdrop {
+                        let _ = set_system_backdrop(h, orig);
+                    }
                 }
             }
             let ok = match style {
@@ -269,24 +356,51 @@ mod win_impl {
                 BackdropStyle::LegacyBlur => set_legacy_blur(h, true),
             };
             if ok {
-                self.styled.insert(fp, style);
+                let tracked = TrackedBackdrop {
+                    applied: style,
+                    original_system_backdrop,
+                    used_legacy_blur,
+                };
+                self.styled.insert(fp, tracked);
+            } else if prev.is_none()
+                && let Some(journal) = recovery
+            {
+                journal.record_backdrop_restored(fp);
             }
         }
 
-        pub(crate) fn clear_one(&mut self, fp: HandleFingerprint, valid: bool) {
+        pub(crate) fn clear_one(
+            &mut self,
+            fp: HandleFingerprint,
+            valid: bool,
+            recovery: Option<&RecoveryJournal>,
+        ) {
             let Some(prev) = self.styled.remove(&fp) else {
+                if let Some(journal) = recovery {
+                    journal.record_backdrop_restored(fp);
+                }
                 return;
             };
             if valid {
-                reset_applied_style(HWND(fp.hwnd as *mut _), prev);
+                let _ = restore_backdrop_record(fp.hwnd, prev.to_recovery(fp));
+            }
+            if let Some(journal) = recovery {
+                journal.record_backdrop_restored(fp);
             }
         }
 
-        pub(crate) fn restore_all(&mut self, is_valid: impl Fn(HandleFingerprint) -> bool) {
-            let entries: Vec<(HandleFingerprint, BackdropStyle)> = self.styled.drain().collect();
+        pub(crate) fn restore_all(
+            &mut self,
+            is_valid: impl Fn(HandleFingerprint) -> bool,
+            recovery: Option<&RecoveryJournal>,
+        ) {
+            let entries: Vec<(HandleFingerprint, TrackedBackdrop)> = self.styled.drain().collect();
             for (fp, prev) in entries {
                 if is_valid(fp) {
-                    reset_applied_style(HWND(fp.hwnd as *mut _), prev);
+                    let _ = restore_backdrop_record(fp.hwnd, prev.to_recovery(fp));
+                }
+                if let Some(journal) = recovery {
+                    journal.record_backdrop_restored(fp);
                 }
             }
         }
@@ -630,12 +744,29 @@ mod win_impl {
                 pid: std::process::id(),
             };
             let mut tracker = BackdropTracker::default();
-            tracker.apply(fp, BackdropStyle::None, true);
+            let journal = RecoveryJournal::in_memory();
+            // Simulate an app that already opted into Mica Alt (DWMSBT_TABBEDWINDOW = 4)
+            // before MotionWM ever touched it.
+            let pre_override = set_system_backdrop(hwnd, DWMSBT_TABBEDWINDOW);
+            tracker.apply(fp, BackdropStyle::None, true, Some(&journal));
             assert_eq!(tracker.len(), 0);
-            tracker.apply(fp, BackdropStyle::LegacyBlur, true);
-            tracker.apply(fp, BackdropStyle::Mica, true);
-            tracker.restore_all(|_| true);
+            assert_eq!(journal.backdrop_count(), 0);
+            tracker.apply(fp, BackdropStyle::Mica, true, Some(&journal));
+            if pre_override {
+                assert_eq!(journal.backdrop_count(), 1);
+                assert_eq!(get_system_backdrop(hwnd), Some(DWMSBT_MAINWINDOW));
+            }
+            tracker.apply(fp, BackdropStyle::LegacyBlur, true, Some(&journal));
+            tracker.restore_all(|_| true, Some(&journal));
             assert_eq!(tracker.len(), 0);
+            assert_eq!(journal.backdrop_count(), 0);
+            if pre_override {
+                assert_eq!(
+                    get_system_backdrop(hwnd),
+                    Some(DWMSBT_TABBEDWINDOW),
+                    "cleanup must restore the app's original system backdrop value"
+                );
+            }
             let _ = unsafe { DestroyWindow(hwnd) };
         }
 
@@ -718,7 +849,7 @@ mod win_impl {
 }
 
 #[cfg(windows)]
-pub(crate) use win_impl::{BackdropOverlays, BackdropTracker};
+pub(crate) use win_impl::{BackdropOverlays, BackdropTracker, restore_backdrop_record};
 
 #[cfg(test)]
 mod tests {

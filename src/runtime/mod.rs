@@ -842,14 +842,12 @@ pub mod live {
             let want_shadows = appearance.shadows_enabled
                 && (appearance.focused_shadow_opacity > 0
                     || appearance.unfocused_shadow_opacity > 0);
-            let want_backdrops = (appearance.focused_opacity < 100
-                || appearance.unfocused_opacity < 100)
-                && (appearance.backdrop != crate::config::BackdropStyle::None
-                    || self.windows.by_hwnd.values().any(|m| {
-                        m.rule_effects
-                            .backdrop
-                            .is_some_and(|b| b != crate::config::BackdropStyle::None)
-                    }));
+            let want_backdrops = appearance.backdrop != crate::config::BackdropStyle::None
+                || self.windows.by_hwnd.values().any(|m| {
+                    m.rule_effects
+                        .backdrop
+                        .is_some_and(|b| b != crate::config::BackdropStyle::None)
+                });
             if !want_borders && !want_shadows && !want_backdrops {
                 self.controller.backend_mut().clear_border_overlays();
                 return;
@@ -944,15 +942,12 @@ pub mod live {
                     }
                 }
                 if want_backdrops {
-                    let effective_opacity = if is_focused {
-                        appearance.focused_opacity
-                    } else {
-                        appearance.unfocused_opacity
-                    };
                     let effective_backdrop =
                         meta.rule_effects.backdrop.unwrap_or(appearance.backdrop);
-                    if effective_opacity < 100
-                        && effective_backdrop != crate::config::BackdropStyle::None
+                    // Use actual applied window opacity so app-owned translucent windows get blur
+                    // even at configured 100%, while apps that stay opaque incur zero overlay cost.
+                    if effective_backdrop != crate::config::BackdropStyle::None
+                        && Win32Backend::opacity(fp.hwnd) < u8::MAX
                     {
                         backdrop_targets.push(crate::win32::backdrop::BackdropOverlayTarget {
                             fp,
@@ -1091,16 +1086,34 @@ pub mod live {
         }
     }
 
+    pub(super) fn effective_backdrop_for_window(
+        model: &WorkspaceModel,
+        window: WindowId,
+        rule_backdrop: Option<crate::config::BackdropStyle>,
+        appearance: &crate::config::AppearanceSection,
+    ) -> crate::config::BackdropStyle {
+        let Some(managed) = model.window(window) else {
+            return crate::config::BackdropStyle::None;
+        };
+        if matches!(
+            managed.mode,
+            WindowMode::NativeFullscreen { .. } | WindowMode::Fullscreen { .. }
+        ) {
+            return crate::config::BackdropStyle::None;
+        }
+        rule_backdrop.unwrap_or(appearance.backdrop)
+    }
+
     fn decorate(
         controller: &mut Controller<Win32Backend>,
         meta: &ManagedMeta,
         highlighted: Option<WindowId>,
         config: &MotionConfig,
     ) {
-        if matches!(
-            controller.model().window(meta.window_id).map(|w| w.mode),
-            Some(WindowMode::NativeFullscreen { .. })
-        ) {
+        let Some(managed) = controller.model().window(meta.window_id) else {
+            return;
+        };
+        if matches!(managed.mode, WindowMode::NativeFullscreen { .. }) {
             controller.backend_mut().restore_style(meta.fingerprint);
             controller.backend_mut().clear_backdrop(meta.fingerprint);
             let _ = controller.backend_mut().apply_decorations(
@@ -1150,7 +1163,12 @@ pub mod live {
             appearance.border_width == 0,
             appearance.effective_window_corner_style(),
         );
-        let backdrop = meta.rule_effects.backdrop.unwrap_or(appearance.backdrop);
+        let backdrop = effective_backdrop_for_window(
+            controller.model(),
+            meta.window_id,
+            meta.rule_effects.backdrop,
+            &config.appearance,
+        );
         controller
             .backend_mut()
             .apply_backdrop(meta.fingerprint, backdrop);

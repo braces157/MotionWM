@@ -25,7 +25,7 @@
 Open an app and it takes its place. Close it and the others fill the space. You move, resize and switch from the keyboard, and every window glides to where it goes.
 
 - **Motion that keeps up.** Windows start moving within a few frames, even if an app needs half a second to redraw. A picture of the app covers the tile until then. Press the next shortcut whenever you like: windows turn around from where they are. Choose per-event animation styles (`slide`, `zoom`, `fade`, `popin`, or `none`) globally or per app rule.
-- **Visual polish.** Optional anti-aliased custom borders, soft drop shadows beneath windows, and opt-in Windows 11 DWM backdrop blur (`mica`, `mica_alt`, `acrylic`, `legacy_blur`) — all toggleable globally or per app rule.
+- **Visual polish.** Optional anti-aliased custom borders, soft drop shadows, and opt-in Windows 11 DWM backdrop blur (`mica`, `mica_alt`, `acrylic`, `legacy_blur`) — with per-app rule overrides for shadows, backdrops, and animations.
 - **Workspaces per display.** Every monitor has its own workspaces, four to start with and up to ten. Switching one leaves the others alone.
 - **Two styles, one switch.** Let the windows share the display, like in Hyprland. Or give each its own width on a strip that scrolls, like in Niri. A single workspace can also do it the other way.
 - **Nine layouts.** Columns, rows, grid, four main-and-stack variants, dwindle and scrolling columns. Each workspace remembers its own.

@@ -148,7 +148,12 @@ impl LiveSession {
                 effects.animation_style,
                 effects.no_anim,
             );
-            let backdrop = effects.backdrop.unwrap_or(self.config.appearance.backdrop);
+            let backdrop = effective_backdrop_for_window(
+                self.controller.model(),
+                wid,
+                effects.backdrop,
+                &self.config.appearance,
+            );
             self.controller.backend_mut().apply_backdrop(fp, backdrop);
             self.sync_border_overlays();
         }

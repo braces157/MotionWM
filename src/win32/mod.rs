@@ -200,6 +200,14 @@ pub trait PlatformBackend {
     ) -> Result<(), PlatformError> {
         Ok(())
     }
+    /// Restores a window's original native DWM backdrop after a crash or recovery.
+    fn restore_backdrop(
+        &mut self,
+        _fp: HandleFingerprint,
+        _record: crate::recovery::BackdropRecovery,
+    ) -> Result<(), PlatformError> {
+        Ok(())
+    }
     /// Puts windows this manager has cloaked above all others, where they can paint.
     /// Returns the ones that moved, from top to bottom in their old order.
     fn raise_hidden(&mut self, _windows: &[HandleFingerprint]) -> Vec<RaisedWindow> {
@@ -265,6 +273,7 @@ pub struct Win32Backend {
     shadow_overlays: shadow_overlay::ShadowOverlays,
     backdrop_overlays: backdrop::BackdropOverlays,
     backdrops: backdrop::BackdropTracker,
+    recovery: Option<crate::recovery::RecoveryJournal>,
     /// Windows that have not answered yet, whether they were asked to show up, and when.
     unanswered: std::collections::HashMap<HandleFingerprint, (bool, std::time::Instant)>,
     /// In-flight off-thread `SetWindowLongW(GWL_EXSTYLE)` writes so a hung app never stalls
@@ -1274,23 +1283,29 @@ impl Win32Backend {
         self.shadow_overlays.remove(fp);
     }
 
+    pub(crate) fn set_recovery_journal(&mut self, journal: crate::recovery::RecoveryJournal) {
+        self.recovery = Some(journal);
+    }
+
     pub(crate) fn apply_backdrop(
         &mut self,
         fp: HandleFingerprint,
         style: crate::config::BackdropStyle,
     ) {
         let valid = self.is_window_valid(fp);
-        self.backdrops.apply(fp, style, valid);
+        self.backdrops
+            .apply(fp, style, valid, self.recovery.as_ref());
     }
 
     pub(crate) fn clear_backdrop(&mut self, fp: HandleFingerprint) {
         let valid = self.is_window_valid(fp);
-        self.backdrops.clear_one(fp, valid);
+        self.backdrops.clear_one(fp, valid, self.recovery.as_ref());
     }
 
     pub(crate) fn restore_backdrops(&mut self) {
         let mut tracker = std::mem::take(&mut self.backdrops);
-        tracker.restore_all(|fp| self.is_window_valid(fp));
+        let recovery = self.recovery.clone();
+        tracker.restore_all(|fp| self.is_window_valid(fp), recovery.as_ref());
         self.backdrops = tracker;
     }
 
@@ -1693,6 +1708,25 @@ impl PlatformBackend for Win32Backend {
         record: crate::recovery::TaskbarRecovery,
     ) -> Result<(), PlatformError> {
         taskbar::restore_taskbar(record)
+    }
+
+    fn restore_backdrop(
+        &mut self,
+        fp: HandleFingerprint,
+        record: crate::recovery::BackdropRecovery,
+    ) -> Result<(), PlatformError> {
+        if !self.is_window_valid(fp) {
+            return Err(PlatformError::HandleInvalidOrReused(fp));
+        }
+        let ok = backdrop::restore_backdrop_record(fp.hwnd, record);
+        if ok {
+            Ok(())
+        } else {
+            Err(PlatformError::ApiFailed {
+                api: "restore_backdrop",
+                code: -1,
+            })
+        }
     }
 
     fn set_cloaked(&mut self, fp: HandleFingerprint, cloaked: bool) -> Result<(), PlatformError> {

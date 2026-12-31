@@ -650,7 +650,7 @@ static class SettingsSmoke
             f.Navigate(2);
             Find<ComboBox>(f, "open_style").SelectedIndex = 1;
             Find<ComboBox>(f, "close_style").SelectedIndex = 2;
-            Find<ComboBox>(f, "move_style").SelectedIndex = 0;
+            Find<ComboBox>(f, "move_style").SelectedIndex = 1;
             Find<ComboBox>(f, "workspace_style").SelectedIndex = 2;
             Find<ComboBox>(f, "scratchpad_style").SelectedIndex = 3;
             Find<NumericUpDown>(f, "zoom_start_percent").Value = 85;
@@ -710,7 +710,7 @@ static class SettingsSmoke
                 doc.Get("appearance","hide_inactive_workspace_windows","") == "true" &&
                 doc.Get("motion","open_style","") == "zoom" &&
                 doc.Get("motion","close_style","") == "fade" &&
-                doc.Get("motion","move_style","") == "slide" &&
+                doc.Get("motion","move_style","") == "zoom" &&
                 doc.Get("motion","workspace_style","") == "fade" &&
                 doc.Get("motion","scratchpad_style","") == "popin" &&
                 doc.Get("motion","zoom_start_percent","") == "85" &&

@@ -411,19 +411,17 @@ impl RuleEngine {
     }
 
     /// Resolves per-window motion/shadow/backdrop overrides across matching rules.
-    /// Stops cleanly at `out_of_reach` or matching `Ignore` rules so excluded windows are
-    /// never modified.
+    /// Excludes windows whose effective `decide()` action is `Ignore` (including `out_of_reach`
+    /// and system overlays) while preserving effects when a higher-priority non-`Ignore` rule
+    /// wins over a later broader `Ignore` rule.
     pub fn effects(&self, id: &WindowIdentity) -> RuleEffects {
-        if id.out_of_reach {
+        if matches!(self.decide(id).action, WindowRuleAction::Ignore) {
             return RuleEffects::default();
         }
         let mut out = RuleEffects::default();
         for rule in &self.rules {
-            if !rule.matches(id) {
+            if !rule.matches(id) || matches!(rule.action, WindowRuleAction::Ignore) {
                 continue;
-            }
-            if matches!(rule.action, WindowRuleAction::Ignore) {
-                return RuleEffects::default();
             }
             if out.animation_style.is_none() {
                 out.animation_style = rule.effects.animation_style;

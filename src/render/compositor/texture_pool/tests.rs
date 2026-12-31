@@ -223,26 +223,22 @@ fn the_pool_knows_why_it_has_no_picture_of_a_size() {
 fn lookup_latest_for_close_returns_stale_valid_snapshot_for_destroyed_window() {
     let mut pool: TexturePoolCore<Rc<&'static str>> =
         TexturePoolCore::new(TexturePoolConfig::default());
-    let t0 = Instant::now() - Duration::from_secs(120);
-    let mut old = mk_meta(7, 1200, 800, 96, 1, TextureValidity::Valid, t0, 10);
+    let now = Instant::now();
+    let t_old = now - Duration::from_secs(120);
+    let t_new = now - Duration::from_secs(1);
+    let mut old = mk_meta(7, 1200, 800, 96, 1, TextureValidity::Valid, t_old, 10);
     old.title_hash = 0x1111;
-    let mut newer = mk_meta(
-        7,
-        1200,
-        800,
-        96,
-        2,
-        TextureValidity::Valid,
-        t0 + Duration::from_secs(10),
-        20,
-    );
+    let mut newer = mk_meta(7, 1200, 800, 96, 2, TextureValidity::Valid, t_new, 20);
     newer.title_hash = 0x2222;
-    assert!(pool.insert_validated(old, Rc::new("older"), |p| Rc::strong_count(p) == 1));
+    // Hold an external Rc to `older` so inserting `newer` at the same size/scale retains both
+    // variants, genuinely exercising newest-snapshot selection.
+    let older_rc = Rc::new("older");
+    assert!(pool.insert_validated(old, Rc::clone(&older_rc), |p| Rc::strong_count(p) == 1));
     assert!(pool.insert_validated(newer, Rc::new("newer"), |p| Rc::strong_count(p) == 1));
+    assert_eq!(pool.stats().active_entries, 2);
 
-    // Bump content epoch (e.g., user typed before closing) so normal fresh lookup rejects it.
-    pool.invalidate_user_content(WindowId(7));
-    assert!(
+    // 1. Age-expired miss (max_age = 700ms rejects both 1s and 120s snapshots).
+    assert_eq!(
         pool.lookup_detailed(
             WindowId(7),
             1200,
@@ -250,12 +246,29 @@ fn lookup_latest_for_close_returns_stale_valid_snapshot_for_destroyed_window() {
             sdr(96),
             Duration::from_millis(700),
             0,
-            Instant::now(),
+            now,
         )
-        .is_err()
+        .err(),
+        Some(CacheMissReason::ExpiredAge)
     );
 
-    // Close fallback still recovers the freshest valid snapshot matching size & scale.
+    // 2. Content-epoch invalidation miss (with generous max_age so age passes first).
+    pool.invalidate_user_content(WindowId(7));
+    assert_eq!(
+        pool.lookup_detailed(
+            WindowId(7),
+            1200,
+            800,
+            sdr(96),
+            Duration::from_secs(300),
+            0,
+            now,
+        )
+        .err(),
+        Some(CacheMissReason::StaleUserContent)
+    );
+
+    // 3. Close fallback ignores both age and content_epoch and selects the newest matching variant.
     let (_, hit) = pool
         .lookup_latest_for_close(WindowId(7), 1200, 800, sdr(96))
         .expect("latest valid snapshot");

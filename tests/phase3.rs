@@ -786,16 +786,20 @@ fn special_workspace_zoom_workspace_and_all_close_and_move_styles_work() {
         assert!(in_s.pose.rect.width < in_e.pose.rect.width);
     }
 
-    // 3. Normal move_style = Slide keeps native_scale = false (no overloading on reflow),
-    //    while move_style = Zoom and PopIn emit centered scaled reflow tracks.
+    // 3. Normal move_style = Slide keeps native_scale = true on resizing existing tiles
+    //    (matching placement invariants) and false on opening PopIn/Zoom tracks.
     let mut slide_ctrl = new_controller(MotionSection::DEFAULT);
-    let _ = open_window(&mut slide_ctrl, 21, 10_000_000);
+    let s1 = open_window(&mut slide_ctrl, 21, 10_000_000);
     let t_open2 = 500_000_000;
-    let _ = open_window(&mut slide_ctrl, 22, t_open2);
+    let s2 = open_window(&mut slide_ctrl, 22, t_open2);
     let (ss, _) = sample_start_and_end(&mut slide_ctrl, t_open2);
     assert!(
-        ss.iter().all(|t| !t.native_scale),
-        "same-monitor Open/Reflow slides must keep native_scale=false"
+        ss.iter().find(|t| t.window == s1).unwrap().native_scale,
+        "resizing existing sibling in Slide keeps native_scale=true"
+    );
+    assert!(
+        !ss.iter().find(|t| t.window == s2).unwrap().native_scale,
+        "opening PopIn tile keeps native_scale=false"
     );
 
     for close_style in [
@@ -830,4 +834,211 @@ fn special_workspace_zoom_workspace_and_all_close_and_move_styles_work() {
             AnimationStyle::None => unreachable!(),
         }
     }
+}
+
+#[test]
+fn review_regressions_workspace_scratchpad_close_ms_retarget_and_rule_precedence() {
+    // 1. Winning specific Tile rule preserves its effects even if a later broader Ignore rule matches.
+    let cfg = MotionConfig::from_toml_str(
+        r#"
+        [[rules]]
+        name = "specific-tile-no-anim"
+        process_equals = "MyApp"
+        title_contains = "Editor"
+        action = "tile"
+        no_anim = true
+        backdrop = "mica"
+
+        [[rules]]
+        name = "broader-ignore"
+        process_equals = "MyApp"
+        action = "ignore"
+        "#,
+    )
+    .expect("parse rules");
+    let engine = RuleEngine::with_builtin_defaults(cfg.rules.clone()).expect("engine");
+    let editor = WindowIdentity {
+        process_name: "MyApp".into(),
+        title: "Editor Window".into(),
+        is_resizable: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        engine.effects(&editor),
+        RuleEffects {
+            animation_style: None,
+            no_anim: true,
+            no_shadow: false,
+            backdrop: Some(BackdropStyle::Mica),
+        }
+    );
+
+    // 2. Per-window animation_style overrides scratchpad_style = "none".
+    let mut sp_ctrl = new_controller(MotionSection::DEFAULT);
+    let _bg = open_window(&mut sp_ctrl, 1, 10_000_000);
+    let sp = open_window(&mut sp_ctrl, 2, 500_000_000);
+    sp_ctrl.set_window_motion_override(sp, Some(AnimationStyle::Fade), false);
+    sp_ctrl
+        .execute_command(ManagerCommand::MoveToScratchpad, 1_000_000_000)
+        .expect("stash");
+    let _ = sample_start_and_end(&mut sp_ctrl, 1_000_000_000);
+    let t_rev = 7_000_000_000;
+    sp_ctrl
+        .execute_command(ManagerCommand::ToggleScratchpad { slot: None }, t_rev)
+        .expect("override reveal");
+    assert!(sp_ctrl.timeline().is_active());
+    let (rs, re) = sample_start_and_end(&mut sp_ctrl, t_rev);
+    let sp_s = rs.iter().find(|t| t.window == sp).expect("sp start");
+    let sp_e = re.iter().find(|t| t.window == sp).expect("sp end");
+    assert_eq!((sp_s.pose.alpha, sp_e.pose.alpha), (0, 255));
+    assert_eq!(sp_s.pose.rect, sp_e.pose.rect);
+
+    // 3. Per-window no_anim skips outgoing/incoming animation on workspace switch, AND
+    //    per-window animation_style animates even when workspace_style = "none".
+    let mut ws_motion = MotionSection::DEFAULT;
+    ws_motion.workspace_style = AnimationStyle::Slide;
+    let mut ws_ctrl = new_controller(ws_motion);
+    let w_noanim = open_window(&mut ws_ctrl, 10, 10_000_000);
+    let w_normal = open_window(&mut ws_ctrl, 11, 500_000_000);
+    ws_ctrl.set_window_motion_override(w_noanim, None, true);
+    let t_ws1 = 2_000_000_000;
+    ws_ctrl
+        .execute_command(
+            ManagerCommand::SwitchWorkspace {
+                monitor: Some(0),
+                workspace: 2,
+            },
+            t_ws1,
+        )
+        .expect("ws switch");
+    assert!(ws_ctrl.timeline().is_active());
+    let (ws_s, _) = sample_start_and_end(&mut ws_ctrl, t_ws1);
+    assert!(
+        !ws_s.iter().any(|t| t.window == w_noanim),
+        "departing no_anim window must not slide out"
+    );
+    assert!(ws_s.iter().any(|t| t.window == w_normal));
+
+    // workspace_style = None still animates a window with an explicit animation_style override.
+    ws_motion.workspace_style = AnimationStyle::None;
+    ws_ctrl.set_motion(ws_motion);
+    ws_ctrl.set_window_motion_override(w_normal, Some(AnimationStyle::Fade), false);
+    let t_ws2 = 8_000_000_000;
+    ws_ctrl
+        .execute_command(
+            ManagerCommand::SwitchWorkspace {
+                monitor: Some(0),
+                workspace: 1,
+            },
+            t_ws2,
+        )
+        .expect("ws switch back with per-window Fade");
+    assert!(ws_ctrl.timeline().is_active());
+    let (ws2_s, ws2_e) = sample_start_and_end(&mut ws_ctrl, t_ws2);
+    let f_s = ws2_s
+        .iter()
+        .find(|t| t.window == w_normal)
+        .expect("fade start");
+    let f_e = ws2_e
+        .iter()
+        .find(|t| t.window == w_normal)
+        .expect("fade end");
+    assert_eq!((f_s.pose.alpha, f_e.pose.alpha), (0, 255));
+    let n_s = ws2_s
+        .iter()
+        .find(|t| t.window == w_noanim)
+        .expect("snap start");
+    let n_e = ws2_e
+        .iter()
+        .find(|t| t.window == w_noanim)
+        .expect("snap end");
+    assert_eq!(n_s.pose, n_e.pose);
+
+    // 4. close_ms = 1000 governs the closing track independently from sibling reflow_or_swap_ms = 180.
+    let mut cm = MotionSection::DEFAULT;
+    cm.close_style = AnimationStyle::Fade;
+    cm.close_ms = 1000;
+    cm.reflow_or_swap_ms = 180;
+    let mut close_ctrl = new_controller(cm);
+    let sib = open_window(&mut close_ctrl, 20, 10_000_000);
+    let doomed = open_window(&mut close_ctrl, 21, 500_000_000);
+    let _ = sample_start_and_end(&mut close_ctrl, 500_000_000);
+    let t_cl = 7_000_000_000;
+    close_ctrl
+        .execute_command(
+            ManagerCommand::CloseWindow {
+                window: Some(doomed),
+            },
+            t_cl,
+        )
+        .expect("close with sibling reflow");
+    let mut mid = Vec::new();
+    close_ctrl
+        .timeline_mut()
+        .evaluate_frame(t_cl + 300_000_000, &mut mid);
+    // At 300ms: sibling already reached its full reflow width (180ms), while closing window is still fading (1000ms).
+    let sib_mid = mid
+        .iter()
+        .find(|t| t.window == sib)
+        .expect("sibling at 300ms");
+    let doomed_mid = mid
+        .iter()
+        .find(|t| t.window == doomed)
+        .expect("closing at 300ms");
+    assert!(sib_mid.pose.rect.width >= 1890);
+    assert!(
+        doomed_mid.pose.alpha > 0 && doomed_mid.pose.alpha < 255,
+        "closing track should still be mid-fade at 300ms of 1000ms: alpha={}",
+        doomed_mid.pose.alpha
+    );
+    assert!(close_ctrl.timeline().is_active());
+    let mut done = Vec::new();
+    close_ctrl
+        .timeline_mut()
+        .evaluate_frame(t_cl + 1_100_000_000, &mut done);
+    assert!(!close_ctrl.timeline().is_active());
+
+    // 5. Mid-flight move_style = "none" cancels an in-flight opening animation cleanly,
+    //    AND mixed retarget (open B while A is still opening) snaps A instantly to its new tile.
+    let mut mm = MotionSection::DEFAULT;
+    mm.open_style = AnimationStyle::PopIn;
+    mm.move_style = AnimationStyle::None;
+    let mut mix_ctrl = new_controller(mm);
+    let a = open_window(&mut mix_ctrl, 30, 10_000_000);
+    // Open B while A's opening animation is still running (at +40ms): A must snap instantly while B pops in.
+    let t_open_b = 50_000_000;
+    let b = open_window(&mut mix_ctrl, 31, t_open_b);
+    assert!(mix_ctrl.timeline().is_active());
+    let mut frame0 = Vec::new();
+    mix_ctrl
+        .timeline_mut()
+        .evaluate_frame(t_open_b, &mut frame0);
+    let a0 = frame0.iter().find(|t| t.window == a).expect("a at frame 0");
+    let b0 = frame0.iter().find(|t| t.window == b).expect("b at frame 0");
+    let mut frame_end = Vec::new();
+    mix_ctrl
+        .timeline_mut()
+        .evaluate_frame(t_open_b + 5_000_000_000, &mut frame_end);
+    let a_end = frame_end.iter().find(|t| t.window == a).expect("a at end");
+    assert_eq!(
+        a0.pose, a_end.pose,
+        "move_style=none must snap A immediately during mixed retarget"
+    );
+    assert_eq!(b0.pose.alpha, 0, "B must still pop-in");
+
+    // Open C then immediately swap left while C's opening animation is active: preview must cancel!
+    let _c = open_window(&mut mix_ctrl, 32, 6_000_000_000);
+    assert!(mix_ctrl.timeline().is_active());
+    mix_ctrl
+        .execute_command(
+            ManagerCommand::MoveDirection {
+                direction: Direction::Left,
+            },
+            6_040_000_000,
+        )
+        .expect("instant swap during open");
+    assert!(
+        !mix_ctrl.timeline().is_active(),
+        "move_style=none must cancel any in-flight preview when all new tracks are instant"
+    );
 }

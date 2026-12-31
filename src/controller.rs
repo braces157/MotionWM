@@ -837,20 +837,76 @@ impl<B: PlatformBackend> Controller<B> {
                 .is_none_or(|a| a.rect == b.rect && a.monitor == b.monitor)
         });
         let closing_anim_active = closing.is_some()
+            && motion.close_ms > 0
             && !closing_override.1
             && closing_override.0.unwrap_or(motion.close_style) != AnimationStyle::None;
         let ws_style = self.timeline().workspace_style();
+        let closing_id_and_ov = closing.map(|c| (c.id, closing_override));
+        let effective_style_in = |overrides: &HashMap<WindowId, (Option<AnimationStyle>, bool)>,
+                                  id: WindowId,
+                                  fallback: AnimationStyle| {
+            let (ov, no_anim) = if let Some((cid, cov)) = closing_id_and_ov
+                && cid == id
+            {
+                cov
+            } else {
+                overrides.get(&id).copied().unwrap_or((None, false))
+            };
+            if no_anim {
+                AnimationStyle::None
+            } else {
+                ov.unwrap_or(fallback)
+            }
+        };
+        let overlay_has_reveal_anim = is_overlay_toggle
+            && transition.after.iter().any(|a| {
+                !transition.before.iter().any(|b| b.window == a.window)
+                    && effective_style_in(
+                        &self.window_motion_overrides,
+                        a.window,
+                        motion.scratchpad_style,
+                    ) != AnimationStyle::None
+            });
+        let overlay_has_hide_anim = is_overlay_toggle
+            && transition.before.iter().any(|b| {
+                !transition.after.iter().any(|a| a.window == b.window)
+                    && effective_style_in(
+                        &self.window_motion_overrides,
+                        b.window,
+                        motion.scratchpad_style,
+                    ) != AnimationStyle::None
+            });
+        let overlay_has_anim = overlay_has_reveal_anim || overlay_has_hide_anim;
+        let workspace_has_anim = slide.is_some_and(|s| {
+            let stays_put = |id: WindowId| {
+                (self.model.is_pinned(id) || self.model.is_in_open_special(id))
+                    && transition
+                        .before
+                        .iter()
+                        .any(|p| p.monitor == s.monitor && p.window == id)
+                    && transition
+                        .after
+                        .iter()
+                        .any(|p| p.monitor == s.monitor && p.window == id)
+            };
+            transition
+                .before
+                .iter()
+                .chain(transition.after.iter())
+                .filter(|p| p.monitor == s.monitor && !stays_put(p.window))
+                .any(|p| {
+                    effective_style_in(&self.window_motion_overrides, p.window, ws_style)
+                        != AnimationStyle::None
+                })
+        });
+        let mut sibling_reflow_ms: Option<u64> = None;
         let mut duration_ms = if native_float
-            || (slide.is_some() && ws_style == AnimationStyle::None)
-            || (is_overlay_toggle && motion.scratchpad_style == AnimationStyle::None)
+            || (slide.is_some() && !workspace_has_anim)
+            || (is_overlay_toggle && !overlay_has_anim)
         {
             0
         } else if is_overlay_toggle && motion.is_on() {
-            let has_reveal = transition
-                .after
-                .iter()
-                .any(|a| !transition.before.iter().any(|b| b.window == a.window));
-            if has_reveal {
+            if overlay_has_reveal_anim {
                 motion.open_ms
             } else {
                 motion.close_ms
@@ -863,10 +919,11 @@ impl<B: PlatformBackend> Controller<B> {
                     .after
                     .iter()
                     .all(|a| transition.before.contains(a));
-                if only_closing || base == 0 {
+                if only_closing {
                     motion.close_ms
                 } else {
-                    base
+                    sibling_reflow_ms = (base > 0).then_some(base);
+                    base.max(motion.close_ms)
                 }
             } else {
                 base
@@ -894,9 +951,8 @@ impl<B: PlatformBackend> Controller<B> {
                 .all(|(a, b)| a.rect == b.rect && a.monitor == b.monitor)
             && !transition.visibility_changes.is_empty();
         // Scratchpad and special-workspace reveals/hides that leave every existing tile
-        // stationary should reveal synchronously when `scratchpad_style = "none"`.
-        let instant_overlay_toggle =
-            is_overlay_toggle && motion.scratchpad_style == AnimationStyle::None;
+        // stationary should reveal synchronously when no affected overlay window animates.
+        let instant_overlay_toggle = is_overlay_toggle && !overlay_has_anim;
         // Everything that the motion shows, also from outside of the displays.
         let (seen, mut strips) = self.with_strips(&transition, kind);
         let mut home = None;
@@ -927,11 +983,8 @@ impl<B: PlatformBackend> Controller<B> {
                 offset,
                 ws_style,
                 motion.zoom_start_percent,
-                |id| {
-                    self.model.is_pinned(id)
-                        || self.model.is_in_open_special(id)
-                        || self.motion_override(id).1
-                },
+                |id| self.model.is_pinned(id) || self.model.is_in_open_special(id),
+                |id| self.motion_override(id),
             );
             if slide.direction != 0 && ws_style == AnimationStyle::Slide {
                 self.continue_slide(&mut tracks, monitor, area, offset, now_ns);
@@ -965,9 +1018,48 @@ impl<B: PlatformBackend> Controller<B> {
             self.keep_strips_together(&mut tracks, &seen, &mut strips, now_ns);
             tracks
         };
-        if !tracks.is_empty() && tracks.iter().all(|t| t.start == t.end) {
+        let instant_windows: Vec<WindowId> = tracks
+            .iter()
+            .filter(|t| t.start == t.end)
+            .filter(|t| {
+                if is_overlay_toggle {
+                    !seen.before.iter().any(|b| b.window == t.window)
+                        && effective_style_in(
+                            &self.window_motion_overrides,
+                            t.window,
+                            motion.scratchpad_style,
+                        ) == AnimationStyle::None
+                } else if slide.is_some() {
+                    !seen.before.iter().any(|b| b.window == t.window)
+                        && effective_style_in(&self.window_motion_overrides, t.window, ws_style)
+                            == AnimationStyle::None
+                } else if kind == TransitionKind::Open
+                    && !seen.before.iter().any(|b| b.window == t.window)
+                {
+                    effective_style_in(&self.window_motion_overrides, t.window, motion.open_style)
+                        == AnimationStyle::None
+                } else if let Some(before) = seen.before.iter().find(|b| b.window == t.window)
+                    && let Some(after) = seen.after.iter().find(|a| a.window == t.window)
+                {
+                    (before.rect != after.rect || before.monitor != after.monitor)
+                        && effective_style_in(
+                            &self.window_motion_overrides,
+                            t.window,
+                            motion.move_style,
+                        ) == AnimationStyle::None
+                } else {
+                    false
+                }
+            })
+            .map(|t| t.window)
+            .collect();
+        if !instant_windows.is_empty()
+            && !tracks.is_empty()
+            && tracks.iter().all(|t| t.start == t.end)
+        {
             duration_ms = 0;
             tracks.clear();
+            self.cancel_previews();
         }
         if duration_ms != 0
             && kind != TransitionKind::MonitorTransfer
@@ -1037,7 +1129,7 @@ impl<B: PlatformBackend> Controller<B> {
                         !seen.before.iter().any(|b| b.window == t.window)
                             && ov.unwrap_or(motion.scratchpad_style) == AnimationStyle::Zoom
                     } else if slide.is_some() {
-                        ws_style == AnimationStyle::Zoom
+                        ov.unwrap_or(ws_style) == AnimationStyle::Zoom
                             && seen.after.iter().any(|a| a.window == t.window)
                             && !seen.before.iter().any(|b| b.window == t.window)
                     } else if kind == TransitionKind::Open
@@ -1055,9 +1147,36 @@ impl<B: PlatformBackend> Controller<B> {
                 })
                 .map(|t| t.window)
                 .collect();
+            let closing_track_id = closing_anim_active.then(|| closing.map(|c| c.id)).flatten();
+            let closing_dur_ns = motion.close_ms.saturating_mul(1_000_000);
+            let sibling_dur_ns = sibling_reflow_ms
+                .filter(|&ms| ms != duration_ms)
+                .map(|ms| ms.saturating_mul(1_000_000));
+            let sibling_ids: Vec<WindowId> = if sibling_dur_ns.is_some() {
+                tracks
+                    .iter()
+                    .filter(|t| Some(t.window) != closing_track_id)
+                    .map(|t| t.window)
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let adjust = |timeline: &mut MotionTimeline| {
+                if !instant_windows.is_empty() {
+                    timeline.snap_instant(|id| instant_windows.contains(&id));
+                }
                 if !zoom_in.is_empty() {
                     timeline.set_zoom_in(|id| zoom_in.contains(&id));
+                }
+                if let Some(closed_id) = closing_track_id
+                    && motion.close_ms != duration_ms
+                {
+                    timeline.set_track_duration_ns(closed_id, closing_dur_ns);
+                }
+                if let Some(sib_ns) = sibling_dur_ns {
+                    for id in &sibling_ids {
+                        timeline.set_track_duration_ns(*id, sib_ns);
+                    }
                 }
                 if held.is_some() {
                     timeline.start_softly();
@@ -1248,8 +1367,41 @@ impl<B: PlatformBackend> Controller<B> {
                 .and_then(|w| w.handle)
                 .is_some_and(|fp| self.hidden_by_app(fp))
         });
+        let zoom_in: Vec<WindowId> = tracks
+            .iter()
+            .filter(|t| {
+                t.start.alpha == 255
+                    && t.end.alpha == 255
+                    && (t.start.rect.width != t.end.rect.width
+                        || t.start.rect.height != t.end.rect.height)
+            })
+            .filter(|t| {
+                let (ov, no_anim) = self.motion_override(t.window);
+                !no_anim
+                    && transition
+                        .before
+                        .iter()
+                        .find(|b| b.window == t.window)
+                        .zip(transition.after.iter().find(|a| a.window == t.window))
+                        .is_some_and(|(b, a)| {
+                            (b.rect != a.rect || b.monitor != a.monitor)
+                                && ov.unwrap_or(motion.move_style) == AnimationStyle::Zoom
+                        })
+            })
+            .map(|t| t.window)
+            .collect();
         if !tracks.is_empty() {
-            self.start_motion(transition, (kind, duration_ms), tracks, |_| {}, prepare);
+            self.start_motion(
+                transition,
+                (kind, duration_ms),
+                tracks,
+                |timeline| {
+                    if !zoom_in.is_empty() {
+                        timeline.set_zoom_in(|id| zoom_in.contains(&id));
+                    }
+                },
+                prepare,
+            );
         }
     }
 
@@ -1780,7 +1932,7 @@ impl<B: PlatformBackend> Controller<B> {
                 .map(|p| p.workspace)
         };
         let (from, to) = (on(&transition.before)?, on(&transition.after)?);
-        if self.previews[0].timeline.fades_workspaces() {
+        if self.previews[0].timeline.workspace_style() != AnimationStyle::Slide {
             add_leavers(tracks, transition, |_| true);
             return Some(monitor);
         }
@@ -2390,9 +2542,10 @@ fn workspace_tracks(
     style: AnimationStyle,
     zoom_start_percent: u8,
     is_stationary: impl Fn(WindowId) -> bool,
+    override_for: impl Fn(WindowId) -> (Option<AnimationStyle>, bool),
 ) -> Vec<TrackTarget> {
     let here = (0, 0);
-    if offset == here || style == AnimationStyle::None {
+    if offset == here {
         return Vec::new();
     }
     let stays_put = |id: WindowId| {
@@ -2415,12 +2568,30 @@ fn workspace_tracks(
             if stays_put(tile.window) {
                 continue;
             }
+            let (ov, no_anim) = override_for(tile.window);
+            let win_style = if no_anim {
+                AnimationStyle::None
+            } else {
+                ov.unwrap_or(style)
+            };
             let base = Pose::opaque(tile.rect);
+            if win_style == AnimationStyle::None {
+                // Outgoing window vanishes immediately; incoming snaps directly to target.
+                if !is_outgoing {
+                    tracks.push(TrackTarget {
+                        window: tile.window,
+                        start: base,
+                        end: base,
+                        native_scale: false,
+                    });
+                }
+                continue;
+            }
             let pose = |shift: (i32, i32)| {
                 if shift == here {
                     return base;
                 }
-                match style {
+                match win_style {
                     AnimationStyle::Slide => base.shifted(shift.0, shift.1),
                     AnimationStyle::Fade => Pose::new(tile.rect, 0),
                     AnimationStyle::Zoom => {
@@ -2647,8 +2818,14 @@ fn reflow_tracks(
         .map(|after| {
             let (ov, no_anim) = override_for(after.window);
             let end = Pose::opaque(after.rect);
-            let start = match transition.before.iter().find(|b| b.window == after.window) {
-                Some(before) if before.rect == after.rect && before.monitor == after.monitor => end,
+            let (start, intentional_scale) = match transition
+                .before
+                .iter()
+                .find(|b| b.window == after.window)
+            {
+                Some(before) if before.rect == after.rect && before.monitor == after.monitor => {
+                    (end, false)
+                }
                 Some(before) => {
                     let style = if no_anim {
                         AnimationStyle::None
@@ -2656,15 +2833,17 @@ fn reflow_tracks(
                         ov.unwrap_or(motion.move_style)
                     };
                     match style {
-                        AnimationStyle::Slide => Pose::opaque(before.rect),
-                        AnimationStyle::None => end,
-                        AnimationStyle::Fade => Pose::new(after.rect, 0),
-                        AnimationStyle::Zoom => {
-                            Pose::scaled_from_center(after.rect, motion.zoom_start_percent, 255)
-                        }
-                        AnimationStyle::PopIn => {
-                            Pose::scaled_from_center(after.rect, motion.zoom_start_percent, 0)
-                        }
+                        AnimationStyle::Slide => (Pose::opaque(before.rect), false),
+                        AnimationStyle::None => (end, false),
+                        AnimationStyle::Fade => (Pose::new(after.rect, 0), false),
+                        AnimationStyle::Zoom => (
+                            Pose::scaled_from_center(after.rect, motion.zoom_start_percent, 255),
+                            true,
+                        ),
+                        AnimationStyle::PopIn => (
+                            Pose::scaled_from_center(after.rect, motion.zoom_start_percent, 0),
+                            true,
+                        ),
                     }
                 }
                 None if kind == TransitionKind::Open => {
@@ -2673,22 +2852,30 @@ fn reflow_tracks(
                     } else {
                         ov.unwrap_or(motion.open_style)
                     };
-                    Pose::enter_for_style(
+                    let start = Pose::enter_for_style(
                         after.rect,
                         area_of(after.monitor),
                         style,
                         motion.zoom_start_percent,
                         false,
                     )
-                    .unwrap_or(end)
+                    .unwrap_or(end);
+                    let is_zoom = matches!(style, AnimationStyle::Zoom | AnimationStyle::PopIn);
+                    (start, is_zoom)
                 }
-                None => end,
+                None => (end, false),
             };
             TrackTarget {
                 window: after.window,
                 start,
                 end,
-                native_scale: kind.uses_native_scale_crop(),
+                // Existing apps reflow at native text size during slides. Intentional zoom/pop-in
+                // animations keep GPU center scaling.
+                native_scale: !intentional_scale
+                    && (kind.uses_native_scale_crop()
+                        || (start.alpha == 255
+                            && (start.rect.width != end.rect.width
+                                || start.rect.height != end.rect.height))),
             }
         })
         .collect();
@@ -2703,7 +2890,8 @@ fn reflow_tracks(
     }
     // Optional GPU close animation using retained WGC still, rendered in front of reflowing
     // neighbors so it fades/zooms/slides out smoothly above them.
-    if let Some(closed) = closing_window
+    if motion.close_ms > 0
+        && let Some(closed) = closing_window
         && let Some(before) = transition.before.iter().find(|p| p.window == closed)
     {
         let (ov, no_anim) = override_for(closed);

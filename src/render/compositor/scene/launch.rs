@@ -86,7 +86,7 @@ enum Placement {
 /// How long a tile takes. One that leaves hurries.
 fn tile_timing(timeline: &MotionTimeline, node: &WindowNode, base: SlideTiming) -> SlideTiming {
     let mut timing = timeline.track_resize_timing(node.window).unwrap_or(base);
-    if is_dead_popout_node(node) {
+    if is_dead_popout_node(node) && !node.popout_above {
         timing.duration_ns = timing.duration_ns.min(EXIT_DURATION_NS);
     }
     timing

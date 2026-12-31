@@ -435,7 +435,7 @@ sealed class MotionWMTray : ApplicationContext
                     updateTimer.Interval = PeriodicUpdateCheckMs;
                     return;
                 }
-                if (!AutoUpdater.IsSettingsInUse(Application.StartupPath))
+                if (!AutoUpdater.IsSettingsWindowOpen())
                 {
                     UpdateInfo pending = deferredAutoUpdate;
                     deferredAutoUpdate = null;
@@ -544,7 +544,7 @@ sealed class MotionWMTray : ApplicationContext
             {
                 if (autoInstall && AutoUpdater.ReadAutoInstall(Config) && autoInstallAttemptedTag != offered.Tag)
                 {
-                    if (AutoUpdater.IsSettingsInUse(Application.StartupPath))
+                    if (AutoUpdater.IsSettingsWindowOpen())
                     {
                         DeferAutoUpdate(offered);
                     }
@@ -623,7 +623,7 @@ sealed class MotionWMTray : ApplicationContext
             }
             return;
         }
-        if (AutoUpdater.IsSettingsInUse(Application.StartupPath))
+        if (AutoUpdater.IsSettingsWindowOpen())
         {
             if (automatic)
             {
@@ -655,7 +655,12 @@ sealed class MotionWMTray : ApplicationContext
                     autoInstallAttemptedTag = null;
                 return;
             }
-            if (AutoUpdater.IsSettingsInUse(Application.StartupPath))
+            if (automatic && (!AutoUpdater.ReadCheckOnStartup(Config) || !AutoUpdater.ReadAutoInstall(Config)))
+            {
+                verified.DeleteArtifacts();
+                return;
+            }
+            if (AutoUpdater.IsSettingsWindowOpen())
             {
                 verified.DeleteArtifacts();
                 if (automatic)

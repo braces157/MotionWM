@@ -427,6 +427,12 @@ static class UpdaterTests
         Check(!AutoUpdater.ReadAutoInstall(path), "read inline table updates.auto_install = false");
         path = ConfigFile(root, "auto-install-other-section.toml", "[app]\nauto_install = false\n");
         Check(AutoUpdater.ReadAutoInstall(path), "ignore auto_install in another section");
+        path = ConfigFile(root, "auto-install-escaped.toml", "[updates]\n\"\\u0061uto_install\" = false\n");
+        Check(!AutoUpdater.ReadAutoInstall(path), "decode escaped TOML basic-string key for auto_install");
+        path = ConfigFile(root, "auto-install-escaped-dotted.toml", "\"\\u0075pdates\".\"auto_\\u0069nstall\" = false\n");
+        Check(!AutoUpdater.ReadAutoInstall(path), "decode escaped TOML dotted key for auto_install");
+        path = ConfigFile(root, "auto-install-escaped-inline.toml", "updates = { \"auto_\\u0069nstall\" = false }\n");
+        Check(!AutoUpdater.ReadAutoInstall(path), "decode escaped TOML inline-table key for auto_install");
     }
 
     static void InstallCopyTests(string root)
@@ -542,21 +548,19 @@ static class UpdaterTests
         Check(AutoUpdater.CanAutoInstall(installed, withInstaller) == (!AutoUpdater.IsElevated() || underCurrentLocal),
             "default CanAutoInstall allows installed copy unless elevated outside current user LocalAppData");
 
-        Check(!AutoUpdater.IsSettingsInUse(null) && !AutoUpdater.IsSettingsInUse(""),
-            "IsSettingsInUse returns false for empty directory");
-        Check(!AutoUpdater.IsSettingsInUse(installed),
-            "IsSettingsInUse returns false when MotionWMSettings.exe does not exist");
-        string settingsExe = Path.Combine(installed, "MotionWMSettings.exe");
-        File.WriteAllText(settingsExe, "stub");
-        Check(!AutoUpdater.IsSettingsInUse(installed),
-            "IsSettingsInUse returns false when MotionWMSettings.exe is not locked");
-        using (new FileStream(settingsExe, FileMode.Open, FileAccess.Read, FileShare.Read))
+        string testMutexName = @"Local\MotionWM_UpdaterTest_" + Guid.NewGuid().ToString("N");
+        Check(!AutoUpdater.IsNamedMutexHeld(null) && !AutoUpdater.IsNamedMutexHeld(""),
+            "IsNamedMutexHeld returns false for empty name");
+        Check(!AutoUpdater.IsNamedMutexHeld(testMutexName),
+            "IsNamedMutexHeld returns false when mutex does not exist");
+        bool created;
+        using (new Mutex(true, testMutexName, out created))
         {
-            Check(AutoUpdater.IsSettingsInUse(installed),
-                "IsSettingsInUse returns true when MotionWMSettings.exe is locked");
+            Check(created && AutoUpdater.IsNamedMutexHeld(testMutexName),
+                "IsNamedMutexHeld returns true while Settings mutex is held");
         }
-        Check(!AutoUpdater.IsSettingsInUse(installed),
-            "IsSettingsInUse returns false after lock is released");
+        Check(!AutoUpdater.IsNamedMutexHeld(testMutexName),
+            "IsNamedMutexHeld returns false after mutex is released");
     }
 
     static void ApiAndAsyncTests()

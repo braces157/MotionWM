@@ -77,7 +77,7 @@ var
   Code, I: Integer;
 begin
   Result := '';
-  if InUse('MotionWMSettings.exe') then
+  if CheckForMutexes('Local\MotionWM_Settings') then
   begin
     Result := 'Close the MotionWM settings window, then try again.';
     exit;

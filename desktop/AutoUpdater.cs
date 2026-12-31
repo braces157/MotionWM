@@ -437,19 +437,23 @@ static class AutoUpdater
         }
     }
 
-    public static bool IsSettingsInUse(string startupDir)
+    public static bool IsSettingsWindowOpen()
     {
-        if (String.IsNullOrEmpty(startupDir)) return false;
+        return IsNamedMutexHeld(@"Local\MotionWM_Settings");
+    }
+
+    internal static bool IsNamedMutexHeld(string mutexName)
+    {
+        if (String.IsNullOrEmpty(mutexName)) return false;
+        Mutex mutex;
         try
         {
-            string settingsExe = Path.Combine(startupDir, "MotionWMSettings.exe");
-            if (!File.Exists(settingsExe)) return false;
-            using (new FileStream(settingsExe, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
-                return false;
-        }
-        catch (IOException)
-        {
-            return true;
+            if (Mutex.TryOpenExisting(mutexName, out mutex))
+            {
+                mutex.Dispose();
+                return true;
+            }
+            return false;
         }
         catch (UnauthorizedAccessException)
         {
@@ -675,10 +679,72 @@ static class AutoUpdater
         {
             char first = text[0];
             char last = text[text.Length - 1];
-            if ((first == '"' && last == '"') || (first == '\'' && last == '\''))
+            if (first == '\'' && last == '\'')
                 return text.Substring(1, text.Length - 2);
+            if (first == '"' && last == '"')
+                return DecodeBasicString(text.Substring(1, text.Length - 2));
         }
         return text;
+    }
+
+    static string DecodeBasicString(string inner)
+    {
+        if (inner.IndexOf('\\') < 0) return inner;
+        var sb = new StringBuilder(inner.Length);
+        for (int i = 0; i < inner.Length; ++i)
+        {
+            char c = inner[i];
+            if (c != '\\' || i + 1 >= inner.Length)
+            {
+                sb.Append(c);
+                continue;
+            }
+            char esc = inner[++i];
+            switch (esc)
+            {
+                case 'b': sb.Append('\b'); break;
+                case 't': sb.Append('\t'); break;
+                case 'n': sb.Append('\n'); break;
+                case 'f': sb.Append('\f'); break;
+                case 'r': sb.Append('\r'); break;
+                case '"': sb.Append('"'); break;
+                case '\\': sb.Append('\\'); break;
+                case 'u':
+                case 'U':
+                    int digits = esc == 'u' ? 4 : 8;
+                    int codePoint;
+                    if (i + digits < inner.Length && TryParseHexCodePoint(inner, i + 1, digits, out codePoint))
+                    {
+                        sb.Append(Char.ConvertFromUtf32(codePoint));
+                        i += digits;
+                    }
+                    else
+                    {
+                        sb.Append('\\').Append(esc);
+                    }
+                    break;
+                default:
+                    sb.Append('\\').Append(esc);
+                    break;
+            }
+        }
+        return sb.ToString();
+    }
+
+    static bool TryParseHexCodePoint(string text, int start, int length, out int value)
+    {
+        value = 0;
+        for (int i = 0; i < length; ++i)
+        {
+            char c = text[start + i];
+            int digit;
+            if (c >= '0' && c <= '9') digit = c - '0';
+            else if (c >= 'a' && c <= 'f') digit = c - 'a' + 10;
+            else if (c >= 'A' && c <= 'F') digit = c - 'A' + 10;
+            else return false;
+            value = (value << 4) | digit;
+        }
+        return value >= 0 && value <= 0x10FFFF && (value < 0xD800 || value > 0xDFFF);
     }
 
     public static Task<UpdateCheckResult> CheckAsync(Version currentVersion, CancellationToken ct)

@@ -257,6 +257,10 @@ pub struct Win32Backend {
     border_overlays: border_overlay::BorderOverlays,
     /// Windows that have not answered yet, whether they were asked to show up, and when.
     unanswered: std::collections::HashMap<HandleFingerprint, (bool, std::time::Instant)>,
+    /// In-flight off-thread `SetWindowLongW(GWL_EXSTYLE)` writes so a hung app never stalls
+    /// the controller thread or spawns duplicate blocked workers.
+    switcher_writes:
+        std::collections::HashMap<HandleFingerprint, std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// When the current command began to wait for apps, and how long it has waited.
     waited: Option<(std::time::Instant, std::time::Duration)>,
     /// How small some windows can get, for those that were asked before.
@@ -574,6 +578,9 @@ impl Win32Backend {
 
         if cloaked && mode == HideMode::Hide {
             if !visible {
+                if changed_mind {
+                    self.set_swp_visibility(fp, true, true)?;
+                }
                 return Ok(());
             }
             if unsafe { IsIconic(hwnd) }.as_bool() {
@@ -582,8 +589,11 @@ impl Win32Backend {
                     if had_switcher_hide {
                         self.set_switcher_hidden(fp, false)?;
                     }
-                    let _ = self.set_shell_cloak(fp, false, had_switcher_hide);
-                    shell::clear_marker(hwnd);
+                    if self.set_shell_cloak(fp, false, had_switcher_hide).is_ok()
+                        && (shell::cloak_state(hwnd).unwrap_or(state) & DWM_CLOAKED_SHELL) == 0
+                    {
+                        shell::clear_marker(hwnd);
+                    }
                 }
                 return self.set_switcher_hidden(fp, true);
             }
@@ -621,8 +631,9 @@ impl Win32Backend {
                     return Ok(());
                 }
             }
-            if let Err(err @ PlatformError::HandleInvalidOrReused(_)) =
-                self.set_switcher_hidden(fp, true)
+            if let Err(
+                err @ (PlatformError::HandleInvalidOrReused(_) | PlatformError::NoAnswer(_)),
+            ) = self.set_switcher_hidden(fp, true)
             {
                 return Err(err);
             }
@@ -630,31 +641,50 @@ impl Win32Backend {
         }
 
         let had_switcher_hide = shell::owns_switcher_hide(fp);
-        if had_switcher_hide {
-            self.set_switcher_hidden(fp, false)?;
+        let switcher_err = if had_switcher_hide {
+            self.set_switcher_hidden(fp, false).err()
+        } else {
+            None
+        };
+        if let Some(err @ PlatformError::HandleInvalidOrReused(_)) = switcher_err {
+            return Err(err);
         }
+        let wait_for_view = had_switcher_hide && switcher_err.is_none();
 
         if cloaked {
             if state != 0 && !changed_mind {
-                return Ok(());
+                return match switcher_err {
+                    Some(err) => Err(err),
+                    None => Ok(()),
+                };
             }
             // SWP_HIDEWINDOW can replace a live Chromium thumbnail with an app icon.
-            if !local && self.set_shell_cloak(fp, true, had_switcher_hide).is_ok() {
-                return Ok(());
+            if !local && self.set_shell_cloak(fp, true, wait_for_view).is_ok() {
+                return match switcher_err {
+                    Some(err) => Err(err),
+                    None => Ok(()),
+                };
             }
             // A window that was hidden through an earlier Explorer still has it.
             shell::clear_marker(hwnd);
         } else if owns_cloak {
             if (state & DWM_CLOAKED_SHELL) != 0 {
-                self.set_shell_cloak(fp, false, had_switcher_hide)?;
-                if (shell::cloak_state(hwnd)? & DWM_CLOAKED_SHELL) != 0 {
-                    return Err(PlatformError::AccessDenied(fp.hwnd));
+                match self.set_shell_cloak(fp, false, wait_for_view) {
+                    Ok(()) => {
+                        if (shell::cloak_state(hwnd)? & DWM_CLOAKED_SHELL) != 0 {
+                            return Err(PlatformError::AccessDenied(fp.hwnd));
+                        }
+                    }
+                    Err(err) => return Err(switcher_err.unwrap_or(err)),
                 }
             }
             if !self.preserve_cloak_marker {
                 shell::clear_marker(hwnd);
             }
-            return Ok(());
+            return match switcher_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            };
         } else if visible
             && state == DWM_CLOAKED_SHELL
             && Self::process_name_from_toolhelp(fp.pid).is_some_and(|name| {
@@ -671,12 +701,18 @@ impl Win32Backend {
             // Earlier versions could journal an open Search or Start surface.
             // Windows owns this cloak and the HWND has no MotionWM marker.
             // Retire the obsolete record without showing a shell flyout.
-            return Ok(());
+            return match switcher_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            };
         } else if state != 0 && !(local && state == DWM_CLOAKED_APP) {
             // For example, the user moved the app to a different virtual desktop.
-            return Err(PlatformError::AccessDenied(fp.hwnd));
+            return Err(switcher_err.unwrap_or(PlatformError::AccessDenied(fp.hwnd)));
         } else if state == 0 && visible && !changed_mind {
-            return Ok(());
+            return match switcher_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            };
         }
 
         if !self.is_window_valid(fp) {
@@ -707,9 +743,12 @@ impl Win32Backend {
         }
         let hidden = !unsafe { IsWindowVisible(hwnd) }.as_bool() || shell::cloak_state(hwnd)? != 0;
         if hidden != cloaked {
-            return Err(PlatformError::AccessDenied(fp.hwnd));
+            return Err(switcher_err.unwrap_or(PlatformError::AccessDenied(fp.hwnd)));
         }
-        Ok(())
+        match switcher_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     pub fn is_revealed(&self, fp: HandleFingerprint) -> bool {
@@ -1472,7 +1511,7 @@ impl PlatformBackend for Win32Backend {
     }
 
     fn is_hidden_from_switcher(&self, fp: HandleFingerprint) -> bool {
-        shell::owns_switcher_hide(fp)
+        shell::is_switcher_hidden(fp)
     }
 
     fn is_window_hidden(&self, hwnd: isize) -> bool {

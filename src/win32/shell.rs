@@ -1,4 +1,8 @@
 use std::ffi::c_void;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::Duration;
 
 use windows::Win32::Foundation::{
     E_POINTER, GetLastError, HANDLE, HWND, SetLastError, WIN32_ERROR,
@@ -10,8 +14,8 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetPropW, GetWindowLongW, IsWindowVisible, RemovePropW, SetPropW, SetWindowLongW,
-    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    GWL_EXSTYLE, GetPropW, GetWindowLongW, IsHungAppWindow, IsWindowVisible, RemovePropW, SetPropW,
+    SetWindowLongW, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 use windows::core::{GUID, HRESULT, IUnknown_Vtbl, Interface, PCWSTR, imp::define_interface, w};
 
@@ -98,6 +102,9 @@ const SWITCHER_MARKER: PCWSTR = w!("MotionWM_SwitcherHide_V1");
 const SWITCHER_PRESENT: usize = 1 << 0;
 const SWITCHER_HAD_TOOLWINDOW: usize = 1 << 1;
 const SWITCHER_HAD_APPWINDOW: usize = 1 << 2;
+/// Maximum time the controller waits on an off-thread `SetWindowLongW(GWL_EXSTYLE)` call
+/// before deferring via `PlatformError::NoAnswer`.
+const STYLE_WRITE_TIMEOUT: Duration = Duration::from_millis(20);
 
 const fn pack_switcher_marker(pid: u32, ex_style: u32) -> usize {
     let mut bits = SWITCHER_PRESENT | ((pid as usize) << 8);
@@ -125,6 +132,24 @@ pub(super) fn clear_marker(hwnd: HWND) {
 pub(super) fn owns_switcher_hide(fp: HandleFingerprint) -> bool {
     let raw = unsafe { GetPropW(HWND(fp.hwnd as *mut _), SWITCHER_MARKER).0 as usize };
     is_switcher_marker_for(raw, fp.pid)
+}
+
+/// True only when MotionWM owns the switcher-hide marker AND the style bits are applied.
+pub(super) fn is_switcher_hidden(fp: HandleFingerprint) -> bool {
+    if !owns_switcher_hide(fp) {
+        return false;
+    }
+    let ex_style = unsafe { GetWindowLongW(HWND(fp.hwnd as *mut _), GWL_EXSTYLE) } as u32;
+    (ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_APPWINDOW.0)) == WS_EX_TOOLWINDOW.0
+}
+
+fn write_ex_style(hwnd: HWND, target: u32) -> Result<(), PlatformError> {
+    unsafe { SetLastError(WIN32_ERROR(0)) };
+    let prev = unsafe { SetWindowLongW(hwnd, GWL_EXSTYLE, target as i32) };
+    if prev == 0 && unsafe { GetLastError() } != WIN32_ERROR(0) {
+        return Err(PlatformError::AccessDenied(hwnd.0 as isize));
+    }
+    Ok(())
 }
 
 /// Restores the original `WS_EX_TOOLWINDOW`/`WS_EX_APPWINDOW` bits when inspecting a
@@ -169,6 +194,42 @@ impl Win32Backend {
         Ok(self.shell.as_ref().expect("shell just initialized"))
     }
 
+    fn set_ex_style_bounded(
+        &mut self,
+        fp: HandleFingerprint,
+        target: u32,
+    ) -> Result<(), PlatformError> {
+        let hwnd = HWND(fp.hwnd as *mut _);
+        if fp.pid == std::process::id() {
+            return write_ex_style(hwnd, target);
+        }
+        self.switcher_writes
+            .retain(|_, done| !done.load(Ordering::Acquire));
+        if self.switcher_writes.contains_key(&fp) || unsafe { IsHungAppWindow(hwnd) }.as_bool() {
+            return Err(PlatformError::NoAnswer(fp.hwnd));
+        }
+        let done = Arc::new(AtomicBool::new(false));
+        let worker_done = Arc::clone(&done);
+        let (tx, rx) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let result = if Win32Backend::current_pid(fp.hwnd) != Some(fp.pid) {
+                Err(PlatformError::HandleInvalidOrReused(fp))
+            } else {
+                write_ex_style(HWND(fp.hwnd as *mut _), target)
+            };
+            worker_done.store(true, Ordering::Release);
+            let _ = tx.send(result);
+        });
+        match rx.recv_timeout(STYLE_WRITE_TIMEOUT) {
+            Ok(result) => result,
+            Err(RecvTimeoutError::Timeout) => {
+                self.switcher_writes.insert(fp, done);
+                Err(PlatformError::NoAnswer(fp.hwnd))
+            }
+            Err(RecvTimeoutError::Disconnected) => Err(PlatformError::AccessDenied(fp.hwnd)),
+        }
+    }
+
     /// Removes or restores `fp` in the Windows taskbar and Alt+Tab without clearing
     /// `WS_VISIBLE`, so DWM live thumbnails in Overview and transitions stay intact.
     pub(super) fn set_switcher_hidden(
@@ -194,18 +255,14 @@ impl Win32Backend {
                     })?;
             }
             let target = (ex_style | WS_EX_TOOLWINDOW.0) & !WS_EX_APPWINDOW.0;
-            if target != ex_style {
-                unsafe { SetLastError(WIN32_ERROR(0)) };
-                let prev = unsafe { SetWindowLongW(hwnd, GWL_EXSTYLE, target as i32) };
-                if prev == 0 {
-                    let err = unsafe { GetLastError() };
-                    if err != WIN32_ERROR(0) {
-                        if !has_marker {
-                            let _ = unsafe { RemovePropW(hwnd, SWITCHER_MARKER) };
-                        }
-                        return Err(PlatformError::AccessDenied(fp.hwnd));
-                    }
+            if target != ex_style
+                && let Err(err) = self.set_ex_style_bounded(fp, target)
+            {
+                // Keep the marker on NoAnswer so a late completion can still be restored.
+                if !has_marker && !matches!(err, PlatformError::NoAnswer(_)) {
+                    let _ = unsafe { RemovePropW(hwnd, SWITCHER_MARKER) };
                 }
+                return Err(err);
             }
             if let Ok(shell) = self.connect_shell() {
                 shell.delete_tab(hwnd);
@@ -219,14 +276,7 @@ impl Win32Backend {
         let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
         let restored = effective_ex_style(fp, ex_style);
         if restored != ex_style {
-            unsafe { SetLastError(WIN32_ERROR(0)) };
-            let prev = unsafe { SetWindowLongW(hwnd, GWL_EXSTYLE, restored as i32) };
-            if prev == 0 {
-                let err = unsafe { GetLastError() };
-                if err != WIN32_ERROR(0) {
-                    return Err(PlatformError::AccessDenied(fp.hwnd));
-                }
-            }
+            self.set_ex_style_bounded(fp, restored)?;
         }
         let _ = unsafe { RemovePropW(hwnd, SWITCHER_MARKER) };
         if unsafe { IsWindowVisible(hwnd) }.as_bool()

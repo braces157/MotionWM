@@ -20,7 +20,7 @@ On an installed copy, when a newer release with an installer and `SHA256SUMS.txt
 
 For a portable ZIP copy (or an elevated copy installed under a different Windows user profile), clicking the notification or choosing **Download update** opens the release page on GitHub so you can download the new ZIP. Choose **Exit** in the tray menu and close Settings if it is open, then unpack the new ZIP over your existing copy and start `MotionWMTray.exe` again. Your configuration in `%APPDATA%\MotionWM` stays as it is.
 
-To keep update notifications without installing automatically, clear **Install updates automatically** under **Settings → Input** (or set `auto_install = false`). To turn automatic checks off completely, clear **Check for updates automatically** (or set `check_on_startup = false`) in `%APPDATA%\MotionWM\config.toml`:
+To keep update notifications without installing automatically, clear **Install updates automatically** under **Settings → About** (or set `auto_install = false`). To turn automatic checks off completely, clear **Check for updates automatically** (or set `check_on_startup = false`) in `%APPDATA%\MotionWM\config.toml`:
 
 ```toml
 [updates]
@@ -50,7 +50,7 @@ Windows hides key presses from normal programs while an elevated app, such as Ta
 
 The installer and the uninstaller leave this task alone, because only an administrator can remove it. If you want to get rid of it, [delete it yourself](rollback.md#disable-automatic-startup).
 
-You can also turn on **Always open as administrator** from the tray menu or under **Settings → Input**, or set this in `%APPDATA%\MotionWM\config.toml`:
+You can also turn on **Always open as administrator** from the tray menu or under **Settings → About**, or set this in `%APPDATA%\MotionWM\config.toml`:
 
 ```toml
 [app]

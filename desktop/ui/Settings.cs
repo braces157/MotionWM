@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
@@ -15,15 +16,16 @@ namespace MotionWM.Desktop
         static readonly Color Muted = Color.FromArgb(76, 93, 118);
         static readonly Color Accent = Color.FromArgb(0, 112, 198);
         static readonly Color Canvas = Color.FromArgb(242, 245, 250);
-        static readonly string[] Pages = { "Layout", "Appearance", "Motion", "Input", "Shortcuts", "TOML editor" };
-        const int ShortcutPage = 4, TomlPage = 5;
+        static readonly string[] Pages = { "Layout", "Appearance", "Motion", "Input", "Shortcuts", "TOML editor", "About" };
+        const int ShortcutPage = 4, TomlPage = 5, AboutPage = 6;
         static readonly string[] Subtitles = {
             "Choose how windows share the screen. Existing workspace overrides take priority.",
             "Style window frames, stack tabs and transparency.",
             "Set transition timing. A duration of zero skips that animation.",
             "Customize focus, keyboard resizing and launcher placement.",
             "Click a shortcut and press the new keys. Backspace removes it, Escape keeps it.",
-            "Edit rules, workspace names, bindings and every engine setting."
+            "Edit rules, workspace names, bindings and every engine setting.",
+            "View version details, startup behavior, administrator launch, and automatic updates."
         };
         static readonly string[] Layouts = { "equal_columns", "rows", "grid", "vertical_stack", "horizontal_stack",
             "right_main_vertical_stack", "bottom_main_horizontal_stack", "dwindle", "scrolling", "monocle" };
@@ -34,9 +36,10 @@ namespace MotionWM.Desktop
             "Configure tiling style, default workspace layout, workspace counts, gaps, and bar margins.",
             "Customize window borders, opacity, rounded corners, stack tabs, taskbar visibility, and status bar access.",
             "Adjust animation renderer, easing curves, transition durations, and GPU caching.",
-            "Configure pointer focus behavior, Win-drag actions, keyboard resize step, launcher routing, administrator launch, and update checks.",
+            "Configure pointer focus behavior, Win-drag actions, keyboard resize step, and launcher routing.",
             "View and customize keyboard shortcuts for Hyprland and Niri styles.",
-            "Edit the raw config.toml file directly for window rules, workspace overrides, modes, and advanced options."
+            "Edit the raw config.toml file directly for window rules, workspace overrides, modes, and advanced options.",
+            "View MotionWM version, license, links, and configure autostart, administrator launch, and automatic updates."
         };
         static readonly Dictionary<string, string> Hints = new Dictionary<string, string> {
             { "layout.style", "Hyprland tiles windows to fill the display on numbered workspaces. Niri arranges each workspace as a scrollable strip of fixed-width columns." },
@@ -113,6 +116,7 @@ namespace MotionWM.Desktop
             { "input.bare_win_message", "Registered Windows message sent on a bare Left Win tap when a compatible launcher (such as Wincast) is running." },
             { "updates.check_on_startup", "Check GitHub Releases for a newer MotionWM version on startup and periodically while running." },
             { "updates.auto_install", "Automatically download, verify, and install newer releases on installed copies without prompting." },
+            { "app.start_with_windows", "Launch MotionWM automatically when you sign in to Windows (applies immediately)." },
             { "app.always_run_as_admin", "Always open MotionWM with administrator privileges so it can manage and capture shortcuts in elevated windows (such as Task Manager). Reload the app after changing." }
         };
 
@@ -140,6 +144,9 @@ namespace MotionWM.Desktop
         Control shortcutStylePicker;
         bool busy;
         bool refreshPending;
+        bool updatingStartup;
+        internal Func<bool> StartupReader = Startup.IsStartupEnabled;
+        internal Action<bool, bool> StartupWriter = Startup.SetStartupEnabled;
 
         int Px(int n) { return (int)Math.Round(n * ratio); }
         Padding Pad(int x, int y) { return new Padding(Px(x), Px(y), Px(x), Px(y)); }
@@ -245,7 +252,7 @@ namespace MotionWM.Desktop
                 e.Graphics.DrawIcon(Icon, new Rectangle(Px(16), Px(27), Px(34), Px(34)));
                 TextRenderer.DrawText(e.Graphics, "MotionWM", bold, new Point(Px(58), Px(34)), Color.White);
             };
-            string[] icons = { "\uE8A9", "\uE790", "\uE916", "\uE765", "\uEDA7", "\uE943" };
+            string[] icons = { "\uE8A9", "\uE790", "\uE916", "\uE765", "\uEDA7", "\uE943", "\uE946" };
             for (int i = Pages.Length - 1; i >= 0; i--)
             {
                 int index = i;
@@ -506,7 +513,7 @@ namespace MotionWM.Desktop
                 if (index == page) refreshPending = true;
                 return;
             }
-            if (index != TomlPage && !document.CanEdit)
+            if (index != TomlPage && index != AboutPage && !document.CanEdit)
             {
                 if (page != TomlPage) Navigate(TomlPage);
                 status.Text = "Use the TOML editor for this file";
@@ -733,9 +740,6 @@ namespace MotionWM.Desktop
                     var launcher = new TextBox { Name = "bare_win_message", Text = document.Get("input", "bare_win_message", "Wincast_Toggle") };
                     launcher.TextChanged += delegate { Set("input", "bare_win_message", Document.Quote(launcher.Text)); };
                     Row("Left Win launcher message", launcher, 205, TipFor("input", "bare_win_message"));
-                    Toggle("updates", "check_on_startup", "Check for updates automatically", true);
-                    Toggle("updates", "auto_install", "Install updates automatically", true);
-                    Toggle("app", "always_run_as_admin", "Always open as administrator", false);
                     break;
                 case ShortcutPage:
                     ShowShortcuts();
@@ -753,6 +757,9 @@ namespace MotionWM.Desktop
                     };
                     scroll.Controls.Add(editor);
                     break;
+                case AboutPage:
+                    ShowAbout();
+                    break;
                 }
                 if (pending.Count > 0)
                 {
@@ -769,6 +776,157 @@ namespace MotionWM.Desktop
                 SetRedraw(scroll, true);
             }
             Changed();
+        }
+
+        void ShowAbout()
+        {
+            const string repoUrl = "https://github.com/braces157/MotionWM";
+            const string releasesUrl = "https://github.com/braces157/MotionWM/releases";
+
+            var card = new BufferedPanel { Height = Px(108), Dock = DockStyle.Top, BackColor = Color.White };
+            var iconBox = new PictureBox { Dock = DockStyle.Left, Width = Px(74) };
+            iconBox.Paint += delegate(object sender, PaintEventArgs e)
+            {
+                if (Icon != null)
+                    e.Graphics.DrawIcon(Icon, new Rectangle(Px(18), (iconBox.Height - Px(40)) / 2, Px(40), Px(40)));
+            };
+
+            var links = new BufferedPanel { Dock = DockStyle.Right, Width = Px(204) };
+            var githubBtn = ButtonFor("GitHub", Canvas, Ink);
+            githubBtn.Name = "open_github";
+            githubBtn.Bounds = new Rectangle(Px(6), (card.Height - Px(34)) / 2, Px(86), Px(34));
+            githubBtn.Click += delegate { OpenUrl(repoUrl); };
+            Hint(pageTip, githubBtn, "Open the MotionWM repository on GitHub.");
+
+            var releasesBtn = ButtonFor("Releases", Accent, Color.White);
+            releasesBtn.Name = "open_releases";
+            releasesBtn.Bounds = new Rectangle(Px(98), (card.Height - Px(34)) / 2, Px(92), Px(34));
+            releasesBtn.Click += delegate { OpenUrl(releasesUrl); };
+            Hint(pageTip, releasesBtn, "Open MotionWM releases and changelogs on GitHub.");
+            links.Controls.Add(githubBtn);
+            links.Controls.Add(releasesBtn);
+
+            var details = new BufferedPanel { Dock = DockStyle.Fill, Padding = new Padding(0, Px(15), Px(8), Px(12)) };
+            var versionLabel = LabelFor("MotionWM " + Startup.AppVersion(), title, Ink, DockStyle.Top);
+            versionLabel.Name = "about_version";
+            versionLabel.AutoEllipsis = true;
+            versionLabel.Height = Px(34);
+            var tagline = LabelFor("Standalone Windows 11 tiling window manager", small, Muted, DockStyle.Top);
+            tagline.AutoEllipsis = true;
+            tagline.Height = Px(22);
+            string runtimeText = "GPL-3.0-only  \u00B7  " +
+                (Startup.IsInstalledCopy() ? "Installed copy" : "Portable / dev") + "  \u00B7  " +
+                (Startup.IsElevated() ? "Administrator" : "Standard user");
+            var runtimeLabel = LabelFor(runtimeText, small, Muted, DockStyle.Top);
+            runtimeLabel.Name = "about_runtime";
+            runtimeLabel.AutoEllipsis = true;
+            runtimeLabel.Height = Px(22);
+            details.Controls.Add(runtimeLabel);
+            details.Controls.Add(tagline);
+            details.Controls.Add(versionLabel);
+
+            card.Controls.Add(details);
+            card.Controls.Add(iconBox);
+            card.Controls.Add(links);
+            Append(card);
+            Append(new Panel { Dock = DockStyle.Top, Height = Px(12) });
+
+            bool startupChecked = false;
+            try { startupChecked = StartupReader != null && StartupReader(); }
+            catch (Exception) { }
+            var startSwitch = new Switch { Name = "start_with_windows", Height = Px(29), Checked = startupChecked };
+            startSwitch.CheckedChanged += delegate
+            {
+                if (updatingStartup) return;
+                bool next = startSwitch.Checked;
+                bool wantAdmin = document.CanEdit && document.Get("app", "always_run_as_admin", "false") == "true";
+                try
+                {
+                    if (StartupWriter != null) StartupWriter(next, wantAdmin);
+                    status.Text = next ? "Start with Windows enabled." : "Start with Windows disabled.";
+                }
+                catch (OperationCanceledException)
+                {
+                    updatingStartup = true;
+                    startSwitch.Checked = !next;
+                    updatingStartup = false;
+                    status.Text = "Startup change cancelled.";
+                }
+                catch (Exception ex)
+                {
+                    updatingStartup = true;
+                    startSwitch.Checked = !next;
+                    updatingStartup = false;
+                    Error(ex);
+                }
+            };
+            Row("Start with Windows", startSwitch, 50, TipFor("app", "start_with_windows"));
+
+            if (document.CanEdit)
+            {
+                Toggle("app", "always_run_as_admin", "Always open as administrator", false);
+                Toggle("updates", "check_on_startup", "Check for updates automatically", true);
+                Toggle("updates", "auto_install", "Install updates automatically", true);
+            }
+            else
+            {
+                var note = new BufferedPanel { Height = Px(44), Dock = DockStyle.Top, BackColor = Color.White,
+                    Padding = new Padding(Px(18), 0, Px(18), 0) };
+                var noteLabel = LabelFor("Edit [app] and [updates] in the TOML editor for this configuration.", small, Muted, DockStyle.Fill);
+                noteLabel.Name = "about_toml_note";
+                note.Controls.Add(noteLabel);
+                Append(note);
+                Append(new Panel { Dock = DockStyle.Top, Height = 1 });
+            }
+
+            Append(new Panel { Dock = DockStyle.Top, Height = Px(12) });
+
+            var configRow = new BufferedPanel { Height = Px(53), Dock = DockStyle.Top, BackColor = Color.White };
+            var openBtn = ButtonFor("Open folder", Canvas, Ink);
+            openBtn.Name = "open_config_folder";
+            openBtn.Width = Px(104);
+            openBtn.Height = Px(32);
+            openBtn.Top = (configRow.Height - openBtn.Height) / 2;
+            openBtn.Click += delegate { OpenConfigFolder(); };
+            var openWrap = new BufferedPanel { Width = Px(124), Dock = DockStyle.Right };
+            openWrap.Controls.Add(openBtn);
+            var cfgLabel = LabelFor("Config: " + path, small, Muted, DockStyle.Fill);
+            cfgLabel.Name = "about_config_path";
+            cfgLabel.AutoEllipsis = true;
+            cfgLabel.Padding = new Padding(Px(18), 0, Px(12), 0);
+            configRow.Controls.Add(cfgLabel);
+            configRow.Controls.Add(openWrap);
+            string cfgTip = "Active configuration file: " + path;
+            pageTip.SetToolTip(configRow, cfgTip);
+            pageTip.SetToolTip(cfgLabel, cfgTip);
+            Hint(pageTip, openBtn, "Open the configuration folder in File Explorer.");
+            Append(configRow);
+            Append(new Panel { Dock = DockStyle.Top, Height = 1 });
+        }
+
+        void OpenUrl(string url)
+        {
+            try
+            {
+                var info = new ProcessStartInfo(url);
+                info.UseShellExecute = true;
+                Process.Start(info);
+            }
+            catch (Exception ex) { Error(ex); }
+        }
+
+        void OpenConfigFolder()
+        {
+            try
+            {
+                string explorer = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
+                string dir = Path.GetDirectoryName(path);
+                if (File.Exists(path))
+                    Process.Start(explorer, "/select,\"" + path + "\"");
+                else if (!String.IsNullOrEmpty(dir) && Directory.Exists(dir))
+                    Process.Start(explorer, "\"" + dir + "\"");
+            }
+            catch (Exception ex) { Error(ex); }
         }
 
         void Append(Control item)

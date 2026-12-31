@@ -258,8 +258,22 @@ static class SettingsSmoke
             reloadTask.GetAwaiter().GetResult();
             Check(reloadAppBtn.Enabled, "ReloadAppAsync re-enables reload_app on completion");
 
-            for (int i = 0; i < 6; i++) f.Navigate(i);
-            Check(doc.Text == original, "opening all six pages is read-only");
+            bool fakeStartup = false;
+            bool lastStartupEnable = false;
+            bool lastStartupAdmin = false;
+            int startupWriteCount = 0;
+            bool cancelNextStartup = false;
+            f.StartupReader = delegate { return fakeStartup; };
+            f.StartupWriter = delegate(bool enable, bool admin)
+            {
+                if (cancelNextStartup) throw new OperationCanceledException("cancelled");
+                startupWriteCount++;
+                lastStartupEnable = enable;
+                lastStartupAdmin = admin;
+                fakeStartup = enable;
+            };
+            for (int i = 0; i < 7; i++) f.Navigate(i);
+            Check(doc.Text == original, "opening all seven pages is read-only");
 
             // Typing directly into a NumericUpDown (including its inner edit box) enables Save immediately.
             f.Navigate(1);
@@ -326,8 +340,29 @@ static class SettingsSmoke
                 "resize_step_percent", "floating_move_step_percent",
                 "tiled_resize_step", "floating_resize_step", "floating_move_step",
                 "tiled_resize_presets", "floating_resize_presets",
-                "route_launcher_to_cursor_monitor", "bare_win_message",
-                "check_on_startup", "auto_install", "always_run_as_admin" });
+                "route_launcher_to_cursor_monitor", "bare_win_message" });
+            f.Navigate(6);
+            Check(Find<Label>(f, "about_version").Text.StartsWith("MotionWM "), "about page displays MotionWM version");
+            Check(Find<Label>(f, "about_runtime").Text.Contains("GPL-3.0-only"), "about page displays license and runtime info");
+            Check(Startup.FormatVersion(new Version(0, 2, 6, 0)) == "v0.2.6" &&
+                Startup.FormatVersion(new Version(0, 0, 0, 0)) == null &&
+                Startup.FormatVersion(null) == null, "Startup.FormatVersion formats semantic versions and ignores 0.0.0");
+            checkTips(new[] { "open_github", "open_releases", "open_config_folder",
+                "start_with_windows", "always_run_as_admin", "check_on_startup", "auto_install" });
+            var startupToggle = Find<CheckBox>(f, "start_with_windows");
+            Check(!startupToggle.Checked, "start_with_windows reads initial state from StartupReader");
+            string beforeStartupText = doc.Text;
+            startupToggle.Checked = true;
+            Check(startupWriteCount == 1 && lastStartupEnable && !lastStartupAdmin && doc.Text == beforeStartupText,
+                "toggling start_with_windows invokes StartupWriter without dirtying config.toml");
+            cancelNextStartup = true;
+            startupToggle.Checked = false;
+            cancelNextStartup = false;
+            Check(startupToggle.Checked && startupWriteCount == 1,
+                "cancelling start_with_windows elevation cleanly reverts the toggle");
+            startupToggle.Checked = false;
+            Check(!startupToggle.Checked && startupWriteCount == 2 && !lastStartupEnable,
+                "disabling start_with_windows invokes StartupWriter(false)");
             f.Navigate(4);
             checkTips(new[] { "shown_style", "Win+Q", "reset_shortcuts" });
             var stylePicker = Find<Control>(f, "shown_style");
@@ -622,9 +657,13 @@ static class SettingsSmoke
             Find<TextBox>(f, "floating_move_step").Text = "64px";
             Find<TextBox>(f, "tiled_resize_presets").Text = "33%, 50%, 66%";
             Find<TextBox>(f, "floating_resize_presets").Text = "640px, 960px, 1280px";
+            f.Navigate(6);
             Find<CheckBox>(f, "check_on_startup").Checked = false;
             Find<CheckBox>(f, "auto_install").Checked = false;
             Find<CheckBox>(f, "always_run_as_admin").Checked = true;
+            Find<CheckBox>(f, "start_with_windows").Checked = true;
+            Check(lastStartupEnable && lastStartupAdmin,
+                "enabling start_with_windows passes always_run_as_admin = true to StartupWriter");
             Check(doc.Get("appearance","border_width","") == "3" &&
                 doc.Get("appearance","border_radius","") == "10" &&
                 doc.Get("appearance","stacked_focused_border_hex","") == "#f9e2af" &&
@@ -772,6 +811,25 @@ static class SettingsSmoke
                     "scrolling tiled preset placeholder reflects custom layout.column_widths");
             }
             File.Delete(customWidthsPath);
+
+            // About page stays accessible even when a TOML file is too complex for the form editor.
+            string complexPath = Path.Combine(Path.GetDirectoryName(path), "complex-about.toml");
+            File.WriteAllText(complexPath, "[updates]\n\"check_on_startup\" = false\n", new UTF8Encoding(false));
+            try
+            {
+                using (var complexForm = new Settings(complexPath))
+                {
+                    complexForm.StartupReader = delegate { return false; };
+                    complexForm.StartupWriter = delegate(bool enable, bool admin) { };
+                    complexForm.Navigate(6);
+                    Check(Find<Label>(complexForm, "about_version").Text.StartsWith("MotionWM ") &&
+                        Find<Control>(complexForm, "start_with_windows") != null &&
+                        Find<Control>(complexForm, "about_toml_note") != null &&
+                        complexForm.Controls.Find("auto_install", true).Length == 0,
+                        "about page remains accessible on complex TOML files while deferring config toggles to TOML editor");
+                }
+            }
+            finally { if (File.Exists(complexPath)) File.Delete(complexPath); }
         }
     }
 }

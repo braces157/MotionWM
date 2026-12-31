@@ -6,11 +6,11 @@ New:
 
 - Added **Hide inactive workspace windows from taskbar and Alt+Tab** (`[appearance] hide_inactive_workspace_windows = true`, opt-in, off by default) in **Settings → Appearance** to remove windows on inactive workspaces — including minimized windows, stacked tabs, and off-screen scrolling columns — from the Windows taskbar and Alt+Tab while preserving live `Win + O` Overview and workspace-transition thumbnails.
 - Added a **Settings → About** page showing the installed version, license, repository link, and centralized startup/admin/update toggles (**Start with Windows**, **Always open as administrator**, **Check for updates**, and **Install updates automatically**).
-- Added automatic background update installation (`[updates] auto_install = true`, default `true`) with periodic checks every 4 hours, SHA-256 verification, and elevated update support when MotionWM is running as administrator (passing `/FORCECLOSEAPPLICATIONS` and restarting elevated without requiring an extra manual tray click).
+- Automatic background update installation (`[updates] auto_install = true`, default `true`) with periodic checks every 4 hours, SHA-256 verification, and elevated update support when MotionWM is running as administrator (launching the silent installer with `/SILENT /NORESTART /RESTARTTRAY=1` and restarting cleanly without requiring an extra manual tray click).
 
 Fixed:
 
-- Improved update handoff reliability when running as administrator by passing `--exit` via elevated process launch before running the silent installer and waiting cleanly for the tray process to stop.
+- Improved update handoff reliability when running as administrator: the updater launches the silent installer, which signals the running tray with `--exit` and waits for binaries to be released before replacing files and restarting.
 
 ## 0.2.6
 

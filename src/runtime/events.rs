@@ -514,6 +514,7 @@ impl LiveSession {
             let already_fullscreen = !self.fills_its_tile(&win)
                 && is_managed_window_fullscreen(&self.controller, hwnd, resolved_mon);
             let fingerprint = win.fingerprint;
+            let identity_for_sp = win.identity.clone();
             let float_options = self.rules.decide(&win.identity).float_options();
             self.windows.register(hwnd, win_id, win, float_options);
             if already_fullscreen {
@@ -571,14 +572,62 @@ impl LiveSession {
             }
             if self.controller.model().window(win_id).is_none() {
                 self.windows.remove(hwnd);
-            } else if let Some(ws) = self.bars.server.as_ref() {
-                let snap = build_bar_snapshot(self.controller.model(), &self.windows);
-                let mut payload = json!({ "handle": hwnd });
-                if let Some(managed_window) = snap.window_json(win_id) {
-                    payload["managedWindow"] = managed_window;
+            } else {
+                if let Some(flags) = float_options {
+                    self.controller.model_mut().float_flags(win_id, flags);
+                    if flags.2 {
+                        self.check_floats(now_ns / 1_000_000);
+                    }
                 }
-                ws.update_snapshot(snap);
-                ws.publish_event("window_managed", payload);
+                if !already_fullscreen {
+                    let now_ms = now_ns / 1_000_000;
+                    self.pending_scratchpads.retain(|&(_, exp)| exp > now_ms);
+                    let matched_slot = self
+                        .pending_scratchpads
+                        .iter()
+                        .copied()
+                        .find(|&(slot, _)| {
+                            self.config
+                                .scratchpads
+                                .get(usize::from(slot))
+                                .is_some_and(|rule| rule.matches(&identity_for_sp))
+                        })
+                        .map(|(slot, _)| slot)
+                        .or_else(|| {
+                            self.config
+                                .scratchpads
+                                .iter()
+                                .enumerate()
+                                .find(|(idx, rule)| {
+                                    self.controller
+                                        .model()
+                                        .scratchpad_window(*idx as u16)
+                                        .is_none()
+                                        && rule.matches(&identity_for_sp)
+                                })
+                                .map(|(idx, _)| idx as u16)
+                        });
+                    if let Some(slot) = matched_slot {
+                        self.pending_scratchpads.retain(|&(s, _)| s != slot);
+                        let _ = self.execute_and_animate(
+                            ManagerCommand::BindScratchpad {
+                                slot,
+                                window: win_id,
+                                show: true,
+                            },
+                            now_ns,
+                        );
+                    }
+                }
+                if let Some(ws) = self.bars.server.as_ref() {
+                    let snap = build_bar_snapshot(self.controller.model(), &self.windows);
+                    let mut payload = json!({ "handle": hwnd });
+                    if let Some(managed_window) = snap.window_json(win_id) {
+                        payload["managedWindow"] = managed_window;
+                    }
+                    ws.update_snapshot(snap);
+                    ws.publish_event("window_managed", payload);
+                }
             }
             if self.controller.model().focused_window() == Some(win_id) {
                 // The user goes on with this app.
@@ -587,6 +636,40 @@ impl LiveSession {
         } else {
             self.opening_has_owner(hwnd);
         }
+    }
+
+    fn prepare_scratchpad_toggle(&mut self, slot: u16, now_ms: u64) -> Option<ManagerCommand> {
+        if self.controller.model().scratchpad_window(slot).is_some() {
+            return Some(ManagerCommand::ToggleScratchpad { slot: Some(slot) });
+        }
+        let rule = self.config.scratchpads.get(usize::from(slot))?;
+        if let Some(window) = self
+            .windows
+            .by_hwnd
+            .values()
+            .find(|meta| rule.matches(&meta.identity()))
+            .map(|meta| meta.window_id)
+        {
+            return Some(ManagerCommand::BindScratchpad {
+                slot,
+                window,
+                show: true,
+            });
+        }
+        if let Some((program, args)) = rule.launch_parts() {
+            if let Err(err) = std::process::Command::new(&program).args(&args).spawn() {
+                eprintln!(
+                    "MotionWM could not launch scratchpad {:?}: {err}",
+                    rule.name
+                );
+            } else {
+                self.pending_scratchpads
+                    .retain(|&(s, exp)| s != slot && exp > now_ms);
+                self.pending_scratchpads
+                    .push((slot, now_ms.saturating_add(10_000)));
+            }
+        }
+        None
     }
 }
 
@@ -845,6 +928,17 @@ impl LiveSession {
                         } else {
                             cmd
                         };
+                        let cmd = if let ManagerCommand::ToggleScratchpad { slot: Some(slot) } = cmd
+                        {
+                            let Some(resolved) =
+                                self.prepare_scratchpad_toggle(slot, now_ns / 1_000_000)
+                            else {
+                                continue;
+                            };
+                            resolved
+                        } else {
+                            cmd
+                        };
                         let old_focus = self.controller.model().focused_window();
                         let tracking = self.config.layout.mouse_follows_focus
                             && !matches!(cmd, ManagerCommand::ScrollStrip { .. });
@@ -951,22 +1045,25 @@ impl LiveSession {
         let mut bar_commands = compat_rx.try_iter().peekable();
         while let Some(action) = bar_commands.next() {
             self.activity.last_wm_tick = unsafe { GetTickCount64() };
-            let model = self.controller.model();
             let (subject_id, action) = action.into_subject_and_command();
             if let Some(expected_subject) = subject_id.as_deref()
-                && !matches_live_focused_container(model, expected_subject)
+                && !matches_live_focused_container(self.controller.model(), expected_subject)
             {
                 continue;
             }
-            let monitor = model.focused_monitor();
-            let workspace = model.active_workspace(monitor).expect("focused monitor");
+            let monitor = self.controller.model().focused_monitor();
+            let workspace = self
+                .controller
+                .model()
+                .active_workspace(monitor)
+                .expect("focused monitor");
             let command = match action {
                 CompatCommand::WithSubject { .. } => unreachable!("unwrapped above"),
                 CompatCommand::Direct(command) => command,
                 CompatCommand::SendToWorkspace { ref name }
                 | CompatCommand::FocusWorkspace { ref name }
                 | CompatCommand::MoveToWorkspace { ref name } => {
-                    let snap = build_bar_snapshot(model, &self.windows);
+                    let snap = build_bar_snapshot(self.controller.model(), &self.windows);
                     let Some((mon, workspace)) = self
                         .config
                         .workspaces
@@ -1025,6 +1122,32 @@ impl LiveSession {
                 }
                 CompatCommand::ToggleTilingDirection => ManagerCommand::ToggleSplitAxis,
                 CompatCommand::ToggleFloating => ManagerCommand::ToggleFloating,
+                CompatCommand::TogglePin => ManagerCommand::TogglePin,
+                CompatCommand::ToggleScratchpad { name: None } => {
+                    ManagerCommand::ToggleScratchpad { slot: None }
+                }
+                CompatCommand::ToggleScratchpad { name: Some(name) } => {
+                    let Some(slot) = self
+                        .config
+                        .scratchpads
+                        .iter()
+                        .position(|s| s.name.eq_ignore_ascii_case(&name))
+                        .map(|i| i as u16)
+                    else {
+                        continue;
+                    };
+                    let Some(resolved) = self.prepare_scratchpad_toggle(slot, now_ns / 1_000_000)
+                    else {
+                        continue;
+                    };
+                    resolved
+                }
+                CompatCommand::MoveToScratchpad => ManagerCommand::MoveToScratchpad,
+                CompatCommand::CycleScratchpad { reverse } => {
+                    ManagerCommand::CycleScratchpad { reverse }
+                }
+                CompatCommand::ToggleSpecialWorkspace => ManagerCommand::ToggleSpecialWorkspace,
+                CompatCommand::MoveToSpecialWorkspace => ManagerCommand::MoveToSpecialWorkspace,
                 CompatCommand::ToggleFullscreen => ManagerCommand::ToggleFullscreen,
                 CompatCommand::ToggleMinimized => ManagerCommand::ToggleMinimized,
                 CompatCommand::TogglePause => ManagerCommand::TogglePause,
@@ -1085,13 +1208,20 @@ impl LiveSession {
                     break;
                 }
             };
-            let command = batch_moves(model, command, &mut bar_commands, |next| match next {
-                CompatCommand::MoveDirection(direction) => Some(ManagerCommand::MoveDirection {
-                    direction: *direction,
-                }),
-                CompatCommand::Direct(c) => Some(*c),
-                _ => None,
-            });
+            let command = batch_moves(
+                self.controller.model(),
+                command,
+                &mut bar_commands,
+                |next| match next {
+                    CompatCommand::MoveDirection(direction) => {
+                        Some(ManagerCommand::MoveDirection {
+                            direction: *direction,
+                        })
+                    }
+                    CompatCommand::Direct(c) => Some(*c),
+                    _ => None,
+                },
+            );
             let Some(command) = self.in_overview(command) else {
                 continue;
             };

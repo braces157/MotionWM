@@ -162,6 +162,31 @@ impl WorkspaceModel {
             .map(Vec::as_slice)
     }
 
+    /// Members shown in a clickable tab bar: explicit stacks first, then Deck secondary cards.
+    pub fn tab_members(&self, id: WindowId) -> Vec<WindowId> {
+        if let Some(stack) = self.stack_members(id) {
+            return stack.to_vec();
+        }
+        let Some(w) = self.window(id) else {
+            return Vec::new();
+        };
+        if w.mode != WindowMode::Tiling {
+            return Vec::new();
+        }
+        let mon = &self.monitors[w.monitor];
+        if !mon.options.deck_tabs() {
+            return Vec::new();
+        }
+        let ws = &mon.workspaces[usize::from(w.workspace - 1)];
+        if ws.mode == LayoutMode::Deck
+            && ws.equal_tiles.len() >= 3
+            && ws.equal_tiles[1..].iter().any(|t| t.id == id)
+        {
+            return ws.deck_members().unwrap_or_default();
+        }
+        Vec::new()
+    }
+
     /// Groups the focused tile with its neighbor. Along a strip, it goes into the next column,
     /// or out of its own one.
     pub fn stack(&mut self, direction: Direction) -> Result<(), ModelError> {
@@ -283,6 +308,22 @@ impl WorkspaceModel {
         }
         let mon = &self.monitors[self.focused_monitor];
         let ws = &mon.workspaces[mon.active_workspace];
+        if ws.mode == LayoutMode::Deck && ws.fullscreen.is_none() && ws.equal_tiles.len() >= 3 {
+            let deck = &ws.equal_tiles[1..];
+            let cur = ws
+                .deck_active()
+                .and_then(|active| deck.iter().position(|t| t.id == active))
+                .unwrap_or(0);
+            let len = deck.len();
+            let next = if reverse {
+                (cur + len - 1) % len
+            } else {
+                (cur + 1) % len
+            };
+            let target = deck[next].id;
+            self.focus_window(target)?;
+            return Ok(());
+        }
         if ws.mode == LayoutMode::Monocle
             && ws.fullscreen.is_none()
             && ws.equal_tiles.len() > 1

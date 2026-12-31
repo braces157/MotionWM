@@ -154,6 +154,8 @@ pub(super) fn changes_layout(old: &MotionConfig, new: &MotionConfig, displays: u
         || old.gaps != new.gaps
         || old.workspaces != new.workspaces
         || old.appearance != new.appearance
+        || old.scratchpad != new.scratchpad
+        || old.scratchpads != new.scratchpads
         // A rule can send an app to a workspace by its number.
         || (0..displays).any(|i| old.fixed_workspaces(i) != new.fixed_workspaces(i))
 }

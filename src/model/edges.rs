@@ -37,6 +37,7 @@ impl AuthoritativeWorkspace {
                 let start = index / columns * columns;
                 start..(start + columns).min(count)
             }
+            LayoutMode::Deck if axis != SplitAxis::Horizontal => return false,
             LayoutMode::EqualColumns
             | LayoutMode::Rows
             | LayoutMode::Grid

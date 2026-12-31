@@ -11,7 +11,7 @@
 style = "hyprland"
 # Left Win + [ or ] cycles profiles for the current workspace.
 # Choose equal_columns, rows, grid, vertical_stack, horizontal_stack,
-# right_main_vertical_stack, bottom_main_horizontal_stack, dwindle, scrolling or monocle.
+# right_main_vertical_stack, bottom_main_horizontal_stack, dwindle, scrolling, deck or monocle.
 default_mode = "equal_columns"
 # Optional starting profiles for local workspaces (length between local and max workspaces).
 # workspace_modes = ["equal_columns", "grid", "vertical_stack", "dwindle"]
@@ -21,6 +21,8 @@ persistent_empty_workspaces = true
 focus_follows_cursor = false
 mouse_follows_focus = false
 smart_gaps = false
+# Show clickable stack tabs above the right-hand card stack in the "deck" layout.
+deck_tabs = true
 # Strips of columns, in the "scrolling" layout and with the style of Niri:
 # so many new columns fit on the display.
 scrolling_columns = 2
@@ -158,6 +160,27 @@ floating_move_step_percent = 5
 # right one resizes it.
 drag_with_win = true
 
+[scratchpad]
+# Special overlay workspace size (% of usable display or logical px, e.g. "1200px").
+special_width = "88%"
+special_height = "88%"
+# Layout used inside the special overlay workspace (Win+Alt+Space toggles it).
+special_mode = "equal_columns"
+# Automatically stash popped-out scratchpads when focus moves to another window.
+auto_hide_on_focus_loss = false
+
+# Named scratchpads toggled with `toggle-scratchpad <name>` in [bindings].
+# [[scratchpads]]
+# name = "term"
+# process_equals = "WindowsTerminal"
+# title_contains = "Scratchpad"
+# launch = 'wt.exe -w scratchpad --title Scratchpad'
+# width = "75%"
+# height = "70%"
+# centered = true
+# topmost = true
+# auto_hide_on_focus_loss = false
+
 [bar_compat]
 # GlazeWM v3 compatible WebSocket IPC server for YASB, Caelestia, Zebar, and custom bars.
 # Runs off the animation frame path on a dedicated background thread.
@@ -194,6 +217,7 @@ auto_install = true
 # action = "float"
 # centered = false
 # topmost = true # Above all tiles, also when you click on one.
+# pinned = true  # Stay visible across all workspaces on this display.
 
 [[rules]]
 name = "float-task-manager"

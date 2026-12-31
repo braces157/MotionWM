@@ -1,6 +1,24 @@
 use super::*;
 
 impl WindowMode {
+    pub(super) fn is_pinned(&self) -> bool {
+        matches!(
+            self,
+            Self::Floating { pinned: true, .. }
+                | Self::Fullscreen {
+                    floating: Some(SavedFloat { pinned: true, .. }),
+                    ..
+                }
+                | Self::Minimized {
+                    floating: Some(SavedFloat { pinned: true, .. }),
+                    ..
+                }
+                | Self::NativeFullscreen {
+                    previous: NativeFullscreenPrevious::Floating { pinned: true, .. }
+                }
+        )
+    }
+
     pub(super) fn has_float(&self) -> bool {
         matches!(
             self,
@@ -47,6 +65,7 @@ impl WindowMode {
                 rect: saved.rect,
                 centered: saved.centered,
                 topmost: saved.topmost,
+                pinned: saved.pinned,
             };
         }
         Self::centered_float(usable)
@@ -64,29 +83,144 @@ impl WindowMode {
             ),
             centered: true,
             topmost: true,
+            pinned: false,
         }
     }
 }
 
 impl WorkspaceModel {
     #[cfg(windows)]
-    pub(crate) fn float_flags(&mut self, id: WindowId, (center, above): (bool, bool)) {
+    pub(crate) fn float_flags(&mut self, id: WindowId, (center, above, pin): (bool, bool, bool)) {
         if let Some(ManagedWindow {
-            mode: WindowMode::Floating {
-                centered, topmost, ..
-            },
+            mode:
+                WindowMode::Floating {
+                    centered,
+                    topmost,
+                    pinned,
+                    ..
+                },
             ..
         }) = self.windows.get_mut(&id)
         {
             *centered = center;
-            *topmost = above;
+            *topmost = above || pin;
+            *pinned = pin;
         }
     }
 
-    /// Whether this window floats above all tiles.
+    /// Applies initial `centered`/`topmost` rule options without clobbering a user's `pinned` toggle.
+    #[cfg(windows)]
+    pub(crate) fn sync_float_rule_flags(&mut self, id: WindowId, (center, above): (bool, bool)) {
+        if let Some(ManagedWindow {
+            mode:
+                WindowMode::Floating {
+                    centered,
+                    topmost,
+                    pinned,
+                    ..
+                },
+            ..
+        }) = self.windows.get_mut(&id)
+        {
+            *centered = center;
+            *topmost = above || *pinned;
+        }
+    }
+
+    /// Whether this window stays visible across all workspaces on its monitor.
+    pub fn is_pinned(&self, id: WindowId) -> bool {
+        self.windows
+            .get(&id)
+            .is_some_and(|w| matches!(w.mode, WindowMode::Floating { pinned: true, .. }))
+    }
+
+    /// Toggles global pinning on the focused window. Tiled windows float first so they can stay
+    /// visible across workspace switches and return to tiling when unpinned; already-floating
+    /// windows stay floating on the active workspace when unpinned.
+    pub fn toggle_pin(&mut self) -> Result<(), ModelError> {
+        let id = self.focused_window().ok_or(LayoutError::NoFocusedWindow)?;
+        if !self.windows.contains_key(&id) {
+            return Err(LayoutError::WindowNotFound(id).into());
+        }
+        if self.is_in_special_workspace(id) {
+            self.move_to_special_workspace()?;
+        }
+        let managed = *self
+            .windows
+            .get(&id)
+            .ok_or(LayoutError::WindowNotFound(id))?;
+        let ws_idx = (managed.workspace - 1) as usize;
+        let usable = self.monitors[managed.monitor].usable_rect;
+        let gap = self.monitors[managed.monitor].inner_gap_px;
+
+        match managed.mode {
+            WindowMode::Tiling => {
+                let ws = &mut self.monitors[managed.monitor].workspaces[ws_idx];
+                ws.remove_tiled(id);
+                ws.push_float(id, true);
+                ws.set_focus(Some(id));
+                let mut mode = WindowMode::centered_float(usable);
+                if let WindowMode::Floating {
+                    pinned, topmost, ..
+                } = &mut mode
+                {
+                    *pinned = true;
+                    *topmost = true;
+                }
+                if let Some(entry) = self.windows.get_mut(&id) {
+                    entry.mode = mode;
+                }
+                if !self.pinned_from_tiling.contains(&id) {
+                    self.pinned_from_tiling.push(id);
+                }
+                self.scratchpad.unnamed_shown.retain(|&w| w != id);
+            }
+            WindowMode::Floating {
+                rect,
+                centered,
+                topmost,
+                pinned,
+            } => {
+                let next_pinned = !pinned;
+                let was_tiled = self.pinned_from_tiling.contains(&id);
+                if !next_pinned && was_tiled {
+                    self.pinned_from_tiling.retain(|&w| w != id);
+                    self.leave_fullscreen(managed.monitor, ws_idx)?;
+                    let ws = &mut self.monitors[managed.monitor].workspaces[ws_idx];
+                    ws.floating.retain(|&w| w != id);
+                    ws.insert_tiled(id, usable, gap)?;
+                    ws.set_focus(Some(id));
+                    if let Some(entry) = self.windows.get_mut(&id) {
+                        entry.mode = WindowMode::Tiling;
+                    }
+                } else {
+                    if !next_pinned {
+                        self.pinned_from_tiling.retain(|&w| w != id);
+                    }
+                    if let Some(entry) = self.windows.get_mut(&id) {
+                        entry.mode = WindowMode::Floating {
+                            rect,
+                            centered,
+                            topmost: topmost || next_pinned,
+                            pinned: next_pinned,
+                        };
+                    }
+                    if next_pinned {
+                        self.scratchpad.unnamed_shown.retain(|&w| w != id);
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.collapse_trailing_empty(managed.monitor);
+        Ok(())
+    }
+
+    /// Whether this window floats above all normal tiles (topmost floats or open special workspace).
     pub(crate) fn is_on_top(&self, id: WindowId) -> bool {
         let mode = self.windows.get(&id).map(|w| w.mode);
         matches!(mode, Some(WindowMode::Floating { topmost: true, .. }))
+            || self.is_in_open_special(id)
     }
 
     pub(crate) fn accept_float_bounds(&mut self, id: WindowId, bounds: Rect) -> bool {
@@ -137,9 +271,35 @@ impl WorkspaceModel {
             .windows
             .get(&id)
             .ok_or(LayoutError::WindowNotFound(id))?;
+        if self.is_in_special_workspace(id) {
+            let area = self.special_area(managed.monitor);
+            let gap = self.monitors[managed.monitor].inner_gap_px;
+            let ws = &mut self.scratchpad.special.workspace;
+            let new_mode = match managed.mode {
+                WindowMode::Tiling => {
+                    ws.remove_tiled(id);
+                    ws.floating.push(id);
+                    ws.focused_window = Some(id);
+                    WindowMode::centered_float(area)
+                }
+                WindowMode::Floating { .. } => {
+                    ws.floating.retain(|&w| w != id);
+                    ws.insert_tiled(id, area, gap)?;
+                    WindowMode::Tiling
+                }
+                other => other,
+            };
+            ws.set_focus(Some(id));
+            if let Some(entry) = self.windows.get_mut(&id) {
+                entry.mode = new_mode;
+            }
+            return Ok(());
+        }
         let ws_idx = (managed.workspace - 1) as usize;
         if matches!(managed.mode, WindowMode::Floating { .. }) {
             self.leave_fullscreen(managed.monitor, ws_idx)?;
+            self.pinned_from_tiling.retain(|&w| w != id);
+            self.scratchpad.unnamed_shown.retain(|&w| w != id);
         }
         let usable = self.monitors[managed.monitor].usable_rect;
         let gap = self.monitors[managed.monitor].inner_gap_px;
@@ -222,6 +382,7 @@ impl WorkspaceModel {
                 rect,
                 centered,
                 topmost,
+                pinned,
             } => {
                 ws.floating.retain(|&w| w != id);
                 ws.fullscreen = Some(id);
@@ -233,6 +394,7 @@ impl WorkspaceModel {
                         rect,
                         centered,
                         topmost,
+                        pinned,
                     }),
                 }
             }
@@ -296,11 +458,13 @@ impl WorkspaceModel {
                     rect,
                     centered,
                     topmost,
+                    pinned,
                 } => WindowMode::NativeFullscreen {
                     previous: NativeFullscreenPrevious::Floating {
                         rect,
                         centered,
                         topmost,
+                        pinned,
                     },
                 },
                 WindowMode::NativeFullscreen { .. }
@@ -315,10 +479,12 @@ impl WorkspaceModel {
                         rect,
                         centered,
                         topmost,
+                        pinned,
                     } => WindowMode::Floating {
                         rect,
                         centered,
                         topmost,
+                        pinned,
                     },
                 },
                 _ => return Ok(false),
@@ -394,6 +560,7 @@ impl WorkspaceModel {
                 rect,
                 centered,
                 topmost,
+                pinned,
             } => {
                 ws.floating.retain(|&w| w != id);
                 ws.forget_fullscreen(id);
@@ -404,6 +571,7 @@ impl WorkspaceModel {
                         rect,
                         centered,
                         topmost,
+                        pinned,
                     }),
                 }
             }
@@ -437,6 +605,7 @@ impl WorkspaceModel {
                         rect,
                         centered,
                         topmost,
+                        pinned,
                     } => {
                         ws.floating.retain(|&w| w != id);
                         (
@@ -445,6 +614,7 @@ impl WorkspaceModel {
                                 rect,
                                 centered,
                                 topmost,
+                                pinned,
                             }),
                         )
                     }

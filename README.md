@@ -74,9 +74,15 @@ Use the **left** Windows key. The right one keeps its Windows behavior.
 | <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>+</kbd> / <kbd>-</kbd> | Resize it taller or shorter, also inside a column |
 | <kbd>Alt</kbd> + <kbd>T</kbd> | Float or tile the app |
 | <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>T</kbd> | Switch focus between tiled and floating windows |
+| <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>P</kbd> | Pin or unpin the app across workspaces |
+| <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>S</kbd> | Show or hide a scratchpad window |
+| <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>M</kbd> | Move the app into the scratchpad |
+| <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>Space</kbd> | Show or hide the special overlay workspace |
+| <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>Space</kbd> | Move the app to or from the special overlay workspace |
 | <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>F</kbd> | Fill the display and back |
 | <kbd>Win</kbd> + <kbd>Alt</kbd> + arrow | Group the app with its neighbor |
 | <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>S</kbd> | [Scrolling columns](docs/scrolling.md) on this workspace |
+| <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>D</kbd> | Deck layout (master pane and card stack) on this workspace |
 | <kbd>Win</kbd> + mouse wheel | Scroll along the columns |
 | <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>W</kbd> | Give a scrolling column another width |
 | <kbd>Alt</kbd> + <kbd>P</kbd> | Pause or resume tiling |

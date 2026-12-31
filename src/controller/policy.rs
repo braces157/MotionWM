@@ -64,7 +64,13 @@ impl FocusPolicy {
             SwitchWorkspace { .. }
             | MoveWorkspace { .. }
             | RecentWorkspace
-            | SendToWorkspace { .. } => Self::Workspace,
+            | SendToWorkspace { .. }
+            | ToggleScratchpad { .. }
+            | MoveToScratchpad
+            | CycleScratchpad { .. }
+            | BindScratchpad { .. }
+            | ToggleSpecialWorkspace
+            | MoveToSpecialWorkspace => Self::Workspace,
             RouteWindow { handle, .. } => Self::Route(handle.hwnd),
             CycleStack { .. } | MoveAndFollow { .. } | DropOnWorkspace { .. } => Self::Follow,
             Stack(_) | Unstack | FocusWindow { .. } => Self::Explicit,
@@ -74,6 +80,7 @@ impl FocusPolicy {
             | MoveToSlot { .. }
             | SwapDirection { .. }
             | ToggleFloating
+            | TogglePin
             | ToggleFullscreen
             | ToggleMinimized => Self::Navigation(focus_changed),
             ToggleFocusFloating | CycleFloating { .. } if focus_changed => Self::Navigation(true),

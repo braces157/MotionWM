@@ -7,13 +7,16 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::displays::GapConfig;
-use crate::input::Bindings;
+use crate::input::{Bindings, parse_launch_command};
 use crate::layout::{
     DEFAULT_INNER_GAP_LOGICAL_PX, DEFAULT_OUTER_GAP_LOGICAL_PX, LOCAL_WORKSPACES,
     MAX_LOCAL_WORKSPACES, Rect, SplitAxis, scale_logical_px,
 };
 use crate::model::LayoutMode;
-use crate::rules::{RuleEngine, RuleError, WindowRule};
+use crate::rules::{
+    MatcherFields, Patterns, RuleEngine, RuleError, WindowIdentity, WindowRule,
+    matches_matcher_fields, validate_matcher_fields,
+};
 
 #[derive(Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
 pub struct GapsSection {
@@ -937,6 +940,9 @@ pub struct LayoutSection {
     pub mouse_follows_focus: bool,
     #[serde(default)]
     pub smart_gaps: bool,
+    /// Show clickable stack tabs above the deck stack pane in the `deck` layout.
+    #[serde(default = "default_true")]
+    pub deck_tabs: bool,
     /// So many new columns fit on the display.
     #[serde(default = "default_columns")]
     pub scrolling_columns: usize,
@@ -1018,6 +1024,7 @@ impl Default for LayoutSection {
             focus_follows_cursor: false,
             mouse_follows_focus: false,
             smart_gaps: false,
+            deck_tabs: true,
             scrolling_columns: default_columns(),
             scrolling_direction: ScrollingDirection::Auto,
             center_focused_column: false,
@@ -1061,6 +1068,132 @@ pub struct StyleSection {
     pub bindings: std::collections::BTreeMap<String, String>,
 }
 
+/// Settings for the special overlay workspace and scratchpad drawers.
+#[derive(Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ScratchpadSection {
+    /// Width of the special overlay workspace (`%` of usable width or `px`).
+    pub special_width: SizeAmount,
+    /// Height of the special overlay workspace (`%` of usable height or `px`).
+    pub special_height: SizeAmount,
+    /// Default layout mode inside the special overlay workspace.
+    pub special_mode: LayoutMode,
+    /// Hide popped-out scratchpads automatically when focus moves to another window.
+    pub auto_hide_on_focus_loss: bool,
+}
+
+impl Default for ScratchpadSection {
+    fn default() -> Self {
+        Self {
+            special_width: SizeAmount::Percent(8_800),
+            special_height: SizeAmount::Percent(8_800),
+            special_mode: LayoutMode::EqualColumns,
+            auto_hide_on_focus_loss: false,
+        }
+    }
+}
+
+impl ScratchpadSection {
+    /// Computes the centered overlay workspace area inside a monitor's usable rect.
+    pub fn special_area(&self, usable: Rect, dpi: u32) -> Rect {
+        if usable.is_empty() {
+            return usable;
+        }
+        let width = self
+            .special_width
+            .to_px(usable.width, dpi)
+            .clamp(1, usable.width);
+        let height = self
+            .special_height
+            .to_px(usable.height, dpi)
+            .clamp(1, usable.height);
+        Rect::new(
+            usable.x + (usable.width - width) / 2,
+            usable.y + (usable.height - height) / 2,
+            width,
+            height,
+        )
+    }
+}
+
+/// Named scratchpad definition matched by process, class, or title, with optional auto-launch.
+#[derive(Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScratchpadRule {
+    pub name: String,
+    #[serde(flatten)]
+    pub patterns: Patterns,
+    #[serde(default)]
+    pub process_equals: Option<String>,
+    #[serde(default)]
+    pub process_prefix: Option<String>,
+    #[serde(default)]
+    pub process_contains: Option<String>,
+    #[serde(default)]
+    pub class_equals: Option<String>,
+    #[serde(default)]
+    pub class_prefix: Option<String>,
+    #[serde(default)]
+    pub title_equals: Option<String>,
+    #[serde(default)]
+    pub title_contains: Option<String>,
+    /// Optional native executable command line launched when toggling an absent scratchpad.
+    #[serde(default)]
+    pub launch: Option<String>,
+    #[serde(default)]
+    pub width: Option<SizeAmount>,
+    #[serde(default)]
+    pub height: Option<SizeAmount>,
+    #[serde(default = "default_true")]
+    pub centered: bool,
+    #[serde(default = "default_true")]
+    pub topmost: bool,
+    #[serde(default)]
+    pub auto_hide_on_focus_loss: Option<bool>,
+}
+
+impl ScratchpadRule {
+    fn matcher_fields(&self) -> MatcherFields<'_> {
+        MatcherFields {
+            name: &self.name,
+            process_equals: self.process_equals.as_deref(),
+            process_prefix: self.process_prefix.as_deref(),
+            process_contains: self.process_contains.as_deref(),
+            class_equals: self.class_equals.as_deref(),
+            class_prefix: self.class_prefix.as_deref(),
+            title_equals: self.title_equals.as_deref(),
+            title_contains: self.title_contains.as_deref(),
+            patterns: &self.patterns,
+        }
+    }
+
+    pub fn matches(&self, id: &WindowIdentity) -> bool {
+        matches_matcher_fields(&self.matcher_fields(), id)
+    }
+
+    pub fn launch_parts(&self) -> Option<(String, Vec<String>)> {
+        self.launch.as_deref().and_then(parse_launch_command)
+    }
+
+    pub fn resolved_rect(&self, usable: Rect, dpi: u32) -> Rect {
+        let default_w = (usable.width * 2 / 3).max(320).min(usable.width);
+        let default_h = (usable.height * 2 / 3).max(240).min(usable.height);
+        let width = self.width.map_or(default_w, |w| {
+            w.to_px(usable.width, dpi).clamp(160, usable.width.max(160))
+        });
+        let height = self.height.map_or(default_h, |h| {
+            h.to_px(usable.height, dpi)
+                .clamp(120, usable.height.max(120))
+        });
+        Rect::new(
+            usable.x + (usable.width - width).max(0) / 2,
+            usable.y + (usable.height - height).max(0) / 2,
+            width.min(usable.width.max(1)),
+            height.min(usable.height.max(1)),
+        )
+    }
+}
+
 /// Top-level immutable MotionWM configuration loaded from TOML outside the frame loop.
 #[derive(Clone, Eq, PartialEq, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1085,6 +1218,10 @@ pub struct MotionConfig {
     pub motion: MotionSection,
     #[serde(default)]
     pub input: InputSection,
+    #[serde(default)]
+    pub scratchpad: ScratchpadSection,
+    #[serde(default)]
+    pub scratchpads: Vec<ScratchpadRule>,
     #[serde(default)]
     pub bar_compat: BarCompatSection,
     #[serde(default)]
@@ -1305,6 +1442,59 @@ impl MotionConfig {
                 for item in presets {
                     item.validate_step(label, 10_000)?;
                 }
+            }
+        }
+        for (label, amount) in [
+            ("scratchpad.special_width", self.scratchpad.special_width),
+            ("scratchpad.special_height", self.scratchpad.special_height),
+        ] {
+            amount.validate_step(label, 10_000)?;
+            match amount {
+                SizeAmount::Percent(bps) if bps < 1_000 => {
+                    return Err(ConfigError::Validation(format!(
+                        "{label} must be at least 10%"
+                    )));
+                }
+                SizeAmount::Pixels(px) if px < 100 => {
+                    return Err(ConfigError::Validation(format!(
+                        "{label} must be at least 100px"
+                    )));
+                }
+                _ => {}
+            }
+        }
+        if self.scratchpads.len() > 64 {
+            return Err(ConfigError::Validation(format!(
+                "scratchpads supports at most 64 entries (got {})",
+                self.scratchpads.len()
+            )));
+        }
+        let mut scratchpad_names = std::collections::HashSet::new();
+        for sp in &self.scratchpads {
+            if sp.name.is_empty()
+                || sp.name.contains(char::is_whitespace)
+                || sp.name.eq_ignore_ascii_case("unnamed")
+                || !scratchpad_names.insert(sp.name.to_ascii_lowercase())
+            {
+                return Err(ConfigError::Validation(format!(
+                    "invalid or duplicate scratchpad name {:?}",
+                    sp.name
+                )));
+            }
+            validate_matcher_fields(&sp.matcher_fields())?;
+            if let Some(w) = sp.width {
+                w.validate_step("scratchpads.width", 10_000)?;
+            }
+            if let Some(h) = sp.height {
+                h.validate_step("scratchpads.height", 10_000)?;
+            }
+            if let Some(cmd) = &sp.launch
+                && parse_launch_command(cmd).is_none()
+            {
+                return Err(ConfigError::Validation(format!(
+                    "invalid scratchpad launch command for {:?}: must be a single native executable",
+                    sp.name
+                )));
             }
         }
         let bindings = Bindings::compile(self).map_err(ConfigError::Validation)?;

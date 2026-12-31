@@ -121,6 +121,21 @@ pub enum ManagerCommand {
         corner: (i32, i32),
     },
     ToggleFloating,
+    TogglePin,
+    ToggleScratchpad {
+        slot: Option<u16>,
+    },
+    MoveToScratchpad,
+    CycleScratchpad {
+        reverse: bool,
+    },
+    BindScratchpad {
+        slot: u16,
+        window: WindowId,
+        show: bool,
+    },
+    ToggleSpecialWorkspace,
+    MoveToSpecialWorkspace,
     ToggleFocusFloating,
     CycleFloating {
         reverse: bool,
@@ -194,10 +209,10 @@ impl ManagerCommand {
                 forward,
                 takes_window,
             } => step(monitor, forward, takes_window).unwrap_or(self),
-            Self::FocusDirection { direction } if model.leaves_workspace(direction) => {
+            Self::FocusDirection { direction } if model.leaves_workspace(direction, false) => {
                 step(None, direction == Direction::Down, false).unwrap_or(self)
             }
-            Self::MoveDirection { direction } if model.leaves_workspace(direction) => {
+            Self::MoveDirection { direction } if model.leaves_workspace(direction, true) => {
                 step(None, direction == Direction::Down, true).unwrap_or(self)
             }
             Self::SwitchWorkspace { monitor, workspace } => Self::SwitchWorkspace {
@@ -441,6 +456,27 @@ impl CommandDispatcher {
             }
             ManagerCommand::ToggleFloating => {
                 model.toggle_floating()?;
+            }
+            ManagerCommand::TogglePin => {
+                model.toggle_pin()?;
+            }
+            ManagerCommand::ToggleScratchpad { slot } => {
+                let _ = model.toggle_scratchpad(slot)?;
+            }
+            ManagerCommand::MoveToScratchpad => {
+                model.move_to_scratchpad()?;
+            }
+            ManagerCommand::CycleScratchpad { reverse } => {
+                model.cycle_scratchpad(reverse)?;
+            }
+            ManagerCommand::BindScratchpad { slot, window, show } => {
+                model.bind_named_scratchpad(slot, window, show)?;
+            }
+            ManagerCommand::ToggleSpecialWorkspace => {
+                model.toggle_special_workspace()?;
+            }
+            ManagerCommand::MoveToSpecialWorkspace => {
+                model.move_to_special_workspace()?;
             }
             ManagerCommand::ToggleFocusFloating => {
                 model.toggle_focus_floating()?;

@@ -10,6 +10,7 @@ mod geometry;
 mod modes;
 mod movement;
 mod profiles;
+mod scratchpad;
 mod strip;
 mod workspace;
 pub(crate) use geometry::float_destination;
@@ -47,11 +48,12 @@ pub enum LayoutMode {
     BottomMainHorizontalStack,
     Dwindle,
     Scrolling,
+    Deck,
     Monocle,
 }
 
 impl LayoutMode {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::EqualColumns,
         Self::Rows,
         Self::Grid,
@@ -61,6 +63,7 @@ impl LayoutMode {
         Self::BottomMainHorizontalStack,
         Self::Dwindle,
         Self::Scrolling,
+        Self::Deck,
         Self::Monocle,
     ];
 
@@ -81,6 +84,7 @@ impl LayoutMode {
             Self::BottomMainHorizontalStack => "bottom_main_horizontal_stack",
             Self::Dwindle => "dwindle",
             Self::Scrolling => "scrolling",
+            Self::Deck => "deck",
             Self::Monocle => "monocle",
         }
     }
@@ -97,9 +101,12 @@ impl LayoutMode {
 
     fn toggled(self) -> Self {
         match self {
-            Self::EqualColumns | Self::Grid | Self::Dwindle | Self::Scrolling | Self::Monocle => {
-                Self::Rows
-            }
+            Self::EqualColumns
+            | Self::Grid
+            | Self::Dwindle
+            | Self::Scrolling
+            | Self::Deck
+            | Self::Monocle => Self::Rows,
             Self::Rows => Self::EqualColumns,
             Self::VerticalStack => Self::HorizontalStack,
             Self::HorizontalStack => Self::VerticalStack,
@@ -114,6 +121,8 @@ pub struct SavedFloat {
     pub rect: Rect,
     pub centered: bool,
     pub topmost: bool,
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
@@ -123,6 +132,8 @@ pub enum NativeFullscreenPrevious {
         rect: Rect,
         centered: bool,
         topmost: bool,
+        #[serde(default)]
+        pinned: bool,
     },
 }
 
@@ -133,6 +144,8 @@ pub enum WindowMode {
         rect: Rect,
         centered: bool,
         topmost: bool,
+        #[serde(default)]
+        pinned: bool,
     },
     Fullscreen {
         previous_was_floating: bool,
@@ -278,6 +291,41 @@ impl AuthoritativeWorkspace {
             .copied()
             .find(|&id| self.tiling_contains(id))
             .or_else(|| self.equal_tiles.first().map(|t| t.id))
+    }
+
+    /// Active card in the secondary pane of a `Deck` layout (indices `1..`).
+    pub(super) fn deck_active(&self) -> Option<WindowId> {
+        let deck = self.equal_tiles.get(1..)?;
+        if deck.is_empty() {
+            return None;
+        }
+        let in_deck = |id: WindowId| deck.iter().any(|t| t.id == id);
+        if let Some(fw) = self.focused_window
+            && in_deck(fw)
+        {
+            return Some(fw);
+        }
+        self.recent_focus
+            .iter()
+            .copied()
+            .find(|&id| in_deck(id))
+            .or_else(|| deck.first().map(|t| t.id))
+    }
+
+    /// Deck stack members ordered with the active card first (for tab bars), when 2+ cards exist.
+    pub(super) fn deck_members(&self) -> Option<Vec<WindowId>> {
+        if self.mode != LayoutMode::Deck || self.equal_tiles.len() < 3 {
+            return None;
+        }
+        let active = self.deck_active()?;
+        let mut out = Vec::with_capacity(self.equal_tiles.len() - 1);
+        out.push(active);
+        for tile in &self.equal_tiles[1..] {
+            if tile.id != active {
+                out.push(tile.id);
+            }
+        }
+        Some(out)
     }
 
     fn insert_tiled(
@@ -514,6 +562,12 @@ pub struct WorkspaceModel {
     holds_views: bool,
     dragging_window: Option<WindowId>,
     size_config: SizeConfig,
+    scratchpad_config: crate::config::ScratchpadSection,
+    scratchpad_rules: Vec<crate::config::ScratchpadRule>,
+    scratchpad: scratchpad::ScratchpadState,
+    /// Windows that were automatically floated by `toggle_pin()` from tiling so unpinning
+    /// returns them cleanly back into the tiled layout on the current workspace.
+    pinned_from_tiling: Vec<WindowId>,
     generation: u64,
 }
 
@@ -566,6 +620,10 @@ impl WorkspaceModel {
             holds_views: false,
             dragging_window: None,
             size_config: SizeConfig::default(),
+            scratchpad_config: crate::config::ScratchpadSection::default(),
+            scratchpad_rules: Vec::new(),
+            scratchpad: scratchpad::ScratchpadState::default(),
+            pinned_from_tiling: Vec::new(),
             generation: 0,
         };
         model.settle_strips();
@@ -665,6 +723,9 @@ impl WorkspaceModel {
     }
 
     pub fn focused_window(&self) -> Option<WindowId> {
+        if self.is_special_focused() {
+            return self.scratchpad.special.workspace.focused_window;
+        }
         let mon = self.monitors.get(self.focused_monitor)?;
         mon.workspaces[mon.active_workspace].focused_window
     }
@@ -724,8 +785,13 @@ impl WorkspaceModel {
         let used = (0..mon.workspaces.len())
             .rfind(|&i| self.is_used(monitor, i))
             .map_or(0, |i| i + 1);
+        let has_pinned = self
+            .windows
+            .values()
+            .any(|w| w.monitor == monitor && w.mode.is_pinned());
         let least = if mon.options.is_niri() {
-            (used + 1)
+            let niri_min = if used == 0 && has_pinned { 2 } else { used + 1 };
+            niri_min
                 .min(mon.max_workspaces)
                 .max(mon.options.fixed_workspaces)
                 .max(used)
@@ -739,9 +805,62 @@ impl WorkspaceModel {
     }
 
     /// Whether a workspace has windows, also minimized ones, or a saved layout.
+    /// Pinned windows, stashed scratchpads, and special-workspace windows do not occupy a normal one.
     fn is_used(&self, monitor: usize, i: usize) -> bool {
-        let holds = |w: &ManagedWindow| w.monitor == monitor && usize::from(w.workspace) == i + 1;
+        let holds = |w: &ManagedWindow| {
+            w.monitor == monitor
+                && usize::from(w.workspace) == i + 1
+                && !w.mode.is_pinned()
+                && !self.is_scratchpad_hidden(w.id)
+                && !self.is_in_special_workspace(w.id)
+        };
         self.monitors[monitor].workspaces[i].preset.is_some() || self.windows.values().any(holds)
+    }
+
+    /// Switches `monitor` to `ws_idx`, carrying pinned floating windows along seamlessly.
+    pub(super) fn activate_workspace(&mut self, monitor: usize, ws_idx: usize) {
+        let old_ws = self.monitors[monitor].active_workspace;
+        if old_ws == ws_idx {
+            return;
+        }
+        self.monitors[monitor].activate(ws_idx);
+        self.sync_special_workspace_number(monitor);
+        let pinned: Vec<WindowId> = self.monitors[monitor].workspaces[old_ws]
+            .floating
+            .iter()
+            .copied()
+            .filter(|&id| self.is_pinned(id))
+            .collect();
+        if pinned.is_empty() {
+            return;
+        }
+        let old = &mut self.monitors[monitor].workspaces[old_ws];
+        let focused_pinned = old.focused_window.filter(|id| pinned.contains(id));
+        for &id in &pinned {
+            old.floating.retain(|&w| w != id);
+            old.above_fullscreen.retain(|&w| w != id);
+            old.recent_focus.retain(|&w| w != id);
+            if old.focused_window == Some(id) {
+                old.focused_window = None;
+            }
+        }
+        old.ensure_focus();
+
+        let new_num = (ws_idx + 1) as u8;
+        let dest = &mut self.monitors[monitor].workspaces[ws_idx];
+        for &id in &pinned {
+            if !dest.floating.contains(&id) {
+                dest.floating.push(id);
+            }
+            if let Some(win) = self.windows.get_mut(&id) {
+                win.workspace = new_num;
+            }
+        }
+        if let Some(id) = focused_pinned {
+            dest.set_focus(Some(id));
+        } else if dest.focused_window.is_none() {
+            dest.ensure_focus();
+        }
     }
 
     pub fn workspace_layout_mode(&self, monitor: usize, workspace: u8) -> Option<LayoutMode> {
@@ -837,7 +956,7 @@ impl WorkspaceModel {
         let usable = mon.usable_rect;
         let gap = mon.inner_gap_px;
         if follow {
-            mon.activate(ws_idx);
+            self.activate_workspace(target_mon, ws_idx);
             if floating.is_none() {
                 self.leave_fullscreen(target_mon, ws_idx)?;
             }
@@ -853,6 +972,7 @@ impl WorkspaceModel {
                     rect,
                     centered: true,
                     topmost: true,
+                    pinned: false,
                 }
             }
             None => {
@@ -862,6 +982,7 @@ impl WorkspaceModel {
         };
 
         if follow {
+            self.scratchpad.special.focused = false;
             self.focused_monitor = target_mon;
         } else if let Some(full) = mon.workspaces[ws_idx].fullscreen {
             mon.workspaces[ws_idx].set_focus(Some(full));
@@ -893,9 +1014,14 @@ impl WorkspaceModel {
         if self.dragging_window == Some(id) {
             self.dragging_window = None;
         }
+        self.pinned_from_tiling.retain(|&w| w != id);
+        let was_in_special = self.scratchpad.is_in_special(id);
+        self.scratchpad.forget(id);
         let ws_idx = (managed.workspace - 1) as usize;
-        if let Some(mon) = self.monitors.get_mut(managed.monitor) {
-            let ws = &mut mon.workspaces[ws_idx];
+        if !was_in_special
+            && let Some(mon) = self.monitors.get_mut(managed.monitor)
+            && let Some(ws) = mon.workspaces.get_mut(ws_idx)
+        {
             ws.remove_tiled(id);
             ws.floating.retain(|&w| w != id);
             ws.forget_fullscreen(id);

@@ -101,7 +101,7 @@ fn every_profile_fits_one_through_five_tiles_and_survives_closes() {
             assert_eq!(
                 tiles.len(),
                 match mode {
-                    LayoutMode::Scrolling => count.min(2),
+                    LayoutMode::Scrolling | LayoutMode::Deck => count.min(2),
                     LayoutMode::Monocle => 1,
                     _ => count,
                 }
@@ -211,6 +211,7 @@ fn focus_and_swap_follow_geometry_in_every_layout() {
             LayoutMode::VerticalStack => (Direction::Right, 3),
             LayoutMode::EqualColumns => (Direction::Right, 2),
             LayoutMode::Dwindle | LayoutMode::Scrolling => (Direction::Right, 2),
+            LayoutMode::Deck => (Direction::Right, 4),
             LayoutMode::Monocle => unreachable!("handled above"),
         };
         let destination = tile(&model, target);
@@ -954,7 +955,8 @@ fn regex_rules_combine_exclusions_and_reject_malformed_expressions() {
         rules.evaluate(&id),
         WindowRuleAction::Float {
             centered: false,
-            topmost: false
+            topmost: false,
+            pinned: false,
         }
     );
     id.class_name = "Chrome_Browser_window".into();
@@ -1348,6 +1350,7 @@ mod dragged_edges {
             rect: expected_rect,
             centered: expected_centered,
             topmost: expected_topmost,
+            pinned: expected_pinned,
         } = saved_mode
         else {
             panic!("expected floating window");
@@ -1371,6 +1374,7 @@ mod dragged_edges {
                 rect: expected_rect,
                 centered: expected_centered,
                 topmost: expected_topmost,
+                pinned: expected_pinned,
             }
         );
 

@@ -2021,4 +2021,80 @@ mod tests {
         let (plain_x, _) = state.route_physical(down(vk::KEY_X), 410, |_| false);
         assert_eq!(plain_x.action, InputAction::PassThrough);
     }
+
+    #[test]
+    fn phase1_chords_route_cleanly_across_modifier_orders_and_altdown() {
+        let mut state = hook();
+        let mut t = 100;
+
+        // Win + Alt + P -> TogglePin (LWIN first, then LALT, then P with LLKHF_ALTDOWN).
+        state.route_physical_with_flags(down(vk::LWIN), t, false, |k| k == vk::LWIN);
+        t += 20;
+        state.route_physical_with_flags(down(vk::LALT), t, true, |k| {
+            matches!(k, vk::LWIN | vk::LALT)
+        });
+        t += 20;
+        let (pin, _) = state.route_physical_with_flags(down(vk::KEY_P), t, true, |k| {
+            matches!(k, vk::LWIN | vk::LALT)
+        });
+        assert_eq!(pin.action, InputAction::Command(ManagerCommand::TogglePin));
+        for k in [vk::KEY_P, vk::LALT, vk::LWIN] {
+            t += 10;
+            state.route_physical(up(k), t, |_| false);
+        }
+
+        // Alt + Shift + M -> MoveToScratchpad, Alt + Shift + S -> ToggleScratchpad.
+        for (vk_key, expected) in [
+            (vk::KEY_M, ManagerCommand::MoveToScratchpad),
+            (vk::KEY_S, ManagerCommand::ToggleScratchpad { slot: None }),
+        ] {
+            t += 50;
+            state.route_physical_with_flags(down(vk::LALT), t, true, |k| k == vk::LALT);
+            t += 15;
+            state.route_physical_with_flags(down(vk::LSHIFT), t, true, |k| {
+                matches!(k, vk::LALT | vk::LSHIFT)
+            });
+            t += 15;
+            let (dec, _) = state.route_physical_with_flags(down(vk_key), t, true, |k| {
+                matches!(k, vk::LALT | vk::LSHIFT)
+            });
+            assert_eq!(dec.action, InputAction::Command(expected));
+            for k in [vk_key, vk::LSHIFT, vk::LALT] {
+                t += 10;
+                state.route_physical(up(k), t, |_| false);
+            }
+        }
+
+        // Win + Alt + Space -> ToggleSpecialWorkspace; Win + Alt + Shift + Space -> MoveToSpecialWorkspace.
+        t += 50;
+        state.route_physical_with_flags(down(vk::LWIN), t, false, |k| k == vk::LWIN);
+        t += 15;
+        state.route_physical_with_flags(down(vk::LALT), t, true, |k| {
+            matches!(k, vk::LWIN | vk::LALT)
+        });
+        t += 15;
+        let (sp_toggle, _) = state.route_physical_with_flags(down(vk::SPACE), t, true, |k| {
+            matches!(k, vk::LWIN | vk::LALT)
+        });
+        assert_eq!(
+            sp_toggle.action,
+            InputAction::Command(ManagerCommand::ToggleSpecialWorkspace)
+        );
+        t += 10;
+        state.route_physical_with_flags(up(vk::SPACE), t, true, |k| {
+            matches!(k, vk::LWIN | vk::LALT)
+        });
+        t += 15;
+        state.route_physical_with_flags(down(vk::LSHIFT), t, true, |k| {
+            matches!(k, vk::LWIN | vk::LALT | vk::LSHIFT)
+        });
+        t += 15;
+        let (sp_move, _) = state.route_physical_with_flags(down(vk::SPACE), t, true, |k| {
+            matches!(k, vk::LWIN | vk::LALT | vk::LSHIFT)
+        });
+        assert_eq!(
+            sp_move.action,
+            InputAction::Command(ManagerCommand::MoveToSpecialWorkspace)
+        );
+    }
 }

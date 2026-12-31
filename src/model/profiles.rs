@@ -32,6 +32,10 @@ impl MonitorOptions {
         self.layout.style == LayoutStyle::Niri
     }
 
+    pub(super) fn deck_tabs(&self) -> bool {
+        self.layout.deck_tabs
+    }
+
     /// The axis of the strips on a display, unless a workspace has another one.
     pub(super) fn axis(&self, spec: &MonitorSpec) -> SplitAxis {
         self.layout.scrolling_direction.axis(spec.monitor_rect)
@@ -63,8 +67,20 @@ impl MonitorOptions {
 }
 
 impl AuthoritativeMonitor {
+    fn has_tab_bars(&self, ws: &AuthoritativeWorkspace) -> bool {
+        self.options.tabs
+            && (!ws.stacks.is_empty()
+                || (self.options.layout.deck_tabs
+                    && ws.mode == LayoutMode::Deck
+                    && ws.equal_tiles.len() >= 3))
+    }
+
     fn tab_height(&self, ws: &AuthoritativeWorkspace, id: WindowId) -> i32 {
-        if self.options.tabs && ws.stacks.iter().any(|s| s[0] == id) {
+        let is_deck_card = self.options.layout.deck_tabs
+            && ws.mode == LayoutMode::Deck
+            && ws.equal_tiles.len() >= 3
+            && ws.deck_active() == Some(id);
+        if self.options.tabs && (ws.stacks.iter().any(|s| s[0] == id) || is_deck_card) {
             let logical = match self.options.stack_bar_height {
                 0 => 26,
                 h => u32::from(h.clamp(18, 48)),
@@ -85,7 +101,7 @@ impl AuthoritativeMonitor {
         let start = out.len();
         self.emit_slots(windows, index, i, out);
         let ws = &self.workspaces[i];
-        if self.options.tabs && !ws.stacks.is_empty() {
+        if self.has_tab_bars(ws) {
             for tile in &mut out[start..] {
                 let h = self.reserved_tab_height(ws, tile);
                 tile.rect.y += h;
@@ -106,7 +122,7 @@ impl AuthoritativeMonitor {
         self.emit_slots(windows, index, i, out);
         let ws = &self.workspaces[i];
         let mut reserved = Vec::with_capacity(out.len() - start);
-        if self.options.tabs && !ws.stacks.is_empty() {
+        if self.has_tab_bars(ws) {
             for tile in &mut out[start..] {
                 let h = self.reserved_tab_height(ws, tile);
                 reserved.push(h);
@@ -246,6 +262,7 @@ impl WorkspaceModel {
             self.collapse_trailing_empty(index);
         }
         self.configure_auto_layouts(&cfg.auto_layouts);
+        self.configure_scratchpads(&cfg.scratchpad, &cfg.scratchpads);
     }
 
     pub fn workspace_name(&self, monitor: usize, workspace: u8) -> Option<&str> {
@@ -334,8 +351,9 @@ impl WorkspaceModel {
         let a = self.monitors[src].active_workspace;
         let b = self.monitors[dest].active_workspace;
         let moving = |w: &ManagedWindow| {
-            (w.monitor == src && usize::from(w.workspace) == a + 1)
-                || (w.monitor == dest && usize::from(w.workspace) == b + 1)
+            !w.mode.is_pinned()
+                && ((w.monitor == src && usize::from(w.workspace) == a + 1)
+                    || (w.monitor == dest && usize::from(w.workspace) == b + 1))
         };
         if self
             .windows
@@ -344,6 +362,18 @@ impl WorkspaceModel {
         {
             return Ok(());
         }
+        let pinned_src: Vec<WindowId> = self.monitors[src].workspaces[a]
+            .floating
+            .iter()
+            .copied()
+            .filter(|&id| self.is_pinned(id))
+            .collect();
+        let pinned_dst: Vec<WindowId> = self.monitors[dest].workspaces[b]
+            .floating
+            .iter()
+            .copied()
+            .filter(|&id| self.is_pinned(id))
+            .collect();
         for w in self.windows.values_mut().filter(|w| moving(w)) {
             let (target, ws) = if w.monitor == src {
                 (dest, b)
@@ -361,7 +391,17 @@ impl WorkspaceModel {
             w.workspace = (ws + 1) as u8;
         }
         let [left, right] = self.monitors.get_disjoint_mut([src, dest]).unwrap();
+        left.workspaces[a]
+            .floating
+            .retain(|id| !pinned_src.contains(id));
+        right.workspaces[b]
+            .floating
+            .retain(|id| !pinned_dst.contains(id));
         std::mem::swap(&mut left.workspaces[a], &mut right.workspaces[b]);
+        left.workspaces[a].floating.extend(pinned_src);
+        right.workspaces[b].floating.extend(pinned_dst);
+        left.workspaces[a].ensure_focus();
+        right.workspaces[b].ensure_focus();
         for (monitor, slot) in [(left, a), (right, b)] {
             let mode = monitor.default_mode_for(slot);
             monitor.workspaces[slot].apply_default(mode);
@@ -460,6 +500,7 @@ impl WorkspaceModel {
             rect: actual,
             centered: false,
             topmost: false,
+            pinned: false,
         };
         self.refresh_layouts();
         true

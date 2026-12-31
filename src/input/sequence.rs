@@ -133,6 +133,19 @@ pub(super) fn tokenize(text: &str) -> Option<Vec<Vec<String>>> {
     Some(commands)
 }
 
+pub(crate) fn parse_launch_command(text: &str) -> Option<(String, Vec<String>)> {
+    let mut commands = tokenize(text)?;
+    if commands.len() != 1 {
+        return None;
+    }
+    let words = commands.pop()?;
+    let program = words.first()?;
+    let Step::Launch { program, args } = launch_step(program, &words[1..])? else {
+        return None;
+    };
+    Some((program, args))
+}
+
 pub(super) fn launch_step(program: &str, args: &[String]) -> Option<Step> {
     // Windows can silently route .bat and .cmd files through cmd.exe.
     // Accept only native executable names, with an optional .exe suffix.

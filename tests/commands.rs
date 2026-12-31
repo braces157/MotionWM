@@ -269,7 +269,8 @@ fn rules_engine_excludes_shell_wincast_lab_and_validates_user_rules() {
         }),
         WindowRuleAction::Float {
             centered: true,
-            topmost: true
+            topmost: true,
+            pinned: false,
         }
     );
 
@@ -403,6 +404,7 @@ fn game_ignore_rules_exe_normalization_extra_matchers_and_inaccessible_fallback(
             action: WindowRuleAction::Float {
                 centered: true,
                 topmost: false,
+                pinned: false,
             },
         },
         WindowRule {
@@ -454,6 +456,7 @@ fn game_ignore_rules_exe_normalization_extra_matchers_and_inaccessible_fallback(
         WindowRuleAction::Float {
             centered: true,
             topmost: false,
+            pinned: false,
         }
     );
     // Windows refuses every change to the window of an administrator, so no rule can manage it.
@@ -844,7 +847,10 @@ fn route_is_explainable_and_preserves_fixed_size_and_shell_exclusions() {
         process_name: "dialog".into(),
         ..id.clone()
     };
-    assert_eq!(rules.decide(&dialog).float_options(), Some((false, true)));
+    assert_eq!(
+        rules.decide(&dialog).float_options(),
+        Some((false, true, false))
+    );
     id.is_tool_window = true;
     assert_eq!(rules.evaluate(&id), WindowRuleAction::Ignore);
     id.process_name = "Reticle".into();
@@ -891,6 +897,7 @@ fn search_shell_never_enters_tiling_while_settings_tiles_and_its_overlays_stay_i
         WindowRuleAction::Float {
             centered: true,
             topmost: false,
+            pinned: false,
         },
     ] {
         let custom = RuleEngine::with_builtin_defaults(vec![WindowRule {

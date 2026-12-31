@@ -238,6 +238,20 @@ impl Bindings {
                 C::ResizeStep { axis, grow } => M::ResizeStep { axis, grow },
                 C::CycleSize { axis, reverse } => M::CycleSize { axis, reverse },
                 C::ToggleFloating => M::ToggleFloating,
+                C::TogglePin => M::TogglePin,
+                C::ToggleScratchpad { name: None } => M::ToggleScratchpad { slot: None },
+                C::ToggleScratchpad { name: Some(name) } => {
+                    let slot = cfg
+                        .scratchpads
+                        .iter()
+                        .position(|s| s.name.eq_ignore_ascii_case(&name))?
+                        as u16;
+                    M::ToggleScratchpad { slot: Some(slot) }
+                }
+                C::MoveToScratchpad => M::MoveToScratchpad,
+                C::CycleScratchpad { reverse } => M::CycleScratchpad { reverse },
+                C::ToggleSpecialWorkspace => M::ToggleSpecialWorkspace,
+                C::MoveToSpecialWorkspace => M::MoveToSpecialWorkspace,
                 C::ToggleFullscreen => M::ToggleFullscreen,
                 C::ToggleMinimized => M::ToggleMinimized,
                 C::TogglePause => M::TogglePause,

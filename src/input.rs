@@ -7,6 +7,7 @@ use crate::model::ColumnChange;
 pub(crate) use bindings::Bindings;
 pub use bindings::ModeChange;
 pub use sequence::KeyboardInput;
+pub(crate) use sequence::parse_launch_command;
 use std::time::{Duration, Instant};
 pub use wheel::{Wheel, WheelArea};
 
@@ -28,6 +29,7 @@ pub mod vk {
     pub const TAB: u16 = 0x09;
     pub const ESCAPE: u16 = 0x1B;
     pub const RETURN: u16 = 0x0D;
+    pub const SPACE: u16 = 0x20;
     pub const PAGE_UP: u16 = 0x21;
     pub const PAGE_DOWN: u16 = 0x22;
     pub const LEFT: u16 = 0x25;
@@ -46,6 +48,7 @@ pub mod vk {
     pub const KEY_9: u16 = 0x39;
     pub const KEY_B: u16 = 0x42;
     pub const KEY_C: u16 = 0x43;
+    pub const KEY_D: u16 = 0x44;
     pub const KEY_E: u16 = 0x45;
     pub const KEY_F: u16 = 0x46;
     pub const KEY_H: u16 = 0x48;
@@ -57,7 +60,9 @@ pub mod vk {
     pub const KEY_P: u16 = 0x50;
     pub const KEY_Q: u16 = 0x51;
     pub const KEY_R: u16 = 0x52;
+    pub const KEY_S: u16 = 0x53;
     pub const KEY_T: u16 = 0x54;
+    pub const KEY_U: u16 = 0x55;
     pub const KEY_V: u16 = 0x56;
     pub const KEY_W: u16 = 0x57;
     pub const KEY_X: u16 = 0x58;
@@ -540,6 +545,8 @@ impl HotkeyRouter {
                     key,
                     vk::KEY_F
                         | vk::KEY_T
+                        | vk::KEY_S
+                        | vk::KEY_M
                         | vk::OEM_PLUS
                         | vk::OEM_MINUS
                         | vk::KEY_E
@@ -838,6 +845,10 @@ impl HotkeyRouter {
                 return match key {
                     vk::KEY_F => InputAction::Command(ManagerCommand::ToggleFullscreen),
                     vk::KEY_T => InputAction::Command(ManagerCommand::ToggleFocusFloating),
+                    vk::KEY_S => {
+                        InputAction::Command(ManagerCommand::ToggleScratchpad { slot: None })
+                    }
+                    vk::KEY_M => InputAction::Command(ManagerCommand::MoveToScratchpad),
                     vk::OEM_PLUS => InputAction::Command(ManagerCommand::ResizeStep {
                         axis: ResizeAxis::Height,
                         grow: true,
@@ -919,17 +930,31 @@ impl HotkeyRouter {
                         reverse: key == vk::OEM_4,
                     });
                 }
-                if key == 0x53 {
+                if key == vk::KEY_S {
                     return InputAction::Command(ManagerCommand::Layout(Some(
                         crate::model::LayoutMode::Scrolling,
+                    )));
+                }
+                if key == vk::KEY_D && !self.niri_style {
+                    return InputAction::Command(ManagerCommand::Layout(Some(
+                        crate::model::LayoutMode::Deck,
                     )));
                 }
                 if key == vk::KEY_M && !self.niri_style {
                     return InputAction::Command(ManagerCommand::ToggleMonocle);
                 }
-                if key == 0x55 {
+                if key == vk::KEY_U {
                     return InputAction::Command(ManagerCommand::Unstack);
                 }
+                if key == vk::KEY_P {
+                    return InputAction::Command(ManagerCommand::TogglePin);
+                }
+                if key == vk::SPACE {
+                    return InputAction::Command(ManagerCommand::ToggleSpecialWorkspace);
+                }
+            }
+            if shift && key == vk::SPACE {
+                return InputAction::Command(ManagerCommand::MoveToSpecialWorkspace);
             }
             return InputAction::PassThrough;
         }

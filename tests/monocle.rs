@@ -108,7 +108,7 @@ fn hidden_places(model: &WorkspaceModel, monitor: usize, workspace: u8) -> Vec<T
 
 #[test]
 fn monocle_metadata_and_single_tile_placement_respects_bars_and_gaps() {
-    assert_eq!(LayoutMode::ALL.len(), 10);
+    assert_eq!(LayoutMode::ALL.len(), 11);
     assert_eq!(LayoutMode::ALL.last(), Some(&LayoutMode::Monocle));
     assert_eq!(LayoutMode::Monocle.as_str(), "monocle");
     assert_eq!(LayoutMode::Monocle.axis(), SplitAxis::Horizontal);
@@ -1014,8 +1014,9 @@ fn hyprland_toggle_monocle_still_toggles_on_scrolling_workspace() {
 }
 
 #[test]
-fn niri_cycle_layout_skips_monocle_and_visits_all_nine_modes() {
+fn niri_cycle_layout_skips_monocle_and_visits_all_non_monocle_modes() {
     let non_monocle_forward = [
+        LayoutMode::Deck,
         LayoutMode::EqualColumns,
         LayoutMode::Rows,
         LayoutMode::Grid,
@@ -1027,6 +1028,7 @@ fn niri_cycle_layout_skips_monocle_and_visits_all_nine_modes() {
         LayoutMode::Scrolling,
     ];
     let non_monocle_reverse = [
+        LayoutMode::Deck,
         LayoutMode::Scrolling,
         LayoutMode::Dwindle,
         LayoutMode::BottomMainHorizontalStack,
@@ -1039,7 +1041,7 @@ fn niri_cycle_layout_skips_monocle_and_visits_all_nine_modes() {
     ];
     let mut ts = 1;
 
-    // Forward 9-step cycle from Scrolling skips Monocle and visits all 9 non-monocle modes.
+    // Forward 10-step cycle from Scrolling skips Monocle and visits all 10 non-monocle modes.
     let mut model = single_monitor_with_style("niri", "", 1);
     assert_eq!(
         model.workspace_layout_mode(0, 1),
@@ -1105,7 +1107,7 @@ fn niri_cycle_layout_skips_monocle_and_visits_all_nine_modes() {
         assert_ne!(model.workspace_layout_mode(0, 1), Some(LayoutMode::Monocle));
     }
 
-    // Starting from Monocle under Niri: reverse lands on Scrolling, subsequent steps never re-enter Monocle.
+    // Starting from Monocle under Niri: reverse lands on Deck, subsequent steps never re-enter Monocle.
     model
         .set_workspace_layout_mode(0, 1, LayoutMode::Monocle)
         .unwrap();
@@ -1116,11 +1118,8 @@ fn niri_cycle_layout_skips_monocle_and_visits_all_nine_modes() {
     )
     .unwrap();
     ts += 1;
-    assert_eq!(
-        model.workspace_layout_mode(0, 1),
-        Some(LayoutMode::Scrolling)
-    );
-    for _ in 0..9 {
+    assert_eq!(model.workspace_layout_mode(0, 1), Some(LayoutMode::Deck));
+    for _ in 0..10 {
         CommandDispatcher::dispatch(
             &mut model,
             ManagerCommand::CycleLayout { reverse: true },
@@ -1134,11 +1133,8 @@ fn niri_cycle_layout_skips_monocle_and_visits_all_nine_modes() {
 
 #[test]
 fn hyprland_cycle_layout_includes_monocle() {
-    let mut model = single_monitor_with_style("hyprland", "default_mode = \"scrolling\"", 1);
-    assert_eq!(
-        model.workspace_layout_mode(0, 1),
-        Some(LayoutMode::Scrolling)
-    );
+    let mut model = single_monitor_with_style("hyprland", "default_mode = \"deck\"", 1);
+    assert_eq!(model.workspace_layout_mode(0, 1), Some(LayoutMode::Deck));
 
     CommandDispatcher::dispatch(
         &mut model,

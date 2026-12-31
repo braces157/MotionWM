@@ -26,6 +26,7 @@ hyprland | Win+] | layout next | Next layout
 hyprland | Win+[ | layout previous | Previous layout
 hyprland | Alt+X | toggle-tiling-direction | Columns or rows
 hyprland | Win+Alt+S | layout scrolling | Scrolling columns
+hyprland | Win+Alt+D | layout deck | Deck layout (master and card stack)
 hyprland | Win+Alt+M | toggle-monocle | Monocle mode, and back
 hyprland | Win+Alt+Left | stack --direction left | Group with the window on the left
 hyprland | Win+Alt+Right | stack --direction right | Group with the window on the right
@@ -49,6 +50,11 @@ both | Win+Q | close | Close the window
 both | Win+M | toggle-minimized | Minimize the window, and back
 both | Alt+T | toggle-floating | Float or tile the window
 both | Alt+Shift+T | focus --toggle-floating | Switch focus between tiled and floating windows
+both | Win+Alt+P | toggle-pin | Pin or unpin the window across workspaces
+both | Alt+Shift+S | toggle-scratchpad | Show or hide a scratchpad window
+both | Alt+Shift+M | move-to-scratchpad | Move the window to the scratchpad
+both | Win+Alt+Space | toggle-special-workspace | Show or hide the special overlay workspace
+both | Win+Alt+Shift+Space | move-to-special-workspace | Move the window to or from the special workspace
 both | Alt+Shift+F | toggle-fullscreen | Full screen, and back
 both | Alt+Shift+E | mode resize | Resize with the arrow keys
 both | Alt+Plus | resize --width step | Wider, one step (=/+ key without Shift)

@@ -77,6 +77,14 @@ impl AuthoritativeWorkspace {
                     },
                 );
             }
+            LayoutMode::Deck => {
+                let (main, deck) =
+                    split_rect(usable, SplitAxis::Horizontal, self.main_ratio_bps, gap);
+                emit(tiles[0].id, main);
+                if let Some(active) = self.deck_active() {
+                    emit(active, deck);
+                }
+            }
             _ => {
                 let (main, stack) = match self.mode {
                     LayoutMode::RightMainVerticalStack | LayoutMode::BottomMainHorizontalStack => {
@@ -141,9 +149,7 @@ impl WorkspaceModel {
         }
         let m_idx = self.focused_monitor;
         let ws_idx = self.monitors[m_idx].active_workspace;
-        let focused = self.monitors[m_idx].workspaces[ws_idx]
-            .focused_window
-            .ok_or(LayoutError::NoFocusedWindow)?;
+        let focused = self.focused_window().ok_or(LayoutError::NoFocusedWindow)?;
         match self.windows.get(&focused).map(|w| w.mode) {
             Some(WindowMode::NativeFullscreen { .. } | WindowMode::Fullscreen { .. }) => {
                 return Ok(());
@@ -162,6 +168,9 @@ impl WorkspaceModel {
             }
             _ => {}
         }
+        if self.is_in_special_workspace(focused) {
+            return Ok(());
+        }
         self.resize_tiled_bps(m_idx, ws_idx, focused, axis, delta_percent * 100)
     }
 
@@ -169,9 +178,7 @@ impl WorkspaceModel {
     pub fn resize_step_focused(&mut self, axis: ResizeAxis, grow: bool) -> Result<(), ModelError> {
         let m_idx = self.focused_monitor;
         let ws_idx = self.monitors[m_idx].active_workspace;
-        let focused = self.monitors[m_idx].workspaces[ws_idx]
-            .focused_window
-            .ok_or(LayoutError::NoFocusedWindow)?;
+        let focused = self.focused_window().ok_or(LayoutError::NoFocusedWindow)?;
         let mon = &self.monitors[m_idx];
         let dpi = mon.spec.dpi;
         match self.windows.get(&focused).map(|w| w.mode) {
@@ -187,6 +194,9 @@ impl WorkspaceModel {
                 self.resize_floating_px(focused, axis, delta_px)
             }
             _ => {
+                if self.is_in_special_workspace(focused) {
+                    return Ok(());
+                }
                 let step = self.size_config.tiled_resize_step;
                 let reference_span = self.tiled_reference_span(m_idx, ws_idx, focused, axis);
                 let mag_bps = step.to_bps(reference_span, dpi);
@@ -206,9 +216,7 @@ impl WorkspaceModel {
         }
         let m_idx = self.focused_monitor;
         let ws_idx = self.monitors[m_idx].active_workspace;
-        let focused = self.monitors[m_idx].workspaces[ws_idx]
-            .focused_window
-            .ok_or(LayoutError::NoFocusedWindow)?;
+        let focused = self.focused_window().ok_or(LayoutError::NoFocusedWindow)?;
         let mon = &self.monitors[m_idx];
         let dpi = mon.spec.dpi;
         let phys_mag = crate::layout::scale_logical_px(delta_px.unsigned_abs(), dpi).max(1);
@@ -217,6 +225,9 @@ impl WorkspaceModel {
             Some(WindowMode::NativeFullscreen { .. } | WindowMode::Fullscreen { .. }) => Ok(()),
             Some(WindowMode::Floating { .. }) => self.resize_floating_px(focused, axis, phys_delta),
             _ => {
+                if self.is_in_special_workspace(focused) {
+                    return Ok(());
+                }
                 let reference_span = self.tiled_reference_span(m_idx, ws_idx, focused, axis);
                 if reference_span <= 0 {
                     return Ok(());
@@ -238,13 +249,16 @@ impl WorkspaceModel {
     ) -> Result<(), ModelError> {
         let m_idx = self.focused_monitor;
         let ws_idx = self.monitors[m_idx].active_workspace;
-        let focused = self.monitors[m_idx].workspaces[ws_idx]
-            .focused_window
-            .ok_or(LayoutError::NoFocusedWindow)?;
+        let focused = self.focused_window().ok_or(LayoutError::NoFocusedWindow)?;
         match self.windows.get(&focused).map(|w| w.mode) {
             Some(WindowMode::NativeFullscreen { .. } | WindowMode::Fullscreen { .. }) => Ok(()),
             Some(WindowMode::Floating { .. }) => self.cycle_floating_size(focused, axis, reverse),
-            _ => self.cycle_tiled_size(m_idx, ws_idx, focused, axis, reverse),
+            _ => {
+                if self.is_in_special_workspace(focused) {
+                    return Ok(());
+                }
+                self.cycle_tiled_size(m_idx, ws_idx, focused, axis, reverse)
+            }
         }
     }
 
@@ -749,6 +763,7 @@ impl WorkspaceModel {
         out.clear();
         for (m_idx, mon) in self.monitors.iter().enumerate() {
             self.append_workspace_placements(m_idx, mon.active_workspace, out);
+            self.append_special_placements(m_idx, out);
         }
     }
 
@@ -880,7 +895,12 @@ fn tiled_resize_target(
             let start = index / cols * cols;
             TiledResizeTarget::Weights(start..(start + cols).min(count))
         }
-        LayoutMode::EqualColumns | LayoutMode::Rows | LayoutMode::Grid | LayoutMode::Monocle => {
+        LayoutMode::Deck if split == SplitAxis::Horizontal => TiledResizeTarget::MainRatio,
+        LayoutMode::EqualColumns
+        | LayoutMode::Rows
+        | LayoutMode::Grid
+        | LayoutMode::Deck
+        | LayoutMode::Monocle => {
             return None;
         }
         _ if split == ws.mode.axis() => TiledResizeTarget::MainRatio,

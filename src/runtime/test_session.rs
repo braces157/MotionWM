@@ -273,6 +273,7 @@ pub(super) fn bare(
             title_foreground: None,
         },
         pending_hides: PendingHides::default(),
+        pending_scratchpads: Vec::new(),
         openings: Default::default(),
         floats: Default::default(),
         edge_drag: None,

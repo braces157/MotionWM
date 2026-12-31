@@ -439,4 +439,138 @@ mod tests {
         session.keep_floats_on_top(now / 1_000_000);
         assert_eq!(pile([&tile, &first, &second]), [f2, f1, t]);
     }
+
+    #[test]
+    fn live_win32_pinned_scratchpad_and_special_workspace_round_trip() {
+        let mut config = MotionConfig::default();
+        config.layout.style = crate::config::LayoutStyle::Niri;
+        config.motion.enabled = false;
+        let mut session = far_session_with(4, config, 1);
+        let area = session.area();
+        let app1 = App::normal(Rect::new(area.x, area.y, 420, 260));
+        let app2 = App::normal(Rect::new(area.x + 20, area.y + 20, 420, 260));
+
+        assert_eq!(session.opens(&app1), WindowMode::Tiling);
+        assert_eq!(session.opens(&app2), WindowMode::Tiling);
+        let fp1 = session.windows.by_hwnd[&app1.id()].fingerprint;
+        let fp2 = session.windows.by_hwnd[&app2.id()].fingerprint;
+        let w2 = session.windows.by_hwnd[&app2.id()].window_id;
+
+        // 1. Pin w2 -> floats & sticks across Win+Down in Niri -> unpin returns to tiling.
+        session.execute_and_animate(ManagerCommand::TogglePin, session.now());
+        assert!(session.controller.model().is_pinned(w2));
+        assert!(session.controller.backend().is_revealed(fp2));
+        session.execute_and_animate(
+            ManagerCommand::FocusDirection {
+                direction: crate::layout::Direction::Down,
+            },
+            session.now(),
+        );
+        assert_eq!(session.controller.model().active_workspace(0), Some(2));
+        assert!(session.controller.backend().is_revealed(fp2));
+        assert!(!session.controller.backend().is_revealed(fp1));
+        assert_eq!(session.controller.model().focused_window(), Some(w2));
+
+        session.execute_and_animate(ManagerCommand::TogglePin, session.now());
+        assert!(!session.controller.model().is_pinned(w2));
+        assert_eq!(
+            session.controller.model().window(w2).unwrap().mode,
+            WindowMode::Tiling
+        );
+        assert!(session.controller.backend().is_revealed(fp2));
+
+        // 2. Move w2 to unnamed scratchpad -> hides with switcher hide -> toggle reveals immediately.
+        session.execute_and_animate(ManagerCommand::MoveToScratchpad, session.now());
+        assert!(!session.controller.backend().is_revealed(fp2));
+        assert!(session.controller.backend().is_hidden_from_switcher(fp2));
+        assert!(!session.controller.should_unmanage_hidden(fp2));
+
+        session.execute_and_animate(
+            ManagerCommand::ToggleScratchpad { slot: None },
+            session.now(),
+        );
+        assert!(session.controller.backend().is_revealed(fp2));
+        assert!(!session.controller.backend().is_hidden_from_switcher(fp2));
+        assert_eq!(session.controller.model().focused_window(), Some(w2));
+
+        // Toggle again hides back to scratchpad; re-tiling via ToggleFloating clears unnamed_shown.
+        session.execute_and_animate(
+            ManagerCommand::ToggleScratchpad { slot: None },
+            session.now(),
+        );
+        assert!(!session.controller.backend().is_revealed(fp2));
+        session.execute_and_animate(
+            ManagerCommand::ToggleScratchpad { slot: None },
+            session.now(),
+        );
+        assert!(session.controller.backend().is_revealed(fp2));
+        session.execute_and_animate(ManagerCommand::ToggleFloating, session.now());
+        assert_eq!(
+            session.controller.model().window(w2).unwrap().mode,
+            WindowMode::Tiling
+        );
+        assert_eq!(session.controller.model().unnamed_scratchpad_count(), 0);
+
+        // 3. Special workspace: move hides while closed, toggle reveals, toggle again hides.
+        session.execute_and_animate(ManagerCommand::MoveToSpecialWorkspace, session.now());
+        assert!(!session.controller.backend().is_revealed(fp2));
+        assert!(session.controller.backend().is_hidden_from_switcher(fp2));
+        session.execute_and_animate(ManagerCommand::ToggleSpecialWorkspace, session.now());
+        assert!(session.controller.backend().is_revealed(fp2));
+        assert!(!session.controller.backend().is_hidden_from_switcher(fp2));
+        session.execute_and_animate(ManagerCommand::ToggleSpecialWorkspace, session.now());
+        assert!(!session.controller.backend().is_revealed(fp2));
+    }
+
+    #[test]
+    fn live_win32_hybrid_motion_pinned_and_scratchpad_round_trip() {
+        let mut config = MotionConfig::default();
+        config.layout.style = crate::config::LayoutStyle::Niri;
+        config.motion.enabled = true;
+        config.motion.compositor_slides = true;
+        let mut session = far_session_with(5, config, 1);
+        let area = session.area();
+        let app1 = App::normal(Rect::new(area.x, area.y, 420, 260));
+        let app2 = App::normal(Rect::new(area.x + 20, area.y + 20, 420, 260));
+
+        assert_eq!(session.opens(&app1), WindowMode::Tiling);
+        assert_eq!(session.opens(&app2), WindowMode::Tiling);
+        let fp1 = session.windows.by_hwnd[&app1.id()].fingerprint;
+        let fp2 = session.windows.by_hwnd[&app2.id()].fingerprint;
+        let w2 = session.windows.by_hwnd[&app2.id()].window_id;
+
+        // Pin w2 and switch workspace under HybridCompositor with compositor_slides = true.
+        session.execute_and_animate(ManagerCommand::TogglePin, session.now());
+        assert!(session.controller.model().is_pinned(w2));
+        session.execute_and_animate(
+            ManagerCommand::FocusDirection {
+                direction: crate::layout::Direction::Down,
+            },
+            session.now(),
+        );
+        assert_eq!(session.controller.model().active_workspace(0), Some(2));
+        assert!(session.controller.backend().is_revealed(fp2));
+        assert!(!session.controller.backend().is_revealed(fp1));
+        assert_eq!(session.controller.model().focused_window(), Some(w2));
+
+        // Unpin w2 returns it to tiling cleanly.
+        session.execute_and_animate(ManagerCommand::TogglePin, session.now());
+        assert!(!session.controller.model().is_pinned(w2));
+        assert_eq!(
+            session.controller.model().window(w2).unwrap().mode,
+            WindowMode::Tiling
+        );
+
+        // Stash to scratchpad and toggle back under motion.enabled = true: must reveal immediately
+        // without getting stuck in `late` or hidden behind a static overlay.
+        session.execute_and_animate(ManagerCommand::MoveToScratchpad, session.now());
+        assert!(!session.controller.backend().is_revealed(fp2));
+        session.execute_and_animate(
+            ManagerCommand::ToggleScratchpad { slot: None },
+            session.now(),
+        );
+        assert!(session.controller.backend().is_revealed(fp2));
+        assert!(!session.controller.backend().is_hidden_from_switcher(fp2));
+        assert_eq!(session.controller.model().focused_window(), Some(w2));
+    }
 }

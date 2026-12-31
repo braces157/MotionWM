@@ -26,6 +26,8 @@ pub enum WindowRuleAction {
         centered: bool,
         #[serde(default = "default_true")]
         topmost: bool,
+        #[serde(default)]
+        pinned: bool,
     },
     Tile,
     Route {
@@ -151,7 +153,117 @@ fn strip_exe_suffix(name: &str) -> &str {
     }
 }
 
+pub(crate) struct MatcherFields<'a> {
+    pub name: &'a str,
+    pub process_equals: Option<&'a str>,
+    pub process_prefix: Option<&'a str>,
+    pub process_contains: Option<&'a str>,
+    pub class_equals: Option<&'a str>,
+    pub class_prefix: Option<&'a str>,
+    pub title_equals: Option<&'a str>,
+    pub title_contains: Option<&'a str>,
+    pub patterns: &'a Patterns,
+}
+
+pub(crate) fn validate_matcher_fields(m: &MatcherFields<'_>) -> Result<(), RuleError> {
+    if m.name.trim().is_empty() {
+        return Err(RuleError::EmptyName);
+    }
+    let matchers = [
+        m.process_equals,
+        m.process_prefix,
+        m.process_contains,
+        m.class_equals,
+        m.class_prefix,
+        m.title_equals,
+        m.title_contains,
+    ];
+    if matchers.iter().all(Option::is_none)
+        && m.patterns.process_regex.is_none()
+        && m.patterns.class_regex.is_none()
+        && m.patterns.title_regex.is_none()
+    {
+        return Err(RuleError::NoMatchers(m.name.to_owned()));
+    }
+    if matchers.iter().flatten().any(|v| v.trim().is_empty()) {
+        return Err(RuleError::EmptyMatcherValue(m.name.to_owned()));
+    }
+    let process_matchers = [m.process_equals, m.process_prefix, m.process_contains];
+    if process_matchers
+        .iter()
+        .flatten()
+        .any(|v| strip_exe_suffix(v.trim()).trim().is_empty())
+    {
+        return Err(RuleError::EmptyMatcherValue(m.name.to_owned()));
+    }
+    Ok(())
+}
+
+pub(crate) fn matches_matcher_fields(m: &MatcherFields<'_>, id: &WindowIdentity) -> bool {
+    let proc_stem = id.process_name.as_str();
+    if let Some(proc_eq) = m.process_equals
+        && !proc_stem.eq_ignore_ascii_case(strip_exe_suffix(proc_eq))
+    {
+        return false;
+    }
+    if let Some(proc_prefix) = m.process_prefix
+        && !proc_stem
+            .to_ascii_lowercase()
+            .starts_with(&strip_exe_suffix(proc_prefix).to_ascii_lowercase())
+    {
+        return false;
+    }
+    if let Some(proc_needle) = m.process_contains
+        && !proc_stem
+            .to_ascii_lowercase()
+            .contains(&strip_exe_suffix(proc_needle).to_ascii_lowercase())
+    {
+        return false;
+    }
+    if let Some(class_eq) = m.class_equals
+        && !id.class_name.eq_ignore_ascii_case(class_eq)
+    {
+        return false;
+    }
+    if let Some(prefix) = m.class_prefix
+        && !id
+            .class_name
+            .to_ascii_lowercase()
+            .starts_with(&prefix.to_ascii_lowercase())
+    {
+        return false;
+    }
+    if let Some(title_eq) = m.title_equals
+        && !id.title.eq_ignore_ascii_case(title_eq)
+    {
+        return false;
+    }
+    if let Some(needle) = m.title_contains
+        && !id
+            .title
+            .to_ascii_lowercase()
+            .contains(&needle.to_ascii_lowercase())
+    {
+        return false;
+    }
+    m.patterns.matches(id)
+}
+
 impl WindowRule {
+    fn matcher_fields(&self) -> MatcherFields<'_> {
+        MatcherFields {
+            name: &self.name,
+            process_equals: self.process_equals.as_deref(),
+            process_prefix: self.process_prefix.as_deref(),
+            process_contains: self.process_contains.as_deref(),
+            class_equals: self.class_equals.as_deref(),
+            class_prefix: self.class_prefix.as_deref(),
+            title_equals: self.title_equals.as_deref(),
+            title_contains: self.title_contains.as_deref(),
+            patterns: &self.patterns,
+        }
+    }
+
     fn ignore_process(name: &str, process: &str) -> Self {
         Self {
             name: name.to_owned(),
@@ -183,91 +295,11 @@ impl WindowRule {
     }
 
     pub fn validate(&self) -> Result<(), RuleError> {
-        if self.name.trim().is_empty() {
-            return Err(RuleError::EmptyName);
-        }
-        let matchers = [
-            self.process_equals.as_deref(),
-            self.process_prefix.as_deref(),
-            self.process_contains.as_deref(),
-            self.class_equals.as_deref(),
-            self.class_prefix.as_deref(),
-            self.title_equals.as_deref(),
-            self.title_contains.as_deref(),
-        ];
-        if matchers.iter().all(Option::is_none)
-            && self.patterns.process_regex.is_none()
-            && self.patterns.class_regex.is_none()
-            && self.patterns.title_regex.is_none()
-        {
-            return Err(RuleError::NoMatchers(self.name.clone()));
-        }
-        if matchers.iter().flatten().any(|v| v.trim().is_empty()) {
-            return Err(RuleError::EmptyMatcherValue(self.name.clone()));
-        }
-        let process_matchers = [
-            self.process_equals.as_deref(),
-            self.process_prefix.as_deref(),
-            self.process_contains.as_deref(),
-        ];
-        if process_matchers
-            .iter()
-            .flatten()
-            .any(|v| strip_exe_suffix(v.trim()).trim().is_empty())
-        {
-            return Err(RuleError::EmptyMatcherValue(self.name.clone()));
-        }
-        Ok(())
+        validate_matcher_fields(&self.matcher_fields())
     }
 
     pub fn matches(&self, id: &WindowIdentity) -> bool {
-        let proc_stem = id.process_name.as_str();
-        if let Some(proc_eq) = &self.process_equals
-            && !proc_stem.eq_ignore_ascii_case(strip_exe_suffix(proc_eq))
-        {
-            return false;
-        }
-        if let Some(proc_prefix) = &self.process_prefix
-            && !proc_stem
-                .to_ascii_lowercase()
-                .starts_with(&strip_exe_suffix(proc_prefix).to_ascii_lowercase())
-        {
-            return false;
-        }
-        if let Some(proc_needle) = &self.process_contains
-            && !proc_stem
-                .to_ascii_lowercase()
-                .contains(&strip_exe_suffix(proc_needle).to_ascii_lowercase())
-        {
-            return false;
-        }
-        if let Some(class_eq) = &self.class_equals
-            && !id.class_name.eq_ignore_ascii_case(class_eq)
-        {
-            return false;
-        }
-        if let Some(prefix) = &self.class_prefix
-            && !id
-                .class_name
-                .to_ascii_lowercase()
-                .starts_with(&prefix.to_ascii_lowercase())
-        {
-            return false;
-        }
-        if let Some(title_eq) = &self.title_equals
-            && !id.title.eq_ignore_ascii_case(title_eq)
-        {
-            return false;
-        }
-        if let Some(needle) = &self.title_contains
-            && !id
-                .title
-                .to_ascii_lowercase()
-                .contains(&needle.to_ascii_lowercase())
-        {
-            return false;
-        }
-        self.patterns.matches(id)
+        matches_matcher_fields(&self.matcher_fields(), id)
     }
 }
 
@@ -293,11 +325,13 @@ impl RuleDecision<'_> {
     }
 
     /// Fixed-size windows keep their original placement unless a float rule won.
-    pub fn float_options(self) -> Option<(bool, bool)> {
+    pub fn float_options(self) -> Option<(bool, bool, bool)> {
         match self.action {
-            WindowRuleAction::Float { centered, topmost } if self.matched_rule => {
-                Some((centered, topmost))
-            }
+            WindowRuleAction::Float {
+                centered,
+                topmost,
+                pinned,
+            } if self.matched_rule => Some((centered, topmost, pinned)),
             _ => None,
         }
     }
@@ -396,6 +430,7 @@ impl RuleEngine {
                 Float {
                     centered: true,
                     topmost: true,
+                    pinned: false,
                 },
                 "fixed size",
             );

@@ -137,6 +137,7 @@ pub fn run_live_session(config_path: Option<PathBuf>) -> Result<(), String> {
         },
         wincast_message: None,
         pending_hides: PendingHides::default(),
+        pending_scratchpads: Vec::new(),
         openings: Default::default(),
         floats: Default::default(),
         edge_drag: None,
@@ -560,7 +561,11 @@ pub(super) fn discover_windows(
             )
             .is_ok();
         if opened {
-            windows.register(win.fingerprint.hwnd, win_id, win, decision.float_options());
+            let float_options = decision.float_options();
+            if let Some(flags) = float_options {
+                controller.model_mut().float_flags(win_id, flags);
+            }
+            windows.register(win.fingerprint.hwnd, win_id, win, float_options);
             if already_fullscreen {
                 let _ = controller.model_mut().set_native_fullscreen(win_id, true);
             }

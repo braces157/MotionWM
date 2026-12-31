@@ -147,7 +147,7 @@ pub mod live {
         fingerprint: HandleFingerprint,
         drag_pointer: Option<(i32, i32)>,
         identity_at_open: WindowIdentity,
-        float_options: Option<(bool, bool)>,
+        float_options: Option<(bool, bool, bool)>,
         had_caption: bool,
         bar_meta: BarWindowMeta,
     }
@@ -194,7 +194,7 @@ pub mod live {
             hwnd: isize,
             window_id: WindowId,
             win: crate::win32::DiscoveredWindow,
-            float_options: Option<(bool, bool)>,
+            float_options: Option<(bool, bool, bool)>,
         ) {
             self.hwnd_by_win.insert(window_id, hwnd);
             self.by_hwnd.insert(
@@ -297,6 +297,7 @@ pub mod live {
         focus: FocusTracker,
         activity: Activity,
         pending_hides: PendingHides,
+        pending_scratchpads: Vec<(u16, u64)>,
         openings: openings::Openings,
         floats: floats::Floats,
         edge_drag: Option<edges::EdgeDrag>,
@@ -368,10 +369,7 @@ pub mod live {
                 return None;
             }
             let bounds = controller.backend().extended_frame_bounds(owner.hwnd)?;
-            let stacked = controller
-                .model()
-                .stack_members(meta.window_id)
-                .is_some_and(|s| s.len() > 1);
+            let stacked = controller.model().tab_members(meta.window_id).len() > 1;
             let hex = config.appearance.active_border_hex(true, stacked)?;
             let color = crate::win32::parse_hex_color_colorref(hex)?;
             let corners = config.appearance.effective_window_corner_style();
@@ -398,10 +396,7 @@ pub mod live {
             let Some(meta) = windows.by_hwnd.get(&self.owner.hwnd) else {
                 return false;
             };
-            let stacked = controller
-                .model()
-                .stack_members(meta.window_id)
-                .is_some_and(|s| s.len() > 1);
+            let stacked = controller.model().tab_members(meta.window_id).len() > 1;
             let Some(hex) = config.appearance.active_border_hex(true, stacked) else {
                 return false;
             };
@@ -888,7 +883,7 @@ pub mod live {
                     .extended_frame_bounds(fp.hwnd)
                     .filter(|r| !r.is_empty())
                     .unwrap_or(p.rect);
-                let stacked = model.stack_members(p.window).is_some_and(|s| s.len() > 1);
+                let stacked = model.tab_members(p.window).len() > 1;
                 let is_highlighted = highlighted == Some(p.window);
                 let rgb = appearance
                     .active_border_hex(is_highlighted, stacked)
@@ -964,12 +959,12 @@ pub mod live {
         action: WindowRuleAction,
         win: Rect,
         area: Rect,
-        options: Option<(bool, bool)>,
+        options: Option<(bool, bool, bool)>,
     ) -> Option<Rect> {
         if !matches!(action, WindowRuleAction::Float { .. }) {
             return None;
         }
-        if let Some((true, _)) = options {
+        if let Some((true, _, _)) = options {
             Some(Rect::new(
                 area.x + ((area.width - win.width) / 2).max(0),
                 area.y + ((area.height - win.height) / 2).max(0),
@@ -1009,8 +1004,10 @@ pub mod live {
             appearance.unfocused_opacity
         };
         let floating = is_floating(controller.model(), meta.window_id);
-        if floating && let Some(flags) = meta.float_options {
-            controller.model_mut().float_flags(meta.window_id, flags);
+        if floating && let Some((center, above, _)) = meta.float_options {
+            controller
+                .model_mut()
+                .sync_float_rule_flags(meta.window_id, (center, above));
         }
         let band = if controller.model().is_on_top(meta.window_id) {
             Band::Floating
@@ -1025,10 +1022,7 @@ pub mod live {
             opacity,
             band,
         );
-        let stacked = controller
-            .model()
-            .stack_members(meta.window_id)
-            .is_some_and(|s| s.len() > 1);
+        let stacked = controller.model().tab_members(meta.window_id).len() > 1;
         let color = appearance.active_border_hex(highlighted == Some(meta.window_id), stacked);
         let _ = controller.backend_mut().apply_decorations(
             meta.fingerprint,
@@ -1104,6 +1098,13 @@ pub mod live {
                     command,
                     ManagerCommand::SwitchWorkspace { .. }
                         | ManagerCommand::ToggleFloating
+                        | ManagerCommand::TogglePin
+                        | ManagerCommand::ToggleScratchpad { .. }
+                        | ManagerCommand::MoveToScratchpad
+                        | ManagerCommand::CycleScratchpad { .. }
+                        | ManagerCommand::BindScratchpad { .. }
+                        | ManagerCommand::ToggleSpecialWorkspace
+                        | ManagerCommand::MoveToSpecialWorkspace
                         | ManagerCommand::ToggleFullscreen
                         | ManagerCommand::MoveWorkspace { .. }
                         | ManagerCommand::MoveAndFollow { .. }
@@ -1135,6 +1136,13 @@ pub mod live {
                     | ManagerCommand::SendToWorkspace { .. }
                     | ManagerCommand::RouteWindow { .. }
                     | ManagerCommand::ToggleFloating
+                    | ManagerCommand::TogglePin
+                    | ManagerCommand::ToggleScratchpad { .. }
+                    | ManagerCommand::MoveToScratchpad
+                    | ManagerCommand::CycleScratchpad { .. }
+                    | ManagerCommand::BindScratchpad { .. }
+                    | ManagerCommand::ToggleSpecialWorkspace
+                    | ManagerCommand::MoveToSpecialWorkspace
                     | ManagerCommand::FloatRefusing { .. }
                     | ManagerCommand::MoveWorkspace { .. }
                     | ManagerCommand::MoveAndFollow { .. }

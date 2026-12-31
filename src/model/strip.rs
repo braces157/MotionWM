@@ -1059,6 +1059,43 @@ impl WorkspaceModel {
             return;
         };
         let is_active = mon.active_workspace == i;
+        if ws.mode == LayoutMode::Deck && ws.equal_tiles.len() >= 2 {
+            let (area, gap) = mon.slot_area(i);
+            if area.is_empty() {
+                return;
+            }
+            let (main, deck) = split_rect(area, SplitAxis::Horizontal, ws.main_ratio_bps, gap);
+            let visible_deck = (is_active && ws.fullscreen.is_none())
+                .then(|| ws.deck_active())
+                .flatten();
+            if !is_active {
+                let mut tile = TilePlacement {
+                    window: ws.equal_tiles[0].id,
+                    monitor,
+                    workspace,
+                    rect: main,
+                };
+                let h = mon.reserved_tab_height(ws, &tile);
+                tile.rect.y += h;
+                tile.rect.height -= h;
+                out.push(tile);
+            }
+            for t in &ws.equal_tiles[1..] {
+                if Some(t.id) != visible_deck {
+                    let mut tile = TilePlacement {
+                        window: t.id,
+                        monitor,
+                        workspace,
+                        rect: deck,
+                    };
+                    let h = mon.reserved_tab_height(ws, &tile);
+                    tile.rect.y += h;
+                    tile.rect.height -= h;
+                    out.push(tile);
+                }
+            }
+            return;
+        }
         if ws.mode == LayoutMode::Monocle {
             let (area, _) = mon.slot_area(i);
             if area.is_empty() {
@@ -1169,18 +1206,21 @@ impl WorkspaceModel {
     /// Whether the user goes on to the next workspace in this direction. In the style of Niri
     /// they lie above and below each other, and one gets there past the end of a column. If the
     /// strip goes down itself, they lie side by side, and it ends there.
-    pub(crate) fn leaves_workspace(&self, direction: Direction) -> bool {
+    pub(crate) fn leaves_workspace(&self, direction: Direction, takes_window: bool) -> bool {
+        if self.is_special_focused() {
+            return false;
+        }
         let index = self.focused_monitor;
         let mon = &self.monitors[index];
         let ws = &mon.workspaces[mon.active_workspace];
         let floats = ws.focused_window.is_some_and(|w| ws.floating.contains(&w));
+        let pinned_focus = !takes_window && ws.focused_window.is_some_and(|w| self.is_pinned(w));
         mon.options.is_niri()
             && direction.along().0 == SplitAxis::Vertical
             && ws.strip.axis == SplitAxis::Horizontal
             && ws.scrolls()
             && ws.fullscreen.is_none()
-            && !floats
-            && ws.strip_neighbor(direction).is_none()
+            && (pinned_focus || (!floats && ws.strip_neighbor(direction).is_none()))
             && self.adjacent_monitor(index, direction).is_none()
     }
 

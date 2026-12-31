@@ -263,7 +263,9 @@ impl<B: PlatformBackend> Controller<B> {
     }
 
     pub(super) fn hide_mode_for(&self, window: WindowId) -> HideMode {
-        if self.hide_inactive_workspace_windows && !self.is_on_active_workspace(window) {
+        if self.model.is_scratchpad_hidden(window)
+            || (self.hide_inactive_workspace_windows && !self.is_on_active_workspace(window))
+        {
             HideMode::Hide
         } else {
             HideMode::Cloak
@@ -799,10 +801,13 @@ impl<B: PlatformBackend> Controller<B> {
         let switching_member = kind == TransitionKind::ReflowOrSwap
             && transition.focused_window_after.is_some_and(|id| {
                 self.model.stack_members(id).is_some()
+                    || self.model.tab_members(id).len() > 1
                     || self.model.window(id).is_some_and(|w| {
                         w.mode == WindowMode::Tiling
-                            && self.model.workspace_layout_mode(w.monitor, w.workspace)
-                                == Some(LayoutMode::Monocle)
+                            && matches!(
+                                self.model.workspace_layout_mode(w.monitor, w.workspace),
+                                Some(LayoutMode::Monocle | LayoutMode::Deck)
+                            )
                     })
             })
             && transition.before.len() == transition.after.len()
@@ -812,10 +817,26 @@ impl<B: PlatformBackend> Controller<B> {
                 .zip(&transition.after)
                 .all(|(a, b)| a.rect == b.rect && a.monitor == b.monitor)
             && !transition.visibility_changes.is_empty();
+        // Scratchpad and special-workspace reveals/hides that leave every existing tile
+        // stationary should reveal synchronously rather than holding a static overlay over
+        // the monitor or deferring a switcher-hidden window in `late`.
+        let instant_overlay_toggle = matches!(
+            command,
+            ManagerCommand::ToggleScratchpad { .. }
+                | ManagerCommand::CycleScratchpad { .. }
+                | ManagerCommand::BindScratchpad { .. }
+                | ManagerCommand::ToggleSpecialWorkspace
+        ) && transition.before.iter().all(|b| {
+            transition
+                .after
+                .iter()
+                .find(|a| a.window == b.window)
+                .is_none_or(|a| a.rect == b.rect && a.monitor == b.monitor)
+        });
         // Everything that the motion shows, also from outside of the displays.
         let (seen, mut strips) = self.with_strips(&transition, kind);
         let mut home = None;
-        let mut tracks = if switching_member {
+        let mut tracks = if switching_member || instant_overlay_toggle {
             self.cancel_previews();
             Vec::new()
         } else if matches!(command, ManagerCommand::SetNativeFullscreen { .. }) {
@@ -835,7 +856,9 @@ impl<B: PlatformBackend> Controller<B> {
                 .work_rect;
             let offset = slide_offset(&seen, monitor, area, (slide.direction, slide.axis));
             let fades = self.timeline().fades_workspaces();
-            let mut tracks = workspace_tracks(&seen, monitor, offset, fades);
+            let mut tracks = workspace_tracks(&seen, monitor, offset, fades, |id| {
+                self.model.is_pinned(id) || self.model.is_in_open_special(id)
+            });
             if slide.direction != 0 {
                 self.continue_slide(&mut tracks, monitor, area, offset, now_ns);
             }
@@ -2231,17 +2254,32 @@ fn workspace_tracks(
     monitor: usize,
     offset: (i32, i32),
     fade: bool,
+    is_stationary: impl Fn(WindowId) -> bool,
 ) -> Vec<TrackTarget> {
     let here = (0, 0);
     if offset == here {
         return Vec::new();
     }
+    let stays_put = |id: WindowId| {
+        is_stationary(id)
+            && transition
+                .before
+                .iter()
+                .any(|p| p.monitor == monitor && p.window == id)
+            && transition
+                .after
+                .iter()
+                .any(|p| p.monitor == monitor && p.window == id)
+    };
     let mut tracks = Vec::new();
     for (tiles, from, to) in [
         (&transition.before, here, (-offset.0, -offset.1)),
         (&transition.after, offset, here),
     ] {
         for tile in tiles.iter().filter(|p| p.monitor == monitor) {
+            if stays_put(tile.window) {
+                continue;
+            }
             let base = Pose::opaque(tile.rect);
             let pose = |shift: (i32, i32)| {
                 if fade && shift != here {
@@ -2257,6 +2295,19 @@ fn workspace_tracks(
                 native_scale: false,
             });
         }
+    }
+    for tile in transition
+        .after
+        .iter()
+        .filter(|p| p.monitor == monitor && stays_put(p.window))
+    {
+        let pose = Pose::opaque(tile.rect);
+        tracks.push(TrackTarget {
+            window: tile.window,
+            start: pose,
+            end: pose,
+            native_scale: false,
+        });
     }
     tracks
 }

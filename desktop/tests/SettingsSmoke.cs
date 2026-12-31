@@ -501,6 +501,8 @@ static class SettingsSmoke
             Find<NumericUpDown>(f, "reserved_top_logical_px").Value = 40;
             Find<NumericUpDown>(f, "reserved_bottom_logical_px").Value = 12;
             var layout = Find<ComboBox>(f, "default_mode");
+            layout.SelectedIndex = layout.FindStringExact("Deck");
+            Check(doc.Get("layout","default_mode","") == "deck", "deck layout option writes deck default_mode");
             layout.SelectedIndex = layout.FindStringExact("Monocle");
             Check(doc.Get("layout","default_mode","") == "monocle", "monocle layout option writes monocle default_mode");
             var layoutPreview = (PictureBox)typeof(Settings).GetField("preview", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(f);

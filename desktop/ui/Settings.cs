@@ -86,6 +86,7 @@ namespace MotionWM.Desktop
             { "appearance.hover_highlight", "Highlight the border of the tile currently under the mouse pointer." },
             { "appearance.hide_title_bars", "Remove standard Windows title bars from tiled windows to maximize screen space (floating windows keep theirs)." },
             { "appearance.hide_taskbar", "Hide the Windows taskbar across all displays while MotionWM runs (toggle anytime with Alt+Shift+B)." },
+            { "appearance.hide_inactive_workspace_windows", "Hide windows on inactive workspaces (including minimized windows) from the Windows taskbar and Alt+Tab." },
             { "bar_compat.enabled", "Run the GlazeWM v3 compatible WebSocket server (127.0.0.1:6123) for external bars like Zebar, YASB, and Caelestia. Restart MotionWM after changing." },
             { "motion.enabled", "Enable smooth window and workspace transitions. Turn off for instant placement everywhere." },
             { "motion.follow_windows", "Skip animations when Windows 'Animation effects' is turned off in Accessibility settings." },
@@ -688,6 +689,7 @@ namespace MotionWM.Desktop
                     Toggle("appearance", "hover_highlight", "Highlight the tile under the pointer", true);
                     Toggle("appearance", "hide_title_bars", "Hide title bars", false);
                     Toggle("appearance", "hide_taskbar", "Hide Windows taskbar", false);
+                    Toggle("appearance", "hide_inactive_workspace_windows", "Hide inactive workspace windows from taskbar and Alt+Tab", false);
                     Toggle("bar_compat", "enabled", "Status bar server (Zebar, YASB, Caelestia)", true);
                     TrustedBars();
                     break;

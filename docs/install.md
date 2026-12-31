@@ -10,7 +10,7 @@ MotionWM also keeps the colors of your apps in `%LOCALAPPDATA%\MotionWM`, and th
 
 An update or removal first asks the running copy to restore your windows and exit. If MotionWM runs as administrator or was built before 0.1.0, that is not possible. Choose **Exit** in the tray yourself, then run the installer again.
 
-To go back to an older version, run its installer. An older version does not start if the configuration has something that it does not know. Before you go back to 0.2.6 or earlier, remove `auto_install` from `[updates]`. Before you go back to 0.2.5 or earlier, also remove `[app]`. Before you go back to 0.2.2 or earlier, remove `[updates]`. Before you go back to 0.1.2, also remove `[hyprland.bindings]` and `[niri.bindings]`, and shortcuts for commands that came with 0.2.0.
+To go back to an older version, run its installer. An older version does not start if the configuration has something that it does not know. Before you go back to 0.2.6 or earlier, remove `auto_install` from `[updates]` and `hide_inactive_workspace_windows` from `[appearance]`. Before you go back to 0.2.5 or earlier, also remove `[app]`. Before you go back to 0.2.2 or earlier, remove `[updates]`. Before you go back to 0.1.2, also remove `[hyprland.bindings]` and `[niri.bindings]`, and shortcuts for commands that came with 0.2.0.
 
 ## Updates
 

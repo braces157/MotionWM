@@ -328,7 +328,7 @@ static class SettingsSmoke
                 "stack_tabs", "stack_bar_height", "stack_bar_rounded", "stack_bar_bg_hex",
                 "stack_bar_active_bg_hex", "stack_bar_hover_bg_hex", "stack_bar_text_hex",
                 "focused_opacity", "unfocused_opacity",
-                "hover_highlight", "hide_title_bars", "hide_taskbar", "enabled",
+                "hover_highlight", "hide_title_bars", "hide_taskbar", "hide_inactive_workspace_windows", "enabled",
                 "trusted_clients", "add_zebar", "browse_bar", "remove_bar" });
             f.Navigate(2);
             checkTips(new[] { "enabled", "follow_windows", "renderer", "workspace_easing",
@@ -609,6 +609,7 @@ static class SettingsSmoke
             Find<NumericUpDown>(f, "stack_bar_height").Value = 30;
             Find<CheckBox>(f, "stack_bar_rounded").Checked = false;
             Find<CheckBox>(f, "hide_taskbar").Checked = true;
+            Find<CheckBox>(f, "hide_inactive_workspace_windows").Checked = true;
             Check(f.AddTrustedBar(@"C:\Program Files\glzr.io\Zebar\zebar.exe") &&
                 !f.AddTrustedBar(@"c:\program files\glzr.io\zebar\zebar.exe"),
                 "trusted bar helper adds path once case-insensitively");
@@ -673,6 +674,7 @@ static class SettingsSmoke
                 doc.Get("appearance","stack_bar_height","") == "30" &&
                 doc.Get("appearance","stack_bar_rounded","") == "false" &&
                 doc.Get("appearance","hide_taskbar","") == "true" &&
+                doc.Get("appearance","hide_inactive_workspace_windows","") == "true" &&
                 doc.Get("motion","workspace_switch_ms","") == "177" &&
                 doc.Get("layout","mouse_follows_focus","") == "true" &&
                 doc.Get("input","drag_with_win","") == "false" &&

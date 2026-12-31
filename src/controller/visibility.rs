@@ -74,8 +74,11 @@ impl<B: PlatformBackend> Controller<B> {
         self.model.collect_visible_placements(&mut visible);
         for managed in self.model.all_windows() {
             if let Some(fp) = managed.handle
-                && !matches!(managed.mode, WindowMode::Minimized { .. })
-                && !visible.iter().any(|p| p.window == managed.id)
+                && (if matches!(managed.mode, WindowMode::Minimized { .. }) {
+                    self.should_hide_minimized(managed.id)
+                } else {
+                    !visible.iter().any(|p| p.window == managed.id)
+                })
             {
                 self.misplaced.note(managed.id, fp, now_ms);
             }
@@ -112,11 +115,14 @@ impl<B: PlatformBackend> Controller<B> {
         // The user finds a minimized window in the taskbar. One that is no longer managed
         // belongs to nobody else.
         let hides = self.model.window(window).is_some_and(|w| {
-            !matches!(w.mode, WindowMode::Minimized { .. })
-                && !visible.iter().any(|p| p.window == window)
+            if matches!(w.mode, WindowMode::Minimized { .. }) {
+                self.should_hide_minimized(window)
+            } else {
+                !visible.iter().any(|p| p.window == window)
+            }
         });
         if hides {
-            self.hide_again(fp)
+            self.hide_again(window, fp)
         } else if self.late.contains(window) {
             // A motion stands in for it, and shows it at its end.
             true
@@ -142,14 +148,17 @@ impl<B: PlatformBackend> Controller<B> {
         true
     }
 
-    fn hide_again(&mut self, fp: HandleFingerprint) -> bool {
+    fn hide_again(&mut self, window: WindowId, fp: HandleFingerprint) -> bool {
         if self.hidden_by_app(fp) {
             return true;
         }
         let Ok(added) = self.recovery.record_hidden_batch(std::iter::once(fp)) else {
             return false;
         };
-        match self.backend.set_cloaked(fp, true) {
+        match self
+            .backend
+            .set_hidden_with_mode(fp, self.hide_mode_for(window))
+        {
             Ok(()) => true,
             // It can still disappear later, so the journal has to know it.
             Err(PlatformError::NoAnswer(_)) => false,

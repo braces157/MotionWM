@@ -57,6 +57,8 @@ pub fn run_live_session(config_path: Option<PathBuf>) -> Result<(), String> {
     let mut disconnected = Disconnected::default();
     let mut controller = Controller::new(model, backend, journal.clone());
     controller.set_motion(config.motion);
+    controller
+        .set_hide_inactive_workspace_windows(config.appearance.hide_inactive_workspace_windows);
 
     let shutdown_flag = Arc::new(AtomicBool::new(false));
     let _emergency_thread =

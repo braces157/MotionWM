@@ -136,6 +136,10 @@ pub struct AppearanceSection {
     pub hide_title_bars: bool,
     #[serde(default)]
     pub hide_taskbar: bool,
+    /// Hide windows on inactive workspaces (including minimized windows) from the
+    /// Windows taskbar and Alt+Tab using Win32 `SWP_HIDEWINDOW`.
+    #[serde(default)]
+    pub hide_inactive_workspace_windows: bool,
     /// Detected live from Windows (`AppsUseLightTheme`). Not read from the file.
     #[serde(skip)]
     pub windows_light_theme: bool,
@@ -379,6 +383,7 @@ impl Default for AppearanceSection {
             unfocused_opacity: 100,
             hide_title_bars: false,
             hide_taskbar: false,
+            hide_inactive_workspace_windows: false,
             windows_light_theme: false,
         }
     }
@@ -1765,6 +1770,12 @@ mod tests {
         let default = MotionConfig::from_toml_str("").expect("empty config parses");
         assert!(default.updates.check_on_startup);
         assert!(default.updates.auto_install);
+        assert!(!default.appearance.hide_inactive_workspace_windows);
+
+        let hide_inactive =
+            MotionConfig::from_toml_str("[appearance]\nhide_inactive_workspace_windows = true")
+                .expect("hide_inactive_workspace_windows true parses");
+        assert!(hide_inactive.appearance.hide_inactive_workspace_windows);
 
         let disabled = MotionConfig::from_toml_str(
             "[updates]\ncheck_on_startup = false\nauto_install = false",

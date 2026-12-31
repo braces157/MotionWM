@@ -749,6 +749,16 @@ impl LiveSession {
             {
                 eprintln!("MotionWM taskbar update failed: {err}");
             }
+            if previous.appearance.hide_inactive_workspace_windows
+                != self.config.appearance.hide_inactive_workspace_windows
+            {
+                self.controller.set_hide_inactive_workspace_windows(
+                    self.config.appearance.hide_inactive_workspace_windows,
+                );
+                if !self.controller.model().is_paused() {
+                    self.controller.sync_inactive_window_hiding(now_ms);
+                }
+            }
             if !self.config.appearance.hover_highlight_active() {
                 self.focus.hover.clear();
                 self.focus.hover_dirty = false;

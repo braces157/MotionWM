@@ -20,7 +20,7 @@ use crate::model::{
 };
 use crate::recovery::{RecoveryJournal, RecoveryReport};
 use crate::timeline::{MotionTimeline, Pose, TrackTarget, TransitionKind};
-use crate::win32::{PlatformBackend, PlatformError};
+use crate::win32::{HideMode, PlatformBackend, PlatformError};
 
 /// Normal settle delay (ms) before rechecking extended frame bounds.
 pub const NORMAL_SETTLE_DELAY_MS: u64 = 250;
@@ -181,6 +181,7 @@ pub struct Controller<B: PlatformBackend> {
     pace: pace::Pace,
     drag_start: Option<Rect>,
     last_command_generation: u64,
+    hide_inactive_workspace_windows: bool,
 }
 
 impl<B: PlatformBackend> Controller<B> {
@@ -200,6 +201,7 @@ impl<B: PlatformBackend> Controller<B> {
             pace: pace::Pace::default(),
             drag_start: None,
             last_command_generation: 0,
+            hide_inactive_workspace_windows: false,
         }
     }
 
@@ -244,6 +246,123 @@ impl<B: PlatformBackend> Controller<B> {
                 preview.lifecycle.cancel();
             }
         }
+    }
+
+    pub fn set_hide_inactive_workspace_windows(&mut self, hide: bool) {
+        self.hide_inactive_workspace_windows = hide;
+    }
+
+    pub fn hide_inactive_workspace_windows(&self) -> bool {
+        self.hide_inactive_workspace_windows
+    }
+
+    pub(super) fn is_on_active_workspace(&self, window: WindowId) -> bool {
+        self.model
+            .window(window)
+            .is_some_and(|w| self.model.active_workspace(w.monitor) == Some(w.workspace))
+    }
+
+    pub(super) fn hide_mode_for(&self, window: WindowId) -> HideMode {
+        if self.hide_inactive_workspace_windows && !self.is_on_active_workspace(window) {
+            HideMode::Hide
+        } else {
+            HideMode::Cloak
+        }
+    }
+
+    pub(super) fn should_hide_minimized(&self, window: WindowId) -> bool {
+        self.hide_inactive_workspace_windows && !self.is_on_active_workspace(window)
+    }
+
+    /// Re-applies the active `hide_inactive_workspace_windows` policy to currently hidden
+    /// and minimized windows (for example after a live config reload).
+    pub fn sync_inactive_window_hiding(&mut self, now_ms: u64) {
+        let mut visible = Vec::new();
+        self.model.collect_visible_placements(&mut visible);
+        let windows: Vec<_> = self.model.all_windows().copied().collect();
+        let mut to_hide = Vec::new();
+        let mut to_cloak = Vec::new();
+        let mut to_reveal_minimized = Vec::new();
+
+        for win in windows {
+            let Some(fp) = win.handle else {
+                continue;
+            };
+            if matches!(win.mode, WindowMode::Minimized { .. }) {
+                if self.should_hide_minimized(win.id) {
+                    if self.backend.is_window_valid(fp)
+                        && !self.hidden_by_app(fp)
+                        && !self.backend.is_window_hidden(fp.hwnd)
+                    {
+                        to_hide.push((win.id, fp));
+                    }
+                } else if self.recovery.contains(fp) {
+                    to_reveal_minimized.push((win.id, fp));
+                }
+                continue;
+            }
+            if visible.iter().any(|p| p.window == win.id) {
+                continue;
+            }
+            if !self.backend.is_window_valid(fp) || self.hidden_by_app(fp) {
+                continue;
+            }
+            match self.hide_mode_for(win.id) {
+                HideMode::Hide => {
+                    if self.backend.owns_shell_cloak(fp) || !self.backend.is_window_hidden(fp.hwnd)
+                    {
+                        to_hide.push((win.id, fp));
+                    }
+                }
+                HideMode::Cloak => {
+                    if self.recovery.contains(fp)
+                        && !self.backend.owns_shell_cloak(fp)
+                        && self.backend.is_window_hidden(fp.hwnd)
+                    {
+                        to_cloak.push((win.id, fp));
+                    }
+                }
+            }
+        }
+
+        let added = match self
+            .recovery
+            .record_hidden_batch(to_hide.iter().map(|&(_, fp)| fp))
+        {
+            Ok(added) => added,
+            Err(_) => {
+                for (window, fp) in to_hide.drain(..) {
+                    self.misplaced.note(window, fp, now_ms);
+                }
+                Vec::new()
+            }
+        };
+        let mut released = Vec::new();
+        for (window, fp) in to_reveal_minimized {
+            if !self.backend.is_window_valid(fp) || self.backend.set_cloaked(fp, false).is_ok() {
+                released.push(fp);
+            } else {
+                self.misplaced.note(window, fp, now_ms);
+            }
+        }
+        for (window, fp) in to_hide {
+            if let Err(err) = self.backend.set_hidden_with_mode(fp, HideMode::Hide) {
+                self.misplaced.note(window, fp, now_ms);
+                if !matches!(err, PlatformError::NoAnswer(_)) && added.contains(&fp) {
+                    released.push(fp);
+                }
+            }
+        }
+        for (window, fp) in to_cloak {
+            if self
+                .backend
+                .set_hidden_with_mode(fp, HideMode::Cloak)
+                .is_err()
+            {
+                self.misplaced.note(window, fp, now_ms);
+            }
+        }
+        self.recovery.record_visible_batch(&released);
     }
 
     pub fn lifecycle(&self) -> &PreviewLifecycle {
@@ -612,7 +731,10 @@ impl<B: PlatformBackend> Controller<B> {
             self.misplaced.remove(window);
             self.settle_queue.remove(&window);
             self.remove_source(window);
-            if self.recovery.contains(fp) && self.backend.is_window_valid(fp) {
+            if self.recovery.contains(fp)
+                && self.backend.is_window_valid(fp)
+                && !self.should_hide_minimized(window)
+            {
                 self.release(window, fp, now_ns / 1_000_000);
             }
         }
@@ -1101,6 +1223,8 @@ impl<B: PlatformBackend> Controller<B> {
         // Commit the entire outgoing set before touching any HWND. Never hold
         // the journal lock while calling into Explorer or a foreign window.
         let mut outgoing = Vec::new();
+        let mut to_cloak = Vec::new();
+        let mut incoming_minimized = Vec::new();
         for change in &transition.visibility_changes {
             if change.after == Visibility::Hidden
                 && let Some(managed) = self.model.window(change.window)
@@ -1110,6 +1234,47 @@ impl<B: PlatformBackend> Controller<B> {
                 && !self.hidden_by_app(fp)
             {
                 outgoing.push((change.window, fp));
+            }
+        }
+        // Sync minimized windows and already-hidden windows (such as stacked tabs or
+        // off-screen scrolling columns) whose active-workspace status changed.
+        for managed in self.model.all_windows() {
+            let Some(fp) = managed.handle else {
+                continue;
+            };
+            if matches!(managed.mode, WindowMode::Minimized { .. }) {
+                if self.should_hide_minimized(managed.id) {
+                    if self.backend.is_window_valid(fp)
+                        && !self.hidden_by_app(fp)
+                        && !self.backend.is_window_hidden(fp.hwnd)
+                    {
+                        outgoing.push((managed.id, fp));
+                    }
+                } else if self.recovery.contains(fp) {
+                    incoming_minimized.push((managed.id, fp));
+                }
+                continue;
+            }
+            if transition.after.iter().any(|p| p.window == managed.id)
+                || outgoing.iter().any(|&(w, _)| w == managed.id)
+                || !self.recovery.contains(fp)
+                || !self.backend.is_window_valid(fp)
+            {
+                continue;
+            }
+            match self.hide_mode_for(managed.id) {
+                HideMode::Hide => {
+                    if self.backend.owns_shell_cloak(fp) || !self.backend.is_window_hidden(fp.hwnd)
+                    {
+                        outgoing.push((managed.id, fp));
+                    }
+                }
+                HideMode::Cloak => {
+                    if !self.backend.owns_shell_cloak(fp) && self.backend.is_window_hidden(fp.hwnd)
+                    {
+                        to_cloak.push((managed.id, fp));
+                    }
+                }
             }
         }
         let added = self
@@ -1192,6 +1357,28 @@ impl<B: PlatformBackend> Controller<B> {
             }
         }
 
+        for (window, fp) in incoming_minimized {
+            if !self.backend.is_window_valid(fp) {
+                released.push(fp);
+            } else if let Err(err) = self.backend.set_cloaked(fp, false) {
+                self.misplaced.note(window, fp, now_ms);
+                if !matches!(err, PlatformError::NoAnswer(_)) {
+                    placement_error.get_or_insert(err);
+                }
+            } else {
+                released.push(fp);
+            }
+        }
+        for (window, fp) in to_cloak {
+            if self
+                .backend
+                .set_hidden_with_mode(fp, HideMode::Cloak)
+                .is_err()
+            {
+                self.misplaced.note(window, fp, now_ms);
+            }
+        }
+
         if should_focus {
             if let Some(fw) = transition.focused_window_after {
                 if let Some(managed) = self.model.window(fw)
@@ -1209,7 +1396,8 @@ impl<B: PlatformBackend> Controller<B> {
         }
 
         for (window, fp) in outgoing {
-            if let Err(err) = self.backend.set_cloaked(fp, true) {
+            let mode = self.hide_mode_for(window);
+            if let Err(err) = self.backend.set_hidden_with_mode(fp, mode) {
                 self.misplaced.note(window, fp, now_ms);
                 // A slow app disappears once it answers, so its record has to stay.
                 if !matches!(err, PlatformError::NoAnswer(_)) {

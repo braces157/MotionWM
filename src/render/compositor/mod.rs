@@ -906,6 +906,23 @@ mod active {
             }
         }
 
+        pub fn forget_closed_cache(&mut self, window: WindowId) {
+            match self {
+                Self::Native { .. } => {}
+                Self::Legacy { redraw_probe, .. } => {
+                    redraw_probe.evict_window(window);
+                }
+                Self::Hybrid {
+                    compositor,
+                    capture,
+                    ..
+                } => {
+                    compositor.forget_closed_cache(window);
+                    capture.forget_window(window);
+                }
+            }
+        }
+
         pub fn remove_source(&mut self, window: WindowId, cancel: impl FnMut(Rect)) {
             match self {
                 Self::Native { .. } => {}

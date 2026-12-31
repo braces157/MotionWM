@@ -143,9 +143,86 @@ pub struct AppearanceSection {
     /// Windows taskbar and Alt+Tab while preserving live Overview thumbnails.
     #[serde(default)]
     pub hide_inactive_workspace_windows: bool,
+    /// Enable custom click-through drop shadows beneath visible windows.
+    #[serde(default)]
+    pub shadows_enabled: bool,
+    /// Drop shadow blur radius in logical pixels (4..=64, default 18).
+    #[serde(default = "default_shadow_radius")]
+    pub shadow_radius: u8,
+    /// Drop shadow horizontal offset in logical pixels (-32..=32, default 0).
+    #[serde(default)]
+    pub shadow_offset_x: i8,
+    /// Drop shadow vertical offset in logical pixels (-32..=32, default 6).
+    #[serde(default = "default_shadow_offset_y")]
+    pub shadow_offset_y: i8,
+    /// Focused window drop shadow color (`#RRGGBB`, default `#000000`).
+    #[serde(default = "default_shadow_hex")]
+    pub focused_shadow_hex: String,
+    /// Focused window drop shadow opacity percentage (0..=100, default 45).
+    #[serde(default = "default_focused_shadow_opacity")]
+    pub focused_shadow_opacity: u8,
+    /// Unfocused window drop shadow color (`#RRGGBB`, default `#000000`).
+    #[serde(default = "default_shadow_hex")]
+    pub unfocused_shadow_hex: String,
+    /// Unfocused window drop shadow opacity percentage (0..=100, default 25).
+    #[serde(default = "default_unfocused_shadow_opacity")]
+    pub unfocused_shadow_opacity: u8,
+    /// Optional opt-in Windows DWM system backdrop blur applied to managed windows.
+    #[serde(default)]
+    pub backdrop: BackdropStyle,
     /// Detected live from Windows (`AppsUseLightTheme`). Not read from the file.
     #[serde(skip)]
     pub windows_light_theme: bool,
+}
+
+/// Per-event transition animation style for opening, closing, moving, workspace switches, and
+/// scratchpad reveals.
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnimationStyle {
+    #[default]
+    Slide,
+    Zoom,
+    Fade,
+    #[serde(rename = "popin", alias = "pop_in")]
+    PopIn,
+    None,
+}
+
+impl AnimationStyle {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Slide => "slide",
+            Self::Zoom => "zoom",
+            Self::Fade => "fade",
+            Self::PopIn => "popin",
+            Self::None => "none",
+        }
+    }
+}
+
+/// Optional opt-in Windows DWM backdrop blur mode (works best on terminals and alpha-aware apps).
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackdropStyle {
+    #[default]
+    None,
+    Mica,
+    MicaAlt,
+    Acrylic,
+    LegacyBlur,
+}
+
+impl BackdropStyle {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Mica => "mica",
+            Self::MicaAlt => "mica_alt",
+            Self::Acrylic => "acrylic",
+            Self::LegacyBlur => "legacy_blur",
+        }
+    }
 }
 
 /// Native Windows 11 DWM corner clipping style matching the user's corner and radius config.
@@ -199,6 +276,21 @@ fn default_stack_bar_text() -> String {
 
 const fn default_true() -> bool {
     true
+}
+const fn default_shadow_radius() -> u8 {
+    18
+}
+const fn default_shadow_offset_y() -> i8 {
+    6
+}
+const fn default_focused_shadow_opacity() -> u8 {
+    45
+}
+const fn default_unfocused_shadow_opacity() -> u8 {
+    25
+}
+fn default_shadow_hex() -> String {
+    "#000000".to_owned()
 }
 
 impl AppearanceSection {
@@ -387,6 +479,15 @@ impl Default for AppearanceSection {
             hide_title_bars: false,
             hide_taskbar: false,
             hide_inactive_workspace_windows: false,
+            shadows_enabled: false,
+            shadow_radius: default_shadow_radius(),
+            shadow_offset_x: 0,
+            shadow_offset_y: default_shadow_offset_y(),
+            focused_shadow_hex: default_shadow_hex(),
+            focused_shadow_opacity: default_focused_shadow_opacity(),
+            unfocused_shadow_hex: default_shadow_hex(),
+            unfocused_shadow_opacity: default_unfocused_shadow_opacity(),
+            backdrop: BackdropStyle::None,
             windows_light_theme: false,
         }
     }
@@ -443,10 +544,24 @@ pub struct MotionSection {
     pub diagnostics: bool,
     pub workspace_easing: Easing,
     pub window_easing: Easing,
+    /// Animation style for newly opened windows (`popin`, `slide`, `zoom`, `fade`, `none`).
+    pub open_style: AnimationStyle,
+    /// Animation style for closing windows using retained GPU surfaces (`none` uses Windows' fade).
+    pub close_style: AnimationStyle,
+    /// Animation style for window reflows, swaps, and moves (`slide`, `zoom`, `fade`, `popin`, `none`).
+    pub move_style: AnimationStyle,
+    /// Animation style for workspace switches (`slide`, `fade`, `zoom`, `popin`, `none`).
+    pub workspace_style: AnimationStyle,
+    /// Animation style for scratchpad and special-workspace toggles (`none`, `popin`, `slide`, `zoom`, `fade`).
+    pub scratchpad_style: AnimationStyle,
+    /// Starting scale percentage for `zoom` and `popin` styles (`50..=99`, default `87`).
+    pub zoom_start_percent: u8,
     pub workspace_switch_ms: u64,
     pub move_and_follow_ms: u64,
     pub monitor_transfer_ms: u64,
     pub open_ms: u64,
+    /// Duration in milliseconds for GPU closing animations when `close_style != "none"`.
+    pub close_ms: u64,
     pub small_adjustment_ms: u64,
     pub reflow_or_swap_ms: u64,
     /// Same-size swaps only. Omit to inherit reflow_or_swap_ms.
@@ -473,10 +588,17 @@ impl MotionSection {
         // in lockstep with config.example.toml: easeOutQuart 1 - (1 - t)^4.
         workspace_easing: Easing::Hyprland,
         window_easing: Easing::Hyprland,
+        open_style: AnimationStyle::PopIn,
+        close_style: AnimationStyle::None,
+        move_style: AnimationStyle::Slide,
+        workspace_style: AnimationStyle::Slide,
+        scratchpad_style: AnimationStyle::None,
+        zoom_start_percent: 87,
         workspace_switch_ms: 165,
         move_and_follow_ms: 145,
         monitor_transfer_ms: 220,
         open_ms: 170,
+        close_ms: 140,
         small_adjustment_ms: 75,
         reflow_or_swap_ms: 180,
         swap_ms: None,
@@ -1440,6 +1562,56 @@ impl MotionConfig {
                 self.appearance.stack_bar_height
             )));
         }
+        if !(4..=64).contains(&self.appearance.shadow_radius) {
+            return Err(ConfigError::Validation(format!(
+                "appearance.shadow_radius must be in 4..=64 (got {})",
+                self.appearance.shadow_radius
+            )));
+        }
+        if !(-32..=32).contains(&self.appearance.shadow_offset_x) {
+            return Err(ConfigError::Validation(format!(
+                "appearance.shadow_offset_x must be in -32..=32 (got {})",
+                self.appearance.shadow_offset_x
+            )));
+        }
+        if !(-32..=32).contains(&self.appearance.shadow_offset_y) {
+            return Err(ConfigError::Validation(format!(
+                "appearance.shadow_offset_y must be in -32..=32 (got {})",
+                self.appearance.shadow_offset_y
+            )));
+        }
+        for (label, opacity) in [
+            (
+                "focused_shadow_opacity",
+                self.appearance.focused_shadow_opacity,
+            ),
+            (
+                "unfocused_shadow_opacity",
+                self.appearance.unfocused_shadow_opacity,
+            ),
+        ] {
+            if opacity > 100 {
+                return Err(ConfigError::Validation(format!(
+                    "appearance.{label} must be in 0..=100 (got {opacity})"
+                )));
+            }
+        }
+        for (label, hex) in [
+            (
+                "focused_shadow_hex",
+                self.appearance.focused_shadow_hex.as_str(),
+            ),
+            (
+                "unfocused_shadow_hex",
+                self.appearance.unfocused_shadow_hex.as_str(),
+            ),
+        ] {
+            if !is_valid_hex_color(hex) {
+                return Err(ConfigError::Validation(format!(
+                    "appearance.{label} must be #RRGGBB (got '{hex}')"
+                )));
+            }
+        }
         if !(1..=8).contains(&self.layout.scrolling_columns) {
             return Err(ConfigError::Validation(
                 "scrolling_columns must be 1..8".into(),
@@ -1746,11 +1918,18 @@ impl MotionConfig {
                 self.motion.capture_retention_ms
             )));
         }
+        if !(50..=99).contains(&self.motion.zoom_start_percent) {
+            return Err(ConfigError::Validation(format!(
+                "motion.zoom_start_percent must be in 50..=99 (got {})",
+                self.motion.zoom_start_percent
+            )));
+        }
         for (name, ms) in [
             ("workspace_switch_ms", self.motion.workspace_switch_ms),
             ("move_and_follow_ms", self.motion.move_and_follow_ms),
             ("monitor_transfer_ms", self.motion.monitor_transfer_ms),
             ("open_ms", self.motion.open_ms),
+            ("close_ms", self.motion.close_ms),
             ("small_adjustment_ms", self.motion.small_adjustment_ms),
             ("reflow_or_swap_ms", self.motion.reflow_or_swap_ms),
             ("swap_ms", self.motion.swap_ms.unwrap_or_default()),

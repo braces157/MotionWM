@@ -30,6 +30,7 @@ pub fn run_live_session(config_path: Option<PathBuf>) -> Result<(), String> {
         .unwrap_or_else(|| RecoveryJournal::default_journal_path().with_file_name("session.json"));
     let journal = RecoveryJournal::with_file(RecoveryJournal::default_journal_path());
     let mut backend = Win32Backend::new();
+    backend.set_recovery_journal(journal.clone());
     let mut taskbar = crate::win32::taskbar::TaskbarGuard::new(journal.clone());
     // Discovery excludes cloaked windows left behind by a crashed process.
     // Apply or restore taskbar state before inspecting displays so rcWork is accurate on frame 0.
@@ -574,10 +575,22 @@ pub(super) fn discover_windows(
             .is_ok();
         if opened {
             let float_options = decision.float_options();
+            let rule_effects = rules.effects(&win.identity);
             if let Some(flags) = float_options {
                 controller.model_mut().float_flags(win_id, flags);
             }
-            windows.register(win.fingerprint.hwnd, win_id, win, float_options);
+            controller.set_window_motion_override(
+                win_id,
+                rule_effects.animation_style,
+                rule_effects.no_anim,
+            );
+            windows.register(
+                win.fingerprint.hwnd,
+                win_id,
+                win,
+                float_options,
+                rule_effects,
+            );
             if already_fullscreen {
                 let _ = controller.model_mut().set_native_fullscreen(win_id, true);
             }
@@ -1281,22 +1294,18 @@ impl LiveSession {
 
         // Shell-less windows use SWP_HIDEWINDOW. Their DWM sources can turn
         // into icon placeholders, so expose the native result immediately.
+        // Skip windows already removed from the model (e.g. a closing window whose
+        // HWND entry is retained momentarily so `attach_leaver` can clone its still).
         if self.renderer.is_visible()
-            && transition.visibility_changes.iter().any(|change| {
-                change.after == crate::layout::Visibility::Hidden
-                    && self
-                        .windows
-                        .hwnd_by_win
-                        .get(&change.window)
-                        .is_some_and(|&hwnd| {
-                            !unsafe {
-                                windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(HWND(
-                                    hwnd as *mut _,
-                                ))
-                            }
-                            .as_bool()
-                        })
-            })
+            && has_invisible_hidden_managed_window(
+                self.controller.model(),
+                &self.windows.hwnd_by_win,
+                &transition.visibility_changes,
+                |hwnd| unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(HWND(hwnd as *mut _))
+                        .as_bool()
+                },
+            )
         {
             self.renderer.hide_preview(workspace_area);
             self.controller.cancel_preview(workspace_area);
@@ -1317,4 +1326,19 @@ impl LiveSession {
         self.show_cut_offs();
         self.sync_border_overlays();
     }
+}
+
+pub(super) fn has_invisible_hidden_managed_window(
+    model: &WorkspaceModel,
+    hwnd_by_win: &HashMap<WindowId, isize>,
+    changes: &[crate::layout::VisibilityChange],
+    is_visible: impl Fn(isize) -> bool,
+) -> bool {
+    changes.iter().any(|change| {
+        change.after == crate::layout::Visibility::Hidden
+            && model.window(change.window).is_some()
+            && hwnd_by_win
+                .get(&change.window)
+                .is_some_and(|&hwnd| !is_visible(hwnd))
+    })
 }

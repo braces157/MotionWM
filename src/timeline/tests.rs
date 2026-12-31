@@ -981,3 +981,71 @@ fn mixed_reflow_keeps_the_shared_edge_aligned() {
         assert_eq!(frames[0].pose.rect.bottom(), frames[1].pose.rect.top());
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn sync_composed_pose_uses_per_track_duration_without_jumping_finished_sibling() {
+    let mut timeline = MotionTimeline::with_capacity(2);
+    timeline.set_motion(MotionSection {
+        compositor_slides: true,
+        window_easing: Easing::Linear,
+        reflow_or_swap_ms: 180,
+        ..Default::default()
+    });
+    let sibling_start = Pose::opaque(Rect::new(0, 0, 500, 800));
+    let sibling_end = Pose::opaque(Rect::new(0, 0, 1000, 800));
+    let closing_start = Pose::opaque(Rect::new(500, 0, 500, 800));
+    let closing_end = Pose::new(Rect::new(550, 50, 400, 700), 0);
+
+    // Timeline spans 1000 ms for the closing preview while the sibling reflows in 180 ms.
+    timeline.start_timed(
+        1,
+        0,
+        TransitionKind::ReflowOrSwap,
+        &[
+            TrackTarget {
+                window: WindowId(1),
+                start: sibling_start,
+                end: sibling_end,
+                native_scale: true,
+            },
+            TrackTarget {
+                window: WindowId(2),
+                start: closing_start,
+                end: closing_end,
+                native_scale: false,
+            },
+        ],
+        1000,
+    );
+    timeline.set_track_duration_ns(WindowId(1), 180_000_000);
+
+    // At 300 ms, the 180 ms sibling is already finished while the 1000 ms close is at 30%.
+    timeline.sync_composed_pose(300_000_000, 300_000_000);
+    assert_eq!(timeline.track_pose(WindowId(1)), Some(sibling_end));
+    assert!((timeline.track_progress(WindowId(1)) - 1.0).abs() < 1e-6);
+    assert!(timeline.track_progress(WindowId(2)) < 0.5);
+
+    // Redirecting at 300 ms must start the sibling from its finished pose, not jump back to 30%.
+    let next_end = Pose::opaque(Rect::new(0, 0, 600, 800));
+    timeline.start_timed(
+        2,
+        300_000_000,
+        TransitionKind::ReflowOrSwap,
+        &[TrackTarget {
+            window: WindowId(1),
+            start: sibling_end,
+            end: next_end,
+            native_scale: true,
+        }],
+        180,
+    );
+    let redirected = timeline.slide_targets().next().unwrap();
+    assert_eq!(redirected.start, sibling_end);
+    assert_eq!(redirected.end, next_end);
+
+    // Explicitly snapped instant tracks expose `is_instant` so compositor retargeting snaps them.
+    timeline.snap_instant(|w| w == WindowId(1));
+    assert!(timeline.is_instant(WindowId(1)));
+    assert_eq!(timeline.track_pose(WindowId(1)), Some(next_end));
+}

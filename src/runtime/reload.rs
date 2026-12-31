@@ -779,16 +779,28 @@ impl LiveSession {
                 self.focus.hover.clear();
                 self.focus.hover_dirty = false;
             }
+            let mut motion_updates = Vec::new();
             let ignored_hwnds: Vec<isize> = self
                 .windows
                 .by_hwnd
                 .iter_mut()
                 .filter_map(|(&hwnd, meta)| {
-                    let decision = self.rules.decide(&meta.identity());
+                    let id = meta.identity();
+                    let decision = self.rules.decide(&id);
                     meta.float_options = decision.float_options();
+                    meta.rule_effects = self.rules.effects(&id);
+                    motion_updates.push((
+                        meta.window_id,
+                        meta.rule_effects.animation_style,
+                        meta.rule_effects.no_anim,
+                    ));
                     (decision.action == WindowRuleAction::Ignore).then_some(hwnd)
                 })
                 .collect();
+            for (wid, anim_style, no_anim) in motion_updates {
+                self.controller
+                    .set_window_motion_override(wid, anim_style, no_anim);
+            }
             for hwnd in ignored_hwnds {
                 self.unmanage_window(hwnd, true, now_ns);
             }

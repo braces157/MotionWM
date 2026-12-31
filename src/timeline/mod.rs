@@ -1,4 +1,4 @@
-use crate::config::{Easing, MotionSection, RendererMode};
+use crate::config::{AnimationStyle, Easing, MotionSection, RendererMode};
 use crate::layout::{Rect, WindowId};
 
 /// What a motion is for. Each kind has its own duration.
@@ -124,18 +124,68 @@ impl Pose {
         Self { rect, alpha: 255 }
     }
 
-    /// 87% opening pop-in pose (6.5% inset per edge, alpha = 0).
+    /// Centered scaled pose (`percent` in `50..=99`, e.g. `87` -> 6.5% inset per edge).
     #[inline]
-    pub fn enter_popin(target: Rect) -> Self {
-        let dx = ((target.width as f64) * 0.065).round() as i32;
-        let dy = ((target.height as f64) * 0.065).round() as i32;
+    pub fn scaled_from_center(target: Rect, percent: u8, alpha: u8) -> Self {
+        let inset = (100.0 - f64::from(percent.clamp(50, 99))) / 200.0;
+        let dx = ((target.width as f64) * inset).round() as i32;
+        let dy = ((target.height as f64) * inset).round() as i32;
         let rect = Rect::new(
             target.x.saturating_add(dx),
             target.y.saturating_add(dy),
             target.width.saturating_sub(dx.saturating_mul(2)).max(1),
             target.height.saturating_sub(dy.saturating_mul(2)).max(1),
         );
-        Self { rect, alpha: 0 }
+        Self { rect, alpha }
+    }
+
+    /// 87% opening pop-in pose (6.5% inset per edge, alpha = 0).
+    #[inline]
+    pub fn enter_popin(target: Rect) -> Self {
+        Self::scaled_from_center(target, 87, 0)
+    }
+
+    /// Computes the starting pose for an entering window under `style`. Returns `None` for
+    /// `AnimationStyle::None` (instant placement).
+    pub fn enter_for_style(
+        target: Rect,
+        area: Rect,
+        style: AnimationStyle,
+        zoom_start_percent: u8,
+        from_top_edge: bool,
+    ) -> Option<Self> {
+        match style {
+            AnimationStyle::None => None,
+            AnimationStyle::PopIn => Some(Self::scaled_from_center(target, zoom_start_percent, 0)),
+            AnimationStyle::Zoom => Some(Self::scaled_from_center(target, zoom_start_percent, 255)),
+            AnimationStyle::Fade => Some(Self::new(target, 0)),
+            AnimationStyle::Slide => {
+                let (dx, dy) = slide_edge_delta(target, area, from_top_edge);
+                Some(Self::new(target, 0).shifted(dx, dy))
+            }
+        }
+    }
+
+    /// Computes the ending pose (`alpha = 0`) for a closing or hiding window under `style`.
+    /// Returns `None` for `AnimationStyle::None`.
+    pub fn exit_for_style(
+        target: Rect,
+        area: Rect,
+        style: AnimationStyle,
+        zoom_start_percent: u8,
+        to_top_edge: bool,
+    ) -> Option<Self> {
+        match style {
+            AnimationStyle::None => None,
+            AnimationStyle::PopIn | AnimationStyle::Zoom => {
+                Some(Self::scaled_from_center(target, zoom_start_percent, 0))
+            }
+            AnimationStyle::Fade => Some(Self::new(target, 0)),
+            AnimationStyle::Slide => {
+                let (dx, dy) = slide_edge_delta(target, area, to_top_edge);
+                Some(Self::new(target, 0).shifted(dx, dy))
+            }
+        }
     }
 
     #[inline]
@@ -171,6 +221,31 @@ impl Pose {
             rect: Rect::from_ltrb(left, top, right, bottom),
             alpha,
         }
+    }
+}
+
+/// Computes a brisk edge-slide offset toward the nearest display edge (or top edge for
+/// drop-down scratchpads) so `AnimationStyle::Slide` glides naturally into/out of place.
+fn slide_edge_delta(target: Rect, area: Rect, prefer_top: bool) -> (i32, i32) {
+    if prefer_top || area.is_empty() {
+        let dy = -(target.height / 4).clamp(36, 140);
+        return (0, dy);
+    }
+    let dl = (target.left() - area.left()).abs();
+    let dr = (area.right() - target.right()).abs();
+    let dt = (target.top() - area.top()).abs();
+    let db = (area.bottom() - target.bottom()).abs();
+    let min_d = dl.min(dr).min(dt).min(db);
+    let step_x = (target.width / 4).clamp(36, 140);
+    let step_y = (target.height / 4).clamp(36, 140);
+    if min_d == dl {
+        (-step_x, 0)
+    } else if min_d == dr {
+        (step_x, 0)
+    } else if min_d == dt {
+        (0, -step_y)
+    } else {
+        (0, step_y)
     }
 }
 
@@ -302,6 +377,15 @@ struct MotionTrack {
     is_on_top: bool,
     /// It belongs to a multi-window stack after this transition.
     is_stacked: bool,
+    /// Intentional opaque GPU zoom-in (`AnimationStyle::Zoom`) rather than a native reflow resize.
+    is_zoom_in: bool,
+    /// Explicitly snapped instant (`AnimationStyle::None` / `no_anim`), so interruption must not
+    /// carry forward an earlier mid-flight pose.
+    is_instant: bool,
+    /// Optional per-track duration override in nanoseconds (e.g. `close_ms` alongside sibling reflow).
+    duration_ns: Option<u64>,
+    /// Most recently sampled normalized progress `[0, 1]` for this specific track.
+    sampled_t: f64,
     /// The display that its strip belongs to.
     strip: Option<Rect>,
     /// It came into the motion on the way, and keeps its distance to this one.
@@ -538,13 +622,20 @@ impl MotionTimeline {
         }
     }
 
+    fn max_duration_ns(&self) -> u64 {
+        self.tracks
+            .iter()
+            .filter_map(|t| t.duration_ns)
+            .fold(self.duration_ns, u64::max)
+    }
+
     /// Holds the motion until its first image is there, at the latest until `launch_by_ns`.
     pub(crate) fn defer_launch(&mut self, launch_by_ns: u64) {
         if self.is_active() {
             // Keep a fixed watchdog bound meanwhile. Launch replaces it with the end of the
             // actual animation.
             self.phase = Phase::Deferred {
-                deadline_ns: launch_by_ns.saturating_add(self.duration_ns),
+                deadline_ns: launch_by_ns.saturating_add(self.max_duration_ns()),
             };
         }
     }
@@ -613,6 +704,9 @@ impl MotionTimeline {
         if self.is_deferred() {
             self.started_ns = launch_ns;
             self.sampled_t = 0.0;
+            for track in &mut self.tracks {
+                track.sampled_t = 0.0;
+            }
             self.composed_ns = None;
             self.phase = Phase::Running;
         }
@@ -626,7 +720,7 @@ impl MotionTimeline {
         let end_ns = match self.phase {
             Phase::Idle => return None,
             Phase::Deferred { deadline_ns } => deadline_ns,
-            Phase::Running => self.started_ns.saturating_add(self.duration_ns),
+            Phase::Running => self.started_ns.saturating_add(self.max_duration_ns()),
         };
         Some(end_ns / 1_000_000)
     }
@@ -650,8 +744,10 @@ impl MotionTimeline {
         self.tracks
             .iter()
             .find(|track| track.window == window)
-            .map_or(self.slide_curve, |track| track.curve)
-            .sample(self.sampled_t)
+            .map_or_else(
+                || self.slide_curve.sample(self.sampled_t),
+                |track| track.curve.sample(track.sampled_t),
+            )
     }
 
     #[cfg(windows)]
@@ -728,6 +824,49 @@ impl MotionTimeline {
         tracks.any(|t| t.window == window && t.is_stacked)
     }
 
+    /// Marks tracks that use intentional opaque GPU center-scaling (`AnimationStyle::Zoom`).
+    pub(crate) fn set_zoom_in(&mut self, zoom_in: impl Fn(WindowId) -> bool) {
+        for track in &mut self.tracks {
+            track.is_zoom_in = zoom_in(track.window);
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn is_zoom_in(&self, window: WindowId) -> bool {
+        self.tracks
+            .iter()
+            .any(|t| t.window == window && t.is_zoom_in)
+    }
+
+    /// Snaps tracks marked instant (`AnimationStyle::None` / `no_anim`) directly to their target
+    /// pose so retargeting a mid-flight animation cannot keep animating them.
+    pub(crate) fn snap_instant(&mut self, is_instant: impl Fn(WindowId) -> bool) {
+        for track in &mut self.tracks {
+            if is_instant(track.window) {
+                track.start = track.end;
+                track.current = track.end;
+                track.is_instant = true;
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn is_instant(&self, window: WindowId) -> bool {
+        self.tracks
+            .iter()
+            .any(|t| t.window == window && t.is_instant)
+    }
+
+    /// Overrides the animation duration for a specific track (e.g. `close_ms` on a closing window
+    /// while neighboring siblings reflow with `reflow_or_swap_ms`).
+    pub(crate) fn set_track_duration_ns(&mut self, window: WindowId, duration_ns: u64) {
+        for track in &mut self.tracks {
+            if track.window == window {
+                track.duration_ns = Some(duration_ns);
+            }
+        }
+    }
+
     /// Where the windows of an unfinished motion are now, and where they are going.
     pub(crate) fn unfinished(
         &self,
@@ -740,8 +879,19 @@ impl MotionTimeline {
             .map(|t| (t.window, t.current, t.end))
     }
 
+    /// Effective workspace switch style, preserving legacy `workspace_easing = "glide"` fade.
+    pub(crate) fn workspace_style(&self) -> AnimationStyle {
+        if self.motion.workspace_style == AnimationStyle::Slide
+            && self.motion.workspace_easing == Easing::Glide
+        {
+            AnimationStyle::Fade
+        } else {
+            self.motion.workspace_style
+        }
+    }
+
     pub(crate) fn fades_workspaces(&self) -> bool {
-        self.motion.workspace_easing == Easing::Glide
+        self.workspace_style() == AnimationStyle::Fade
     }
 
     #[cfg(windows)]
@@ -764,6 +914,11 @@ impl MotionTimeline {
             .min(self.duration_ns / 4);
         self.started_ns = self.started_ns.saturating_add(delay);
         self.duration_ns -= delay;
+        for track in &mut self.tracks {
+            if let Some(d) = &mut track.duration_ns {
+                *d = d.saturating_sub(delay).max(1);
+            }
+        }
     }
 
     pub(crate) fn interrupted_slide(
@@ -781,7 +936,7 @@ impl MotionTimeline {
         match self.phase {
             Phase::Idle => false,
             Phase::Deferred { deadline_ns } => now_ns < deadline_ns,
-            Phase::Running => now_ns.saturating_sub(self.started_ns) < self.duration_ns,
+            Phase::Running => now_ns.saturating_sub(self.started_ns) < self.max_duration_ns(),
         }
     }
 
@@ -873,10 +1028,13 @@ impl MotionTimeline {
             else {
                 continue;
             };
+            if old.sampled_t >= 1.0 {
+                continue;
+            }
             if let Some((mag_sq, slope)) = Self::track_continuation_slope(
                 old,
-                self.duration_ns,
-                self.sampled_t,
+                old.duration_ns.unwrap_or(self.duration_ns),
+                old.sampled_t,
                 target,
                 duration_ns,
             ) && mag_sq > best_mag_sq
@@ -920,7 +1078,6 @@ impl MotionTimeline {
         self.redirected = preserve_prev;
         let prev_sliding = self.sliding;
         let prev_duration_ns = self.duration_ns;
-        let prev_sampled_t = self.sampled_t;
         let duration_ns = duration_ms.saturating_mul(1_000_000);
         let sliding = kind == TransitionKind::WorkspaceSwitch;
         let easing = if sliding {
@@ -976,6 +1133,10 @@ impl MotionTimeline {
             has_tile: false,
             is_on_top: false,
             is_stacked: false,
+            is_zoom_in: false,
+            is_instant: false,
+            duration_ns: None,
+            sampled_t: 0.0,
             strip: None,
             leader: None,
         }; 32];
@@ -1002,10 +1163,13 @@ impl MotionTimeline {
             let start = prev.map_or(target.start, |track| track.current);
             let curve = if per_track_continuation {
                 prev.and_then(|old| {
+                    if old.sampled_t >= 1.0 {
+                        return None;
+                    }
                     Self::track_continuation_slope(
                         old,
-                        prev_duration_ns,
-                        prev_sampled_t,
+                        old.duration_ns.unwrap_or(prev_duration_ns),
+                        old.sampled_t,
                         target,
                         duration_ns,
                     )
@@ -1026,6 +1190,10 @@ impl MotionTimeline {
                 has_tile: true,
                 is_on_top: false,
                 is_stacked: false,
+                is_zoom_in: false,
+                is_instant: false,
+                duration_ns: None,
+                sampled_t: 0.0,
                 strip: None,
                 leader: None,
             });
@@ -1051,24 +1219,42 @@ impl MotionTimeline {
     /// time is ahead of the command. Sampling must never retire the previous root.
     #[cfg(windows)]
     pub(crate) fn sync_composed_pose(&mut self, now_ns: u64, frame_ns: u64) {
-        if self.phase != Phase::Running || self.duration_ns == 0 || frame_ns < self.started_ns {
+        if self.phase != Phase::Running || self.max_duration_ns() == 0 || frame_ns < self.started_ns
+        {
             return;
         }
         if self.is_before_deadline(now_ns) {
             self.composed_ns = Some(frame_ns);
         }
-        self.sampled_t = ((frame_ns - self.started_ns) as f64 / self.duration_ns as f64).min(1.0);
+        let elapsed = frame_ns - self.started_ns;
+        self.sampled_t = if self.duration_ns == 0 {
+            1.0
+        } else {
+            (elapsed as f64 / self.duration_ns as f64).min(1.0)
+        };
         for track in &mut self.tracks {
-            track.current =
-                Pose::interpolate(track.start, track.end, track.curve.sample(self.sampled_t));
+            let track_dur = track.duration_ns.unwrap_or(self.duration_ns);
+            let track_t = if track_dur == 0 {
+                1.0
+            } else {
+                (elapsed as f64 / track_dur as f64).min(1.0)
+            };
+            track.sampled_t = track_t;
+            track.current = Pose::interpolate(track.start, track.end, track.curve.sample(track_t));
         }
     }
 
     #[cfg(windows)]
-    fn adjusted_curve(&self, curve: SlideCurve, delay: u64, duration_ns: u64) -> SlideCurve {
+    fn adjusted_curve(
+        &self,
+        curve: SlideCurve,
+        delay: u64,
+        base_duration_ns: u64,
+        duration_ns: u64,
+    ) -> SlideCurve {
         match curve {
-            SlideCurve::Continuation(m) if delay != 0 && self.duration_ns != 0 => {
-                SlideCurve::Continuation(m * duration_ns as f64 / self.duration_ns as f64)
+            SlideCurve::Continuation(m) if delay != 0 && base_duration_ns != 0 => {
+                SlideCurve::Continuation(m * duration_ns as f64 / base_duration_ns as f64)
             }
             curve => curve,
         }
@@ -1087,7 +1273,7 @@ impl MotionTimeline {
         let duration_ns = self.duration_ns - delay;
         // Preserve the wall-clock deadline and incoming pixels/second velocity
         // when DComp already composed a frame ahead of the redirect command.
-        let curve = self.adjusted_curve(self.slide_curve, delay, duration_ns);
+        let curve = self.adjusted_curve(self.slide_curve, delay, self.duration_ns, duration_ns);
         Some(SlideTiming {
             start_ns: self.started_ns.saturating_add(delay),
             duration_ns,
@@ -1105,13 +1291,15 @@ impl MotionTimeline {
     pub(crate) fn track_resize_timing(&self, window: WindowId) -> Option<SlideTiming> {
         let base = self.resize_timing()?;
         let delay = base.start_ns.saturating_sub(self.started_ns);
-        let track_curve = self
-            .tracks
-            .iter()
-            .find(|track| track.window == window)
-            .map_or(self.slide_curve, |track| track.curve);
+        let track = self.tracks.iter().find(|track| track.window == window);
+        let track_curve = track.map_or(self.slide_curve, |t| t.curve);
+        let track_base_ns = track
+            .and_then(|t| t.duration_ns)
+            .unwrap_or(self.duration_ns);
+        let duration_ns = track_base_ns.saturating_sub(delay).max(1);
         Some(SlideTiming {
-            curve: self.adjusted_curve(track_curve, delay, base.duration_ns),
+            duration_ns,
+            curve: self.adjusted_curve(track_curve, delay, track_base_ns, duration_ns),
             ..base
         })
     }
@@ -1266,22 +1454,33 @@ impl MotionTimeline {
     /// Performs ZERO heap allocations once `out` has capacity >= `tracks.len()`.
     pub fn evaluate_frame(&mut self, now_ns: u64, out: &mut Vec<EvaluatedTrack>) -> FrameStatus {
         out.clear();
-        let (t, done) = match self.phase {
+        let (sample, done) = match self.phase {
             Phase::Idle => return FrameStatus::Idle,
-            Phase::Deferred { .. } => (0.0, false),
+            Phase::Deferred { .. } => (0, false),
             Phase::Running => {
                 // Prediction changes the pose only. The actual clock controls completion.
                 let elapsed = now_ns.saturating_sub(self.started_ns);
                 let sample = elapsed.saturating_add(self.slide_lead_ns.unwrap_or(0));
-                let t = (sample as f64 / self.duration_ns as f64).min(1.0);
-                (t, elapsed >= self.duration_ns)
+                let max_dur = self.max_duration_ns();
+                (sample, elapsed >= max_dur)
             }
         };
-        self.sampled_t = t;
+        self.sampled_t = if self.duration_ns == 0 {
+            1.0
+        } else {
+            (sample as f64 / self.duration_ns as f64).min(1.0)
+        };
 
         let mut dirty_count = 0usize;
         for track in &mut self.tracks {
-            let next_pose = Pose::interpolate(track.start, track.end, track.curve.sample(t));
+            let track_dur = track.duration_ns.unwrap_or(self.duration_ns);
+            let track_t = if track_dur == 0 {
+                1.0
+            } else {
+                (sample as f64 / track_dur as f64).min(1.0)
+            };
+            track.sampled_t = track_t;
+            let next_pose = Pose::interpolate(track.start, track.end, track.curve.sample(track_t));
             let dirty = track.last_committed != Some(next_pose);
             track.current = next_pose;
             if dirty {

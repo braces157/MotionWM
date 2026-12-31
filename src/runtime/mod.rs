@@ -150,6 +150,7 @@ pub mod live {
         drag_pointer: Option<(i32, i32)>,
         identity_at_open: WindowIdentity,
         float_options: Option<(bool, bool, bool)>,
+        rule_effects: crate::rules::RuleEffects,
         had_caption: bool,
         bar_meta: BarWindowMeta,
     }
@@ -197,6 +198,7 @@ pub mod live {
             window_id: WindowId,
             win: crate::win32::DiscoveredWindow,
             float_options: Option<(bool, bool, bool)>,
+            rule_effects: crate::rules::RuleEffects,
         ) {
             self.hwnd_by_win.insert(window_id, hwnd);
             self.by_hwnd.insert(
@@ -207,6 +209,7 @@ pub mod live {
                     drag_pointer: None,
                     identity_at_open: win.identity.clone(),
                     float_options,
+                    rule_effects,
                     had_caption: Win32Backend::window_has_caption(hwnd),
                     bar_meta: BarWindowMeta {
                         process_name: win.identity.process_name,
@@ -835,9 +838,28 @@ pub mod live {
 
         pub(super) fn sync_border_overlays(&mut self) {
             let appearance = &self.config.appearance;
-            if !appearance.has_any_border() || appearance.border_width == 0 {
+            let want_borders = appearance.has_any_border() && appearance.border_width > 0;
+            let want_shadows = appearance.shadows_enabled
+                && (appearance.focused_shadow_opacity > 0
+                    || appearance.unfocused_shadow_opacity > 0);
+            let want_backdrops = appearance.backdrop != crate::config::BackdropStyle::None
+                || self.windows.by_hwnd.values().any(|m| {
+                    m.rule_effects
+                        .backdrop
+                        .is_some_and(|b| b != crate::config::BackdropStyle::None)
+                });
+            if !want_borders && !want_shadows && !want_backdrops {
                 self.controller.backend_mut().clear_border_overlays();
                 return;
+            }
+            if !want_borders {
+                self.controller.backend_mut().clear_border_overlays_only();
+            }
+            if !want_backdrops {
+                self.controller.backend_mut().clear_backdrop_overlays();
+            }
+            if !want_shadows {
+                self.controller.backend_mut().clear_shadow_overlays();
             }
             if self.controller.model().is_paused()
                 || self.renderer.is_actively_visible()
@@ -849,16 +871,28 @@ pub mod live {
             }
             let model = self.controller.model();
             let dragging = model.dragging_window();
+            let focused_win = model.focused_window();
             let highlighted = self
                 .focus
                 .hover
-                .highlighted(model.focused_window(), appearance.hover_highlight_active());
+                .highlighted(focused_win, appearance.hover_highlight_active());
             let mut placements = Vec::with_capacity(16);
             model.collect_visible_placements(&mut placements);
 
             let width_logical_px = appearance.border_width;
             let radius_logical_px = appearance.effective_border_radius_logical_px();
-            let mut targets = Vec::with_capacity(placements.len());
+            let corners = appearance.effective_window_corner_style();
+            let dark_theme = !appearance.windows_light_theme;
+            let focused_shadow_rgb =
+                crate::config::parse_hex_rgb(&appearance.focused_shadow_hex).unwrap_or([0, 0, 0]);
+            let unfocused_shadow_rgb =
+                crate::config::parse_hex_rgb(&appearance.unfocused_shadow_hex).unwrap_or([0, 0, 0]);
+            let mut border_targets =
+                Vec::with_capacity(if want_borders { placements.len() } else { 0 });
+            let mut backdrop_targets =
+                Vec::with_capacity(if want_backdrops { placements.len() } else { 0 });
+            let mut shadow_targets =
+                Vec::with_capacity(if want_shadows { placements.len() } else { 0 });
             for p in placements {
                 if dragging == Some(p.window) {
                     continue;
@@ -887,23 +921,81 @@ pub mod live {
                     .extended_frame_bounds(fp.hwnd)
                     .filter(|r| !r.is_empty())
                     .unwrap_or(p.rect);
-                let stacked = model.tab_members(p.window).len() > 1;
-                let is_highlighted = highlighted == Some(p.window);
-                let rgb = appearance
-                    .active_border_hex(is_highlighted, stacked)
-                    .and_then(crate::config::parse_hex_rgb)
-                    .map(|fallback| self.controller.backend().border_rgb(fp).unwrap_or(fallback));
-                if let Some(rgb) = rgb {
-                    targets.push(crate::win32::border_overlay::BorderOverlayTarget {
-                        fp,
-                        bounds,
-                        rgb,
-                        width_logical_px,
-                        radius_logical_px,
-                    });
+                let is_focused = focused_win == Some(p.window);
+                if want_borders {
+                    let stacked = model.tab_members(p.window).len() > 1;
+                    let is_highlighted = highlighted == Some(p.window);
+                    let rgb = appearance
+                        .active_border_hex(is_highlighted, stacked)
+                        .and_then(crate::config::parse_hex_rgb)
+                        .map(|fallback| {
+                            self.controller.backend().border_rgb(fp).unwrap_or(fallback)
+                        });
+                    if let Some(rgb) = rgb {
+                        border_targets.push(crate::win32::border_overlay::BorderOverlayTarget {
+                            fp,
+                            bounds,
+                            rgb,
+                            width_logical_px,
+                            radius_logical_px,
+                        });
+                    }
+                }
+                if want_backdrops {
+                    let effective_backdrop =
+                        meta.rule_effects.backdrop.unwrap_or(appearance.backdrop);
+                    // Use actual applied window opacity so app-owned translucent windows get blur
+                    // even at configured 100%, while apps that stay opaque incur zero overlay cost.
+                    if effective_backdrop != crate::config::BackdropStyle::None
+                        && Win32Backend::opacity(fp.hwnd) < u8::MAX
+                    {
+                        backdrop_targets.push(crate::win32::backdrop::BackdropOverlayTarget {
+                            fp,
+                            bounds,
+                            style: effective_backdrop,
+                            corners,
+                            dark_theme,
+                        });
+                    }
+                }
+                if want_shadows
+                    && !meta.rule_effects.no_shadow
+                    && !rect_covers_display(model, p.rect, p.monitor)
+                {
+                    let (rgb, opacity) = if is_focused {
+                        (focused_shadow_rgb, appearance.focused_shadow_opacity)
+                    } else {
+                        (unfocused_shadow_rgb, appearance.unfocused_shadow_opacity)
+                    };
+                    if opacity > 0 {
+                        shadow_targets.push(crate::win32::shadow_overlay::ShadowOverlayTarget {
+                            fp,
+                            bounds,
+                            rgb,
+                            opacity,
+                            radius_logical_px: appearance.shadow_radius,
+                            offset_x_logical_px: appearance.shadow_offset_x,
+                            offset_y_logical_px: appearance.shadow_offset_y,
+                            corner_radius_logical_px: radius_logical_px,
+                        });
+                    }
                 }
             }
-            self.controller.backend_mut().sync_border_overlays(&targets);
+            if want_borders {
+                self.controller
+                    .backend_mut()
+                    .sync_border_overlays(&border_targets);
+            }
+            if want_backdrops {
+                self.controller
+                    .backend_mut()
+                    .sync_backdrop_overlays(&backdrop_targets);
+            }
+            if want_shadows {
+                self.controller
+                    .backend_mut()
+                    .sync_shadow_overlays(&shadow_targets);
+            }
         }
     }
 
@@ -916,6 +1008,20 @@ pub mod live {
         for meta in by_hwnd.values() {
             decorate(controller, meta, highlighted, config);
         }
+    }
+
+    fn rect_covers_display(model: &WorkspaceModel, rect: Rect, monitor: usize) -> bool {
+        let Some(spec) = model.monitor_spec(monitor) else {
+            return false;
+        };
+        let covers = |bounds: Rect| {
+            !bounds.is_empty()
+                && rect.left() <= bounds.left() + 2
+                && rect.top() <= bounds.top() + 2
+                && rect.right() >= bounds.right() - 2
+                && rect.bottom() >= bounds.bottom() - 2
+        };
+        covers(spec.work_rect) || covers(spec.monitor_rect)
     }
 
     fn tile_covers_monitor(model: &WorkspaceModel, window: WindowId, monitor: usize) -> bool {
@@ -980,17 +1086,36 @@ pub mod live {
         }
     }
 
+    pub(super) fn effective_backdrop_for_window(
+        model: &WorkspaceModel,
+        window: WindowId,
+        rule_backdrop: Option<crate::config::BackdropStyle>,
+        appearance: &crate::config::AppearanceSection,
+    ) -> crate::config::BackdropStyle {
+        let Some(managed) = model.window(window) else {
+            return crate::config::BackdropStyle::None;
+        };
+        if matches!(
+            managed.mode,
+            WindowMode::NativeFullscreen { .. } | WindowMode::Fullscreen { .. }
+        ) {
+            return crate::config::BackdropStyle::None;
+        }
+        rule_backdrop.unwrap_or(appearance.backdrop)
+    }
+
     fn decorate(
         controller: &mut Controller<Win32Backend>,
         meta: &ManagedMeta,
         highlighted: Option<WindowId>,
         config: &MotionConfig,
     ) {
-        if matches!(
-            controller.model().window(meta.window_id).map(|w| w.mode),
-            Some(WindowMode::NativeFullscreen { .. })
-        ) {
+        let Some(managed) = controller.model().window(meta.window_id) else {
+            return;
+        };
+        if matches!(managed.mode, WindowMode::NativeFullscreen { .. }) {
             controller.backend_mut().restore_style(meta.fingerprint);
+            controller.backend_mut().clear_backdrop(meta.fingerprint);
             let _ = controller.backend_mut().apply_decorations(
                 meta.fingerprint,
                 None,
@@ -1038,6 +1163,15 @@ pub mod live {
             appearance.border_width == 0,
             appearance.effective_window_corner_style(),
         );
+        let backdrop = effective_backdrop_for_window(
+            controller.model(),
+            meta.window_id,
+            meta.rule_effects.backdrop,
+            &config.appearance,
+        );
+        controller
+            .backend_mut()
+            .apply_backdrop(meta.fingerprint, backdrop);
     }
 
     fn reapply_visible_bounds(

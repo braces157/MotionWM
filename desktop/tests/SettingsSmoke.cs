@@ -330,14 +330,16 @@ static class SettingsSmoke
                 "rounded_corners", "custom_border_radius", "grouped_borders", "light_mode_borders",
                 "stack_tabs", "stack_bar_height", "stack_bar_rounded", "stack_bar_bg_hex",
                 "stack_bar_active_bg_hex", "stack_bar_hover_bg_hex", "stack_bar_text_hex",
+                "shadows_enabled", "backdrop",
                 "focused_opacity", "unfocused_opacity",
                 "hover_highlight", "hide_title_bars", "hide_taskbar", "hide_inactive_workspace_windows", "enabled",
                 "trusted_clients", "add_zebar", "browse_bar", "remove_bar" });
             f.Navigate(2);
             checkTips(new[] { "enabled", "follow_windows", "renderer", "workspace_easing",
-                "window_easing", "workspace_switch_ms", "move_and_follow_ms", "monitor_transfer_ms",
-                "open_ms", "small_adjustment_ms", "reflow_or_swap_ms", "swap_ms", "border_ms",
-                "gpu_surface_cache", "adaptive_repaint_protection" });
+                "window_easing", "open_style", "close_style", "move_style", "workspace_style",
+                "scratchpad_style", "zoom_start_percent", "workspace_switch_ms", "move_and_follow_ms",
+                "monitor_transfer_ms", "open_ms", "close_ms", "small_adjustment_ms", "reflow_or_swap_ms",
+                "swap_ms", "border_ms", "gpu_surface_cache", "adaptive_repaint_protection" });
             f.Navigate(3);
             checkTips(new[] { "focus_follows_cursor", "mouse_follows_focus", "drag_with_win",
                 "resize_step_percent", "floating_move_step_percent",
@@ -615,6 +617,16 @@ static class SettingsSmoke
             f.Navigate(1);
             Find<NumericUpDown>(f, "stack_bar_height").Value = 30;
             Find<CheckBox>(f, "stack_bar_rounded").Checked = false;
+            Find<CheckBox>(f, "shadows_enabled").Checked = true;
+            f.Navigate(1);
+            checkTips(new[] { "shadow_radius", "shadow_offset_x", "shadow_offset_y",
+                "focused_shadow_hex", "focused_shadow_opacity", "unfocused_shadow_hex", "unfocused_shadow_opacity" });
+            Find<NumericUpDown>(f, "shadow_radius").Value = 24;
+            Find<NumericUpDown>(f, "shadow_offset_x").Value = -4;
+            Find<NumericUpDown>(f, "shadow_offset_y").Value = 8;
+            Find<NumericUpDown>(f, "focused_shadow_opacity").Value = 55;
+            Find<NumericUpDown>(f, "unfocused_shadow_opacity").Value = 20;
+            Find<ComboBox>(f, "backdrop").SelectedIndex = 1;
             Find<CheckBox>(f, "hide_taskbar").Checked = true;
             Find<CheckBox>(f, "hide_inactive_workspace_windows").Checked = true;
             Check(f.AddTrustedBar(@"C:\Program Files\glzr.io\Zebar\zebar.exe") &&
@@ -636,7 +648,14 @@ static class SettingsSmoke
             Check(f.AddTrustedBar(@"C:\Program Files\glzr.io\Zebar\zebar.exe"),
                 "re-adding trusted bar succeeds for validation");
             f.Navigate(2);
+            Find<ComboBox>(f, "open_style").SelectedIndex = 1;
+            Find<ComboBox>(f, "close_style").SelectedIndex = 2;
+            Find<ComboBox>(f, "move_style").SelectedIndex = 1;
+            Find<ComboBox>(f, "workspace_style").SelectedIndex = 2;
+            Find<ComboBox>(f, "scratchpad_style").SelectedIndex = 3;
+            Find<NumericUpDown>(f, "zoom_start_percent").Value = 85;
             Find<NumericUpDown>(f, "workspace_switch_ms").Value = 177;
+            Find<NumericUpDown>(f, "close_ms").Value = 160;
             f.Navigate(3);
             Check(CueOf(Find<TextBox>(f, "tiled_resize_step")) == "2%" &&
                 CueOf(Find<TextBox>(f, "floating_resize_step")) == "2%" &&
@@ -680,9 +699,23 @@ static class SettingsSmoke
                 doc.Get("appearance","light_focused_border_hex","") == "#1e66f5" &&
                 doc.Get("appearance","stack_bar_height","") == "30" &&
                 doc.Get("appearance","stack_bar_rounded","") == "false" &&
+                doc.Get("appearance","shadows_enabled","") == "true" &&
+                doc.Get("appearance","shadow_radius","") == "24" &&
+                doc.Get("appearance","shadow_offset_x","") == "-4" &&
+                doc.Get("appearance","shadow_offset_y","") == "8" &&
+                doc.Get("appearance","focused_shadow_opacity","") == "55" &&
+                doc.Get("appearance","unfocused_shadow_opacity","") == "20" &&
+                doc.Get("appearance","backdrop","") == "mica" &&
                 doc.Get("appearance","hide_taskbar","") == "true" &&
                 doc.Get("appearance","hide_inactive_workspace_windows","") == "true" &&
+                doc.Get("motion","open_style","") == "zoom" &&
+                doc.Get("motion","close_style","") == "fade" &&
+                doc.Get("motion","move_style","") == "zoom" &&
+                doc.Get("motion","workspace_style","") == "fade" &&
+                doc.Get("motion","scratchpad_style","") == "popin" &&
+                doc.Get("motion","zoom_start_percent","") == "85" &&
                 doc.Get("motion","workspace_switch_ms","") == "177" &&
+                doc.Get("motion","close_ms","") == "160" &&
                 doc.Get("layout","mouse_follows_focus","") == "true" &&
                 doc.Get("input","drag_with_win","") == "false" &&
                 doc.Get("input","resize_step_percent","") == "4" &&

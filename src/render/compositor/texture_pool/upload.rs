@@ -235,6 +235,19 @@ impl GpuTexturePool {
             .ok()
     }
 
+    pub fn lookup_latest_for_close(
+        &mut self,
+        window: WindowId,
+        width: i32,
+        height: i32,
+        scale: SnapshotScale,
+    ) -> Option<(GpuTextureMeta, Rc<Picture>)> {
+        let (meta, handle) = self
+            .core
+            .lookup_latest_for_close(window, width, height, scale)?;
+        Some((*meta, Rc::clone(&handle.surface)))
+    }
+
     pub fn lookup_detailed(
         &mut self,
         window: WindowId,

@@ -285,6 +285,7 @@ fn rules_engine_excludes_shell_wincast_lab_and_validates_user_rules() {
         title_equals: None,
         title_contains: None,
         patterns: Default::default(),
+        effects: Default::default(),
         action: WindowRuleAction::Ignore,
     };
     assert!(RuleEngine::with_builtin_defaults(vec![bad]).is_err());
@@ -327,6 +328,7 @@ fn tile_rule_overrides_fixed_size_default_but_cannot_capture_excluded_processes(
         title_equals: None,
         title_contains: None,
         patterns: Default::default(),
+        effects: Default::default(),
         action: WindowRuleAction::Tile,
     }])
     .unwrap();
@@ -401,6 +403,7 @@ fn game_ignore_rules_exe_normalization_extra_matchers_and_inaccessible_fallback(
             title_equals: None,
             title_contains: None,
             patterns: Default::default(),
+            effects: Default::default(),
             action: WindowRuleAction::Float {
                 centered: true,
                 topmost: false,
@@ -417,6 +420,7 @@ fn game_ignore_rules_exe_normalization_extra_matchers_and_inaccessible_fallback(
             title_equals: None,
             title_contains: None,
             patterns: Default::default(),
+            effects: Default::default(),
             action: WindowRuleAction::Ignore,
         },
         WindowRule {
@@ -429,6 +433,7 @@ fn game_ignore_rules_exe_normalization_extra_matchers_and_inaccessible_fallback(
             title_equals: None,
             title_contains: None,
             patterns: Default::default(),
+            effects: Default::default(),
             action: WindowRuleAction::Ignore,
         },
         WindowRule {
@@ -441,6 +446,7 @@ fn game_ignore_rules_exe_normalization_extra_matchers_and_inaccessible_fallback(
             title_equals: Some("Game Launcher".to_owned()),
             title_contains: None,
             patterns: Default::default(),
+            effects: Default::default(),
             action: WindowRuleAction::Ignore,
         },
     ];
@@ -491,6 +497,7 @@ fn game_ignore_rules_exe_normalization_extra_matchers_and_inaccessible_fallback(
         title_equals: None,
         title_contains: None,
         patterns: Default::default(),
+        effects: Default::default(),
         action: WindowRuleAction::Ignore,
     }])
     .unwrap();
@@ -523,6 +530,7 @@ fn game_ignore_rules_exe_normalization_extra_matchers_and_inaccessible_fallback(
             title_equals: None,
             title_contains: None,
             patterns: Default::default(),
+            effects: Default::default(),
             action: WindowRuleAction::Ignore,
         },
         WindowRule {
@@ -535,6 +543,7 @@ fn game_ignore_rules_exe_normalization_extra_matchers_and_inaccessible_fallback(
             title_equals: None,
             title_contains: None,
             patterns: Default::default(),
+            effects: Default::default(),
             action: WindowRuleAction::Ignore,
         },
         WindowRule {
@@ -547,6 +556,7 @@ fn game_ignore_rules_exe_normalization_extra_matchers_and_inaccessible_fallback(
             title_equals: None,
             title_contains: None,
             patterns: Default::default(),
+            effects: Default::default(),
             action: WindowRuleAction::Ignore,
         },
     ] {
@@ -910,6 +920,7 @@ fn search_shell_never_enters_tiling_while_settings_tiles_and_its_overlays_stay_i
             title_equals: None,
             title_contains: None,
             patterns: Default::default(),
+            effects: Default::default(),
             action,
         }])
         .unwrap();

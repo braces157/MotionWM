@@ -418,13 +418,14 @@ fn cmd_recover(unless_running: bool) -> ExitCode {
             changed = backend.restore_styles();
         }
         println!(
-            "Recovery complete ({}): attempted={}, restored={}, skipped_stale={}, failed={}, taskbar_restored={}, unrestored_styles={changed}",
+            "Recovery complete ({}): attempted={}, restored={}, skipped_stale={}, failed={}, taskbar_restored={}, backdrops_restored={}, unrestored_styles={changed}",
             path.display(),
             report.attempted,
             report.restored,
             report.skipped_stale,
             report.failed,
-            report.taskbar_restored
+            report.taskbar_restored,
+            report.backdrops_restored
         );
         if session_running {
             println!(

@@ -145,12 +145,65 @@ pub(crate) mod win_sched {
     use super::*;
     use windows::Win32::Foundation::E_FAIL;
     use windows::Win32::Graphics::DirectComposition::{
-        COMPOSITION_FRAME_ID_CREATED, COMPOSITION_FRAME_STATS, DCompositionGetFrameId,
-        DCompositionGetStatistics, IDCompositionAnimation, IDCompositionDesktopDevice,
-        IDCompositionEffectGroup,
+        COMPOSITION_FRAME_ID_CREATED, COMPOSITION_FRAME_STATS, IDCompositionAnimation,
+        IDCompositionDesktopDevice, IDCompositionEffectGroup,
     };
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
     use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
-    use windows::core::Result;
+    use windows::core::{HRESULT, Result, s, w};
+
+    type GetFrameIdFn = unsafe extern "system" fn(i32, *mut u64) -> HRESULT;
+    type GetStatisticsFn = unsafe extern "system" fn(
+        u64,
+        *mut COMPOSITION_FRAME_STATS,
+        u32,
+        *mut std::ffi::c_void,
+        *mut u32,
+    ) -> HRESULT;
+
+    fn dcomp_get_frame_id(kind: i32) -> Option<u64> {
+        use std::sync::OnceLock;
+        static FN: OnceLock<Option<GetFrameIdFn>> = OnceLock::new();
+        let func = (*FN.get_or_init(|| unsafe {
+            let module = GetModuleHandleW(w!("dcomp.dll"))
+                .or_else(|_| LoadLibraryW(w!("dcomp.dll")))
+                .ok()?;
+            let proc = GetProcAddress(module, s!("DCompositionGetFrameId"))?;
+            Some(std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                GetFrameIdFn,
+            >(proc))
+        }))?;
+        let mut id = 0u64;
+        unsafe { func(kind, &mut id) }.is_ok().then_some(id)
+    }
+
+    fn dcomp_get_statistics(frame_id: u64, stats: &mut COMPOSITION_FRAME_STATS) -> bool {
+        use std::sync::OnceLock;
+        static FN: OnceLock<Option<GetStatisticsFn>> = OnceLock::new();
+        let Some(func) = *FN.get_or_init(|| unsafe {
+            let module = GetModuleHandleW(w!("dcomp.dll"))
+                .or_else(|_| LoadLibraryW(w!("dcomp.dll")))
+                .ok()?;
+            let proc = GetProcAddress(module, s!("DCompositionGetStatistics"))?;
+            Some(std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                GetStatisticsFn,
+            >(proc))
+        }) else {
+            return false;
+        };
+        unsafe {
+            func(
+                frame_id,
+                stats,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        }
+        .is_ok()
+    }
 
     use crate::timeline::SlideTiming;
 
@@ -203,7 +256,7 @@ pub(crate) mod win_sched {
     impl FirstFrame {
         /// The last frame that Windows has begun, if it tells.
         pub(crate) fn last_begun() -> Option<u64> {
-            unsafe { DCompositionGetFrameId(COMPOSITION_FRAME_ID_CREATED) }.ok()
+            dcomp_get_frame_id(COMPOSITION_FRAME_ID_CREATED.0)
         }
 
         /// Commits, and finds out which frame gets that.
@@ -223,7 +276,9 @@ pub(crate) mod win_sched {
         /// frame have begun then.
         pub(crate) fn shows_qpc(self) -> Option<i64> {
             let mut frame = COMPOSITION_FRAME_STATS::default();
-            unsafe { DCompositionGetStatistics(self.0, &mut frame, 0, None, None) }.ok()?;
+            if !dcomp_get_statistics(self.0, &mut frame) {
+                return None;
+            }
             Some(frame.targetTime as i64)
         }
     }

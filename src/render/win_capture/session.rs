@@ -4,6 +4,7 @@
 //! itself goes away. So each of these calls gets a thread of its own, which nobody waits for.
 
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
@@ -16,11 +17,15 @@ use windows::{
         DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat},
         SizeInt32,
     },
+    Wdk::System::SystemServices::RtlGetVersion,
     Win32::{
         Foundation::HWND,
-        System::WinRT::{
-            Direct3D11::CreateDirect3D11DeviceFromDXGIDevice,
-            Graphics::Capture::IGraphicsCaptureItemInterop,
+        System::{
+            SystemInformation::OSVERSIONINFOW,
+            WinRT::{
+                Direct3D11::CreateDirect3D11DeviceFromDXGIDevice,
+                Graphics::Capture::IGraphicsCaptureItemInterop,
+            },
         },
         UI::WindowsAndMessaging::{IsWindow, IsWindowVisible},
     },
@@ -31,6 +36,18 @@ use super::RoInitGuard;
 use crate::model::HandleFingerprint;
 use crate::render::d3d11::D3d11Context;
 use crate::win32::{PlatformBackend, Win32Backend};
+
+/// Whether the OS supports `GraphicsCaptureSession::SetIsBorderRequired(false)` (build 20348+).
+fn supports_borderless_capture() -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        let mut version = OSVERSIONINFOW {
+            dwOSVersionInfoSize: size_of::<OSVERSIONINFOW>() as u32,
+            ..Default::default()
+        };
+        unsafe { RtlGetVersion(&mut version) }.is_ok() && version.dwBuildNumber >= 20348
+    })
+}
 
 /// How long Windows is left alone with a window that has gone. For 25 ms after that, an
 /// attempt to end its capture can last forever.
@@ -153,8 +170,13 @@ impl Capture {
             format,
             startup: Duration::ZERO,
         };
-        // Windows would draw a yellow border around the window. Then rather no capture.
-        capture.session.SetIsBorderRequired(false).ok()?;
+        // Windows 11 (build 20348+) can suppress the yellow capture border; keep aborting if
+        // disabling it fails there, and only ignore the error on older Windows 10 builds.
+        if supports_borderless_capture() {
+            capture.session.SetIsBorderRequired(false).ok()?;
+        } else {
+            let _ = capture.session.SetIsBorderRequired(false);
+        }
         let _ = capture.session.SetIsCursorCaptureEnabled(false);
         capture.session.StartCapture().ok()?;
         capture.startup = begun.elapsed();

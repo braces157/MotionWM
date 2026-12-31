@@ -15,18 +15,42 @@ pub enum ClockWaitResult {
 }
 
 /// Waits for the Windows compositor clock (`DCompositionWaitForCompositorClock`) off the UI thread.
+/// Resolves dynamically so Windows 10 (pre-22000) loads cleanly and falls back to `DwmFlush`.
 #[cfg(windows)]
 pub fn wait_for_compositor_clock(timeout_ms: u32) -> ClockWaitResult {
-    use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
-    use windows::Win32::Graphics::DirectComposition::DCompositionWaitForCompositorClock;
+    use std::sync::OnceLock;
+    use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows::Win32::Graphics::Dwm::DwmFlush;
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+    use windows::core::{s, w};
 
-    let res = unsafe { DCompositionWaitForCompositorClock(None, timeout_ms) };
-    if res == WAIT_OBJECT_0.0 {
+    type WaitFn = unsafe extern "system" fn(u32, *const HANDLE, u32) -> u32;
+    static WAIT_FN: OnceLock<Option<WaitFn>> = OnceLock::new();
+    let func = *WAIT_FN.get_or_init(|| unsafe {
+        let module = GetModuleHandleW(w!("dcomp.dll"))
+            .or_else(|_| LoadLibraryW(w!("dcomp.dll")))
+            .ok()?;
+        let proc = GetProcAddress(module, s!("DCompositionWaitForCompositorClock"))?;
+        Some(std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            WaitFn,
+        >(proc))
+    });
+
+    if let Some(wait) = func {
+        let res = unsafe { wait(0, std::ptr::null(), timeout_ms) };
+        if res == WAIT_OBJECT_0.0 {
+            ClockWaitResult::Tick
+        } else if res == WAIT_TIMEOUT.0 {
+            ClockWaitResult::TimedOut
+        } else {
+            ClockWaitResult::Signaled
+        }
+    } else if unsafe { DwmFlush() }.is_ok() {
         ClockWaitResult::Tick
-    } else if res == WAIT_TIMEOUT.0 {
-        ClockWaitResult::TimedOut
     } else {
-        ClockWaitResult::Signaled
+        std::thread::sleep(std::time::Duration::from_millis(timeout_ms.min(16) as u64));
+        ClockWaitResult::Tick
     }
 }
 
@@ -37,10 +61,31 @@ pub fn wait_for_compositor_clock(timeout_ms: u32) -> ClockWaitResult {
 }
 
 /// Requests or releases Windows compositor clock boost during active animations.
+/// Resolves dynamically so Windows 10 (pre-22000) loads cleanly.
 #[cfg(windows)]
 pub fn set_compositor_clock_boost(enable: bool) -> bool {
-    use windows::Win32::Graphics::DirectComposition::DCompositionBoostCompositorClock;
-    unsafe { DCompositionBoostCompositorClock(enable) }.is_ok()
+    use std::sync::OnceLock;
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+    use windows::core::{HRESULT, s, w};
+
+    type BoostFn = unsafe extern "system" fn(i32) -> HRESULT;
+    static BOOST_FN: OnceLock<Option<BoostFn>> = OnceLock::new();
+    let func = *BOOST_FN.get_or_init(|| unsafe {
+        let module = GetModuleHandleW(w!("dcomp.dll"))
+            .or_else(|_| LoadLibraryW(w!("dcomp.dll")))
+            .ok()?;
+        let proc = GetProcAddress(module, s!("DCompositionBoostCompositorClock"))?;
+        Some(std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            BoostFn,
+        >(proc))
+    });
+
+    if let Some(boost) = func {
+        unsafe { boost(i32::from(enable)) }.is_ok()
+    } else {
+        false
+    }
 }
 
 #[cfg(not(windows))]

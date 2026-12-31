@@ -161,7 +161,7 @@ impl WorkspaceModel {
             return Err(LayoutError::InvalidMonitor(dst_mon).into());
         }
         let was_in_special = self.scratchpad.is_in_special(id);
-        let active_pin = !was_in_special && managed.mode.is_pinned();
+        let active_pin = !was_in_special && managed.mode.is_active_pin();
         let workspace = if active_pin && !follow {
             (self.monitors[dst_mon].active_workspace + 1) as u8
         } else {

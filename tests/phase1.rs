@@ -1846,6 +1846,55 @@ fn phase1_round3_pin_stash_and_special_guards() {
     .unwrap();
     assert_eq!(m.focused_window(), Some(WindowId(1)));
 
+    // Saved-pinned fullscreen (and minimized) windows are NOT active floating pins, so a
+    // non-following cross-monitor send must honor the requested destination workspace (2).
+    m.open_window(WindowId(3), Some(fp(3)), Some(0), Some(1), None)
+        .unwrap();
+    CommandDispatcher::dispatch(
+        &mut m,
+        ManagerCommand::FocusWindow {
+            window: WindowId(3),
+        },
+        5,
+    )
+    .unwrap();
+    CommandDispatcher::dispatch(&mut m, ManagerCommand::TogglePin, 6).unwrap();
+    CommandDispatcher::dispatch(&mut m, ManagerCommand::ToggleFullscreen, 7).unwrap();
+    assert!(!m.is_pinned(WindowId(3)));
+    assert!(m.has_pinned_state(WindowId(3)));
+    CommandDispatcher::dispatch(
+        &mut m,
+        ManagerCommand::SendToWorkspace {
+            monitor: Some(1),
+            workspace: 2,
+        },
+        8,
+    )
+    .unwrap();
+    assert_eq!(m.window(WindowId(3)).unwrap().monitor, 1);
+    assert_eq!(
+        m.window(WindowId(3)).unwrap().workspace,
+        2,
+        "saved-pinned fullscreen send must land on requested workspace 2, not active workspace 1"
+    );
+    assert!(matches!(
+        m.window(WindowId(3)).unwrap().mode,
+        WindowMode::Fullscreen {
+            previous_was_floating: true,
+            ..
+        }
+    ));
+    CommandDispatcher::dispatch(
+        &mut m,
+        ManagerCommand::SwitchWorkspace {
+            monitor: Some(1),
+            workspace: 2,
+        },
+        9,
+    )
+    .unwrap();
+    assert!(visible(&m).iter().any(|p| p.window == WindowId(3)));
+
     // 2. Stashing the sole window on workspace 3 in Niri and switching to workspace 1 (shrinking
     //    the workspace list) must not panic in stack_members / tab_members / stack_bar_height.
     let cfg_niri = MotionConfig::from_toml_str(

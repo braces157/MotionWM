@@ -1,7 +1,11 @@
 use super::*;
 
 impl WindowMode {
-    pub(super) fn is_pinned(&self) -> bool {
+    pub(super) fn is_active_pin(&self) -> bool {
+        matches!(self, Self::Floating { pinned: true, .. })
+    }
+
+    pub(super) fn has_pinned_state(&self) -> bool {
         matches!(
             self,
             Self::Floating { pinned: true, .. }
@@ -139,12 +143,14 @@ impl WorkspaceModel {
     pub fn is_pinned(&self, id: WindowId) -> bool {
         self.windows
             .get(&id)
-            .is_some_and(|w| matches!(w.mode, WindowMode::Floating { pinned: true, .. }))
+            .is_some_and(|w| w.mode.is_active_pin())
     }
 
     /// Whether this window is pinned or preserves a pinned flag across minimize/fullscreen.
     pub fn has_pinned_state(&self, id: WindowId) -> bool {
-        self.windows.get(&id).is_some_and(|w| w.mode.is_pinned())
+        self.windows
+            .get(&id)
+            .is_some_and(|w| w.mode.has_pinned_state())
     }
 
     /// Toggles global pinning on the focused window. Tiled windows float first so they can stay

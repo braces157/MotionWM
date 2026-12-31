@@ -207,7 +207,7 @@ impl Session {
         let mut detached_pins: HashMap<WindowId, (WindowMode, Rect)> = HashMap::new();
         for screen in &detached {
             for (&old_id, &mode) in &screen.modes {
-                if mode.is_pinned()
+                if mode.is_active_pin()
                     && let Some(&live_id) = ids.get(&old_id)
                 {
                     detached_pins.insert(live_id, (mode, screen.area));
@@ -249,7 +249,7 @@ impl Session {
                 }
                 above = true;
             }
-            let target_ws = if w.mode.is_pinned() {
+            let target_ws = if w.mode.is_active_pin() {
                 next.active_workspace(index).unwrap()
             } else if routed.contains(&w.id) {
                 w.workspace
@@ -680,7 +680,7 @@ impl Session {
             .pinned_from_tiling
             .into_iter()
             .filter_map(|old| ids.get(&old).copied())
-            .filter(|&id| next.is_pinned(id))
+            .filter(|&id| next.has_pinned_state(id))
             .collect();
         true
     }
@@ -750,14 +750,14 @@ impl Disconnected {
             if w.mode.has_float() && home.spec.dpi != next.monitors[index].spec.dpi {
                 w.min_size = None;
             }
-            let fallback_ws = if w.mode.is_pinned() {
+            let active_pin = w.mode.is_active_pin();
+            let fallback_ws = if active_pin {
                 next.active_workspace(index).unwrap()
             } else {
                 w.workspace
             };
             let ws = home.workspaces.get(usize::from(w.workspace - 1));
-            let above =
-                w.mode.is_pinned() || ws.is_some_and(|ws| ws.above_fullscreen.contains(&w.id));
+            let above = active_pin || ws.is_some_and(|ws| ws.above_fullscreen.contains(&w.id));
             next.append_unmatched(w, index, fallback_ws, home.usable_rect, above);
         }
         // Preserve shown unnamed and named scratchpad memberships for surviving windows that
@@ -957,7 +957,7 @@ fn restore_fallback_scratchpads(
     }
     for &old in pinned_from_tiling {
         if let Some(&id) = ids.get(&old)
-            && next.is_pinned(id)
+            && next.has_pinned_state(id)
             && !next.pinned_from_tiling.contains(&id)
         {
             next.pinned_from_tiling.push(id);

@@ -1358,15 +1358,10 @@ impl<B: PlatformBackend> Controller<B> {
         }
 
         for (window, fp) in incoming_minimized {
-            if !self.backend.is_window_valid(fp) {
+            if !self.backend.is_window_valid(fp) || self.backend.set_cloaked(fp, false).is_ok() {
                 released.push(fp);
-            } else if let Err(err) = self.backend.set_cloaked(fp, false) {
-                self.misplaced.note(window, fp, now_ms);
-                if !matches!(err, PlatformError::NoAnswer(_)) {
-                    placement_error.get_or_insert(err);
-                }
             } else {
-                released.push(fp);
+                self.misplaced.note(window, fp, now_ms);
             }
         }
         for (window, fp) in to_cloak {

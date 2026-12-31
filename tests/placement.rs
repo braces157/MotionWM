@@ -196,7 +196,6 @@ impl PlatformBackend for MockBackend {
         } else if w.owns_shell_cloak {
             w.shell_cloaked = false;
             w.owns_shell_cloak = false;
-            w.hidden = false;
         } else {
             w.shell_cloaked = false;
             w.hidden = false;

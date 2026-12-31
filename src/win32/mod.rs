@@ -649,9 +649,7 @@ impl Win32Backend {
             if !self.preserve_cloak_marker {
                 shell::clear_marker(hwnd);
             }
-            if visible {
-                return Ok(());
-            }
+            return Ok(());
         } else if visible
             && state == DWM_CLOAKED_SHELL
             && Self::process_name_from_toolhelp(fp.pid).is_some_and(|name| {

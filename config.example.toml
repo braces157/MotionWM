@@ -172,8 +172,10 @@ bind_addr = "127.0.0.1:6123"
 always_run_as_admin = false
 
 [updates]
-# Check GitHub Releases for a newer MotionWM when the tray starts.
+# Check GitHub Releases for a newer MotionWM when the tray starts and periodically while running.
 check_on_startup = true
+# Automatically download, verify, and install newer releases on installed copies.
+auto_install = true
 
 # Example application rules (Caelestia, Wincast, League of Legends / Riot, and MotionWM lab
 # surfaces are already excluded by built-in safety rules).

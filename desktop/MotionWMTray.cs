@@ -14,6 +14,9 @@ sealed class MotionWMTray : ApplicationContext
     const int ErrFileNotFound = unchecked((int)0x80070002);
     const int ErrPathNotFound = unchecked((int)0x80070003);
     const int ErrAccessDenied = unchecked((int)0x80070005);
+    const int StartupUpdateDelayMs = 5000;
+    const int PeriodicUpdateCheckMs = 4 * 60 * 60 * 1000;
+    const int DeferredUpdateRetryMs = 30 * 1000;
 
     enum StartupTaskState { Missing, Disabled, Enabled }
     enum UpdateOp { Idle, Checking, Downloading, Launching }
@@ -38,6 +41,7 @@ sealed class MotionWMTray : ApplicationContext
     readonly MenuItem installUpdate = new MenuItem();
     readonly MenuItem checkUpdates = new MenuItem("Check for updates");
     readonly System.Windows.Forms.Timer rest = new System.Windows.Forms.Timer { Interval = 10000 };
+    readonly System.Windows.Forms.Timer updateTimer = new System.Windows.Forms.Timer { Interval = StartupUpdateDelayMs };
     readonly bool syncStartup;
     readonly string startupWarning;
     CancellationTokenSource updateCts = new CancellationTokenSource();
@@ -46,6 +50,10 @@ sealed class MotionWMTray : ApplicationContext
     RegisteredWaitHandle resume, leave, reloadWait;
     Task session;
     UpdateInfo availableUpdate;
+    UpdateInfo deferredAutoUpdate;
+    string autoInstallAttemptedTag;
+    string lastNotifiedTag;
+    string deferredNoticeTag;
     UpdateOp updateOp = UpdateOp.Idle;
     Process activeInstaller;
     string activeInstallerTempDir;
@@ -297,7 +305,7 @@ sealed class MotionWMTray : ApplicationContext
         });
         menu.MenuItems.Add("Edit config", EditConfig);
         installUpdate.Visible = false;
-        installUpdate.Click += delegate { InstallUpdate(availableUpdate); };
+        installUpdate.Click += delegate { InstallUpdate(availableUpdate, false); };
         checkUpdates.Click += delegate { CheckForUpdates(true); };
         menu.MenuItems.Add(installUpdate);
         menu.MenuItems.Add(checkUpdates);
@@ -323,7 +331,7 @@ sealed class MotionWMTray : ApplicationContext
             if (updateBalloonShown && availableUpdate != null && updateOp == UpdateOp.Idle && !IsInstallerAlive() && !exiting && !reloading)
             {
                 updateBalloonShown = false;
-                InstallUpdate(availableUpdate);
+                InstallUpdate(availableUpdate, false);
             }
         };
         EventHandler ready = null;
@@ -361,8 +369,8 @@ sealed class MotionWMTray : ApplicationContext
                 ShowBalloon(5000, "MotionWM", this.startupWarning, ToolTipIcon.Warning, false);
             StartSession();
             Task.Run(delegate { AutoUpdater.CleanupOldDownloads(); });
-            if (AutoUpdater.ReadCheckOnStartup(Config))
-                ScheduleStartupUpdateCheck();
+            updateTimer.Tick += OnUpdateTimerTick;
+            updateTimer.Start();
         };
         Application.Idle += ready;
     }
@@ -414,22 +422,51 @@ sealed class MotionWMTray : ApplicationContext
             ShowBalloon(5000, "MotionWM session failed", failure + "\n" + Config, ToolTipIcon.Error, false);
     }
 
-    async void ScheduleStartupUpdateCheck()
+    void OnUpdateTimerTick(object sender, EventArgs args)
     {
-        try
-        {
-            await Task.Delay(5000, updateCts.Token);
-        }
-        catch (OperationCanceledException)
-        {
-            return;
-        }
-        catch (ObjectDisposedException)
-        {
-            return;
-        }
         if (exiting || reloading) return;
-        CheckForUpdates(false);
+        if (deferredAutoUpdate != null)
+        {
+            if (updateOp == UpdateOp.Idle && !IsInstallerAlive())
+            {
+                if (!AutoUpdater.ReadCheckOnStartup(Config) || !AutoUpdater.ReadAutoInstall(Config))
+                {
+                    deferredAutoUpdate = null;
+                    updateTimer.Interval = PeriodicUpdateCheckMs;
+                    return;
+                }
+                if (!AutoUpdater.IsSettingsInUse(Application.StartupPath))
+                {
+                    UpdateInfo pending = deferredAutoUpdate;
+                    deferredAutoUpdate = null;
+                    updateTimer.Interval = PeriodicUpdateCheckMs;
+                    if (AutoUpdater.CanAutoInstall(Application.StartupPath, pending))
+                    {
+                        autoInstallAttemptedTag = pending.Tag;
+                        InstallUpdate(pending, true);
+                        return;
+                    }
+                }
+            }
+            return;
+        }
+        updateTimer.Interval = PeriodicUpdateCheckMs;
+        if (AutoUpdater.ReadCheckOnStartup(Config))
+            CheckForUpdates(false);
+    }
+
+    void DeferAutoUpdate(UpdateInfo target)
+    {
+        deferredAutoUpdate = target;
+        if (updateTimer.Interval != DeferredUpdateRetryMs)
+            updateTimer.Interval = DeferredUpdateRetryMs;
+        if (deferredNoticeTag != target.Tag)
+        {
+            deferredNoticeTag = target.Tag;
+            ShowBalloon(5000, "MotionWM " + target.Tag + " is available",
+                "Close MotionWM Settings to install automatically, or choose Install update in the tray menu.",
+                ToolTipIcon.Info, true);
+        }
     }
 
     void ShowBalloon(int ms, string title, string text, ToolTipIcon icon, bool isUpdate)
@@ -505,9 +542,26 @@ sealed class MotionWMTray : ApplicationContext
             bool autoInstall = AutoUpdater.CanAutoInstall(Application.StartupPath, offered);
             if (!manual)
             {
-                ShowBalloon(5000, "MotionWM " + offered.Tag + " is available",
-                    autoInstall ? "Click here or choose Install update in the tray menu." : "Click here to open the release page.",
-                    ToolTipIcon.Info, true);
+                if (autoInstall && AutoUpdater.ReadAutoInstall(Config) && autoInstallAttemptedTag != offered.Tag)
+                {
+                    if (AutoUpdater.IsSettingsInUse(Application.StartupPath))
+                    {
+                        DeferAutoUpdate(offered);
+                    }
+                    else
+                    {
+                        deferredAutoUpdate = null;
+                        autoInstallAttemptedTag = offered.Tag;
+                        InstallUpdate(offered, true);
+                    }
+                }
+                else if (lastNotifiedTag != offered.Tag)
+                {
+                    lastNotifiedTag = offered.Tag;
+                    ShowBalloon(5000, "MotionWM " + offered.Tag + " is available",
+                        autoInstall ? "Click here or choose Install update in the tray menu." : "Click here to open the release page.",
+                        ToolTipIcon.Info, true);
+                }
             }
             else
             {
@@ -516,12 +570,17 @@ sealed class MotionWMTray : ApplicationContext
                     (autoInstall ? "Download, verify, and install it now?" : "Open the release page on GitHub?"),
                     "MotionWM Update", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
                 if (answer == DialogResult.Yes && !exiting && !reloading && updateOp == UpdateOp.Idle && !IsInstallerAlive())
-                    InstallUpdate(offered);
+                    InstallUpdate(offered, false);
             }
         }
         else if (result.Status == UpdateCheckStatus.UpToDate)
         {
             availableUpdate = null;
+            if (deferredAutoUpdate != null)
+            {
+                deferredAutoUpdate = null;
+                updateTimer.Interval = PeriodicUpdateCheckMs;
+            }
             RefreshUpdateMenu();
             if (manual)
                 ShowBalloon(5000, "MotionWM is up to date",
@@ -535,12 +594,18 @@ sealed class MotionWMTray : ApplicationContext
         }
     }
 
-    async void InstallUpdate(UpdateInfo target)
+    async void InstallUpdate(UpdateInfo target, bool automatic)
     {
         if (exiting || reloading || updateOp != UpdateOp.Idle || IsInstallerAlive() || target == null) return;
         updateBalloonShown = false;
+        if (!automatic && deferredAutoUpdate != null)
+        {
+            deferredAutoUpdate = null;
+            updateTimer.Interval = PeriodicUpdateCheckMs;
+        }
         if (!AutoUpdater.CanAutoInstall(Application.StartupPath, target))
         {
+            if (automatic) return;
             if (!AutoUpdater.IsAllowedUrl(target.ReleaseUrl))
             {
                 ShowBalloon(5000, "Update failed", "The update release address is not allowed.", ToolTipIcon.Error, false);
@@ -558,6 +623,20 @@ sealed class MotionWMTray : ApplicationContext
             }
             return;
         }
+        if (AutoUpdater.IsSettingsInUse(Application.StartupPath))
+        {
+            if (automatic)
+            {
+                autoInstallAttemptedTag = null;
+                DeferAutoUpdate(target);
+            }
+            else
+            {
+                ShowBalloon(5000, "Cannot install update",
+                    "Close the MotionWM settings window, then try again.", ToolTipIcon.Warning, false);
+            }
+            return;
+        }
         updateOp = UpdateOp.Downloading;
         RefreshUpdateMenu();
         CancellationToken token = updateCts.Token;
@@ -565,12 +644,30 @@ sealed class MotionWMTray : ApplicationContext
         bool launched = false;
         try
         {
-            ShowBalloon(5000, "Downloading MotionWM " + target.Tag,
+            ShowBalloon(5000,
+                automatic ? "Updating MotionWM to " + target.Tag : "Downloading MotionWM " + target.Tag,
                 "MotionWM will restart once the download is verified.", ToolTipIcon.Info, false);
             verified = await AutoUpdater.DownloadAndVerifyInstallerAsync(target, token);
-            if (exiting || token.IsCancellationRequested)
+            if (exiting || reloading || token.IsCancellationRequested)
             {
                 verified.DeleteArtifacts();
+                if (reloading && automatic && autoInstallAttemptedTag == target.Tag)
+                    autoInstallAttemptedTag = null;
+                return;
+            }
+            if (AutoUpdater.IsSettingsInUse(Application.StartupPath))
+            {
+                verified.DeleteArtifacts();
+                if (automatic)
+                {
+                    autoInstallAttemptedTag = null;
+                    DeferAutoUpdate(target);
+                }
+                else
+                {
+                    ShowBalloon(5000, "Cannot install update",
+                        "Close the MotionWM settings window, then try again.", ToolTipIcon.Warning, false);
+                }
                 return;
             }
             updateOp = UpdateOp.Launching;
@@ -582,13 +679,15 @@ sealed class MotionWMTray : ApplicationContext
         catch (OperationCanceledException)
         {
             if (!launched && verified != null) verified.DeleteArtifacts();
-            if (!exiting)
+            if (reloading && automatic && autoInstallAttemptedTag == target.Tag)
+                autoInstallAttemptedTag = null;
+            if (!exiting && !reloading)
                 ShowBalloon(5000, "Update failed", "The update download was cancelled.", ToolTipIcon.Error, false);
         }
         catch (Exception ex)
         {
             if (!launched && verified != null) verified.DeleteArtifacts();
-            if (!exiting)
+            if (!exiting && !reloading)
                 ShowBalloon(5000, "Update failed", ex.Message, ToolTipIcon.Error, false);
         }
         finally
@@ -1241,6 +1340,8 @@ sealed class MotionWMTray : ApplicationContext
             if (leave != null) leave.Unregister(null);
             if (reloadWait != null) reloadWait.Unregister(null);
             if (shortcut != null) shortcut.Dispose();
+            updateTimer.Stop();
+            updateTimer.Dispose();
             rest.Dispose();
             tray.Dispose();
             menu.Dispose();

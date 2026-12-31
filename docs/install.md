@@ -10,21 +10,22 @@ MotionWM also keeps the colors of your apps in `%LOCALAPPDATA%\MotionWM`, and th
 
 An update or removal first asks the running copy to restore your windows and exit. If MotionWM runs as administrator or was built before 0.1.0, that is not possible. Choose **Exit** in the tray yourself, then run the installer again.
 
-To go back to an older version, run its installer. An older version does not start if the configuration has something that it does not know. Before you go back to older versions, remove `[app]`. Before you go back to 0.2.2 or earlier, remove `[updates]`. Before you go back to 0.1.2, also remove `[hyprland.bindings]` and `[niri.bindings]`, and shortcuts for commands that came with 0.2.0.
+To go back to an older version, run its installer. An older version does not start if the configuration has something that it does not know. Before you go back to 0.2.6 or earlier, remove `auto_install` from `[updates]`. Before you go back to 0.2.5 or earlier, also remove `[app]`. Before you go back to 0.2.2 or earlier, remove `[updates]`. Before you go back to 0.1.2, also remove `[hyprland.bindings]` and `[niri.bindings]`, and shortcuts for commands that came with 0.2.0.
 
 ## Updates
 
-MotionWM checks GitHub Releases when the tray starts and notifies you when a newer version is out. You can also check at any time with **Check for updates** in the tray menu. If an update is available, click the notification or choose **Install update** in the tray menu. MotionWM downloads the installer and `SHA256SUMS.txt` from that release and starts the installer only when the file's SHA-256 matches the checksum, so a damaged or replaced download stays unopened. The installer then closes MotionWM, replaces the files and starts the tray again.
+MotionWM checks GitHub Releases shortly after the tray starts and periodically while running (every 4 hours). You can also check at any time with **Check for updates** in the tray menu.
 
-For a portable ZIP copy, clicking the notification or choosing **Download update** opens the release page on GitHub so you can download the new ZIP. Choose **Exit** in the tray menu and close Settings if it is open, then unpack the new ZIP over your existing copy and start `MotionWMTray.exe` again. Your configuration in `%APPDATA%\MotionWM` stays as it is.
+On an installed copy, when a newer release with an installer and `SHA256SUMS.txt` is found, MotionWM automatically downloads the installer, verifies its SHA-256 checksum, and runs the silent installer to close MotionWM, replace the files, and start the tray again. This works both normally and when running as administrator for your user account (preserving administrator privileges without a UAC prompt). If **MotionWM Settings** is open, automatic installation waits until you close it.
 
-MotionWM does not run the installer automatically when it is running as administrator. Clicking the notification or choosing **Download update** then opens the release page instead, so you can exit MotionWM and run the installer yourself.
+For a portable ZIP copy (or an elevated copy installed under a different Windows user profile), clicking the notification or choosing **Download update** opens the release page on GitHub so you can download the new ZIP. Choose **Exit** in the tray menu and close Settings if it is open, then unpack the new ZIP over your existing copy and start `MotionWMTray.exe` again. Your configuration in `%APPDATA%\MotionWM` stays as it is.
 
-To turn the startup check off, clear **Check for updates on startup** under **Settings → Input**, or set this in `%APPDATA%\MotionWM\config.toml`:
+To keep update notifications without installing automatically, clear **Install updates automatically** under **Settings → Input** (or set `auto_install = false`). To turn automatic checks off completely, clear **Check for updates automatically** (or set `check_on_startup = false`) in `%APPDATA%\MotionWM\config.toml`:
 
 ```toml
 [updates]
 check_on_startup = false
+auto_install = false
 ```
 
 You can still update by hand at any time by running the installer from the release page.

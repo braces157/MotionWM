@@ -407,7 +407,58 @@ static class AutoUpdater
 
     public static bool CanAutoInstall(string startupDir, UpdateInfo update)
     {
-        return update != null && update.HasInstaller && IsInstalledCopy(startupDir) && !IsElevated();
+        string localAppData = null;
+        try { localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData); }
+        catch (Exception) { }
+        return CanAutoInstall(startupDir, update, IsElevated(), localAppData);
+    }
+
+    internal static bool CanAutoInstall(string startupDir, UpdateInfo update, bool elevated, string localAppData)
+    {
+        if (update == null || !update.HasInstaller || !IsInstalledCopy(startupDir)) return false;
+        if (elevated && !IsUnderDirectory(startupDir, localAppData)) return false;
+        return true;
+    }
+
+    internal static bool IsUnderDirectory(string childPath, string parentPath)
+    {
+        if (String.IsNullOrEmpty(childPath) || String.IsNullOrEmpty(parentPath)) return false;
+        try
+        {
+            string child = Path.GetFullPath(childPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string parent = Path.GetFullPath(parentPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (child.Length == 0 || parent.Length == 0) return false;
+            if (String.Equals(child, parent, StringComparison.OrdinalIgnoreCase)) return true;
+            return child.StartsWith(parent + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    public static bool IsSettingsInUse(string startupDir)
+    {
+        if (String.IsNullOrEmpty(startupDir)) return false;
+        try
+        {
+            string settingsExe = Path.Combine(startupDir, "MotionWMSettings.exe");
+            if (!File.Exists(settingsExe)) return false;
+            using (new FileStream(settingsExe, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                return false;
+        }
+        catch (IOException)
+        {
+            return true;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return true;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
     }
 
     public static void CleanupOldDownloads()
@@ -452,13 +503,23 @@ static class AutoUpdater
 
     public static bool ReadCheckOnStartup(string configPath)
     {
-        if (String.IsNullOrEmpty(configPath)) return true;
-        bool result = true;
+        return ReadUpdatesBool(configPath, "check_on_startup", true);
+    }
+
+    public static bool ReadAutoInstall(string configPath)
+    {
+        return ReadUpdatesBool(configPath, "auto_install", true);
+    }
+
+    static bool ReadUpdatesBool(string configPath, string targetKey, bool defaultValue)
+    {
+        if (String.IsNullOrEmpty(configPath)) return defaultValue;
+        bool result = defaultValue;
         bool topLevel = true;
         bool inUpdates = false;
         try
         {
-            if (!File.Exists(configPath)) return true;
+            if (!File.Exists(configPath)) return defaultValue;
             foreach (string rawLine in File.ReadLines(configPath))
             {
                 string line = StripComment(rawLine).Trim();
@@ -483,7 +544,7 @@ static class AutoUpdater
                 if (inUpdates)
                 {
                     string key = Unquote(rawKey);
-                    if (String.Equals(key, "check_on_startup", StringComparison.OrdinalIgnoreCase))
+                    if (String.Equals(key, targetKey, StringComparison.OrdinalIgnoreCase))
                         TryParseTomlBool(value, ref result);
                 }
                 else if (topLevel)
@@ -494,20 +555,20 @@ static class AutoUpdater
                         string prefix = Unquote(rawKey.Substring(0, dot).Trim());
                         string suffix = Unquote(rawKey.Substring(dot + 1).Trim());
                         if (String.Equals(prefix, "updates", StringComparison.OrdinalIgnoreCase) &&
-                            String.Equals(suffix, "check_on_startup", StringComparison.OrdinalIgnoreCase))
+                            String.Equals(suffix, targetKey, StringComparison.OrdinalIgnoreCase))
                             TryParseTomlBool(value, ref result);
                     }
                     else if (String.Equals(Unquote(rawKey), "updates", StringComparison.OrdinalIgnoreCase) &&
                         value.Length >= 2 && value[0] == '{' && value[value.Length - 1] == '}')
                     {
-                        ParseUpdatesInlineTable(value.Substring(1, value.Length - 2), ref result);
+                        ParseUpdatesInlineTable(value.Substring(1, value.Length - 2), targetKey, ref result);
                     }
                 }
             }
         }
         catch (Exception)
         {
-            return true;
+            return defaultValue;
         }
         return result;
     }
@@ -518,7 +579,7 @@ static class AutoUpdater
         else if (String.Equals(value, "true", StringComparison.OrdinalIgnoreCase)) result = true;
     }
 
-    static void ParseUpdatesInlineTable(string body, ref bool result)
+    static void ParseUpdatesInlineTable(string body, string targetKey, ref bool result)
     {
         int start = 0;
         char quote = '\0';
@@ -553,7 +614,7 @@ static class AutoUpdater
                 int eq = FindUnquoted(entry, '=');
                 if (eq < 0) continue;
                 string key = Unquote(entry.Substring(0, eq).Trim());
-                if (String.Equals(key, "check_on_startup", StringComparison.OrdinalIgnoreCase))
+                if (String.Equals(key, targetKey, StringComparison.OrdinalIgnoreCase))
                     TryParseTomlBool(entry.Substring(eq + 1).Trim(), ref result);
             }
         }

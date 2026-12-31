@@ -327,7 +327,7 @@ static class SettingsSmoke
                 "tiled_resize_step", "floating_resize_step", "floating_move_step",
                 "tiled_resize_presets", "floating_resize_presets",
                 "route_launcher_to_cursor_monitor", "bare_win_message",
-                "check_on_startup", "always_run_as_admin" });
+                "check_on_startup", "auto_install", "always_run_as_admin" });
             f.Navigate(4);
             checkTips(new[] { "shown_style", "Win+Q", "reset_shortcuts" });
             var stylePicker = Find<Control>(f, "shown_style");
@@ -623,6 +623,7 @@ static class SettingsSmoke
             Find<TextBox>(f, "tiled_resize_presets").Text = "33%, 50%, 66%";
             Find<TextBox>(f, "floating_resize_presets").Text = "640px, 960px, 1280px";
             Find<CheckBox>(f, "check_on_startup").Checked = false;
+            Find<CheckBox>(f, "auto_install").Checked = false;
             Find<CheckBox>(f, "always_run_as_admin").Checked = true;
             Check(doc.Get("appearance","border_width","") == "3" &&
                 doc.Get("appearance","border_radius","") == "10" &&
@@ -643,9 +644,12 @@ static class SettingsSmoke
                 string.Join(",", doc.GetStringArray("input","floating_resize_presets")) == "640px,960px,1280px", "appearance, motion and input controls edit the expected fields");
             int updates = doc.Text.IndexOf("[updates]");
             int toggled = updates < 0 ? -1 : doc.Text.IndexOf("check_on_startup = false", updates);
+            int autoToggled = updates < 0 ? -1 : doc.Text.IndexOf("auto_install = false", updates);
             int next = updates < 0 ? -1 : doc.Text.IndexOf("\n[", updates + 1);
             Check(doc.Get("updates","check_on_startup","") == "false" && toggled > updates &&
                 (next < 0 || toggled < next), "the update toggle writes check_on_startup = false under [updates]");
+            Check(doc.Get("updates","auto_install","") == "false" && autoToggled > updates &&
+                (next < 0 || autoToggled < next), "the auto_install toggle writes auto_install = false under [updates]");
             int appSection = doc.Text.IndexOf("[app]");
             int adminToggled = appSection < 0 ? -1 : doc.Text.IndexOf("always_run_as_admin = true", appSection);
             int appNext = appSection < 0 ? -1 : doc.Text.IndexOf("\n[", appSection + 1);

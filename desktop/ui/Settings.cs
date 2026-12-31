@@ -111,7 +111,8 @@ namespace MotionWM.Desktop
             { "input.floating_resize_presets", "Optional comma-separated preset list for floating windows, e.g. 40%, 60%, 80% or 640px, 960px, 1280px." },
             { "input.route_launcher_to_cursor_monitor", "Open your launcher on the display where the mouse pointer currently sits." },
             { "input.bare_win_message", "Registered Windows message sent on a bare Left Win tap when a compatible launcher (such as Wincast) is running." },
-            { "updates.check_on_startup", "Check GitHub Releases for a newer MotionWM version when the tray icon starts." },
+            { "updates.check_on_startup", "Check GitHub Releases for a newer MotionWM version on startup and periodically while running." },
+            { "updates.auto_install", "Automatically download, verify, and install newer releases on installed copies without prompting." },
             { "app.always_run_as_admin", "Always open MotionWM with administrator privileges so it can manage and capture shortcuts in elevated windows (such as Task Manager). Reload the app after changing." }
         };
 
@@ -732,7 +733,8 @@ namespace MotionWM.Desktop
                     var launcher = new TextBox { Name = "bare_win_message", Text = document.Get("input", "bare_win_message", "Wincast_Toggle") };
                     launcher.TextChanged += delegate { Set("input", "bare_win_message", Document.Quote(launcher.Text)); };
                     Row("Left Win launcher message", launcher, 205, TipFor("input", "bare_win_message"));
-                    Toggle("updates", "check_on_startup", "Check for updates on startup", true);
+                    Toggle("updates", "check_on_startup", "Check for updates automatically", true);
+                    Toggle("updates", "auto_install", "Install updates automatically", true);
                     Toggle("app", "always_run_as_admin", "Always open as administrator", false);
                     break;
                 case ShortcutPage:

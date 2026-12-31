@@ -828,18 +828,21 @@ pub struct AppSection {
     pub always_run_as_admin: bool,
 }
 
-/// Automatic update checks of the tray.
+/// Automatic update checks and installs of the tray.
 #[derive(Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct UpdatesSection {
-    /// Checks GitHub Releases when the tray starts.
+    /// Checks GitHub Releases when the tray starts and periodically while running.
     pub check_on_startup: bool,
+    /// Automatically downloads, verifies, and installs newer releases on installed copies.
+    pub auto_install: bool,
 }
 
 impl Default for UpdatesSection {
     fn default() -> Self {
         Self {
             check_on_startup: true,
+            auto_install: true,
         }
     }
 }
@@ -1761,10 +1764,19 @@ mod tests {
     fn updates_section_defaults_to_checks_and_rejects_unknown_fields() {
         let default = MotionConfig::from_toml_str("").expect("empty config parses");
         assert!(default.updates.check_on_startup);
+        assert!(default.updates.auto_install);
 
-        let disabled = MotionConfig::from_toml_str("[updates]\ncheck_on_startup = false")
-            .expect("explicit false parses");
+        let disabled = MotionConfig::from_toml_str(
+            "[updates]\ncheck_on_startup = false\nauto_install = false",
+        )
+        .expect("explicit false parses");
         assert!(!disabled.updates.check_on_startup);
+        assert!(!disabled.updates.auto_install);
+
+        let notify_only = MotionConfig::from_toml_str("[updates]\nauto_install = false")
+            .expect("auto_install false parses");
+        assert!(notify_only.updates.check_on_startup);
+        assert!(!notify_only.updates.auto_install);
 
         assert!(MotionConfig::from_toml_str("[updates]\nunknown_option = true").is_err());
     }

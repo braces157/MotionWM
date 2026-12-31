@@ -187,6 +187,7 @@ impl WorkspaceModel {
                     self.pinned_from_tiling.push(id);
                 }
                 self.scratchpad.unnamed_shown.retain(|&w| w != id);
+                self.scratchpad.unnamed_order.retain(|&w| w != id);
             }
             WindowMode::Floating {
                 rect,
@@ -220,6 +221,7 @@ impl WorkspaceModel {
                     }
                     if next_pinned {
                         self.scratchpad.unnamed_shown.retain(|&w| w != id);
+                        self.scratchpad.unnamed_order.retain(|&w| w != id);
                     }
                 }
             }
@@ -287,6 +289,9 @@ impl WorkspaceModel {
         if self.is_in_special_workspace(id) {
             let area = self.special_area(managed.monitor);
             let gap = self.monitors[managed.monitor].inner_gap_px;
+            if matches!(managed.mode, WindowMode::Floating { .. }) {
+                self.leave_special_fullscreen(area, gap)?;
+            }
             let ws = &mut self.scratchpad.special.workspace;
             let new_mode = match managed.mode {
                 WindowMode::Tiling => {
@@ -299,6 +304,23 @@ impl WorkspaceModel {
                     ws.floating.retain(|&w| w != id);
                     ws.insert_tiled(id, area, gap)?;
                     WindowMode::Tiling
+                }
+                WindowMode::Fullscreen {
+                    previous_was_floating,
+                    floating,
+                } => {
+                    ws.forget_fullscreen(id);
+                    if previous_was_floating {
+                        if !ws.owns_slot(id) {
+                            ws.insert_tiled(id, area, gap)?;
+                        }
+                        WindowMode::Tiling
+                    } else {
+                        ws.remove_tiled(id);
+                        ws.floating.push(id);
+                        ws.focused_window = Some(id);
+                        WindowMode::restore_float(floating, area)
+                    }
                 }
                 other => other,
             };
@@ -322,6 +344,7 @@ impl WorkspaceModel {
             }
             self.pinned_from_tiling.retain(|&w| w != id);
             self.scratchpad.unnamed_shown.retain(|&w| w != id);
+            self.scratchpad.unnamed_order.retain(|&w| w != id);
         }
         let usable = self.monitors[managed.monitor].usable_rect;
         let gap = self.monitors[managed.monitor].inner_gap_px;
@@ -396,11 +419,24 @@ impl WorkspaceModel {
         ) {
             self.leave_fullscreen(managed.monitor, ws_idx)?;
         }
+        let pinned_others: Vec<WindowId> = self.monitors[managed.monitor].workspaces[ws_idx]
+            .floating
+            .iter()
+            .copied()
+            .filter(|&w| w != id && self.is_pinned(w))
+            .collect();
         let usable = self.monitors[managed.monitor].usable_rect;
         let gap = self.monitors[managed.monitor].inner_gap_px;
         let ws = &mut self.monitors[managed.monitor].workspaces[ws_idx];
 
         let new_mode = Self::apply_fullscreen_toggle(ws, id, managed.mode, usable, gap)?;
+        if matches!(new_mode, WindowMode::Fullscreen { .. }) {
+            for pin in pinned_others {
+                if !ws.above_fullscreen.contains(&pin) {
+                    ws.above_fullscreen.push(pin);
+                }
+            }
+        }
         ws.set_focus(Some(id));
 
         if let Some(entry) = self.windows.get_mut(&id) {
@@ -467,7 +503,11 @@ impl WorkspaceModel {
         Ok(new_mode)
     }
 
-    fn leave_special_fullscreen(&mut self, area: Rect, gap: i32) -> Result<(), ModelError> {
+    pub(super) fn leave_special_fullscreen(
+        &mut self,
+        area: Rect,
+        gap: i32,
+    ) -> Result<(), ModelError> {
         let Some(full) = self.scratchpad.special.workspace.fullscreen else {
             return Ok(());
         };

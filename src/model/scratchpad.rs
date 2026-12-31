@@ -23,7 +23,9 @@ pub(crate) struct SpecialWorkspaceState {
     #[serde(default)]
     pub(crate) workspace: AuthoritativeWorkspace,
     /// Minimized windows whose home is the special overlay workspace.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Kept in-memory across live display hotplugs; skipped on disk because startup discovery
+    /// intentionally ignores minimized windows.
+    #[serde(skip)]
     pub(crate) minimized: Vec<WindowId>,
 }
 
@@ -34,6 +36,9 @@ pub(crate) struct ScratchpadState {
     pub(crate) unnamed_stash: Vec<WindowId>,
     #[serde(default)]
     pub(crate) unnamed_shown: Vec<WindowId>,
+    /// Stable traversal ring across both shown and stashed unnamed scratchpads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) unnamed_order: Vec<WindowId>,
     #[serde(default)]
     pub(crate) named: BTreeMap<u16, NamedSlotState>,
     #[serde(default)]
@@ -81,6 +86,10 @@ impl ScratchpadState {
         let prev_shown = self.unnamed_shown.len();
         self.unnamed_shown.retain(|&w| w != id);
         touched |= self.unnamed_shown.len() != prev_shown;
+
+        let prev_order = self.unnamed_order.len();
+        self.unnamed_order.retain(|&w| w != id);
+        touched |= self.unnamed_order.len() != prev_order;
 
         if let Some(slot) = self.named_slot_of(id) {
             self.named.remove(&slot);
@@ -144,6 +153,9 @@ impl WorkspaceModel {
                 && !self.scratchpad.unnamed_stash.contains(&state.window)
             {
                 self.scratchpad.unnamed_stash.push(state.window);
+                if !self.scratchpad.unnamed_order.contains(&state.window) {
+                    self.scratchpad.unnamed_order.push(state.window);
+                }
             }
         }
     }
@@ -241,9 +253,14 @@ impl WorkspaceModel {
                 &mut tiles,
             );
             self.fit_native_minima(&mut tiles, ws);
+            let reserve_tabs = mon.has_tab_bars(ws);
             for mut tile in tiles {
                 if self.fills_screen(tile.window) {
                     tile.rect = mon.spec.monitor_rect;
+                } else if reserve_tabs {
+                    let h = mon.reserved_tab_height(ws, &tile);
+                    tile.rect.y += h;
+                    tile.rect.height -= h;
                 }
                 out.push(tile);
             }
@@ -434,6 +451,9 @@ impl WorkspaceModel {
         self.scratchpad.unnamed_shown.retain(|&w| w != id);
         self.scratchpad.unnamed_stash.retain(|&w| w != id);
         self.scratchpad.unnamed_stash.push(id);
+        if !self.scratchpad.unnamed_order.contains(&id) {
+            self.scratchpad.unnamed_order.push(id);
+        }
         if let Some(win) = self.windows.get_mut(&id) {
             win.mode = WindowMode::Floating {
                 rect,
@@ -468,6 +488,7 @@ impl WorkspaceModel {
         self.pinned_from_tiling.retain(|&w| w != window);
         self.scratchpad.unnamed_stash.retain(|&w| w != window);
         self.scratchpad.unnamed_shown.retain(|&w| w != window);
+        self.scratchpad.unnamed_order.retain(|&w| w != window);
         if let Some(old_slot) = self.scratchpad.named_slot_of(window)
             && old_slot != slot
         {
@@ -486,6 +507,9 @@ impl WorkspaceModel {
             && !self.scratchpad.unnamed_stash.contains(&displaced.window)
         {
             self.scratchpad.unnamed_stash.push(displaced.window);
+            if !self.scratchpad.unnamed_order.contains(&displaced.window) {
+                self.scratchpad.unnamed_order.push(displaced.window);
+            }
         }
         if show {
             self.show_floating_on_active(window, rect, centered, topmost);
@@ -655,7 +679,8 @@ impl WorkspaceModel {
         Ok(true)
     }
 
-    /// Rotates through unnamed scratchpad windows, stashing the active one and pulling the next.
+    /// Rotates through unnamed scratchpad windows in a stable ring covering both shown and
+    /// stashed members, stashing the active one and pulling the next in `reverse` or forward order.
     pub fn cycle_scratchpad(&mut self, reverse: bool) -> Result<(), ModelError> {
         self.scratchpad
             .unnamed_shown
@@ -663,15 +688,37 @@ impl WorkspaceModel {
         self.scratchpad
             .unnamed_stash
             .retain(|id| self.windows.contains_key(id));
-        let total = self.scratchpad.unnamed_shown.len() + self.scratchpad.unnamed_stash.len();
-        if total == 0 {
+        let mut present: Vec<WindowId> = self
+            .scratchpad
+            .unnamed_shown
+            .iter()
+            .chain(&self.scratchpad.unnamed_stash)
+            .copied()
+            .collect();
+        present.sort_by_key(|id| id.0);
+        present.dedup();
+        self.scratchpad
+            .unnamed_order
+            .retain(|id| present.contains(id));
+        for &id in self
+            .scratchpad
+            .unnamed_shown
+            .iter()
+            .chain(&self.scratchpad.unnamed_stash)
+        {
+            if !self.scratchpad.unnamed_order.contains(&id) {
+                self.scratchpad.unnamed_order.push(id);
+            }
+        }
+        let order = self.scratchpad.unnamed_order.clone();
+        if order.is_empty() {
             return Ok(());
         }
         let active_shown = self
             .focused_window()
             .filter(|id| self.scratchpad.unnamed_shown.contains(id))
             .or_else(|| self.scratchpad.unnamed_shown.last().copied());
-        if total == 1 {
+        if order.len() == 1 {
             if let Some(id) = active_shown {
                 self.focus_window(id)?;
             } else {
@@ -680,40 +727,19 @@ impl WorkspaceModel {
             return Ok(());
         }
         let target = if let Some(current) = active_shown {
-            if !self.scratchpad.unnamed_stash.is_empty() {
-                let next_id = if reverse {
-                    self.scratchpad.unnamed_stash.pop().unwrap()
-                } else {
-                    self.scratchpad.unnamed_stash.remove(0)
-                };
-                self.detach_from_workspace(current);
-                self.scratchpad.unnamed_shown.retain(|&w| w != current);
-                self.scratchpad.unnamed_stash.retain(|&w| w != current);
-                if reverse {
-                    self.scratchpad.unnamed_stash.insert(0, current);
-                } else {
-                    self.scratchpad.unnamed_stash.push(current);
-                }
-                if let Some(managed) = self.windows.get(&current).copied() {
-                    self.collapse_trailing_empty(managed.monitor);
-                }
-                next_id
+            let idx = order.iter().position(|&w| w == current).unwrap_or(0);
+            let next_idx = if reverse {
+                (idx + order.len() - 1) % order.len()
             } else {
-                let shown = &self.scratchpad.unnamed_shown;
-                let idx = shown.iter().position(|&w| w == current).unwrap_or(0);
-                let next_idx = if reverse {
-                    (idx + shown.len() - 1) % shown.len()
-                } else {
-                    (idx + 1) % shown.len()
-                };
-                let next_id = shown[next_idx];
-                self.hide_unnamed_window(current);
-                next_id
-            }
+                (idx + 1) % order.len()
+            };
+            let next_id = order[next_idx];
+            self.hide_unnamed_window(current);
+            next_id
         } else if reverse {
-            self.scratchpad.unnamed_stash.pop().unwrap()
+            *order.last().unwrap()
         } else {
-            self.scratchpad.unnamed_stash.remove(0)
+            order[0]
         };
         self.scratchpad.unnamed_stash.retain(|&w| w != target);
         self.scratchpad.unnamed_shown.retain(|&w| w != target);
@@ -801,6 +827,9 @@ impl WorkspaceModel {
             self.detach_from_workspace(id);
             let usable = self.monitors[target_mon].usable_rect;
             let gap = self.monitors[target_mon].inner_gap_px;
+            if !matches!(managed.mode, WindowMode::Floating { .. }) {
+                self.leave_fullscreen(target_mon, ws_idx)?;
+            }
             let ws = &mut self.monitors[target_mon].workspaces[ws_idx];
             match managed.mode {
                 WindowMode::Floating { .. } => {
@@ -828,6 +857,7 @@ impl WorkspaceModel {
         self.pinned_from_tiling.retain(|&w| w != id);
         self.scratchpad.unnamed_stash.retain(|&w| w != id);
         self.scratchpad.unnamed_shown.retain(|&w| w != id);
+        self.scratchpad.unnamed_order.retain(|&w| w != id);
         if let Some(slot) = self.scratchpad.named_slot_of(id) {
             self.scratchpad.named.remove(&slot);
         }
@@ -836,6 +866,9 @@ impl WorkspaceModel {
         let overlay_ws = (self.monitors[overlay_mon].active_workspace + 1) as u8;
         let special_area = self.special_area(overlay_mon);
         let gap = self.monitors[overlay_mon].inner_gap_px;
+        if !matches!(managed.mode, WindowMode::Floating { .. }) {
+            self.leave_special_fullscreen(special_area, gap)?;
+        }
         let src_usable = self.monitors[managed.monitor].usable_rect;
         let special_ws = &mut self.scratchpad.special.workspace;
         match managed.mode {
@@ -916,7 +949,7 @@ impl WorkspaceModel {
             .named
             .iter()
             .filter_map(|(&slot, state)| {
-                if state.hidden || Some(state.window) == new_focus {
+                if state.hidden || Some(state.window) == new_focus || self.is_pinned(state.window) {
                     return None;
                 }
                 let auto_hide = self

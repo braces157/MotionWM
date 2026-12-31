@@ -424,7 +424,7 @@ impl AuthoritativeWorkspace {
     }
 
     /// Moves the focused column along the strip, or the focused tile within its column.
-    fn move_on_strip(&mut self, direction: Direction) -> bool {
+    pub(super) fn move_on_strip(&mut self, direction: Direction) -> bool {
         let (axis, behind) = direction.along();
         let Some(index) = self.focused_tile() else {
             return false;

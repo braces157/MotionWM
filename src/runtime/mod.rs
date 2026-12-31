@@ -297,7 +297,7 @@ pub mod live {
         focus: FocusTracker,
         activity: Activity,
         pending_hides: PendingHides,
-        pending_scratchpads: Vec<(u16, u64)>,
+        pending_scratchpads: Vec<(String, u64)>,
         openings: openings::Openings,
         floats: floats::Floats,
         edge_drag: Option<edges::EdgeDrag>,

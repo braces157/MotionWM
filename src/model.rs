@@ -679,11 +679,23 @@ impl WorkspaceModel {
     }
 
     pub fn has_any_stack(&self) -> bool {
-        self.monitors.iter().any(|m| {
-            m.workspaces
+        let needs_tabs = |mon: &AuthoritativeMonitor, ws: &AuthoritativeWorkspace| {
+            ws.stacks.iter().any(|group| group.len() >= 2)
+                || (mon.options.deck_tabs()
+                    && ws.mode == LayoutMode::Deck
+                    && ws.equal_tiles.len() >= 3)
+        };
+        let special_needs = self
+            .scratchpad
+            .special
+            .open_on
+            .and_then(|idx| self.monitors.get(idx))
+            .is_some_and(|mon| needs_tabs(mon, &self.scratchpad.special.workspace));
+        special_needs
+            || self
+                .monitors
                 .iter()
-                .any(|ws| ws.stacks.iter().any(|group| group.len() >= 2))
-        })
+                .any(|m| m.workspaces.iter().any(|ws| needs_tabs(m, ws)))
     }
 
     pub fn stacked_windows(&self) -> HashSet<WindowId> {

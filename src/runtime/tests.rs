@@ -1024,6 +1024,74 @@ mod live {
                 "focused_container_moved"
             )
         );
+
+        for command in [
+            TogglePin,
+            ToggleScratchpad { slot: None },
+            ToggleScratchpad { slot: Some(0) },
+            MoveToScratchpad,
+            CycleScratchpad { reverse: false },
+            BindScratchpad {
+                slot: 0,
+                window,
+                show: true,
+            },
+            ToggleSpecialWorkspace,
+            MoveToSpecialWorkspace,
+        ] {
+            t.focused_monitor_before = 0;
+            t.focused_monitor_after = 0;
+            t.focused_window_before = Some(window);
+            t.focused_window_after = Some(window);
+            let (extra_same, primary_same) = bar_events(command, &t, Some(window), false, false);
+            assert_eq!(primary_same, update, "{command:?}");
+            assert_eq!(extra_same[2], None, "{command:?}");
+
+            t.focused_window_before = None;
+            let (extra_diff, primary_diff) = bar_events(command, &t, Some(window), false, false);
+            assert_eq!(primary_diff, update, "{command:?}");
+            assert_eq!(extra_diff[2], Some("focus_changed"), "{command:?}");
+        }
+
+        let cfg1 = MotionConfig::from_toml_str(
+            r#"
+            [[scratchpads]]
+            name = "term"
+            process_equals = "wt"
+            launch = "wt.exe"
+
+            [[scratchpads]]
+            name = "notes"
+            process_equals = "notepad"
+            launch = "notepad.exe"
+            "#,
+        )
+        .unwrap();
+        let cfg2 = MotionConfig::from_toml_str(
+            r#"
+            [[scratchpads]]
+            name = "notes"
+            process_equals = "notepad"
+            launch = "notepad.exe"
+
+            [[scratchpads]]
+            name = "term"
+            process_equals = "wt"
+            launch = "pwsh.exe"
+            "#,
+        )
+        .unwrap();
+        let mut pending = vec![("term".to_owned(), 10_000), ("notes".to_owned(), 10_000)];
+        super::reload::prune_pending_scratchpads(
+            &mut pending,
+            &cfg1.scratchpads,
+            &cfg2.scratchpads,
+        );
+        assert_eq!(
+            pending,
+            vec![("notes".to_owned(), 10_000)],
+            "reordered unchanged rule stays pending by name while modified launch clears immediately"
+        );
     }
 
     #[test]

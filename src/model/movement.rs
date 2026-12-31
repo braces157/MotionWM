@@ -302,6 +302,18 @@ impl WorkspaceModel {
             if self.scratchpad.special.open_on != Some(managed.monitor) {
                 self.toggle_special_workspace()?;
             }
+            let returns_floating = matches!(
+                managed.mode,
+                WindowMode::Minimized {
+                    previous_was_floating: true,
+                    ..
+                }
+            );
+            if !returns_floating && !self.scratchpad.special.workspace.shows(window) {
+                let area = self.special_area(managed.monitor);
+                let gap = self.monitors[managed.monitor].inner_gap_px;
+                self.leave_special_fullscreen(area, gap)?;
+            }
             if matches!(managed.mode, WindowMode::Minimized { .. }) {
                 self.toggle_minimized_window(window)?;
             }
@@ -1052,10 +1064,11 @@ impl WorkspaceModel {
         match managed.mode {
             WindowMode::Tiling => {}
             WindowMode::NativeFullscreen { .. } => return Ok(()),
+            WindowMode::Fullscreen { .. } if self.is_special_focused() => return Ok(()),
             _ => {
                 // In the style of Niri, one key does both: step toward the edge, and from there
                 // to the next display. Setting 100% preserves exact single-step edge snapping.
-                let stays = !self.monitors[monitor].options.is_niri();
+                let stays = !self.monitors[monitor].options.is_niri() || self.is_special_focused();
                 let moved = promote
                     && if self.size_config.floating_move_step.is_full_percent() {
                         self.float_to_edge(focused, direction)
@@ -1063,6 +1076,9 @@ impl WorkspaceModel {
                         self.step_float(focused, direction)
                     };
                 if promote && (moved || stays) {
+                    return Ok(());
+                }
+                if self.is_special_focused() {
                     return Ok(());
                 }
                 if let Some(adj) = self.adjacent_monitor(monitor, direction) {
@@ -1074,6 +1090,9 @@ impl WorkspaceModel {
                 }
                 return Ok(());
             }
+        }
+        if self.is_special_focused() {
+            return self.move_or_swap_in_special(focused, monitor, direction, promote);
         }
         if self.move_on_focused_strip(direction) {
             return Ok(());
@@ -1153,6 +1172,104 @@ impl WorkspaceModel {
             if !spans_edge {
                 let mon = &mut self.monitors[monitor];
                 mon.workspaces[mon.active_workspace].promote(&mut slots, from, direction);
+            }
+        }
+        Ok(())
+    }
+
+    fn move_or_swap_in_special(
+        &mut self,
+        focused: WindowId,
+        monitor: usize,
+        direction: Direction,
+        promote: bool,
+    ) -> Result<(), ModelError> {
+        let area = self.special_area(monitor);
+        let gap = self.monitors[monitor].inner_gap_px;
+        let ws_idx = self.monitors[monitor].active_workspace;
+        {
+            let ws = &mut self.scratchpad.special.workspace;
+            if ws.scrolls() && ws.fullscreen.is_none() && ws.move_on_strip(direction) {
+                return Ok(());
+            }
+            if ws.mode == LayoutMode::Deck && ws.fullscreen.is_none() {
+                if ws.equal_tiles.len() >= 2
+                    && let Some(idx) = ws.index_of(focused)
+                {
+                    let swap_with = match (idx, direction) {
+                        (0, Direction::Right) => ws.deck_active().and_then(|id| ws.index_of(id)),
+                        (i, Direction::Left) if i >= 1 => Some(0),
+                        (i, Direction::Down) if i >= 1 && i + 1 < ws.equal_tiles.len() => {
+                            Some(i + 1)
+                        }
+                        (i, Direction::Up) if i > 1 => Some(i - 1),
+                        _ => None,
+                    };
+                    if let Some(other) = swap_with {
+                        let a = ws.equal_tiles[idx].id;
+                        let b = ws.equal_tiles[other].id;
+                        ws.equal_tiles[idx].id = b;
+                        ws.equal_tiles[other].id = a;
+                        let _ = ws.dwindle.swap(a, b);
+                        ws.set_focus(Some(focused));
+                        let _ = ws.dwindle.set_focus(focused);
+                    }
+                }
+                return Ok(());
+            }
+            if ws.mode == LayoutMode::Monocle && ws.fullscreen.is_none() {
+                if ws.equal_tiles.len() > 1
+                    && let Some(idx) = ws.index_of(focused)
+                {
+                    let len = ws.equal_tiles.len();
+                    let swap_with = match direction {
+                        Direction::Right | Direction::Down if idx + 1 < len => Some(idx + 1),
+                        Direction::Left | Direction::Up if idx > 0 => Some(idx - 1),
+                        _ => None,
+                    };
+                    if let Some(other) = swap_with {
+                        let a = ws.equal_tiles[idx].id;
+                        let b = ws.equal_tiles[other].id;
+                        ws.equal_tiles[idx].id = b;
+                        ws.equal_tiles[other].id = a;
+                        let _ = ws.dwindle.swap(a, b);
+                    }
+                }
+                return Ok(());
+            }
+        }
+        let mut slots = Vec::new();
+        self.scratchpad.special.workspace.emit_tiles(
+            &self.windows,
+            (monitor, ws_idx),
+            area,
+            gap,
+            &mut slots,
+        );
+        self.fit_native_minima(&mut slots, &self.scratchpad.special.workspace);
+        let Ok(from) = slot_of(&slots, focused) else {
+            return Ok(());
+        };
+        let rect = slots[from].rect;
+        let is_strip = self.scratchpad.special.workspace.scrolls()
+            && self.scratchpad.special.workspace.fullscreen.is_none();
+        let next = neighbor(&slots, monitor, rect, direction).filter(|_| !is_strip);
+        if let Some(other) = next {
+            let to = slot_of(&slots, other)?;
+            self.scratchpad
+                .special
+                .workspace
+                .rearrange(&mut slots, from, SlotChange::Swap(to));
+        } else if promote && slots.len() > 1 && !is_strip {
+            let spans_edge = match direction {
+                Direction::Up | Direction::Down => rect.width == area.width,
+                Direction::Left | Direction::Right => rect.height == area.height,
+            };
+            if !spans_edge {
+                self.scratchpad
+                    .special
+                    .workspace
+                    .promote(&mut slots, from, direction);
             }
         }
         Ok(())

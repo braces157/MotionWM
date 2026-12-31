@@ -584,20 +584,26 @@ impl LiveSession {
                 }
                 if !already_fullscreen {
                     let now_ms = now_ns / 1_000_000;
-                    self.pending_scratchpads.retain(|&(_, exp)| exp > now_ms);
+                    self.pending_scratchpads.retain(|(_, exp)| *exp > now_ms);
                     let matched_slot = self
                         .pending_scratchpads
                         .iter()
-                        .copied()
-                        .find(|&(slot, _)| {
-                            self.controller.model().scratchpad_window(slot).is_none()
-                                && self
-                                    .config
-                                    .scratchpads
-                                    .get(usize::from(slot))
-                                    .is_some_and(|rule| rule.matches(&identity_for_sp))
+                        .find_map(|(name, _)| {
+                            self.config
+                                .scratchpads
+                                .iter()
+                                .enumerate()
+                                .find(|(idx, rule)| {
+                                    rule.name.eq_ignore_ascii_case(name)
+                                        && self
+                                            .controller
+                                            .model()
+                                            .scratchpad_window(*idx as u16)
+                                            .is_none()
+                                        && rule.matches(&identity_for_sp)
+                                })
+                                .map(|(idx, _)| idx as u16)
                         })
-                        .map(|(slot, _)| slot)
                         .or_else(|| {
                             self.config
                                 .scratchpads
@@ -613,7 +619,10 @@ impl LiveSession {
                                 .map(|(idx, _)| idx as u16)
                         });
                     if let Some(slot) = matched_slot {
-                        self.pending_scratchpads.retain(|&(s, _)| s != slot);
+                        if let Some(rule) = self.config.scratchpads.get(usize::from(slot)) {
+                            self.pending_scratchpads
+                                .retain(|(name, _)| !name.eq_ignore_ascii_case(&rule.name));
+                        }
                         let _ = self.execute_and_animate(
                             ManagerCommand::BindScratchpad {
                                 slot,
@@ -648,6 +657,10 @@ impl LiveSession {
             return None;
         }
         if self.controller.model().scratchpad_window(slot).is_some() {
+            if let Some(rule) = self.config.scratchpads.get(usize::from(slot)) {
+                self.pending_scratchpads
+                    .retain(|(name, _)| !name.eq_ignore_ascii_case(&rule.name));
+            }
             return Some(ManagerCommand::ToggleScratchpad { slot: Some(slot) });
         }
         let rule = self.config.scratchpads.get(usize::from(slot))?;
@@ -658,15 +671,20 @@ impl LiveSession {
             .find(|meta| rule.matches(&meta.identity()))
             .map(|meta| meta.window_id)
         {
-            self.pending_scratchpads.retain(|&(s, _)| s != slot);
+            self.pending_scratchpads
+                .retain(|(name, _)| !name.eq_ignore_ascii_case(&rule.name));
             return Some(ManagerCommand::BindScratchpad {
                 slot,
                 window,
                 show: true,
             });
         }
-        self.pending_scratchpads.retain(|&(_, exp)| exp > now_ms);
-        if self.pending_scratchpads.iter().any(|&(s, _)| s == slot) {
+        self.pending_scratchpads.retain(|(_, exp)| *exp > now_ms);
+        if self
+            .pending_scratchpads
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case(&rule.name))
+        {
             return None;
         }
         if let Some((program, args)) = rule.launch_parts() {
@@ -677,7 +695,7 @@ impl LiveSession {
                 );
             } else {
                 self.pending_scratchpads
-                    .push((slot, now_ms.saturating_add(10_000)));
+                    .push((rule.name.clone(), now_ms.saturating_add(10_000)));
             }
         }
         None
@@ -1494,7 +1512,17 @@ pub(super) fn bar_events(
         extras[1] = Some("tiling_direction_changed");
     }
     if (event_name == "focused_container_moved"
-        || matches!(command, ManagerCommand::CycleStack { .. }))
+        || matches!(
+            command,
+            ManagerCommand::CycleStack { .. }
+                | ManagerCommand::TogglePin
+                | ManagerCommand::ToggleScratchpad { .. }
+                | ManagerCommand::MoveToScratchpad
+                | ManagerCommand::CycleScratchpad { .. }
+                | ManagerCommand::BindScratchpad { .. }
+                | ManagerCommand::ToggleSpecialWorkspace
+                | ManagerCommand::MoveToSpecialWorkspace
+        ))
         && (transition.focused_monitor_before != transition.focused_monitor_after
             || transition.focused_window_before != transition.focused_window_after)
     {

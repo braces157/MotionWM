@@ -745,6 +745,13 @@ impl LiveSession {
             self.end_overview();
             self.end_drags(now_ns);
             self.desktop.supersede_reload();
+            if previous.scratchpads != self.config.scratchpads {
+                prune_pending_scratchpads(
+                    &mut self.pending_scratchpads,
+                    &previous.scratchpads,
+                    &self.config.scratchpads,
+                );
+            }
             if previous.appearance.hide_taskbar != self.config.appearance.hide_taskbar
                 && let Err(err) =
                     self.set_taskbar_hidden(self.config.appearance.hide_taskbar, now_ns)
@@ -1171,4 +1178,28 @@ impl Bars {
             let _ = child.wait();
         }
     }
+}
+
+pub(super) fn prune_pending_scratchpads(
+    pending: &mut Vec<(String, u64)>,
+    previous: &[crate::config::ScratchpadRule],
+    current: &[crate::config::ScratchpadRule],
+) {
+    pending.retain(|(name, _)| {
+        let prev = previous.iter().find(|r| r.name.eq_ignore_ascii_case(name));
+        let next = current.iter().find(|r| r.name.eq_ignore_ascii_case(name));
+        matches!(
+            (prev, next),
+            (Some(p), Some(n))
+                if p.launch == n.launch
+                    && p.patterns == n.patterns
+                    && p.process_equals == n.process_equals
+                    && p.process_prefix == n.process_prefix
+                    && p.process_contains == n.process_contains
+                    && p.class_equals == n.class_equals
+                    && p.class_prefix == n.class_prefix
+                    && p.title_equals == n.title_equals
+                    && p.title_contains == n.title_contains
+        )
+    });
 }

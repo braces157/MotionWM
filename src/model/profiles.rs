@@ -67,7 +67,7 @@ impl MonitorOptions {
 }
 
 impl AuthoritativeMonitor {
-    fn has_tab_bars(&self, ws: &AuthoritativeWorkspace) -> bool {
+    pub(super) fn has_tab_bars(&self, ws: &AuthoritativeWorkspace) -> bool {
         self.options.tabs
             && (!ws.stacks.is_empty()
                 || (self.options.layout.deck_tabs
@@ -75,7 +75,7 @@ impl AuthoritativeMonitor {
                     && ws.equal_tiles.len() >= 3))
     }
 
-    fn tab_height(&self, ws: &AuthoritativeWorkspace, id: WindowId) -> i32 {
+    pub(super) fn tab_height(&self, ws: &AuthoritativeWorkspace, id: WindowId) -> i32 {
         let is_deck_card = self.options.layout.deck_tabs
             && ws.mode == LayoutMode::Deck
             && ws.equal_tiles.len() >= 3
@@ -281,6 +281,32 @@ impl WorkspaceModel {
         let mon = &self.monitors[w.monitor];
         if w.mode != WindowMode::Tiling {
             return 0;
+        }
+        if self.is_in_special_workspace(id) {
+            if self.scratchpad.special.open_on != Some(w.monitor) {
+                return 0;
+            }
+            let ws = &self.scratchpad.special.workspace;
+            if ws.fullscreen.is_some() || mon.tab_height(ws, id) == 0 {
+                return 0;
+            }
+            let area = self.special_area(w.monitor);
+            if area.is_empty() {
+                return 0;
+            }
+            let mut tiles = Vec::new();
+            ws.emit_tiles(
+                &self.windows,
+                (w.monitor, mon.active_workspace),
+                area,
+                mon.inner_gap_px,
+                &mut tiles,
+            );
+            self.fit_native_minima(&mut tiles, ws);
+            return tiles
+                .iter()
+                .find(|t| t.window == id)
+                .map_or(0, |tile| mon.reserved_tab_height(ws, tile));
         }
         let i = usize::from(w.workspace - 1);
         let h = mon.tab_height(&mon.workspaces[i], id);

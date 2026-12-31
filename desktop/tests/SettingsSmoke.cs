@@ -821,6 +821,36 @@ static class SettingsSmoke
             }
             File.Delete(customWidthsPath);
 
+            string sizeNormPath = Path.Combine(Path.GetDirectoryName(path), "size-norm.toml");
+            File.WriteAllText(sizeNormPath, "[scratchpad]\n");
+            try
+            {
+                string firstText, secondText;
+                using (var sz = new Settings(sizeNormPath))
+                {
+                    sz.Navigate(0);
+                    var sw = Find<TextBox>(sz, "special_width");
+                    var sh = Find<TextBox>(sz, "special_height");
+                    var szDoc = (Document)field.GetValue(sz);
+                    sw.Text = "+80";
+                    sh.Text = "8e1";
+                    Check(szDoc.Get("scratchpad", "special_width", "") == "80%" &&
+                        szDoc.Get("scratchpad", "special_height", "") == "80%",
+                        "OptionalSizeAmount normalizes TOML numeric inputs like +80 and 8e1 to percentage strings");
+                    firstText = szDoc.Text;
+                    sw.Text = "8_0.5";
+                    sh.Text = "600px";
+                    Check(szDoc.Get("scratchpad", "special_width", "") == "80.5%" &&
+                        szDoc.Get("scratchpad", "special_height", "") == "600px",
+                        "OptionalSizeAmount preserves underscore numeric percentages and pixel strings");
+                    secondText = szDoc.Text;
+                }
+                System.Threading.SynchronizationContext.SetSynchronizationContext(null);
+                ConfigStore.Validate(sizeNormPath, "[scratchpad]\n", firstText, false).GetAwaiter().GetResult();
+                ConfigStore.Validate(sizeNormPath, "[scratchpad]\n", secondText, false).GetAwaiter().GetResult();
+            }
+            finally { if (File.Exists(sizeNormPath)) File.Delete(sizeNormPath); }
+
             // About page stays accessible even when a TOML file is too complex for the form editor,
             // and Start with Windows reads the persisted always_run_as_admin setting even from complex TOML.
             Check(Startup.IsStartupApprovedEnabled(null) &&

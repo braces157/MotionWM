@@ -1340,7 +1340,10 @@ namespace MotionWM.Desktop
 
         static string FormatSizeToken(string token)
         {
-            return IsPlainPositiveDecimal(token) ? token : Document.Quote(token);
+            if (IsPlainPositiveDecimal(token)) return token;
+            string normalized;
+            if (TryNormalizeTomlNumberToPercent(token, out normalized)) return Document.Quote(normalized);
+            return Document.Quote(token);
         }
 
         void OptionalToggle(string name, string label, bool initial, Action<bool> apply)

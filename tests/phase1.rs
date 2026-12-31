@@ -1356,3 +1356,437 @@ fn reverse_cycle_visits_all_scratchpads_and_special_workspace_deck_and_bar_json_
         "reopened special workspace float must relocate onto monitor 1, got {r13:?}"
     );
 }
+
+#[test]
+fn phase1_round2_minor_review_regressions() {
+    // 1. Cycling unnamed scratchpads when 3 scratchpads are already shown visits all 3 in both
+    //    forward and reverse order without skipping any window.
+    let mut model = WorkspaceModel::new(vec![monitor("m0", 0, 1200, 800)], 0).unwrap();
+    model
+        .open_window(WindowId(100), Some(fp(100)), Some(0), Some(1), None)
+        .unwrap();
+    for id in 1..=3 {
+        model
+            .open_window(WindowId(id), Some(fp(id)), Some(0), Some(1), None)
+            .unwrap();
+        CommandDispatcher::dispatch(&mut model, ManagerCommand::MoveToScratchpad, u64::from(id))
+            .unwrap();
+    }
+    // Pop all 3 so unnamed_shown = [1, 2, 3] and unnamed_stash = [].
+    for step in 0..3 {
+        CommandDispatcher::dispatch(
+            &mut model,
+            ManagerCommand::FocusWindow {
+                window: WindowId(100),
+            },
+            10 + step * 2,
+        )
+        .unwrap();
+        CommandDispatcher::dispatch(
+            &mut model,
+            ManagerCommand::ToggleScratchpad { slot: None },
+            11 + step * 2,
+        )
+        .unwrap();
+    }
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::FocusWindow {
+            window: WindowId(1),
+        },
+        20,
+    )
+    .unwrap();
+    let mut forward = Vec::new();
+    for step in 0..3 {
+        CommandDispatcher::dispatch(
+            &mut model,
+            ManagerCommand::CycleScratchpad { reverse: false },
+            21 + step,
+        )
+        .unwrap();
+        forward.push(model.focused_window().unwrap());
+    }
+    assert_eq!(forward, vec![WindowId(2), WindowId(3), WindowId(1)]);
+
+    let mut backward = Vec::new();
+    for step in 0..3 {
+        CommandDispatcher::dispatch(
+            &mut model,
+            ManagerCommand::CycleScratchpad { reverse: true },
+            30 + step,
+        )
+        .unwrap();
+        backward.push(model.focused_window().unwrap());
+    }
+    assert_eq!(backward, vec![WindowId(3), WindowId(2), WindowId(1)]);
+
+    // 2. Normal Deck with >= 3 tiles enables has_any_stack() when deck_tabs is true (and disables
+    //    it when deck_tabs is false). Special Deck with >= 3 tiles also enables has_any_stack(),
+    //    reports stack_bar_height() > 0, and reserves that tab height in placement geometry.
+    let cfg_deck = MotionConfig::from_toml_str(
+        r#"
+        [layout]
+        deck_tabs = true
+
+        [scratchpad]
+        special_mode = "deck"
+        "#,
+    )
+    .unwrap();
+    let mut deck_model = WorkspaceModel::new(vec![monitor("m0", 0, 1200, 800)], 0).unwrap();
+    deck_model.follow_config(None, &cfg_deck, true);
+    for id in 1..=3 {
+        deck_model
+            .open_window(WindowId(id), Some(fp(id)), Some(0), Some(1), None)
+            .unwrap();
+    }
+    deck_model
+        .set_workspace_layout_mode(0, 1, LayoutMode::Deck)
+        .unwrap();
+    assert!(
+        deck_model.has_any_stack(),
+        "normal Deck with 3 tiles and deck_tabs=true must report has_any_stack()"
+    );
+    let cfg_no_tabs = MotionConfig::from_toml_str(
+        r#"
+        [layout]
+        deck_tabs = false
+        "#,
+    )
+    .unwrap();
+    deck_model.follow_config(None, &cfg_no_tabs, true);
+    assert!(!deck_model.has_any_stack());
+
+    // Special Deck tabs & placement reservation (while normal workspace has only 1 tile).
+    let mut sp_deck = WorkspaceModel::new(vec![monitor("m0", 0, 1200, 800)], 0).unwrap();
+    sp_deck.follow_config(None, &cfg_deck, true);
+    sp_deck
+        .open_window(WindowId(1), Some(fp(1)), Some(0), Some(1), None)
+        .unwrap();
+    for id in 2..=4 {
+        sp_deck
+            .open_window(WindowId(id), Some(fp(id)), Some(0), Some(1), None)
+            .unwrap();
+        CommandDispatcher::dispatch(
+            &mut sp_deck,
+            ManagerCommand::MoveToSpecialWorkspace,
+            u64::from(id),
+        )
+        .unwrap();
+    }
+    assert!(!sp_deck.has_any_stack(), "closed special Deck needs no bar");
+    CommandDispatcher::dispatch(&mut sp_deck, ManagerCommand::ToggleSpecialWorkspace, 10).unwrap();
+    assert!(
+        sp_deck.has_any_stack(),
+        "open special Deck with 3 tiles must report has_any_stack()"
+    );
+    let bar_h = sp_deck.stack_bar_height(WindowId(4));
+    assert!(
+        bar_h > 0,
+        "special Deck active card must report positive stack_bar_height, got {bar_h}"
+    );
+    let placements = visible(&sp_deck);
+    let master_rect = placements
+        .iter()
+        .find(|p| p.window == WindowId(2))
+        .unwrap()
+        .rect;
+    let card_rect = placements
+        .iter()
+        .find(|p| p.window == WindowId(4))
+        .unwrap()
+        .rect;
+    assert_eq!(
+        card_rect.y - master_rect.y,
+        bar_h,
+        "special Deck card placement must reserve stack_bar_height above the card"
+    );
+
+    // 3. Normal fullscreen keeps existing pinned floats visible while hiding unpinned floats;
+    //    pinned named scratchpad is exempt from auto_hide_on_focus_loss.
+    let cfg_sp = MotionConfig::from_toml_str(
+        r#"
+        [[scratchpads]]
+        name = "notes"
+        process_equals = "notepad"
+        auto_hide_on_focus_loss = true
+        "#,
+    )
+    .unwrap();
+    let mut fs_model = WorkspaceModel::new(vec![monitor("m0", 0, 1200, 800)], 0).unwrap();
+    fs_model.follow_config(None, &cfg_sp, true);
+    fs_model
+        .open_window(WindowId(1), Some(fp(1)), Some(0), Some(1), None)
+        .unwrap();
+    fs_model
+        .open_window(
+            WindowId(2),
+            Some(fp(2)),
+            Some(0),
+            Some(1),
+            Some(Rect::new(50, 50, 300, 200)),
+        )
+        .unwrap();
+    fs_model
+        .open_window(
+            WindowId(3),
+            Some(fp(3)),
+            Some(0),
+            Some(1),
+            Some(Rect::new(100, 100, 320, 220)),
+        )
+        .unwrap();
+    CommandDispatcher::dispatch(
+        &mut fs_model,
+        ManagerCommand::BindScratchpad {
+            slot: 0,
+            window: WindowId(3),
+            show: true,
+        },
+        1,
+    )
+    .unwrap();
+    CommandDispatcher::dispatch(&mut fs_model, ManagerCommand::TogglePin, 2).unwrap();
+    assert!(fs_model.is_pinned(WindowId(3)));
+    CommandDispatcher::dispatch(
+        &mut fs_model,
+        ManagerCommand::FocusWindow {
+            window: WindowId(1),
+        },
+        3,
+    )
+    .unwrap();
+    assert!(
+        !fs_model.is_stashed_scratchpad(WindowId(3)),
+        "pinned named scratchpad must not auto-hide on focus loss"
+    );
+    CommandDispatcher::dispatch(&mut fs_model, ManagerCommand::ToggleFullscreen, 4).unwrap();
+    let vis_ids: Vec<WindowId> = visible(&fs_model).into_iter().map(|p| p.window).collect();
+    assert!(vis_ids.contains(&WindowId(1)));
+    assert!(
+        vis_ids.contains(&WindowId(3)),
+        "existing pinned float must remain visible above fullscreen"
+    );
+    assert!(
+        !vis_ids.contains(&WindowId(2)),
+        "unpinned float must stay hidden behind fullscreen"
+    );
+
+    // 4. Special-workspace fullscreen interactions: ToggleFloating on fullscreen exits fullscreen,
+    //    ToggleFloating on float above special fullscreen leaves special fullscreen, FocusWindow on
+    //    hidden tiled member leaves special fullscreen, MoveToSpecialWorkspace into fullscreen
+    //    container leaves destination fullscreen, and MoveDirection/SwapDirection act on special
+    //    workspace without mutating normal scrolling workspace underneath.
+    let cfg_scroll = MotionConfig::from_toml_str(
+        r#"
+        [layout]
+        style = "niri"
+
+        [scratchpad]
+        special_mode = "equal_columns"
+        "#,
+    )
+    .unwrap();
+    let mut sp = WorkspaceModel::new(vec![monitor("m0", 0, 1200, 800)], 0).unwrap();
+    sp.follow_config(None, &cfg_scroll, true);
+    // Two normal scrolling windows: 1, 2.
+    sp.open_window(WindowId(1), Some(fp(1)), Some(0), Some(1), None)
+        .unwrap();
+    sp.open_window(WindowId(2), Some(fp(2)), Some(0), Some(1), None)
+        .unwrap();
+    let normal_before: Vec<(WindowId, Rect)> = visible(&sp)
+        .into_iter()
+        .map(|p| (p.window, p.rect))
+        .collect();
+
+    // Two tiled special windows (10, 11) + one floating special window (12).
+    sp.open_window(WindowId(10), Some(fp(10)), Some(0), Some(1), None)
+        .unwrap();
+    CommandDispatcher::dispatch(&mut sp, ManagerCommand::MoveToSpecialWorkspace, 1).unwrap();
+    sp.open_window(WindowId(11), Some(fp(11)), Some(0), Some(1), None)
+        .unwrap();
+    CommandDispatcher::dispatch(&mut sp, ManagerCommand::MoveToSpecialWorkspace, 2).unwrap();
+    sp.open_window(
+        WindowId(12),
+        Some(fp(12)),
+        Some(0),
+        Some(1),
+        Some(Rect::new(100, 100, 300, 200)),
+    )
+    .unwrap();
+    CommandDispatcher::dispatch(&mut sp, ManagerCommand::MoveToSpecialWorkspace, 3).unwrap();
+    CommandDispatcher::dispatch(&mut sp, ManagerCommand::ToggleSpecialWorkspace, 4).unwrap();
+
+    // MoveDirection / SwapDirection while focused on special tile 10 swaps 10 & 11 inside special
+    // without touching the normal scrolling workspace [1, 2] underneath.
+    CommandDispatcher::dispatch(
+        &mut sp,
+        ManagerCommand::FocusWindow {
+            window: WindowId(10),
+        },
+        5,
+    )
+    .unwrap();
+    let x10_before = visible(&sp)
+        .into_iter()
+        .find(|p| p.window == WindowId(10))
+        .unwrap()
+        .rect
+        .x;
+    let x11_before = visible(&sp)
+        .into_iter()
+        .find(|p| p.window == WindowId(11))
+        .unwrap()
+        .rect
+        .x;
+    CommandDispatcher::dispatch(
+        &mut sp,
+        ManagerCommand::SwapDirection {
+            direction: Direction::Right,
+        },
+        6,
+    )
+    .unwrap();
+    let x10_after = visible(&sp)
+        .into_iter()
+        .find(|p| p.window == WindowId(10))
+        .unwrap()
+        .rect
+        .x;
+    let x11_after = visible(&sp)
+        .into_iter()
+        .find(|p| p.window == WindowId(11))
+        .unwrap()
+        .rect
+        .x;
+    assert_eq!((x10_after, x11_after), (x11_before, x10_before));
+
+    // Fullscreen special tile 10, then ToggleFloating on it -> exits fullscreen into floating.
+    CommandDispatcher::dispatch(&mut sp, ManagerCommand::ToggleFullscreen, 7).unwrap();
+    assert!(matches!(
+        sp.window(WindowId(10)).unwrap().mode,
+        WindowMode::Fullscreen { .. }
+    ));
+    CommandDispatcher::dispatch(&mut sp, ManagerCommand::ToggleFloating, 8).unwrap();
+    assert!(matches!(
+        sp.window(WindowId(10)).unwrap().mode,
+        WindowMode::Floating { .. }
+    ));
+    // Return 10 to tiling and fullscreen it again.
+    CommandDispatcher::dispatch(&mut sp, ManagerCommand::ToggleFloating, 9).unwrap();
+    assert_eq!(sp.window(WindowId(10)).unwrap().mode, WindowMode::Tiling);
+
+    // Minimize float 12, fullscreen 10, restore 12 (above special fullscreen), then ToggleFloating
+    // on 12 -> must leave 10's special fullscreen so 12 is visible in tiling!
+    CommandDispatcher::dispatch(
+        &mut sp,
+        ManagerCommand::MinimizeWindow {
+            window: WindowId(12),
+        },
+        10,
+    )
+    .unwrap();
+    CommandDispatcher::dispatch(
+        &mut sp,
+        ManagerCommand::FocusWindow {
+            window: WindowId(10),
+        },
+        11,
+    )
+    .unwrap();
+    CommandDispatcher::dispatch(&mut sp, ManagerCommand::ToggleFullscreen, 12).unwrap();
+    CommandDispatcher::dispatch(
+        &mut sp,
+        ManagerCommand::FocusWindow {
+            window: WindowId(12),
+        },
+        13,
+    )
+    .unwrap();
+    CommandDispatcher::dispatch(&mut sp, ManagerCommand::ToggleFloating, 14).unwrap();
+    assert_eq!(sp.window(WindowId(10)).unwrap().mode, WindowMode::Tiling);
+    assert_eq!(sp.window(WindowId(12)).unwrap().mode, WindowMode::Tiling);
+    assert!(visible(&sp).iter().any(|p| p.window == WindowId(12)));
+
+    // Fullscreen 10 again, then FocusWindow on hidden tiled member 11 -> leaves special fullscreen!
+    CommandDispatcher::dispatch(
+        &mut sp,
+        ManagerCommand::FocusWindow {
+            window: WindowId(10),
+        },
+        15,
+    )
+    .unwrap();
+    CommandDispatcher::dispatch(&mut sp, ManagerCommand::ToggleFullscreen, 16).unwrap();
+    CommandDispatcher::dispatch(
+        &mut sp,
+        ManagerCommand::FocusWindow {
+            window: WindowId(11),
+        },
+        17,
+    )
+    .unwrap();
+    assert_eq!(sp.window(WindowId(10)).unwrap().mode, WindowMode::Tiling);
+    assert!(visible(&sp).iter().any(|p| p.window == WindowId(11)));
+
+    // Fullscreen 10 inside special, focus normal tile 2, MoveToSpecialWorkspace -> leaves special
+    // fullscreen and keeps moved tile 2 visible.
+    CommandDispatcher::dispatch(
+        &mut sp,
+        ManagerCommand::FocusWindow {
+            window: WindowId(10),
+        },
+        18,
+    )
+    .unwrap();
+    CommandDispatcher::dispatch(&mut sp, ManagerCommand::ToggleFullscreen, 19).unwrap();
+    CommandDispatcher::dispatch(
+        &mut sp,
+        ManagerCommand::FocusWindow {
+            window: WindowId(2),
+        },
+        20,
+    )
+    .unwrap();
+    CommandDispatcher::dispatch(&mut sp, ManagerCommand::MoveToSpecialWorkspace, 21).unwrap();
+    assert_eq!(sp.window(WindowId(10)).unwrap().mode, WindowMode::Tiling);
+    assert!(sp.is_in_special_workspace(WindowId(2)));
+    assert!(visible(&sp).iter().any(|p| p.window == WindowId(2)));
+
+    // Fullscreen normal tile 1, then move tile 2 back out of special -> leaves normal fullscreen
+    // so moved tile 2 is visible on the normal workspace.
+    CommandDispatcher::dispatch(
+        &mut sp,
+        ManagerCommand::FocusWindow {
+            window: WindowId(1),
+        },
+        22,
+    )
+    .unwrap();
+    CommandDispatcher::dispatch(&mut sp, ManagerCommand::ToggleFullscreen, 23).unwrap();
+    assert!(matches!(
+        sp.window(WindowId(1)).unwrap().mode,
+        WindowMode::Fullscreen { .. }
+    ));
+    CommandDispatcher::dispatch(
+        &mut sp,
+        ManagerCommand::FocusWindow {
+            window: WindowId(2),
+        },
+        24,
+    )
+    .unwrap();
+    CommandDispatcher::dispatch(&mut sp, ManagerCommand::MoveToSpecialWorkspace, 25).unwrap();
+    assert_eq!(sp.window(WindowId(1)).unwrap().mode, WindowMode::Tiling);
+    assert!(!sp.is_in_special_workspace(WindowId(2)));
+    assert!(visible(&sp).iter().any(|p| p.window == WindowId(2)));
+
+    // Close special overlay -> normal scrolling workspace still has [1, 2] in original order.
+    CommandDispatcher::dispatch(&mut sp, ManagerCommand::ToggleSpecialWorkspace, 26).unwrap();
+    let normal_after: Vec<WindowId> = visible(&sp).into_iter().map(|p| p.window).collect();
+    assert_eq!(
+        normal_after,
+        normal_before.iter().map(|(id, _)| *id).collect::<Vec<_>>()
+    );
+}

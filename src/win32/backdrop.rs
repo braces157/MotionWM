@@ -356,8 +356,9 @@ mod win_impl {
                     != (style == BackdropStyle::LegacyBlur);
                 if switching_mechanism {
                     if p.applied == BackdropStyle::LegacyBlur {
-                        let _ = set_legacy_blur(h, false);
-                        used_legacy_blur = false;
+                        if set_legacy_blur(h, false) {
+                            used_legacy_blur = false;
+                        }
                     } else if let Some(orig) = p.original_system_backdrop {
                         let _ = set_system_backdrop(h, orig);
                     }
@@ -390,15 +391,28 @@ mod win_impl {
             valid: bool,
             recovery: Option<&RecoveryJournal>,
         ) {
-            let Some(prev) = self.styled.remove(&fp) else {
+            self.clear_one_with(fp, valid, recovery, restore_backdrop_record);
+        }
+
+        fn clear_one_with(
+            &mut self,
+            fp: HandleFingerprint,
+            valid: bool,
+            recovery: Option<&RecoveryJournal>,
+            restore_fn: impl Fn(isize, BackdropRecovery) -> bool,
+        ) {
+            let Some(&prev) = self.styled.get(&fp) else {
                 if let Some(journal) = recovery {
                     journal.record_backdrop_restored(fp);
                 }
                 return;
             };
-            if valid {
-                let _ = restore_backdrop_record(fp.hwnd, prev.to_recovery(fp));
+            if valid && !restore_fn(fp.hwnd, prev.to_recovery(fp)) {
+                // Retain both in-memory tracking and the crash-recovery journal entry so a later
+                // clear, restore_all, or `motionwm recover` can retry restoring the window.
+                return;
             }
+            self.styled.remove(&fp);
             if let Some(journal) = recovery {
                 journal.record_backdrop_restored(fp);
             }
@@ -409,14 +423,27 @@ mod win_impl {
             is_valid: impl Fn(HandleFingerprint) -> bool,
             recovery: Option<&RecoveryJournal>,
         ) {
-            let entries: Vec<(HandleFingerprint, TrackedBackdrop)> = self.styled.drain().collect();
-            for (fp, prev) in entries {
-                if is_valid(fp) {
-                    let _ = restore_backdrop_record(fp.hwnd, prev.to_recovery(fp));
+            self.restore_all_with(is_valid, recovery, restore_backdrop_record);
+        }
+
+        fn restore_all_with(
+            &mut self,
+            is_valid: impl Fn(HandleFingerprint) -> bool,
+            recovery: Option<&RecoveryJournal>,
+            restore_fn: impl Fn(isize, BackdropRecovery) -> bool,
+        ) {
+            let mut failed = Vec::new();
+            for (fp, prev) in self.styled.drain() {
+                if is_valid(fp) && !restore_fn(fp.hwnd, prev.to_recovery(fp)) {
+                    failed.push((fp, prev));
+                    continue;
                 }
                 if let Some(journal) = recovery {
                     journal.record_backdrop_restored(fp);
                 }
+            }
+            for (fp, prev) in failed {
+                self.styled.insert(fp, prev);
             }
         }
 
@@ -781,6 +808,14 @@ mod win_impl {
                 assert_eq!(get_system_backdrop(hwnd), Some(DWMSBT_MAINWINDOW));
             }
             tracker.apply(fp, BackdropStyle::LegacyBlur, true, Some(&journal));
+            // A failed restore on a live window must retain both in-memory tracking and the
+            // recovery journal entry so subsequent cleanup or `motionwm recover` can retry.
+            tracker.clear_one_with(fp, true, Some(&journal), |_, _| false);
+            assert_eq!(tracker.len(), 1);
+            assert_eq!(journal.backdrop_count(), 1);
+            tracker.restore_all_with(|_| true, Some(&journal), |_, _| false);
+            assert_eq!(tracker.len(), 1);
+            assert_eq!(journal.backdrop_count(), 1);
             tracker.restore_all(|_| true, Some(&journal));
             assert_eq!(tracker.len(), 0);
             assert_eq!(journal.backdrop_count(), 0);

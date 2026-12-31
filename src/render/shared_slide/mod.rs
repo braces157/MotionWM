@@ -2268,11 +2268,15 @@ impl SlideDevice {
     ) -> Result<bool> {
         let swap = !timeline.is_workspace_slide();
         let fade = !swap && timeline.fades_workspaces();
-        // The legacy shared-slide fast path only animates translation or opacity; reject
+        // The legacy shared-slide fast path only animates uniform translation (slide) or
+        // in-place opacity (fade); reject per-window moving tracks during fades and any
         // size-changing zoom/pop-in tracks so the per-frame fallback renders their geometry.
         if !swap
             && timeline.slide_targets().any(|t| {
-                t.start.rect.width != t.end.rect.width || t.start.rect.height != t.end.rect.height
+                (fade && t.start.rect != t.end.rect)
+                    || (!fade
+                        && (t.start.rect.width != t.end.rect.width
+                            || t.start.rect.height != t.end.rect.height))
             })
         {
             return Ok(false);

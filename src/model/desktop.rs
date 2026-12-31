@@ -227,6 +227,11 @@ impl Session {
             .map(|(&slot, &state)| (slot, self.named_scratchpad_names.get(&slot).cloned(), state))
             .collect();
         let fallback_pinned_from_tiling = self.pinned_from_tiling.clone();
+        let fallback_focus_mru: Vec<WindowId> = self
+            .focus_mru
+            .iter()
+            .filter_map(|old| ids.get(old).copied())
+            .collect();
         if !self.populate(&mut next, keys, model, &ids, true) {
             return false;
         }
@@ -269,6 +274,11 @@ impl Session {
             &fallback_named,
             &fallback_pinned_from_tiling,
         );
+        next.focus_mru = fallback_focus_mru
+            .into_iter()
+            .filter(|id| next.windows.contains_key(id))
+            .collect();
+        next.sync_focus_mru();
         for index in 0..next.monitor_count() {
             next.collapse_trailing_empty(index);
         }
@@ -1473,6 +1483,45 @@ mod tests {
             reconciled.focus_mru(),
             &[WindowId(1), WindowId(2)],
             "focus_mru must stay synced with restored focus A so first Alt-Tab step picks B"
+        );
+    }
+
+    #[test]
+    fn session_restore_preserves_saved_focus_mru_for_disconnected_monitor_fallback_windows() {
+        let mut original = screens();
+        // Monitor 0 (will be disconnected on restart): windows A=1, B=2.
+        open(&mut original, 1, 0, 1, None);
+        open(&mut original, 2, 0, 1, None);
+        // Monitor 1 (stays connected as "main"): window C=3.
+        open(&mut original, 3, 1, 1, None);
+
+        // Focus order A -> B -> C so saved focus_mru is [C, B, A].
+        original.focus_window(WindowId(1)).unwrap();
+        original.focus_window(WindowId(2)).unwrap();
+        original.focus_window(WindowId(3)).unwrap();
+        assert_eq!(
+            original.focus_mru(),
+            &[WindowId(3), WindowId(2), WindowId(1)]
+        );
+
+        let saved = Session::capture(&original, &keys(), ids(&original));
+
+        // Restart with only "main" connected; all three windows are rediscovered on monitor 0.
+        let mut restarted = WorkspaceModel::new(vec![spec("main", 0, 2880, 1800, 168)], 0).unwrap();
+        for id in 1..=3 {
+            let fp = original.window(WindowId(id)).unwrap().handle;
+            restarted
+                .open_window(WindowId(id), fp, Some(0), Some(1), None)
+                .unwrap();
+        }
+        let live = ids(&restarted);
+        let mut dis = Disconnected::default();
+        assert!(saved.restore(&mut restarted, &["main".into()], live, &[], &mut dis,));
+        assert_eq!(restarted.focused_window(), Some(WindowId(3)));
+        assert_eq!(
+            restarted.focus_mru(),
+            &[WindowId(3), WindowId(2), WindowId(1)],
+            "restored fallback windows from disconnected monitor must keep saved MRU order"
         );
     }
 

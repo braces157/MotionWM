@@ -896,6 +896,8 @@ impl LiveSession {
         while let Some(input) = inputs.next() {
             let single = input.single_command().is_some();
             let switcher_epoch = input.switcher_epoch();
+            let expected_switcher_step = input.has_switcher_step();
+            let mut ran_switcher_step = false;
             for action in input.into_actions() {
                 if !matches!(action, InputAction::PassThrough) {
                     self.activity.last_input = last_input_tick_ms();
@@ -1063,6 +1065,7 @@ impl LiveSession {
                     InputAction::JumpBackspace => self.handle_jump_backspace(),
                     InputAction::CancelJump => self.cancel_jump(),
                     InputAction::SwitcherStep { reverse, scope } => {
+                        ran_switcher_step = true;
                         self.switcher_step(reverse, scope, false, switcher_epoch);
                     }
                     InputAction::SwitcherInstance { reverse } => {
@@ -1085,6 +1088,11 @@ impl LiveSession {
                     // Every turn of the loop looks at what the mouse holds.
                     InputAction::PassThrough | InputAction::Consume | InputAction::LetGo => {}
                 }
+            }
+            // If a sequence containing `switcher` aborted early (e.g. a preceding `launch` failed
+            // or paused mode broke out of the chain), release only that sequence's hook capture.
+            if expected_switcher_step && !ran_switcher_step {
+                self.abort_switcher_sequence(switcher_epoch);
             }
         }
         // Detect binding mode changes for YASB/Zebar binding mode widgets.

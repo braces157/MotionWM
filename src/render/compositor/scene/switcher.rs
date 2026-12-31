@@ -159,7 +159,6 @@ pub(super) struct SwitcherScene {
     _chrome_surface: Option<IDCompositionSurface>,
     chrome_key: Option<ChromeCacheKey>,
     thumbs: HashMap<isize, LiveThumb>,
-    preview_sign: Option<PreviewSign>,
     panel_rect: Rect,
     has_presented: bool,
 }
@@ -186,10 +185,6 @@ impl SwitcherScene {
             content_layer.AddVisual(&thumbs_layer, false, None)?;
             target.SetRoot(&root)?;
         }
-        let preview_sign = PreviewSign::new();
-        if let Some(sign) = &preview_sign {
-            sign.show(true);
-        }
         Ok(Self {
             window,
             _target: target,
@@ -206,7 +201,6 @@ impl SwitcherScene {
             _chrome_surface: None,
             chrome_key: None,
             thumbs: HashMap::new(),
-            preview_sign,
             panel_rect: panel,
             has_presented: false,
         })
@@ -515,9 +509,6 @@ impl SwitcherScene {
             }
         }
 
-        if let Some(sign) = &self.preview_sign {
-            sign.show(true);
-        }
         if !self.has_presented {
             if let Ok(begin_qpc) = win_sched::begin_qpc_at(&dev.dcomp, origin, now_ns) {
                 let timing = SlideTiming::new(now_ns, OPEN_ANIM_NS, Easing::Hyprland);
@@ -560,7 +551,6 @@ impl Drop for SwitcherScene {
         self.thumbs.clear();
         let _ = unsafe { self.thumbs_layer.RemoveAllVisuals() };
         let _ = unsafe { self.root.RemoveAllVisuals() };
-        // Let `PreviewSign::drop` hide the sign so Chromium gets its 50 ms grace period.
     }
 }
 
@@ -688,6 +678,12 @@ impl HybridCompositor {
                 self.hide_switcher();
                 return false;
             }
+            if self.switcher_preview_sign.is_none() {
+                self.switcher_preview_sign = PreviewSign::new();
+            }
+            if let Some(sign) = &self.switcher_preview_sign {
+                sign.show(true);
+            }
             return true;
         }
         false
@@ -696,6 +692,9 @@ impl HybridCompositor {
     pub fn hide_switcher(&mut self) {
         if self.switcher.take().is_some() {
             let _ = unsafe { self.dev.dcomp.Commit() };
+        }
+        if let Some(sign) = &self.switcher_preview_sign {
+            sign.show(false);
         }
     }
 

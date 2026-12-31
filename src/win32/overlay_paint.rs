@@ -494,6 +494,7 @@ mod win_paint {
         SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT,
     };
     use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows::Win32::System::Threading::{
         OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -1065,6 +1066,7 @@ mod win_paint {
             std::thread::Builder::new()
                 .name("motionwm-icon-loader".into())
                 .spawn(move || {
+                    let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
                     while let Ok(job) = job_rx.recv() {
                         let icon = extract_icon_for_hwnd(job.hwnd, job.size);
                         if res_tx
@@ -1077,6 +1079,9 @@ mod win_paint {
                         {
                             break;
                         }
+                    }
+                    if com_ok {
+                        unsafe { CoUninitialize() };
                     }
                 })
                 .ok()?;

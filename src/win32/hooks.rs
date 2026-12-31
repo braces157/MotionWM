@@ -392,6 +392,7 @@ impl HookState {
         if ev.is_key_down && ev.vk == vk::LALT {
             self.inferred_alt = false;
         }
+        let mut inferred_alt_input = None;
         if ev.vk == vk::LWIN {
             self.win.last_hook = Some((time, ev.is_key_down));
             if !ev.is_key_down {
@@ -404,10 +405,11 @@ impl HookState {
             if self.inferred_alt && matches!(ev.vk, vk::ALT | vk::LALT | vk::RALT) {
                 self.inferred_alt = false;
                 if ev.vk != vk::LALT {
-                    let _ = self.router.route_input(KeyEvent {
+                    let (_, synthetic_input) = self.router.route_input(KeyEvent {
                         vk: vk::LALT,
                         is_key_down: false,
                     });
+                    inferred_alt_input = synthetic_input;
                 }
             }
         }
@@ -480,7 +482,8 @@ impl HookState {
                 });
             }
         }
-        self.router.route_input(ev)
+        let (decision, input) = self.router.route_input(ev);
+        (decision, input.or(inferred_alt_input))
     }
 
     /// Whether the next click could take hold of a window, or the wheel could move something.
@@ -2033,6 +2036,35 @@ mod tests {
             alt_t.action,
             InputAction::Command(ManagerCommand::ToggleFloating)
         );
+    }
+
+    #[test]
+    fn inferred_alt_ralt_release_delivers_single_switcher_commit() {
+        let mut state = hook();
+        // Right Alt was already held before hook startup: Alt+W arrives with LLKHF_ALTDOWN.
+        let (d_w, i_w) =
+            state.route_physical_with_flags(down(vk::KEY_W), 100, true, |k| k == vk::RALT);
+        assert!(d_w.consume(false));
+        assert_eq!(
+            i_w.unwrap().into_actions().collect::<Vec<_>>(),
+            vec![InputAction::SwitcherStep {
+                reverse: false,
+                scope: None
+            }]
+        );
+        state.route_physical(up(vk::KEY_W), 110, |k| k == vk::RALT);
+
+        // Releasing Right Alt clears the inferred Left Alt and MUST forward the single commit.
+        let (d_rel, i_rel) = state.route_physical(up(vk::RALT), 120, |_| false);
+        assert!(!d_rel.consume(false));
+        assert_eq!(
+            i_rel
+                .expect("releasing inferred Right Alt must emit SwitcherCommit")
+                .into_actions()
+                .collect::<Vec<_>>(),
+            vec![InputAction::SwitcherCommit]
+        );
+        assert_eq!(state.router.switcher_hold(), None);
     }
 
     #[test]

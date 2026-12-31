@@ -41,6 +41,10 @@ impl KeyboardInput {
         self.2
     }
 
+    pub fn has_switcher_step(&self) -> bool {
+        self.switcher_step_action().is_some()
+    }
+
     pub(super) fn switcher_step_action(&self) -> Option<InputAction> {
         match &self.0 {
             Batch::Single(a @ InputAction::SwitcherStep { .. }) => Some(*a),
@@ -275,6 +279,30 @@ mod tests {
         assert_eq!(actions.next(), Some(InputAction::Command(M::SaveLayout)));
         assert!(launched.get());
         assert_eq!(actions.next(), None);
+    }
+
+    #[test]
+    fn aborted_switcher_sequence_reports_expected_step_without_emitting_it() {
+        let cfg = MotionConfig::from_toml_str(
+            r#"
+            [bindings]
+            "Ctrl+X" = "launch nonexistent.exe ; switcher --next"
+        "#,
+        )
+        .unwrap();
+        let mut router = HotkeyRouter::default();
+        router.configure(&cfg).unwrap();
+        router.route_input(down(vk::LCTRL));
+        let (_, input) = router.route_input(down(vk::KEY_X));
+        let input = input.expect("sequence must queue");
+        assert!(input.has_switcher_step());
+        let epoch = input.switcher_epoch().expect("epoch must be stamped");
+        assert!(router.switcher_hold().is_some());
+        // Failed launch stops sequence before SwitcherStep; caller clears matching epoch capture.
+        let emitted: Vec<_> = input.dispatch(|_, _| false).collect();
+        assert!(emitted.is_empty());
+        assert!(router.clear_switcher_active_if(Some(epoch)));
+        assert_eq!(router.switcher_hold(), None);
     }
 
     #[test]

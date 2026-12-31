@@ -7,11 +7,85 @@ use crate::switcher::{SwitcherHit, SwitcherLayout, SwitcherModel};
 use crate::win32::overlay_paint::{IconCache, paint_switcher_surface};
 use crate::win32::switcher_overlay::{SwitcherLayeredOverlay, take_switcher_clicks};
 
+/// Tracks active and already-closed App Switcher session epochs so delayed keyboard steps
+/// from an older or click-closed session cannot overwrite a newer session's epoch or reopen a
+/// closed popup, while still allowing valid fast taps (`Step(E)` + `Commit(E)` queued together).
+#[derive(Default, Copy, Clone, Eq, PartialEq, Debug)]
+struct SwitcherEpochState {
+    active: Option<u64>,
+    closed_through: u64,
+}
+
+impl SwitcherEpochState {
+    fn active(&self) -> Option<u64> {
+        self.active
+    }
+
+    fn can_accept_step(&self, epoch: Option<u64>) -> bool {
+        let Some(e) = epoch else {
+            return true;
+        };
+        if e <= self.closed_through {
+            return false;
+        }
+        self.active.is_none_or(|cur| e >= cur)
+    }
+
+    fn accept_step(&mut self, epoch: Option<u64>) -> bool {
+        if !self.can_accept_step(epoch) {
+            return false;
+        }
+        if let Some(e) = epoch {
+            if let Some(cur) = self.active
+                && e > cur
+            {
+                self.closed_through = self.closed_through.max(cur);
+            }
+            self.active = Some(e);
+        }
+        true
+    }
+
+    fn open_from_ipc(&mut self, epoch: Option<u64>) {
+        if let Some(cur) = self.active {
+            self.closed_through = self.closed_through.max(cur);
+        }
+        self.active = epoch;
+    }
+
+    fn mark_aborted_step(&mut self, epoch: Option<u64>) {
+        if let Some(e) = epoch {
+            self.closed_through = self.closed_through.max(e);
+        }
+    }
+
+    /// Returns `Some(clear_epoch)` if the close applies to the active (or idle) switcher,
+    /// or `None` if `epoch` belongs to a different session than the currently open one.
+    fn accept_close(&mut self, epoch: Option<u64>) -> Option<Option<u64>> {
+        if let Some(e) = epoch {
+            if let Some(cur) = self.active
+                && e != cur
+            {
+                if e < cur {
+                    self.closed_through = self.closed_through.max(e);
+                }
+                return None;
+            }
+            self.closed_through = self.closed_through.max(e);
+        }
+        let clear_epoch = self.active.take().or(epoch);
+        if let Some(c) = clear_epoch {
+            self.closed_through = self.closed_through.max(c);
+        }
+        Some(clear_epoch)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct SwitcherRuntime {
     model: Option<SwitcherModel>,
     layout: Option<SwitcherLayout>,
-    epoch: Option<u64>,
+    epochs: SwitcherEpochState,
     rendered_icon_revision: u64,
     monitor_work: Rect,
     dpi: u32,
@@ -43,10 +117,14 @@ impl LiveSession {
         from_ipc: bool,
         epoch: Option<u64>,
     ) {
+        if !from_ipc && !self.switcher.epochs.can_accept_step(epoch) {
+            return;
+        }
         if self.controller.model().is_paused()
             || self.controller.model().dragging_window().is_some()
         {
             if !self.switcher.is_open() {
+                self.switcher.epochs.mark_aborted_step(epoch);
                 KeyboardHookGuard::clear_switcher_active_if(epoch);
             }
             return;
@@ -57,8 +135,8 @@ impl LiveSession {
         }
 
         if let Some(model) = self.switcher.model.as_mut() {
-            if epoch.is_some() {
-                self.switcher.epoch = epoch;
+            if !from_ipc {
+                let _ = self.switcher.epochs.accept_step(epoch);
             }
             model.step(reverse);
             self.render_switcher();
@@ -69,6 +147,7 @@ impl LiveSession {
         let wm = self.controller.model();
         let focused_mon = wm.focused_monitor();
         let Some(spec) = wm.monitor_spec(focused_mon) else {
+            self.switcher.epochs.mark_aborted_step(epoch);
             KeyboardHookGuard::clear_switcher_active_if(epoch);
             return;
         };
@@ -87,6 +166,7 @@ impl LiveSession {
             },
         );
         if switcher_model.is_empty() {
+            self.switcher.epochs.mark_aborted_step(epoch);
             KeyboardHookGuard::clear_switcher_active_if(epoch);
             return;
         }
@@ -103,13 +183,21 @@ impl LiveSession {
         self.switcher.monitor_work = spec.work_rect;
         self.switcher.dpi = spec.dpi;
         self.switcher.model = Some(switcher_model);
-        self.switcher.epoch = if from_ipc {
-            KeyboardHookGuard::set_switcher_active(Some(SwitcherHold::Free))
+        if from_ipc {
+            let ipc_epoch = KeyboardHookGuard::set_switcher_active(Some(SwitcherHold::Free));
+            self.switcher.epochs.open_from_ipc(ipc_epoch);
         } else {
-            epoch
-        };
+            let _ = self.switcher.epochs.accept_step(epoch);
+        }
         let _ = take_switcher_clicks();
         self.render_switcher();
+    }
+
+    pub(super) fn abort_switcher_sequence(&mut self, epoch: Option<u64>) {
+        if !self.switcher.is_open() || self.switcher.epochs.active() != epoch {
+            self.switcher.epochs.mark_aborted_step(epoch);
+            KeyboardHookGuard::clear_switcher_active_if(epoch);
+        }
     }
 
     pub(super) fn switcher_step_instance(&mut self, reverse: bool) {
@@ -122,17 +210,23 @@ impl LiveSession {
     }
 
     pub(super) fn switcher_commit(&mut self, now_ns: u64, epoch: Option<u64>) {
-        if epoch.is_some() && self.switcher.epoch.is_some() && epoch != self.switcher.epoch {
+        let target = if epoch.is_none()
+            || self.switcher.epochs.active().is_none()
+            || epoch == self.switcher.epochs.active()
+        {
+            self.switcher
+                .model
+                .as_ref()
+                .and_then(SwitcherModel::selected_entry)
+                .map(|e| (e.window, e.hwnd, e.is_minimized))
+        } else {
+            None
+        };
+        let Some(clear_epoch) = self.switcher.epochs.accept_close(epoch) else {
             KeyboardHookGuard::clear_switcher_active_if(epoch);
             return;
-        }
-        let target = self
-            .switcher
-            .model
-            .as_ref()
-            .and_then(SwitcherModel::selected_entry)
-            .map(|e| (e.window, e.hwnd, e.is_minimized));
-        self.cancel_switcher_for(epoch.or(self.switcher.epoch));
+        };
+        self.close_switcher_ui(clear_epoch);
         let Some((window, hwnd, is_minimized)) = target else {
             return;
         };
@@ -144,17 +238,20 @@ impl LiveSession {
     }
 
     pub(super) fn cancel_switcher(&mut self) {
-        self.cancel_switcher_for(self.switcher.epoch);
+        self.cancel_switcher_for(self.switcher.epochs.active());
     }
 
     pub(super) fn cancel_switcher_for(&mut self, epoch: Option<u64>) {
-        if epoch.is_some() && self.switcher.epoch.is_some() && epoch != self.switcher.epoch {
+        let Some(clear_epoch) = self.switcher.epochs.accept_close(epoch) else {
             KeyboardHookGuard::clear_switcher_active_if(epoch);
             return;
-        }
+        };
+        self.close_switcher_ui(clear_epoch);
+    }
+
+    fn close_switcher_ui(&mut self, clear_epoch: Option<u64>) {
         self.switcher.model = None;
         self.switcher.layout = None;
-        let clear_epoch = self.switcher.epoch.take().or(epoch);
         self.renderer.hide_switcher();
         self.switcher.layered.hide();
         KeyboardHookGuard::clear_switcher_active_if(clear_epoch);
@@ -234,14 +331,14 @@ impl LiveSession {
                     if let Some(m) = self.switcher.model.as_mut() {
                         m.select_group(idx);
                     }
-                    self.switcher_commit(now_ns, self.switcher.epoch);
+                    self.switcher_commit(now_ns, self.switcher.epochs.active());
                     return true;
                 }
                 SwitcherHit::Instance(idx) => {
                     if let Some(m) = self.switcher.model.as_mut() {
                         m.select_instance(idx);
                     }
-                    self.switcher_commit(now_ns, self.switcher.epoch);
+                    self.switcher_commit(now_ns, self.switcher.epochs.active());
                     return true;
                 }
                 SwitcherHit::Outside => {
@@ -293,5 +390,41 @@ impl LiveSession {
         {
             self.cancel_switcher();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SwitcherEpochState;
+
+    #[test]
+    fn epoch_state_rejects_older_steps_over_newer_ipc_and_closed_click_epochs() {
+        // 1. Delayed keyboard Step(E) after IPC opened E+1 must NOT downgrade epoch E+1.
+        let mut state = SwitcherEpochState::default();
+        state.open_from_ipc(Some(5));
+        assert!(!state.can_accept_step(Some(4)));
+        assert!(!state.accept_step(Some(4)));
+        assert_eq!(state.active(), Some(5));
+        assert_eq!(state.accept_close(Some(5)), Some(Some(5)));
+        assert_eq!(state.active(), None);
+
+        // 2. Click closes open epoch 6; delayed Step(6) must be rejected and NOT reopen.
+        assert!(state.accept_step(Some(6)));
+        assert_eq!(state.active(), Some(6));
+        assert_eq!(state.accept_close(Some(6)), Some(Some(6)));
+        assert!(!state.can_accept_step(Some(6)));
+        assert!(!state.accept_step(Some(6)));
+        assert_eq!(state.active(), None);
+
+        // 3. Valid fast tap for new epoch 7 (Step(7) + Commit(7)) still opens and commits cleanly.
+        assert!(state.accept_step(Some(7)));
+        assert_eq!(state.active(), Some(7));
+        assert_eq!(state.accept_close(Some(7)), Some(Some(7)));
+        assert_eq!(state.active(), None);
+
+        // 4. Stale Commit(7) cannot close newer open epoch 8.
+        assert!(state.accept_step(Some(8)));
+        assert_eq!(state.accept_close(Some(7)), None);
+        assert_eq!(state.active(), Some(8));
     }
 }

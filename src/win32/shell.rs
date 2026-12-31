@@ -194,6 +194,12 @@ impl Win32Backend {
         Ok(self.shell.as_ref().expect("shell just initialized"))
     }
 
+    fn has_in_flight_switcher_write(&mut self, fp: HandleFingerprint) -> bool {
+        self.switcher_writes
+            .retain(|_, done| !done.load(Ordering::Acquire));
+        self.switcher_writes.contains_key(&fp)
+    }
+
     fn set_ex_style_bounded(
         &mut self,
         fp: HandleFingerprint,
@@ -203,9 +209,7 @@ impl Win32Backend {
         if fp.pid == std::process::id() {
             return write_ex_style(hwnd, target);
         }
-        self.switcher_writes
-            .retain(|_, done| !done.load(Ordering::Acquire));
-        if self.switcher_writes.contains_key(&fp) || unsafe { IsHungAppWindow(hwnd) }.as_bool() {
+        if self.has_in_flight_switcher_write(fp) || unsafe { IsHungAppWindow(hwnd) }.as_bool() {
             return Err(PlatformError::NoAnswer(fp.hwnd));
         }
         let done = Arc::new(AtomicBool::new(false));
@@ -243,6 +247,10 @@ impl Win32Backend {
         let hwnd = HWND(fp.hwnd as *mut _);
         let raw = unsafe { GetPropW(hwnd, SWITCHER_MARKER).0 as usize };
         let has_marker = is_switcher_marker_for(raw, fp.pid);
+
+        if self.has_in_flight_switcher_write(fp) {
+            return Err(PlatformError::NoAnswer(fp.hwnd));
+        }
 
         if hide {
             let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
@@ -479,5 +487,43 @@ mod tests {
         pile.band(2, HWND_TOPMOST);
         backend.lower_hidden(&raised);
         assert!(Win32Backend::is_topmost(topmost.hwnd));
+    }
+
+    #[test]
+    fn reveal_keeps_switcher_marker_and_returns_no_answer_while_hide_write_is_in_flight() {
+        let pile = Pile::new(1);
+        let hwnd = pile.0[0];
+        let pid = std::process::id();
+        let fp = HandleFingerprint {
+            hwnd: hwnd.0 as isize,
+            pid,
+        };
+        let orig_ex = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32 & !WS_EX_TOOLWINDOW.0
+            | WS_EX_APPWINDOW.0;
+        write_ex_style(hwnd, orig_ex).unwrap();
+
+        // Simulate a hide write that tagged SWITCHER_MARKER and timed out before mutating GWL_EXSTYLE.
+        let packed = pack_switcher_marker(pid, orig_ex);
+        unsafe { SetPropW(hwnd, SWITCHER_MARKER, Some(HANDLE(packed as *mut _))) }.unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let mut backend = Win32Backend::new();
+        backend.switcher_writes.insert(fp, Arc::clone(&done));
+
+        // Reveal while the hide write is still in flight must NOT remove the marker or report Ok.
+        assert_eq!(
+            backend.set_switcher_hidden(fp, false),
+            Err(PlatformError::NoAnswer(fp.hwnd))
+        );
+        assert!(owns_switcher_hide(fp));
+
+        // The late hide worker now applies WS_EX_TOOLWINDOW and completes.
+        let hidden_ex = (orig_ex | WS_EX_TOOLWINDOW.0) & !WS_EX_APPWINDOW.0;
+        write_ex_style(hwnd, hidden_ex).unwrap();
+        done.store(true, Ordering::Release);
+
+        // Retry reveal now restores the original ex_style and clears the marker.
+        backend.set_switcher_hidden(fp, false).unwrap();
+        assert!(!owns_switcher_hide(fp));
+        assert_eq!(unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32, orig_ex);
     }
 }

@@ -91,7 +91,6 @@ mod win_impl {
     use crate::recovery::{BackdropRecovery, RecoveryJournal};
 
     const DWMWA_SYSTEMBACKDROP_TYPE: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(38);
-    const DWMSBT_AUTO: u32 = 0;
     const DWMSBT_MAINWINDOW: u32 = 2;
     const DWMSBT_TRANSIENTWINDOW: u32 = 3;
     const DWMSBT_TABBEDWINDOW: u32 = 4;
@@ -289,6 +288,17 @@ mod win_impl {
             valid: bool,
             recovery: Option<&RecoveryJournal>,
         ) {
+            self.apply_with_query(fp, style, valid, recovery, get_system_backdrop);
+        }
+
+        fn apply_with_query(
+            &mut self,
+            fp: HandleFingerprint,
+            style: BackdropStyle,
+            valid: bool,
+            recovery: Option<&RecoveryJournal>,
+            query_system_backdrop: impl Fn(HWND) -> Option<u32>,
+        ) {
             if !valid {
                 self.styled.remove(&fp);
                 if let Some(journal) = recovery {
@@ -309,6 +319,8 @@ mod win_impl {
             let mut used_legacy_blur = prev.is_some_and(|p| p.used_legacy_blur);
 
             // Capture original system backdrop before our very first system-backdrop override.
+            // If querying the current value fails, skip overriding rather than guessing AUTO so
+            // cleanup can never clobber an app's pre-existing backdrop.
             let target_is_system = matches!(
                 style,
                 BackdropStyle::Mica | BackdropStyle::MicaAlt | BackdropStyle::Acrylic
@@ -317,7 +329,10 @@ mod win_impl {
                 if !supports_system_backdrop(windows_build_number()) {
                     return;
                 }
-                original_system_backdrop = Some(get_system_backdrop(h).unwrap_or(DWMSBT_AUTO));
+                let Some(original) = query_system_backdrop(h) else {
+                    return;
+                };
+                original_system_backdrop = Some(original);
             }
             if style == BackdropStyle::LegacyBlur {
                 used_legacy_blur = true;
@@ -751,6 +766,15 @@ mod win_impl {
             tracker.apply(fp, BackdropStyle::None, true, Some(&journal));
             assert_eq!(tracker.len(), 0);
             assert_eq!(journal.backdrop_count(), 0);
+            // If querying the original system backdrop fails, skip the override instead of
+            // guessing DWMSBT_AUTO and clobbering an unknown pre-existing backdrop.
+            tracker.apply_with_query(fp, BackdropStyle::Mica, true, Some(&journal), |_| None);
+            assert_eq!(tracker.len(), 0);
+            assert_eq!(journal.backdrop_count(), 0);
+            if pre_override {
+                assert_eq!(get_system_backdrop(hwnd), Some(DWMSBT_TABBEDWINDOW));
+            }
+
             tracker.apply(fp, BackdropStyle::Mica, true, Some(&journal));
             if pre_override {
                 assert_eq!(journal.backdrop_count(), 1);

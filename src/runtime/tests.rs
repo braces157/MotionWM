@@ -1841,4 +1841,97 @@ mod live {
             |_| false,
         ));
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn unmanage_window_with_close_style_keeps_closing_preview_active() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+        use windows::core::w;
+
+        let mut config = MotionConfig::default();
+        config.motion.renderer = Some(crate::config::RendererMode::Hybrid);
+        config.motion.close_style = crate::config::AnimationStyle::Fade;
+        config.motion.close_ms = 200;
+        let rules = RuleEngine::with_builtin_defaults(Vec::new()).unwrap();
+        let mut session = test_session::bare(room(LEFT, MAIN), config, rules);
+
+        let make_win = |x: i32| unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!("motionwm-close-test"),
+                WS_POPUP,
+                x,
+                -4000,
+                160,
+                120,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let h1 = make_win(-4000);
+        let h2 = make_win(-3800);
+        let pid = std::process::id();
+        let fp1 = HandleFingerprint {
+            hwnd: h1.0 as isize,
+            pid,
+        };
+        let fp2 = HandleFingerprint {
+            hwnd: h2.0 as isize,
+            pid,
+        };
+        let mut m1 = registered(1);
+        m1.fingerprint = fp1;
+        let mut m2 = registered(2);
+        m2.fingerprint = fp2;
+        session.windows.by_hwnd.insert(fp1.hwnd, m1);
+        session.windows.hwnd_by_win.insert(WindowId(1), fp1.hwnd);
+        session.windows.by_hwnd.insert(fp2.hwnd, m2);
+        session.windows.hwnd_by_win.insert(WindowId(2), fp2.hwnd);
+        session
+            .controller
+            .execute_command(
+                ManagerCommand::OpenWindow {
+                    window: WindowId(1),
+                    handle: Some(fp1),
+                    monitor: Some(0),
+                    workspace: Some(1),
+                    floating: None,
+                },
+                10_000_000,
+            )
+            .unwrap();
+        session
+            .controller
+            .execute_command(
+                ManagerCommand::OpenWindow {
+                    window: WindowId(2),
+                    handle: Some(fp2),
+                    monitor: Some(0),
+                    workspace: Some(1),
+                    floating: None,
+                },
+                500_000_000,
+            )
+            .unwrap();
+
+        // Destroy h2 so IsWindowVisible(h2) == false (the exact destroyed-window close path).
+        let _ = unsafe { DestroyWindow(h2) };
+        session.unmanage_window(fp2.hwnd, false, 2_000_000_000);
+
+        assert!(
+            !session.windows.by_hwnd.contains_key(&fp2.hwnd),
+            "closed window must be removed from registry"
+        );
+        assert!(
+            session.controller.has_active_previews() && session.controller.timeline().is_active(),
+            "finish_placement must not cancel the closing/reflow preview for a closed window"
+        );
+        let _ = unsafe { DestroyWindow(h1) };
+    }
 }

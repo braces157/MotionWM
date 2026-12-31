@@ -521,12 +521,13 @@ static class AutoUpdater
         bool result = defaultValue;
         bool topLevel = true;
         bool inUpdates = false;
+        char multilineQuote = '\0';
         try
         {
             if (!File.Exists(configPath)) return defaultValue;
             foreach (string rawLine in File.ReadLines(configPath))
             {
-                string line = StripComment(rawLine).Trim();
+                string line = StripLineAndTrackMultiline(rawLine, ref multilineQuote).Trim();
                 if (line.Length == 0) continue;
                 if (line[0] == '[')
                 {
@@ -624,29 +625,71 @@ static class AutoUpdater
         }
     }
 
-    static string StripComment(string line)
+    static string StripLineAndTrackMultiline(string line, ref char multilineQuote)
     {
-        if (line == null) return "";
+        if (String.IsNullOrEmpty(line)) return "";
+        var sb = new StringBuilder(line.Length);
         char quote = '\0';
-        for (int i = 0; i < line.Length; ++i)
+        int i = 0;
+        while (i < line.Length)
         {
+            if (multilineQuote != '\0')
+            {
+                if (multilineQuote == '"' && line[i] == '\\')
+                {
+                    i += 2;
+                    continue;
+                }
+                if (line[i] == multilineQuote)
+                {
+                    int run = 0;
+                    while (i + run < line.Length && line[i + run] == multilineQuote) ++run;
+                    if (run >= 3)
+                    {
+                        i += run <= 5 ? run : 3;
+                        multilineQuote = '\0';
+                        continue;
+                    }
+                    i += run;
+                    continue;
+                }
+                ++i;
+                continue;
+            }
             char c = line[i];
             if (quote == '\0')
             {
-                if (c == '#') return line.Substring(0, i);
+                if (c == '#') break;
+                if ((c == '"' || c == '\'') && i + 2 < line.Length && line[i + 1] == c && line[i + 2] == c)
+                {
+                    multilineQuote = c;
+                    i += 3;
+                    continue;
+                }
                 if (c == '"' || c == '\'') quote = c;
+                sb.Append(c);
+                ++i;
             }
             else if (quote == '"')
             {
-                if (c == '\\') { ++i; continue; }
+                sb.Append(c);
+                if (c == '\\' && i + 1 < line.Length)
+                {
+                    sb.Append(line[i + 1]);
+                    i += 2;
+                    continue;
+                }
                 if (c == '"') quote = '\0';
+                ++i;
             }
             else
             {
+                sb.Append(c);
                 if (c == '\'') quote = '\0';
+                ++i;
             }
         }
-        return line;
+        return sb.ToString();
     }
 
     static int FindUnquoted(string line, char target)

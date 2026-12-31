@@ -658,6 +658,8 @@ sealed class MotionWMTray : ApplicationContext
             if (automatic && (!AutoUpdater.ReadCheckOnStartup(Config) || !AutoUpdater.ReadAutoInstall(Config)))
             {
                 verified.DeleteArtifacts();
+                if (autoInstallAttemptedTag == target.Tag)
+                    autoInstallAttemptedTag = null;
                 return;
             }
             if (AutoUpdater.IsSettingsWindowOpen())

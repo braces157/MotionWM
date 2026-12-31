@@ -433,6 +433,15 @@ static class UpdaterTests
         Check(!AutoUpdater.ReadAutoInstall(path), "decode escaped TOML dotted key for auto_install");
         path = ConfigFile(root, "auto-install-escaped-inline.toml", "updates = { \"auto_\\u0069nstall\" = false }\n");
         Check(!AutoUpdater.ReadAutoInstall(path), "decode escaped TOML inline-table key for auto_install");
+        path = ConfigFile(root, "auto-install-multiline-basic.toml", "note = \"\"\"\n[updates]\nauto_install = false\ncheck_on_startup = false\n\"\"\"\n");
+        Check(AutoUpdater.ReadAutoInstall(path) && AutoUpdater.ReadCheckOnStartup(path),
+            "ignore fake updates section and keys inside multiline basic string");
+        path = ConfigFile(root, "auto-install-multiline-literal.toml", "note = '''\n[updates]\nauto_install = false\n'''\n[updates]\nauto_install = true\n");
+        Check(AutoUpdater.ReadAutoInstall(path),
+            "ignore fake updates section inside multiline literal string");
+        path = ConfigFile(root, "auto-install-after-multiline.toml", "note = \"\"\"\n[updates]\nauto_install = true\n\"\"\"\n[updates]\nauto_install = false\n");
+        Check(!AutoUpdater.ReadAutoInstall(path),
+            "read real auto_install = false following a multiline string");
     }
 
     static void InstallCopyTests(string root)

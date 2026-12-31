@@ -661,9 +661,11 @@ static class SettingsSmoke
             Find<CheckBox>(f, "check_on_startup").Checked = false;
             Find<CheckBox>(f, "auto_install").Checked = false;
             Find<CheckBox>(f, "always_run_as_admin").Checked = true;
-            Find<CheckBox>(f, "start_with_windows").Checked = true;
-            Check(lastStartupEnable && lastStartupAdmin,
-                "enabling start_with_windows passes always_run_as_admin = true to StartupWriter");
+            int beforeUnsavedCount = startupWriteCount;
+            var unsavedStartupToggle = Find<CheckBox>(f, "start_with_windows");
+            unsavedStartupToggle.Checked = true;
+            Check(!unsavedStartupToggle.Checked && startupWriteCount == beforeUnsavedCount,
+                "start_with_windows blocks immediate change while always_run_as_admin edit is unsaved");
             Check(doc.Get("appearance","border_width","") == "3" &&
                 doc.Get("appearance","border_radius","") == "10" &&
                 doc.Get("appearance","stacked_focused_border_hex","") == "#f9e2af" &&
@@ -812,21 +814,42 @@ static class SettingsSmoke
             }
             File.Delete(customWidthsPath);
 
-            // About page stays accessible even when a TOML file is too complex for the form editor.
+            // About page stays accessible even when a TOML file is too complex for the form editor,
+            // and Start with Windows reads the persisted always_run_as_admin setting even from complex TOML.
+            Check(Startup.IsStartupApprovedEnabled(null) &&
+                Startup.IsStartupApprovedEnabled(new byte[0]) &&
+                Startup.IsStartupApprovedEnabled(new byte[] { 0x02, 0, 0, 0 }) &&
+                Startup.IsStartupApprovedEnabled(new byte[] { 0x06, 0, 0, 0 }) &&
+                !Startup.IsStartupApprovedEnabled(new byte[] { 0x03, 0, 0, 0 }) &&
+                !Startup.IsStartupApprovedEnabled(new byte[] { 0x01, 0, 0, 0 }),
+                "Startup.IsStartupApprovedEnabled distinguishes Windows enabled and disabled StartupApproved values");
             string complexPath = Path.Combine(Path.GetDirectoryName(path), "complex-about.toml");
-            File.WriteAllText(complexPath, "[updates]\n\"check_on_startup\" = false\n", new UTF8Encoding(false));
+            File.WriteAllText(complexPath,
+                "note = \"\"\"\n[app]\nalways_run_as_admin = false\n\"\"\"\n[updates]\n\"check_on_startup\" = false\n[app]\n\"\\u0061lways_run_as_admin\" = true\n",
+                new UTF8Encoding(false));
             try
             {
+                Check(Startup.ReadAlwaysRunAsAdmin(complexPath),
+                    "Startup.ReadAlwaysRunAsAdmin ignores multiline strings and decodes escaped keys");
+                bool complexAdminArg = false;
+                bool complexEnableArg = false;
                 using (var complexForm = new Settings(complexPath))
                 {
                     complexForm.StartupReader = delegate { return false; };
-                    complexForm.StartupWriter = delegate(bool enable, bool admin) { };
+                    complexForm.StartupWriter = delegate(bool enable, bool admin)
+                    {
+                        complexEnableArg = enable;
+                        complexAdminArg = admin;
+                    };
                     complexForm.Navigate(6);
                     Check(Find<Label>(complexForm, "about_version").Text.StartsWith("MotionWM ") &&
                         Find<Control>(complexForm, "start_with_windows") != null &&
                         Find<Control>(complexForm, "about_toml_note") != null &&
                         complexForm.Controls.Find("auto_install", true).Length == 0,
                         "about page remains accessible on complex TOML files while deferring config toggles to TOML editor");
+                    Find<CheckBox>(complexForm, "start_with_windows").Checked = true;
+                    Check(complexEnableArg && complexAdminArg,
+                        "enabling start_with_windows on complex TOML passes persisted always_run_as_admin = true");
                 }
             }
             finally { if (File.Exists(complexPath)) File.Delete(complexPath); }

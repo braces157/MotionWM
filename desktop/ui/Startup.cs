@@ -5,6 +5,8 @@ using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
+using System.Text;
+using Microsoft.Win32;
 
 namespace MotionWM.Desktop
 {
@@ -17,11 +19,14 @@ namespace MotionWM.Desktop
 
         enum StartupTaskState { Missing, Disabled, Enabled }
 
+        const string StartupApprovedSubKey = @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder";
+        const string StartupLinkName = "MotionWM.lnk";
+
         static readonly string StartMenuLink = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.Programs), "MotionWM.lnk");
+            Environment.GetFolderPath(Environment.SpecialFolder.Programs), StartupLinkName);
         static readonly string StartupLink = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.Startup,
-                Environment.SpecialFolderOption.DoNotVerify), "MotionWM.lnk");
+                Environment.SpecialFolderOption.DoNotVerify), StartupLinkName);
 
         public static string AppVersion()
         {
@@ -86,13 +91,50 @@ namespace MotionWM.Desktop
         {
             try
             {
-                if (File.Exists(StartupLink)) return true;
+                if (File.Exists(StartupLink) && IsStartupLinkApproved()) return true;
                 return QueryStartupTaskState() == StartupTaskState.Enabled;
             }
             catch (Exception)
             {
                 return false;
             }
+        }
+
+        internal static bool IsStartupApprovedEnabled(byte[] value)
+        {
+            if (value == null || value.Length == 0) return true;
+            return (value[0] & 1) == 0;
+        }
+
+        static bool IsStartupLinkApproved()
+        {
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(StartupApprovedSubKey, false))
+                {
+                    if (key == null) return true;
+                    return IsStartupApprovedEnabled(key.GetValue(StartupLinkName) as byte[]);
+                }
+            }
+            catch (Exception)
+            {
+                return true;
+            }
+        }
+
+        static void ClearStartupLinkDisabledMark()
+        {
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(StartupApprovedSubKey, true))
+                {
+                    if (key == null) return;
+                    byte[] existing = key.GetValue(StartupLinkName) as byte[];
+                    if (existing != null && !IsStartupApprovedEnabled(existing))
+                        key.DeleteValue(StartupLinkName, false);
+                }
+            }
+            catch (Exception) { }
         }
 
         public static void SetStartupEnabled(bool enable, bool wantAdmin)
@@ -128,6 +170,7 @@ namespace MotionWM.Desktop
                 {
                     if (taskState == StartupTaskState.Enabled)
                         SetStartupTaskEnabled(false);
+                    ClearStartupLinkDisabledMark();
                 }
                 catch
                 {
@@ -139,6 +182,281 @@ namespace MotionWM.Desktop
                     throw;
                 }
             }
+        }
+
+        public static bool ReadAlwaysRunAsAdmin(string configPath)
+        {
+            if (String.IsNullOrEmpty(configPath)) return false;
+            bool result = false;
+            bool topLevel = true;
+            bool inApp = false;
+            char multilineQuote = '\0';
+            try
+            {
+                if (!File.Exists(configPath)) return false;
+                foreach (string rawLine in File.ReadLines(configPath))
+                {
+                    string line = StripLineAndTrackMultiline(rawLine, ref multilineQuote).Trim();
+                    if (line.Length == 0) continue;
+                    if (line[0] == '[')
+                    {
+                        topLevel = false;
+                        int close = line.IndexOf(']');
+                        if (close != line.Length - 1)
+                        {
+                            inApp = false;
+                            continue;
+                        }
+                        string inner = Unquote(line.Substring(1, close - 1).Trim());
+                        inApp = String.Equals(inner, "app", StringComparison.OrdinalIgnoreCase);
+                        continue;
+                    }
+                    int equals = FindUnquoted(line, '=');
+                    if (equals < 0) continue;
+                    string rawKey = line.Substring(0, equals).Trim();
+                    string value = line.Substring(equals + 1).Trim();
+                    if (inApp)
+                    {
+                        string key = Unquote(rawKey);
+                        if (String.Equals(key, "always_run_as_admin", StringComparison.OrdinalIgnoreCase))
+                            TryParseTomlBool(value, ref result);
+                    }
+                    else if (topLevel)
+                    {
+                        int dot = FindUnquoted(rawKey, '.');
+                        if (dot >= 0)
+                        {
+                            string prefix = Unquote(rawKey.Substring(0, dot).Trim());
+                            string suffix = Unquote(rawKey.Substring(dot + 1).Trim());
+                            if (String.Equals(prefix, "app", StringComparison.OrdinalIgnoreCase) &&
+                                String.Equals(suffix, "always_run_as_admin", StringComparison.OrdinalIgnoreCase))
+                                TryParseTomlBool(value, ref result);
+                        }
+                        else if (String.Equals(Unquote(rawKey), "app", StringComparison.OrdinalIgnoreCase) &&
+                            value.Length >= 2 && value[0] == '{' && value[value.Length - 1] == '}')
+                        {
+                            ParseAppInlineTable(value.Substring(1, value.Length - 2), ref result);
+                        }
+                    }
+                }
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+            return result;
+        }
+
+        static void TryParseTomlBool(string value, ref bool result)
+        {
+            if (String.Equals(value, "false", StringComparison.OrdinalIgnoreCase)) result = false;
+            else if (String.Equals(value, "true", StringComparison.OrdinalIgnoreCase)) result = true;
+        }
+
+        static void ParseAppInlineTable(string body, ref bool result)
+        {
+            int start = 0;
+            char quote = '\0';
+            int depth = 0;
+            for (int i = 0; i <= body.Length; ++i)
+            {
+                bool atEnd = i == body.Length;
+                char c = atEnd ? ',' : body[i];
+                if (!atEnd)
+                {
+                    if (quote == '\0')
+                    {
+                        if (c == '"' || c == '\'') quote = c;
+                        else if (c == '{' || c == '[') ++depth;
+                        else if ((c == '}' || c == ']') && depth > 0) --depth;
+                    }
+                    else if (quote == '"')
+                    {
+                        if (c == '\\') { ++i; continue; }
+                        if (c == '"') quote = '\0';
+                    }
+                    else
+                    {
+                        if (c == '\'') quote = '\0';
+                    }
+                }
+                if (atEnd || (c == ',' && quote == '\0' && depth == 0))
+                {
+                    string entry = body.Substring(start, i - start).Trim();
+                    start = i + 1;
+                    if (entry.Length == 0) continue;
+                    int eq = FindUnquoted(entry, '=');
+                    if (eq < 0) continue;
+                    string key = Unquote(entry.Substring(0, eq).Trim());
+                    if (String.Equals(key, "always_run_as_admin", StringComparison.OrdinalIgnoreCase))
+                        TryParseTomlBool(entry.Substring(eq + 1).Trim(), ref result);
+                }
+            }
+        }
+
+        static string StripLineAndTrackMultiline(string line, ref char multilineQuote)
+        {
+            if (String.IsNullOrEmpty(line)) return "";
+            var sb = new StringBuilder(line.Length);
+            char quote = '\0';
+            int i = 0;
+            while (i < line.Length)
+            {
+                if (multilineQuote != '\0')
+                {
+                    if (multilineQuote == '"' && line[i] == '\\')
+                    {
+                        i += 2;
+                        continue;
+                    }
+                    if (line[i] == multilineQuote)
+                    {
+                        int run = 0;
+                        while (i + run < line.Length && line[i + run] == multilineQuote) ++run;
+                        if (run >= 3)
+                        {
+                            i += run <= 5 ? run : 3;
+                            multilineQuote = '\0';
+                            continue;
+                        }
+                        i += run;
+                        continue;
+                    }
+                    ++i;
+                    continue;
+                }
+                char c = line[i];
+                if (quote == '\0')
+                {
+                    if (c == '#') break;
+                    if ((c == '"' || c == '\'') && i + 2 < line.Length && line[i + 1] == c && line[i + 2] == c)
+                    {
+                        multilineQuote = c;
+                        i += 3;
+                        continue;
+                    }
+                    if (c == '"' || c == '\'') quote = c;
+                    sb.Append(c);
+                    ++i;
+                }
+                else if (quote == '"')
+                {
+                    sb.Append(c);
+                    if (c == '\\' && i + 1 < line.Length)
+                    {
+                        sb.Append(line[i + 1]);
+                        i += 2;
+                        continue;
+                    }
+                    if (c == '"') quote = '\0';
+                    ++i;
+                }
+                else
+                {
+                    sb.Append(c);
+                    if (c == '\'') quote = '\0';
+                    ++i;
+                }
+            }
+            return sb.ToString();
+        }
+
+        static int FindUnquoted(string line, char target)
+        {
+            char quote = '\0';
+            for (int i = 0; i < line.Length; ++i)
+            {
+                char c = line[i];
+                if (quote == '\0')
+                {
+                    if (c == target) return i;
+                    if (c == '"' || c == '\'') quote = c;
+                }
+                else if (quote == '"')
+                {
+                    if (c == '\\') { ++i; continue; }
+                    if (c == '"') quote = '\0';
+                }
+                else
+                {
+                    if (c == '\'') quote = '\0';
+                }
+            }
+            return -1;
+        }
+
+        static string Unquote(string text)
+        {
+            if (text.Length >= 2)
+            {
+                char first = text[0];
+                char last = text[text.Length - 1];
+                if (first == '\'' && last == '\'')
+                    return text.Substring(1, text.Length - 2);
+                if (first == '"' && last == '"')
+                    return DecodeBasicString(text.Substring(1, text.Length - 2));
+            }
+            return text;
+        }
+
+        static string DecodeBasicString(string inner)
+        {
+            if (inner.IndexOf('\\') < 0) return inner;
+            var sb = new StringBuilder(inner.Length);
+            for (int i = 0; i < inner.Length; ++i)
+            {
+                char c = inner[i];
+                if (c != '\\' || i + 1 >= inner.Length)
+                {
+                    sb.Append(c);
+                    continue;
+                }
+                char esc = inner[++i];
+                switch (esc)
+                {
+                    case 'b': sb.Append('\b'); break;
+                    case 't': sb.Append('\t'); break;
+                    case 'n': sb.Append('\n'); break;
+                    case 'f': sb.Append('\f'); break;
+                    case 'r': sb.Append('\r'); break;
+                    case '"': sb.Append('"'); break;
+                    case '\\': sb.Append('\\'); break;
+                    case 'u':
+                    case 'U':
+                        int digits = esc == 'u' ? 4 : 8;
+                        int codePoint;
+                        if (i + digits < inner.Length && TryParseHexCodePoint(inner, i + 1, digits, out codePoint))
+                        {
+                            sb.Append(Char.ConvertFromUtf32(codePoint));
+                            i += digits;
+                        }
+                        else
+                        {
+                            sb.Append('\\').Append(esc);
+                        }
+                        break;
+                    default:
+                        sb.Append('\\').Append(esc);
+                        break;
+                }
+            }
+            return sb.ToString();
+        }
+
+        static bool TryParseHexCodePoint(string text, int start, int length, out int value)
+        {
+            value = 0;
+            for (int i = 0; i < length; ++i)
+            {
+                char c = text[start + i];
+                int digit;
+                if (c >= '0' && c <= '9') digit = c - '0';
+                else if (c >= 'a' && c <= 'f') digit = c - 'a' + 10;
+                else if (c >= 'A' && c <= 'F') digit = c - 'A' + 10;
+                else return false;
+                value = (value << 4) | digit;
+            }
+            return value >= 0 && value <= 0x10FFFF && (value < 0xD800 || value > 0xDFFF);
         }
 
         static string CurrentUserSid()

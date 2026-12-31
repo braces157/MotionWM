@@ -839,7 +839,20 @@ namespace MotionWM.Desktop
             {
                 if (updatingStartup) return;
                 bool next = startSwitch.Checked;
-                bool wantAdmin = document.CanEdit && document.Get("app", "always_run_as_admin", "false") == "true";
+                if (document.CanEdit)
+                {
+                    bool savedAdmin = new Document(original).Get("app", "always_run_as_admin", "false") == "true";
+                    bool editedAdmin = document.Get("app", "always_run_as_admin", "false") == "true";
+                    if (savedAdmin != editedAdmin)
+                    {
+                        updatingStartup = true;
+                        startSwitch.Checked = !next;
+                        updatingStartup = false;
+                        status.Text = "Save & apply first so Start with Windows matches your administrator setting.";
+                        return;
+                    }
+                }
+                bool wantAdmin = Startup.ReadAlwaysRunAsAdmin(path);
                 try
                 {
                     if (StartupWriter != null) StartupWriter(next, wantAdmin);

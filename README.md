@@ -79,6 +79,8 @@ Use the **left** Windows key. The right one keeps its Windows behavior.
 | <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>M</kbd> | Move the app into the scratchpad |
 | <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>Space</kbd> | Show or hide the special overlay workspace |
 | <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>Space</kbd> | Move the app to or from the special overlay workspace |
+| <kbd>Alt</kbd> + <kbd>J</kbd> | Jump directly to any visible window with EasyMotion labels (also shown automatically in <kbd>Win</kbd> + <kbd>O</kbd> Overview) |
+| <kbd>Alt</kbd> + <kbd>W</kbd> / <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>W</kbd> | Open and step through the live App Switcher (optional `switcher.replace_alt_tab = true` for <kbd>Alt</kbd> + <kbd>Tab</kbd>) |
 | <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>F</kbd> | Fill the display and back |
 | <kbd>Win</kbd> + <kbd>Alt</kbd> + arrow | Group the app with its neighbor |
 | <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>S</kbd> | [Scrolling columns](docs/scrolling.md) on this workspace |

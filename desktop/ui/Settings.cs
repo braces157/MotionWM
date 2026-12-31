@@ -32,6 +32,7 @@ namespace MotionWM.Desktop
         static readonly string[] Styles = { "hyprland", "niri" };
         static readonly string[] Directions = { "auto", "right", "down" };
         static readonly string[] Curves = { "hyprland", "glide", "ease_out", "balanced", "smooth", "linear" };
+        static readonly string[] SwitcherScopes = { "all", "monitor", "workspace", "grouped" };
         static readonly string[] TabHints = {
             "Configure tiling style, default workspace layout, workspace counts, gaps, and bar margins.",
             "Customize window borders, opacity, rounded corners, stack tabs, taskbar visibility, and status bar access.",
@@ -120,6 +121,14 @@ namespace MotionWM.Desktop
             { "input.floating_resize_presets", "Optional comma-separated preset list for floating windows, e.g. 40%, 60%, 80% or 640px, 960px, 1280px." },
             { "input.route_launcher_to_cursor_monitor", "Open your launcher on the display where the mouse pointer currently sits." },
             { "input.bare_win_message", "Registered Windows message sent on a bare Left Win tap when a compatible launcher (such as Wincast) is running." },
+            { "input.jump_labels", "Unique ASCII alphanumeric characters assigned as EasyMotion jump-label keys (Alt+J and Overview)." },
+            { "input.overview_jump_labels", "Overlay EasyMotion jump labels automatically on window panes while Overview (Win+O) is open." },
+            { "input.jump_active_monitor_only", "Restrict desktop Jump Mode (Alt+J) labels to windows on the focused display only." },
+            { "switcher.scope", "Which windows appear in the live App Switcher (Alt+W): all displays, current monitor, active workspace, or grouped by app." },
+            { "switcher.replace_alt_tab", "Capture Alt+Tab and Alt+Shift+Tab with MotionWM's live App Switcher instead of the built-in Windows switcher." },
+            { "switcher.show_minimized", "Include minimized windows as cards in the live App Switcher." },
+            { "switcher.show_thumbnails", "Render live DWM window thumbnails inside App Switcher cards when Hybrid compositor is active." },
+            { "switcher.max_visible_cards", "Maximum number of window cards shown side-by-side in the App Switcher strip (3\u201312)." },
             { "updates.check_on_startup", "Check GitHub Releases for a newer MotionWM version on startup and periodically while running." },
             { "updates.auto_install", "Automatically download, verify, and install newer releases on installed copies without prompting." },
             { "app.start_with_windows", "Launch MotionWM automatically when you sign in to Windows (applies immediately)." },
@@ -752,6 +761,16 @@ namespace MotionWM.Desktop
                     var launcher = new TextBox { Name = "bare_win_message", Text = document.Get("input", "bare_win_message", "Wincast_Toggle") };
                     launcher.TextChanged += delegate { Set("input", "bare_win_message", Document.Quote(launcher.Text)); };
                     Row("Left Win launcher message", launcher, 205, TipFor("input", "bare_win_message"));
+                    var jumpLabels = new TextBox { Name = "jump_labels", Text = document.Get("input", "jump_labels", "asdfghjklqwertyuiop") };
+                    jumpLabels.TextChanged += delegate { Set("input", "jump_labels", Document.Quote(jumpLabels.Text)); };
+                    Row("Jump label keys", jumpLabels, 205, TipFor("input", "jump_labels"));
+                    Toggle("input", "overview_jump_labels", "Show jump labels in Overview", true);
+                    Toggle("input", "jump_active_monitor_only", "Jump labels on focused display only", false);
+                    Choice("switcher", "scope", "App Switcher scope", SwitcherScopes, "all");
+                    Toggle("switcher", "replace_alt_tab", "Replace Windows Alt+Tab with App Switcher", false);
+                    Toggle("switcher", "show_minimized", "Show minimized windows in App Switcher", true);
+                    Toggle("switcher", "show_thumbnails", "Show live thumbnails in App Switcher", true);
+                    Number("switcher", "max_visible_cards", "Visible App Switcher cards", 3, 12, 7);
                     break;
                 case ShortcutPage:
                     ShowShortcuts();

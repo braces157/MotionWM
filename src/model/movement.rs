@@ -408,6 +408,7 @@ impl WorkspaceModel {
         }
         self.collapse_trailing_empty(managed.monitor);
         self.auto_hide_scratchpads_except(Some(window));
+        self.record_focus_mru(window);
         Ok(())
     }
 

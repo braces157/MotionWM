@@ -46,13 +46,13 @@ fn active_overlays() -> &'static Mutex<HashSet<isize>> {
     ACTIVE_OVERLAYS.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-fn register_overlay(hwnd: isize) {
+pub(crate) fn register_overlay(hwnd: isize) {
     if let Ok(mut set) = active_overlays().lock() {
         set.insert(hwnd);
     }
 }
 
-fn unregister_overlay(hwnd: isize) {
+pub(crate) fn unregister_overlay(hwnd: isize) {
     if let Ok(mut set) = active_overlays().lock() {
         set.remove(&hwnd);
     }

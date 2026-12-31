@@ -518,6 +518,70 @@ mod active {
             compositor.hit_overview(at)
         }
 
+        /// See [`HybridCompositor::overview_pane_rects`].
+        pub fn overview_pane_rects(&self) -> Vec<(WindowId, Rect, u8, Rect)> {
+            let Self::Hybrid { compositor, .. } = self else {
+                return Vec::new();
+            };
+            compositor.overview_pane_rects()
+        }
+
+        /// See [`HybridCompositor::set_overview_jump_badges`].
+        pub fn set_overview_jump_badges(
+            &mut self,
+            badges: &[crate::input::labels::JumpBadge],
+            accent_rgb: [u8; 3],
+            dark_theme: bool,
+        ) -> bool {
+            let Self::Hybrid { compositor, .. } = self else {
+                return false;
+            };
+            compositor.set_overview_jump_badges(badges, accent_rgb, dark_theme)
+        }
+
+        /// See [`HybridCompositor::clear_overview_jump_badges`].
+        pub fn clear_overview_jump_badges(&mut self) {
+            if let Self::Hybrid { compositor, .. } = self {
+                compositor.clear_overview_jump_badges();
+            }
+        }
+
+        /// Renders the live DirectComposition App Switcher when Hybrid compositor is active.
+        #[allow(clippy::too_many_arguments)]
+        pub fn show_switcher(
+            &mut self,
+            layout: &crate::switcher::SwitcherLayout,
+            model: &crate::switcher::SwitcherModel,
+            dpi: u32,
+            show_thumbnails: bool,
+            accent_rgb: [u8; 3],
+            dark_theme: bool,
+            icons: &mut crate::win32::overlay_paint::IconCache,
+        ) -> bool {
+            let Self::Hybrid { compositor, .. } = self else {
+                return false;
+            };
+            compositor.show_switcher(
+                layout,
+                model,
+                dpi,
+                show_thumbnails,
+                accent_rgb,
+                dark_theme,
+                icons,
+            )
+        }
+
+        pub fn hide_switcher(&mut self) {
+            if let Self::Hybrid { compositor, .. } = self {
+                compositor.hide_switcher();
+            }
+        }
+
+        pub fn is_switcher_visible(&self) -> bool {
+            matches!(self, Self::Hybrid { compositor, .. } if compositor.is_switcher_visible())
+        }
+
         /// See [`HybridCompositor::cover`].
         pub fn cover(&mut self, places: &[(Rect, Rect)]) {
             if let Self::Hybrid { compositor, .. } = self {

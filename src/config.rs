@@ -758,6 +758,15 @@ pub struct InputSection {
     /// Win and a mouse button move and resize windows from anywhere inside them.
     #[serde(default = "default_true")]
     pub drag_with_win: bool,
+    /// Alphabet used for EasyMotion jump-label keys (2..=36 unique ASCII alphanumerics).
+    #[serde(default = "default_jump_labels")]
+    pub jump_labels: String,
+    /// Overlay jump labels automatically while Overview (`Win+O`) is open.
+    #[serde(default = "default_true")]
+    pub overview_jump_labels: bool,
+    /// Restrict desktop Jump Mode (`Alt+J`) to windows on the focused monitor only.
+    #[serde(default)]
+    pub jump_active_monitor_only: bool,
 }
 
 impl InputSection {
@@ -793,6 +802,12 @@ fn default_wincast_msg() -> String {
     "Wincast_Toggle".to_owned()
 }
 
+pub const DEFAULT_JUMP_LABELS: &str = "asdfghjklqwertyuiop";
+
+fn default_jump_labels() -> String {
+    DEFAULT_JUMP_LABELS.to_owned()
+}
+
 const fn default_resize_step() -> i32 {
     2
 }
@@ -807,6 +822,11 @@ impl InputSection {
     pub fn effective_bare_win_message(&self) -> Option<&str> {
         let message = self.bare_win_message.trim();
         (!message.is_empty()).then_some(message)
+    }
+
+    /// Lowercased, trimmed jump-label alphabet.
+    pub fn normalized_jump_labels(&self) -> String {
+        self.jump_labels.trim().to_ascii_lowercase()
     }
 }
 
@@ -823,6 +843,51 @@ impl Default for InputSection {
             tiled_resize_presets: None,
             floating_resize_presets: None,
             drag_with_win: true,
+            jump_labels: default_jump_labels(),
+            overview_jump_labels: true,
+            jump_active_monitor_only: false,
+        }
+    }
+}
+
+/// Filtering and grouping behavior of the live App Switcher.
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwitcherScope {
+    #[default]
+    All,
+    Monitor,
+    Workspace,
+    Grouped,
+}
+
+const fn default_switcher_max_cards() -> usize {
+    7
+}
+
+/// Configuration for the custom GNOME-style live App Switcher (`[switcher]`).
+#[derive(Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SwitcherSection {
+    pub scope: SwitcherScope,
+    /// Opt-in: capture `Alt+Tab` / `Alt+Shift+Tab` for MotionWM's switcher instead of Windows.
+    pub replace_alt_tab: bool,
+    /// Include minimized windows in the switcher list.
+    pub show_minimized: bool,
+    /// Render live DWM thumbnails inside switcher cards when Hybrid compositor is active.
+    pub show_thumbnails: bool,
+    /// Maximum number of cards visible at once in the horizontal switcher strip (`3..=12`).
+    pub max_visible_cards: usize,
+}
+
+impl Default for SwitcherSection {
+    fn default() -> Self {
+        Self {
+            scope: SwitcherScope::All,
+            replace_alt_tab: false,
+            show_minimized: true,
+            show_thumbnails: true,
+            max_visible_cards: default_switcher_max_cards(),
         }
     }
 }
@@ -1219,6 +1284,8 @@ pub struct MotionConfig {
     #[serde(default)]
     pub input: InputSection,
     #[serde(default)]
+    pub switcher: SwitcherSection,
+    #[serde(default)]
     pub scratchpad: ScratchpadSection,
     #[serde(default)]
     pub scratchpads: Vec<ScratchpadRule>,
@@ -1495,6 +1562,31 @@ impl MotionConfig {
                     "invalid scratchpad launch command for {:?}: must be a single native executable",
                     sp.name
                 )));
+            }
+        }
+        if !(3..=12).contains(&self.switcher.max_visible_cards) {
+            return Err(ConfigError::Validation(format!(
+                "switcher.max_visible_cards must be between 3 and 12 (got {})",
+                self.switcher.max_visible_cards
+            )));
+        }
+        let jump_alphabet = self.input.normalized_jump_labels();
+        if !(2..=36).contains(&jump_alphabet.len())
+            || !jump_alphabet.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            return Err(ConfigError::Validation(format!(
+                "input.jump_labels must contain 2..=36 ASCII alphanumeric characters (got {:?})",
+                self.input.jump_labels
+            )));
+        }
+        {
+            let mut seen_chars = std::collections::HashSet::new();
+            for ch in jump_alphabet.chars() {
+                if !seen_chars.insert(ch) {
+                    return Err(ConfigError::Validation(format!(
+                        "input.jump_labels must not contain duplicate character {ch:?}"
+                    )));
+                }
             }
         }
         let bindings = Bindings::compile(self).map_err(ConfigError::Validation)?;

@@ -124,11 +124,13 @@ pub mod live {
     mod events;
     mod floats;
     mod grab;
+    mod jump;
     mod openings;
     mod overview;
     mod reload;
     mod session;
     mod strips;
+    mod switcher;
 
     use events::*;
     use reload::*;
@@ -308,6 +310,8 @@ pub mod live {
         /// Where the wheel does something while Left Win is down.
         wheel_areas: Vec<WheelArea>,
         overview: overview::Overview,
+        jump: jump::JumpRuntime,
+        switcher: switcher::SwitcherRuntime,
         last_settle_poll: Instant,
         wincast_message: Option<(String, u32)>,
         pacer: CompositorPacer,

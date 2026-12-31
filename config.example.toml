@@ -159,6 +159,20 @@ floating_move_step_percent = 5
 # Hold Left Win and drag from anywhere inside a window: the left mouse button moves it, the
 # right one resizes it.
 drag_with_win = true
+# EasyMotion jump-label keys shown by Alt+J and inside Overview (Win+O).
+jump_labels = "asdfghjklqwertyuiop"
+overview_jump_labels = true
+jump_active_monitor_only = false
+
+[switcher]
+# Live GNOME-style App Switcher (Alt+W / Alt+Shift+W).
+# scope: "all", "monitor", "workspace", or "grouped" (group instances by app name).
+scope = "all"
+# Opt-in: intercept Alt+Tab / Alt+Shift+Tab instead of Windows' built-in switcher.
+replace_alt_tab = false
+show_minimized = true
+show_thumbnails = true
+max_visible_cards = 7
 
 [scratchpad]
 # Special overlay workspace size (% of usable display or logical px, e.g. "1200px").

@@ -555,6 +555,7 @@ impl CommandDispatcher {
             model.hold_views(false);
         }
         model.refresh_layouts();
+        model.sync_focus_mru();
         let generation = model.bump_generation();
         let mut after = Vec::new();
         model.collect_visible_placements(&mut after);

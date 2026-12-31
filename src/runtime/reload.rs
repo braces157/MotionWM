@@ -439,6 +439,9 @@ impl LiveSession {
 
     fn rebuild_renderer(&mut self) {
         self.renderer.rebuild(&self.desktop.displays, &self.config);
+        if self.switcher.is_open() {
+            self.render_switcher();
+        }
         if self.renderer.mode() == self.config.motion.effective_renderer() {
             // If it stops again, it gets all of its tries.
             self.desktop.next_renderer_try(true);
@@ -611,6 +614,8 @@ impl LiveSession {
         );
         self.let_go_of_edge();
         self.end_overview();
+        self.cancel_jump();
+        self.cancel_switcher();
         self.stop_motion();
         self.focus.pending = None;
         self.focus.launcher = None;
@@ -743,6 +748,8 @@ impl LiveSession {
                 .model_mut()
                 .set_size_config(self.config.input.size_config());
             self.end_overview();
+            self.cancel_jump();
+            self.cancel_switcher();
             self.end_drags(now_ns);
             self.desktop.supersede_reload();
             if previous.scratchpads != self.config.scratchpads {

@@ -568,6 +568,8 @@ pub struct WorkspaceModel {
     /// Windows that were automatically floated by `toggle_pin()` from tiling so unpinning
     /// returns them cleanly back into the tiled layout on the current workspace.
     pinned_from_tiling: Vec<WindowId>,
+    /// Global most-recently-used focus order across all managed windows (index 0 = most recent).
+    focus_mru: Vec<WindowId>,
     generation: u64,
 }
 
@@ -624,6 +626,7 @@ impl WorkspaceModel {
             scratchpad_rules: Vec::new(),
             scratchpad: scratchpad::ScratchpadState::default(),
             pinned_from_tiling: Vec::new(),
+            focus_mru: Vec::new(),
             generation: 0,
         };
         model.settle_strips();
@@ -1012,6 +1015,7 @@ impl WorkspaceModel {
             },
         );
         self.collapse_trailing_empty(target_mon);
+        self.sync_focus_mru();
         Ok(())
     }
 
@@ -1028,6 +1032,7 @@ impl WorkspaceModel {
             self.dragging_window = None;
         }
         self.pinned_from_tiling.retain(|&w| w != id);
+        self.focus_mru.retain(|&w| w != id);
         let was_in_special = self.scratchpad.is_in_special(id);
         self.scratchpad.forget(id);
         let ws_idx = (managed.workspace - 1) as usize;
@@ -1042,7 +1047,30 @@ impl WorkspaceModel {
             ws.ensure_focus();
         }
         self.collapse_trailing_empty(managed.monitor);
+        self.sync_focus_mru();
         Ok(id)
+    }
+
+    pub fn focus_mru(&self) -> &[WindowId] {
+        &self.focus_mru
+    }
+
+    pub fn record_focus_mru(&mut self, id: WindowId) {
+        if !self.windows.contains_key(&id) {
+            return;
+        }
+        if self.focus_mru.first() == Some(&id) {
+            return;
+        }
+        self.focus_mru.retain(|&w| w != id);
+        self.focus_mru.insert(0, id);
+    }
+
+    pub(crate) fn sync_focus_mru(&mut self) {
+        self.focus_mru.retain(|w| self.windows.contains_key(w));
+        if let Some(focused) = self.focused_window() {
+            self.record_focus_mru(focused);
+        }
     }
 
     pub fn bump_generation(&mut self) -> u64 {

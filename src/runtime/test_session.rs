@@ -281,6 +281,8 @@ pub(super) fn bare(
         offered: Default::default(),
         wheel_areas: Vec::new(),
         overview: Default::default(),
+        jump: Default::default(),
+        switcher: Default::default(),
         last_settle_poll: origin,
         wincast_message: None,
         pacer: CompositorPacer::spawn(|_| {}),

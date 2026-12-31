@@ -46,6 +46,9 @@ both | Win+Shift+PageDown | move --next-workspace | Take the window to the next 
 both | Win+Shift+PageUp | move --prev-workspace | Take the window to the previous workspace
 both | Win+Backspace | focus --recent-workspace | Back to the last workspace
 both | Win+O | toggle-overview | Show all workspaces
+both | Alt+J | jump-window | Jump directly to any visible window with labels
+both | Alt+W | switcher --next | Open or step forward in the live App Switcher
+both | Alt+Shift+W | switcher --previous | Step backward in the live App Switcher
 both | Win+Q | close | Close the window
 both | Win+M | toggle-minimized | Minimize the window, and back
 both | Alt+T | toggle-floating | Float or tile the window

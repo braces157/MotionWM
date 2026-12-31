@@ -259,6 +259,10 @@ impl Bindings {
                 C::ReloadApp => return Some(InputAction::ReloadApp),
                 C::Redraw => return Some(InputAction::Redraw),
                 C::ToggleOverview => return Some(InputAction::ToggleOverview),
+                C::JumpWindow => return Some(InputAction::JumpWindow),
+                C::Switcher { reverse, scope } => {
+                    return Some(InputAction::SwitcherStep { reverse, scope });
+                }
                 C::ToggleTaskbar => return Some(InputAction::ToggleTaskbar),
                 _ => return None,
             },
@@ -292,8 +296,14 @@ impl HotkeyRouter {
         self.set_resize_step_percent(cfg.input.resize_step_percent);
         self.set_grabs_windows(cfg.input.drag_with_win);
         self.set_bare_win_enabled(cfg.input.effective_bare_win_message().is_some());
+        self.set_overview_jump_labels(cfg.input.overview_jump_labels);
+        self.set_replace_alt_tab(cfg.switcher.replace_alt_tab);
         self.niri_style = cfg.layout.style == LayoutStyle::Niri;
         self.change_mode(Mode::Custom(None));
+        self.jump_mode = false;
+        self.overview_jump_active = false;
+        self.switcher_epoch = self.switcher_epoch.wrapping_add(1);
+        self.switcher_hold = None;
         self.held_direction = None;
     }
     pub(super) fn change_mode(&mut self, mode: Mode) {
@@ -348,6 +358,30 @@ impl HotkeyRouter {
                     | InputAction::Command(ManagerCommand::CloseWindow { .. })
             ),
             Action::Sequence(_) => false,
+        })
+    }
+
+    /// Read-only lookup for a configured switcher binding (never mutates mode or sequences).
+    pub(super) fn configured_switcher_step(
+        &self,
+        key: u16,
+        held: Modifiers,
+    ) -> Option<InputAction> {
+        let binding = self.bindings.find(self.custom_mode, self.mods(held), key)?;
+        match &binding.action {
+            Action::Send(a @ InputAction::SwitcherStep { .. }) => Some(*a),
+            Action::Sequence(steps) => steps.switcher_step_action(),
+            _ => None,
+        }
+    }
+
+    /// Read-only lookup for whether a configured binding toggles Jump Mode.
+    pub(super) fn configured_jump_toggle(&self, key: u16, held: Modifiers) -> Option<bool> {
+        let binding = self.bindings.find(self.custom_mode, self.mods(held), key)?;
+        Some(match &binding.action {
+            Action::Send(InputAction::JumpWindow) => true,
+            Action::Sequence(steps) => steps.contains_jump_window(),
+            _ => false,
         })
     }
 

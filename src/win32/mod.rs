@@ -12,6 +12,8 @@ pub mod events;
 pub(crate) mod grip;
 pub mod hooks;
 #[cfg(windows)]
+pub(crate) mod jump_overlay;
+#[cfg(windows)]
 pub(crate) mod launcher_border;
 #[cfg(windows)]
 pub(crate) mod order;
@@ -21,14 +23,17 @@ pub use order::WindowOrder;
 pub(crate) mod load;
 #[cfg(windows)]
 mod mouse;
+pub(crate) mod overlay_paint;
 #[cfg(windows)]
 pub(crate) mod overview_window;
 #[cfg(windows)]
-mod previews;
+pub(crate) mod previews;
 #[cfg(windows)]
 mod rights;
 #[cfg(windows)]
 mod shell;
+#[cfg(windows)]
+pub(crate) mod switcher_overlay;
 #[cfg(windows)]
 pub(crate) mod taskbar;
 

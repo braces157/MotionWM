@@ -25,10 +25,10 @@ const ANNOUNCED: PCWSTR = w!("MultitaskingViewFrame");
 const SWITCHER: &str = "XamlExplorerHostIslandWindow";
 
 /// An invisible window whose class says that previews are on screen while it is shown.
-pub(super) struct PreviewSign(HWND);
+pub(crate) struct PreviewSign(HWND);
 
 impl PreviewSign {
-    pub(super) fn new() -> Option<Self> {
+    pub(crate) fn new() -> Option<Self> {
         static REGISTERED: OnceLock<bool> = OnceLock::new();
         unsafe {
             let instance: HINSTANCE = GetModuleHandleW(None).ok()?.into();
@@ -63,7 +63,7 @@ impl PreviewSign {
         }
     }
 
-    pub(super) fn show(&self, on: bool) {
+    pub(crate) fn show(&self, on: bool) {
         let _ = unsafe { ShowWindow(self.0, if on { SW_SHOWNA } else { SW_HIDE }) };
     }
 }

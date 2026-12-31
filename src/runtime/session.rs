@@ -145,6 +145,8 @@ pub fn run_live_session(config_path: Option<PathBuf>) -> Result<(), String> {
         offered: Default::default(),
         wheel_areas: Vec::new(),
         overview: Default::default(),
+        jump: Default::default(),
+        switcher: Default::default(),
         desktop: DesktopState {
             displays: last_displays,
             connected_bar_hosts: Vec::new(),
@@ -252,6 +254,7 @@ impl LiveSession {
 
             let foreground = self.sync_foreground(now_ns);
             self.cover_for_switcher(now_ns);
+            let _ = self.process_switcher_clicks(now_ns);
             let keyboard_reload = self.keyboard(&inbox.input, foreground, now_ns);
             let bar_reload = self.bar_commands(&inbox.bar, now_ns);
             self.system_events(&inbox.system, now_ns);
@@ -262,6 +265,8 @@ impl LiveSession {
             self.let_strips_go(now_ns);
             self.bring_in_clicked(now_ns);
             self.run_overview(now_ns);
+            self.run_jump();
+            self.run_switcher(now_ns);
             self.offer_windows();
             self.refresh_displays(now_ns);
             let reset_previews =
@@ -341,6 +346,11 @@ impl LiveSession {
         let wait_ms = self.float_wait_ms(now_wait_ms, wait_ms);
         let is_unseen = self.renderer.is_overview_unseen();
         let wait_ms = self.overview.wait_ms(self.edge_wait_ms(wait_ms), is_unseen);
+        let wait_ms = if self.switcher.is_open() || self.jump.is_desktop_active() {
+            wait_ms.min(16)
+        } else {
+            wait_ms
+        };
         let hover_wait_eligible = self.focus.hover_dirty && self.can_poll_pointer();
         let wait_ms = if hover_wait_eligible {
             self.focus.hover.wait_ms(now_wait_ms, wait_ms)
@@ -354,6 +364,8 @@ impl LiveSession {
 
     fn shutdown(&mut self, session_path: &Path) {
         // Guaranteed clean teardown: stop pacer, hide overlays, uncloak all hidden windows.
+        self.cancel_jump();
+        self.cancel_switcher();
         self.end_overview();
         self.edge_drag = None;
         self.carried = None;
@@ -1082,6 +1094,8 @@ impl LiveSession {
             if self.controller.backend().foreground_hwnd() != Some(handle.hwnd));
         if matches!(command, ManagerCommand::TogglePause) {
             self.end_overview();
+            self.cancel_jump();
+            self.cancel_switcher();
         }
         if matches!(command, ManagerCommand::ToggleMinimized) {
             self.clear_hover_highlight(now_ns / 1_000_000);

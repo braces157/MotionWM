@@ -11,17 +11,113 @@ use super::prepare::frame_look;
 use super::stage::FADE_NS;
 use super::*;
 use crate::config::Easing;
+use crate::input::labels::JumpBadge;
 use crate::layout::SplitAxis;
 use crate::render::compositor::scheduler::win_sched::{Begin, Fade, FirstFrame};
 use crate::render::compositor::window_node::fill_1x1_surface;
 use crate::render::compositor::window_node::place::{Axis, Glide, Place};
 use crate::win32::order::WindowOrder;
+use crate::win32::overlay_paint::{Rgb, paint_jump_badge};
 use crate::win32::overview_window::OverviewWindow;
 use windows::Win32::Graphics::DirectComposition::{
+    DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR,
     DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, DCOMPOSITION_OPACITY_MODE_LAYER,
-    IDCompositionRectangleClip,
+    IDCompositionRectangleClip, IDCompositionSurface,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
+};
+
+/// Smooth fade-in duration when Overview jump keycaps appear.
+const BADGE_FADE_NS: u64 = 140_000_000;
+
+/// Desired visual state for one EasyMotion jump badge mounted inside the DComp Overview scene.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub(super) struct OverviewBadgeSpec {
+    pub label: String,
+    pub matched_len: usize,
+    pub dimmed: bool,
+    pub accent: Rgb,
+    pub dark_theme: bool,
+}
+
+/// Live GPU-composited jump keycap attached directly as a child visual of a window's `holder`
+/// so it moves atomically locked to the window at native vsync with zero frame lag.
+struct OverviewBadge {
+    spec: OverviewBadgeSpec,
+    dpi: u32,
+    scale_key: (i32, i32, i32, i32),
+    /// Pill size in screen pixels (needed to recompute smart anchor when camera moves).
+    pill_size: (i32, i32),
+    /// Shadow padding offset inside the surface (`sprite.pill.x, sprite.pill.y`).
+    pill_pad: (i32, i32),
+    /// Current target offset in `shown.holder` coordinates.
+    offset: (f32, f32),
+    visual: IDCompositionVisual2,
+    _surface: IDCompositionSurface,
+}
+
+/// Computes the smart 1D inset along one axis from a pane's start edge so a jump keycap stays
+/// completely inside the pane's visible intersection with `area`.
+fn smart_axis_inset(
+    pane_start: i32,
+    pane_len: i32,
+    area_start: i32,
+    area_len: i32,
+    pill_len: i32,
+    inset: i32,
+) -> i32 {
+    let max_pos = (pane_len - pill_len).max(0);
+    let pane_end = pane_start + pane_len;
+    let area_end = area_start + area_len;
+
+    let vis_lo = (area_start - pane_start).clamp(0, pane_len);
+    let vis_hi = (area_end - pane_start).clamp(0, pane_len);
+    let vis_len = (vis_hi - vis_lo).max(0);
+    let pad = inset.min((vis_len - pill_len).max(0) / 2);
+
+    let min_vis_pos = vis_lo;
+    let max_vis_pos = (vis_hi - pill_len).max(vis_lo);
+
+    let preferred = if pane_start < area_start && pane_end <= area_end {
+        // Peeking from the leading edge (left or top): anchor inside the visible trailing edge.
+        vis_hi - pad - pill_len
+    } else {
+        // Fully inside, peeking from right/bottom, or spanning both edges: anchor inside the
+        // visible leading edge with inset shrunk to fit the visible strip.
+        vis_lo + pad
+    };
+
+    preferred.clamp(min_vis_pos, max_vis_pos).clamp(0, max_pos)
+}
+
+/// Computes the smart screen-space inset `(inset_x, inset_y)` from a pane's top-left corner so
+/// jump keycaps stay inside the visible viewport even when an adjacent workspace peeks in from
+/// the top, bottom, left, or right edge of Overview.
+fn smart_overview_badge_inset(
+    pane_screen: Rect,
+    area: Rect,
+    (pw, ph): (i32, i32),
+    inset: i32,
+) -> (i32, i32) {
+    let x = smart_axis_inset(
+        pane_screen.x,
+        pane_screen.width,
+        area.x,
+        area.width,
+        pw,
+        inset,
+    );
+    let y = smart_axis_inset(
+        pane_screen.y,
+        pane_screen.height,
+        area.y,
+        area.height,
+        ph,
+        inset,
+    );
+    (x, y)
+}
 
 /// How large the workspaces are.
 const ZOOM: f32 = 0.5;
@@ -428,6 +524,7 @@ struct Shown {
     way: Way,
     holder: IDCompositionVisual2,
     node: WindowNode,
+    badge: Option<OverviewBadge>,
 }
 
 /// Marks the window that has the focus.
@@ -767,6 +864,8 @@ impl View {
         wanted: Vec<(usize, Pane)>,
         tools: &mut Tools,
         motion: Motion,
+        badges: &HashMap<WindowId, OverviewBadgeSpec>,
+        origin: Instant,
     ) -> Result<Vec<Shown>> {
         let before = std::mem::replace(&mut self.board, board.clone());
         self.deal(tools.dev, tools.scale)?;
@@ -796,6 +895,7 @@ impl View {
             }
         }
         self.mark_focus(tools)?;
+        let _ = self.sync_badges(tools.dev, tools.scale.dpi_x, badges, origin, Some(motion));
         Ok(known)
     }
 
@@ -830,6 +930,7 @@ impl View {
                     way: Way::rest(dev, &holder, to)?,
                     holder,
                     node: WindowNode::new(pane.window, &dev.gpu, &dev.dcomp)?,
+                    badge: None,
                 };
                 (shown, true)
             }
@@ -983,6 +1084,170 @@ impl View {
         Ok(())
     }
 
+    /// Mounts or updates GPU-composited EasyMotion jump badges directly inside each `Shown.holder`
+    /// so every keycap stays rigidly locked to its window tile at native GPU vsync, using smart
+    /// edge-aware corner placement so workspaces peeking from top/bottom/left/right always show
+    /// their keycap inside the visible viewport.
+    fn sync_badges(
+        &mut self,
+        dev: &SharedCompositorDevice,
+        dpi: u32,
+        badges: &HashMap<WindowId, OverviewBadgeSpec>,
+        origin: Instant,
+        motion: Option<Motion>,
+    ) -> Result<()> {
+        let inset_default = ((12.0 * (dpi.max(96) as f32)) / 96.0).round() as i32;
+        let now_ns = origin.elapsed().as_nanos() as u64;
+        let rest_camera = self.board.camera(false);
+        let area = self.board.area;
+        let glide_motion = motion.map(|m| (m.timing, m.begin));
+
+        for shown in &mut self.panes {
+            let eligible = shown.pane.window != NO_TILE
+                && !shown.is_held
+                && Win32Backend::root_owner(shown.pane.hwnd) == shown.pane.hwnd;
+            let wanted = eligible.then(|| badges.get(&shown.pane.window)).flatten();
+            let Some(spec) = wanted else {
+                if let Some(old) = shown.badge.take() {
+                    let _ = unsafe { shown.holder.RemoveVisual(&old.visual) };
+                }
+                continue;
+            };
+
+            let sx = (shown.way.to.across * ZOOM).max(0.05);
+            let sy = (shown.way.to.down * ZOOM).max(0.05);
+            let inv_sx = 1.0 / sx;
+            let inv_sy = 1.0 / sy;
+            let scale_key = (
+                (sx * 1000.0).round() as i32,
+                (sy * 1000.0).round() as i32,
+                shown.frame.width,
+                shown.frame.height,
+            );
+
+            // Compute this pane's resting screen rect at the active Overview camera so peeking
+            // workspaces above/left of the viewport automatically anchor to their visible edge.
+            let ws_origin = self.board.origin(shown.workspace);
+            let pane_screen = Rect::new(
+                area.x
+                    + ((shown.pane.place.x - area.x + ws_origin.0) as f32 * rest_camera.across
+                        + rest_camera.x)
+                        .round() as i32,
+                area.y
+                    + ((shown.pane.place.y - area.y + ws_origin.1) as f32 * rest_camera.down
+                        + rest_camera.y)
+                        .round() as i32,
+                (shown.frame.width as f32 * sx).round().max(1.0) as i32,
+                (shown.frame.height as f32 * sy).round().max(1.0) as i32,
+            );
+
+            if let Some(existing) = &mut shown.badge
+                && existing.spec == *spec
+                && existing.dpi == dpi
+                && existing.scale_key == scale_key
+            {
+                let (ix, iy) = smart_overview_badge_inset(
+                    pane_screen,
+                    area,
+                    existing.pill_size,
+                    inset_default,
+                );
+                let new_off = (
+                    (ix - existing.pill_pad.0) as f32 * inv_sx,
+                    (iy - existing.pill_pad.1) as f32 * inv_sy,
+                );
+                if (existing.offset.0 - new_off.0).abs() > 0.5
+                    || (existing.offset.1 - new_off.1).abs() > 0.5
+                {
+                    let place = Place::new(&dev.dcomp, &existing.visual)?;
+                    let gx = Glide::new(&dev.dcomp, glide_motion, (existing.offset.0, new_off.0))?;
+                    let gy = Glide::new(&dev.dcomp, glide_motion, (existing.offset.1, new_off.1))?;
+                    place.set(Axis::X, &gx, &Glide::rest(inv_sx))?;
+                    place.set(Axis::Y, &gy, &Glide::rest(inv_sy))?;
+                    existing.offset = new_off;
+                }
+                // Keep badge on top of the window visual even after `draw()` rebuilds holder children.
+                let _ = unsafe { shown.holder.RemoveVisual(&existing.visual) };
+                let _ = unsafe { shown.holder.AddVisual(&existing.visual, false, None) };
+                continue;
+            }
+
+            let prev_offset = shown.badge.as_ref().map(|b| b.offset);
+            if let Some(old) = shown.badge.take() {
+                let _ = unsafe { shown.holder.RemoveVisual(&old.visual) };
+            }
+
+            let sprite = paint_jump_badge(
+                &spec.label,
+                spec.matched_len,
+                spec.dimmed,
+                dpi,
+                spec.accent,
+                spec.dark_theme,
+                true,
+            );
+            if sprite.width <= 0 || sprite.height <= 0 || sprite.bgra.is_empty() {
+                continue;
+            }
+            let surface = unsafe {
+                dev.dcomp.CreateSurface(
+                    sprite.width as u32,
+                    sprite.height as u32,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                    DXGI_ALPHA_MODE_PREMULTIPLIED,
+                )?
+            };
+            super::switcher::upload_bgra_surface(
+                &dev.gpu,
+                &surface,
+                sprite.width as u32,
+                sprite.height as u32,
+                &sprite.bgra,
+            )?;
+
+            let pill_size = (sprite.pill.width, sprite.pill.height);
+            let pill_pad = (sprite.pill.x, sprite.pill.y);
+            let (ix, iy) = smart_overview_badge_inset(pane_screen, area, pill_size, inset_default);
+            let off_x = (ix - pill_pad.0) as f32 * inv_sx;
+            let off_y = (iy - pill_pad.1) as f32 * inv_sy;
+
+            let visual = unsafe { dev.dcomp.CreateVisual()? };
+            let place = Place::new(&dev.dcomp, &visual)?;
+            let from_off = prev_offset.unwrap_or((off_x, off_y));
+            let gx = Glide::new(&dev.dcomp, glide_motion, (from_off.0, off_x))?;
+            let gy = Glide::new(&dev.dcomp, glide_motion, (from_off.1, off_y))?;
+            place.set(Axis::X, &gx, &Glide::rest(inv_sx))?;
+            place.set(Axis::Y, &gy, &Glide::rest(inv_sy))?;
+            unsafe {
+                visual.SetContent(&surface)?;
+                visual.SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR)?;
+                if prev_offset.is_none()
+                    && !self.is_near
+                    && let Ok(begin) = win_sched::begin_qpc_at(&dev.dcomp, origin, now_ns)
+                    && let Ok(fade) = win_sched::opacity_ease(
+                        &dev.dcomp,
+                        Fade::at(begin, BADGE_FADE_NS),
+                        (0.0, 1.0),
+                    )
+                {
+                    let _ = visual.SetEffect(&fade);
+                }
+                shown.holder.AddVisual(&visual, false, None)?;
+            }
+            shown.badge = Some(OverviewBadge {
+                spec: spec.clone(),
+                dpi,
+                scale_key,
+                pill_size,
+                pill_pad,
+                offset: (off_x, off_y),
+                visual,
+                _surface: surface,
+            });
+        }
+        Ok(())
+    }
+
     /// Moves away from the workspaces, or back to the one that the display shows.
     fn zoom(&mut self, is_near: bool, tools: &Tools, motion: Motion) -> Result<()> {
         self.is_near = is_near;
@@ -1001,6 +1266,20 @@ impl View {
             let ends = if is_near { (1.0, 0.0) } else { (0.0, 1.0) };
             let effect = win_sched::opacity_ease(dcomp, fade, ends)?;
             unsafe { ring.visual.SetEffect(&effect)? };
+        }
+        if is_near {
+            let fade = Fade {
+                begin: motion.begin,
+                wait_ns: 0,
+                duration_ns: (motion.timing.duration_ns / 2).max(1),
+            };
+            for shown in &self.panes {
+                if let Some(badge) = &shown.badge
+                    && let Ok(effect) = win_sched::opacity_ease(dcomp, fade, (1.0, 0.0))
+                {
+                    let _ = unsafe { badge.visual.SetEffect(&effect) };
+                }
+            }
         }
         unsafe { self.root.SetEffect(None) }
     }
@@ -1210,7 +1489,14 @@ impl HybridCompositor {
                 scale,
                 foreground: Win32Backend::new().foreground_hwnd().unwrap_or(0),
             };
-            match view.follow(board, wanted, &mut tools, motion) {
+            match view.follow(
+                board,
+                wanted,
+                &mut tools,
+                motion,
+                &self.overview_badges,
+                self.origin,
+            ) {
                 Ok(others) => gone.extend(others),
                 Err(err) => eprintln!("MotionWM cannot show a workspace: {err}"),
             }
@@ -1244,8 +1530,94 @@ impl HybridCompositor {
     /// Takes it away at once.
     pub fn drop_overview(&mut self) {
         self.unseen_views = None;
+        self.overview_badges.clear();
         if !self.views.is_empty() {
             self.views.clear();
+            let _ = unsafe { self.dev.dcomp.Commit() };
+        }
+    }
+
+    /// Updates the native GPU-composited EasyMotion jump badges mounted inside the open Overview.
+    pub fn set_overview_jump_badges(
+        &mut self,
+        badges: &[JumpBadge],
+        accent: Rgb,
+        dark_theme: bool,
+    ) -> bool {
+        if self.views.is_empty() {
+            self.overview_badges.clear();
+            return false;
+        }
+        let next: HashMap<WindowId, OverviewBadgeSpec> = badges
+            .iter()
+            .map(|b| {
+                (
+                    b.window,
+                    OverviewBadgeSpec {
+                        label: b.display_label.clone(),
+                        matched_len: b.matched_len,
+                        dimmed: b.dimmed,
+                        accent,
+                        dark_theme,
+                    },
+                )
+            })
+            .collect();
+        if self.overview_badges == next
+            && self.views.iter().all(|v| {
+                v.panes
+                    .iter()
+                    .filter(|s| {
+                        s.pane.window != NO_TILE && !s.is_held && next.contains_key(&s.pane.window)
+                    })
+                    .all(|s| {
+                        s.badge
+                            .as_ref()
+                            .is_some_and(|b| Some(&b.spec) == next.get(&s.pane.window))
+                    })
+            })
+        {
+            return true;
+        }
+        self.overview_badges = next;
+        let origin = self.origin;
+        for view in &mut self.views {
+            let Some(stage) = self.stages.iter().find(|s| s.area == view.board.area) else {
+                continue;
+            };
+            let _ = view.sync_badges(
+                &self.dev,
+                stage.scale.dpi_x,
+                &self.overview_badges,
+                origin,
+                None,
+            );
+        }
+        let _ = unsafe { self.dev.dcomp.Commit() };
+        true
+    }
+
+    /// Removes all GPU-composited Overview jump badges immediately.
+    pub fn clear_overview_jump_badges(&mut self) {
+        if self.overview_badges.is_empty()
+            && self
+                .views
+                .iter()
+                .all(|v| v.panes.iter().all(|s| s.badge.is_none()))
+        {
+            return;
+        }
+        self.overview_badges.clear();
+        let origin = self.origin;
+        for view in &mut self.views {
+            let dpi = self
+                .stages
+                .iter()
+                .find(|s| s.area == view.board.area)
+                .map_or(96, |s| s.scale.dpi_x);
+            let _ = view.sync_badges(&self.dev, dpi, &self.overview_badges, origin, None);
+        }
+        if !self.views.is_empty() {
             let _ = unsafe { self.dev.dcomp.Commit() };
         }
     }
@@ -1263,6 +1635,44 @@ impl HybridCompositor {
         let panes: Vec<_> = panes.collect();
         let camera = view.camera.now(now_ns);
         Some(board.hit(camera, (at.0 - area.x, at.1 - area.y), &panes))
+    }
+
+    /// Stable world-space rectangles of every managed pane across the open Overview
+    /// (`(window, monitor_work_area, workspace_1based, world_rect)`), used for EasyMotion labels.
+    ///
+    /// Using workspace-world coordinates keeps assigned labels invariant as the Overview camera
+    /// glides between workspaces (never re-shuffling keys mid-scroll).
+    pub fn overview_pane_rects(&self) -> Vec<(WindowId, Rect, u8, Rect)> {
+        let mut out = Vec::new();
+        for view in &self.views {
+            if !matches!(view.phase, Phase::Open | Phase::Zooms) {
+                continue;
+            }
+            let board = &view.board;
+            let area = board.area;
+            for shown in &view.panes {
+                if shown.is_held
+                    || shown.pane.window == NO_TILE
+                    || Win32Backend::root_owner(shown.pane.hwnd) != shown.pane.hwnd
+                {
+                    continue;
+                }
+                let origin = board.origin(shown.workspace);
+                let world_rect = Rect::new(
+                    origin.0 + (shown.pane.place.x - area.x),
+                    origin.1 + (shown.pane.place.y - area.y),
+                    shown.pane.place.width.max(1),
+                    shown.pane.place.height.max(1),
+                );
+                out.push((
+                    shown.pane.window,
+                    area,
+                    shown.workspace as u8 + 1,
+                    world_rect,
+                ));
+            }
+        }
+        out
     }
 }
 
@@ -1418,5 +1828,61 @@ mod tests {
             camera.y + home.y * camera.down,
         );
         assert_eq!(seen, (spot.x, spot.y));
+    }
+
+    #[test]
+    fn smart_overview_badge_anchors_inside_visible_edge_for_peeking_workspaces() {
+        let area = Rect::new(60, 0, 1860, 1080);
+        let pill = (30, 30);
+        let inset = 12;
+
+        // Active centered window -> top-left corner.
+        let active = Rect::new(500, 270, 900, 540);
+        assert_eq!(
+            smart_overview_badge_inset(active, area, pill, inset),
+            (12, 12)
+        );
+
+        // Upper workspace peeking in from top edge -> bottom-left corner so badge stays visible.
+        let top_peek = Rect::new(500, -320, 900, 540);
+        assert_eq!(
+            smart_overview_badge_inset(top_peek, area, pill, inset),
+            (12, 540 - 12 - 30)
+        );
+
+        // Lower workspace peeking in from bottom edge -> top-left corner.
+        let bottom_peek = Rect::new(500, 860, 900, 540);
+        assert_eq!(
+            smart_overview_badge_inset(bottom_peek, area, pill, inset),
+            (12, 12)
+        );
+
+        // Left workspace peeking in from left edge (horizontal overview / strip) -> top-right.
+        let left_peek = Rect::new(-400, 270, 900, 540);
+        assert_eq!(
+            smart_overview_badge_inset(left_peek, area, pill, inset),
+            (900 - 12 - 30, 12)
+        );
+
+        // Narrow right-peeking strip (34px visible for a 28px pill): badge must stay inside area.
+        let full_area = Rect::new(0, 0, 1920, 1080);
+        let narrow_right = Rect::new(1886, 270, 250, 540);
+        let (rx, ry) = smart_overview_badge_inset(narrow_right, full_area, (28, 28), inset);
+        assert!(
+            narrow_right.x + rx >= full_area.left()
+                && narrow_right.x + rx + 28 <= full_area.right(),
+            "right-peeking badge must stay inside visible intersection: rx={rx}"
+        );
+        assert_eq!(ry, 12);
+
+        // Narrow bottom-peeking strip (34px visible for a 28px pill): badge must stay inside area.
+        let narrow_bottom = Rect::new(500, 1046, 900, 540);
+        let (bx, by) = smart_overview_badge_inset(narrow_bottom, full_area, (28, 28), inset);
+        assert_eq!(bx, 12);
+        assert!(
+            narrow_bottom.y + by >= full_area.top()
+                && narrow_bottom.y + by + 28 <= full_area.bottom(),
+            "bottom-peeking badge must stay inside visible intersection: by={by}"
+        );
     }
 }

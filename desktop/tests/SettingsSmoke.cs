@@ -343,7 +343,9 @@ static class SettingsSmoke
                 "resize_step_percent", "floating_move_step_percent",
                 "tiled_resize_step", "floating_resize_step", "floating_move_step",
                 "tiled_resize_presets", "floating_resize_presets",
-                "route_launcher_to_cursor_monitor", "bare_win_message" });
+                "route_launcher_to_cursor_monitor", "bare_win_message",
+                "jump_labels", "overview_jump_labels", "jump_active_monitor_only",
+                "scope", "replace_alt_tab", "show_minimized", "show_thumbnails", "max_visible_cards" });
             f.Navigate(6);
             Check(Find<Label>(f, "about_version").Text.StartsWith("MotionWM "), "about page displays MotionWM version");
             Check(Find<Label>(f, "about_runtime").Text.Contains("GPL-3.0-only"), "about page displays license and runtime info");
@@ -850,6 +852,32 @@ static class SettingsSmoke
                 ConfigStore.Validate(sizeNormPath, "[scratchpad]\n", secondText, false).GetAwaiter().GetResult();
             }
             finally { if (File.Exists(sizeNormPath)) File.Delete(sizeNormPath); }
+
+            string switcherPath = Path.Combine(Path.GetDirectoryName(path), "phase2-switcher.toml");
+            File.WriteAllText(switcherPath, "[input]\n[switcher]\n");
+            try
+            {
+                string switcherText;
+                using (var swForm = new Settings(switcherPath))
+                {
+                    swForm.Navigate(3);
+                    var jl = Find<TextBox>(swForm, "jump_labels");
+                    var sc = Find<ComboBox>(swForm, "scope");
+                    var rep = Find<CheckBox>(swForm, "replace_alt_tab");
+                    jl.Text = "asdfjkl";
+                    sc.SelectedItem = "Grouped";
+                    rep.Checked = true;
+                    var swDoc = (Document)field.GetValue(swForm);
+                    Check(swDoc.Get("input", "jump_labels", "") == "asdfjkl" &&
+                        swDoc.Get("switcher", "scope", "") == "grouped" &&
+                        swDoc.Get("switcher", "replace_alt_tab", "") == "true",
+                        "Phase 2 jump_labels and switcher controls write expected TOML values");
+                    switcherText = swDoc.Text;
+                }
+                System.Threading.SynchronizationContext.SetSynchronizationContext(null);
+                ConfigStore.Validate(switcherPath, "[input]\n[switcher]\n", switcherText, false).GetAwaiter().GetResult();
+            }
+            finally { if (File.Exists(switcherPath)) File.Delete(switcherPath); }
 
             // About page stays accessible even when a TOML file is too complex for the form editor,
             // and Start with Windows reads the persisted always_run_as_admin setting even from complex TOML.

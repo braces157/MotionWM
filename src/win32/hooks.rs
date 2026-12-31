@@ -392,6 +392,7 @@ impl HookState {
         if ev.is_key_down && ev.vk == vk::LALT {
             self.inferred_alt = false;
         }
+        let mut inferred_alt_input = None;
         if ev.vk == vk::LWIN {
             self.win.last_hook = Some((time, ev.is_key_down));
             if !ev.is_key_down {
@@ -404,10 +405,11 @@ impl HookState {
             if self.inferred_alt && matches!(ev.vk, vk::ALT | vk::LALT | vk::RALT) {
                 self.inferred_alt = false;
                 if ev.vk != vk::LALT {
-                    let _ = self.router.route_input(KeyEvent {
+                    let (_, synthetic_input) = self.router.route_input(KeyEvent {
                         vk: vk::LALT,
                         is_key_down: false,
                     });
+                    inferred_alt_input = synthetic_input;
                 }
             }
         }
@@ -480,7 +482,8 @@ impl HookState {
                 });
             }
         }
-        self.router.route_input(ev)
+        let (decision, input) = self.router.route_input(ev);
+        (decision, input.or(inferred_alt_input))
     }
 
     /// Whether the next click could take hold of a window, or the wheel could move something.
@@ -949,6 +952,48 @@ impl KeyboardHookGuard {
             && let Some(state) = guard.as_mut()
         {
             state.router.set_in_overview(on);
+            wake(state.hook_thread);
+        }
+    }
+
+    /// Enables or disables explicitly requested Overview jump-label capture in the keyboard hook.
+    pub(crate) fn set_overview_jump_active(on: bool) {
+        if let Ok(mut guard) = KEYBOARD_STATE.lock()
+            && let Some(state) = guard.as_mut()
+        {
+            state.router.set_overview_jump_active(on);
+            wake(state.hook_thread);
+        }
+    }
+
+    /// Enables or disables desktop EasyMotion jump-label key capture in the keyboard hook.
+    pub(crate) fn set_jump_mode(on: bool) {
+        if let Ok(mut guard) = KEYBOARD_STATE.lock()
+            && let Some(state) = guard.as_mut()
+        {
+            state.router.set_jump_mode(on);
+            wake(state.hook_thread);
+        }
+    }
+
+    /// Synchronizes live App Switcher capture state in the keyboard hook.
+    pub(crate) fn set_switcher_active(hold: Option<crate::input::SwitcherHold>) -> Option<u64> {
+        if let Ok(mut guard) = KEYBOARD_STATE.lock()
+            && let Some(state) = guard.as_mut()
+        {
+            let epoch = state.router.set_switcher_active(hold);
+            wake(state.hook_thread);
+            return Some(epoch);
+        }
+        None
+    }
+
+    /// Clears App Switcher capture state only when the active session matches `expected_epoch`.
+    pub(crate) fn clear_switcher_active_if(expected_epoch: Option<u64>) {
+        if let Ok(mut guard) = KEYBOARD_STATE.lock()
+            && let Some(state) = guard.as_mut()
+            && state.router.clear_switcher_active_if(expected_epoch)
+        {
             wake(state.hook_thread);
         }
     }
@@ -1991,6 +2036,35 @@ mod tests {
             alt_t.action,
             InputAction::Command(ManagerCommand::ToggleFloating)
         );
+    }
+
+    #[test]
+    fn inferred_alt_ralt_release_delivers_single_switcher_commit() {
+        let mut state = hook();
+        // Right Alt was already held before hook startup: Alt+W arrives with LLKHF_ALTDOWN.
+        let (d_w, i_w) =
+            state.route_physical_with_flags(down(vk::KEY_W), 100, true, |k| k == vk::RALT);
+        assert!(d_w.consume(false));
+        assert_eq!(
+            i_w.unwrap().into_actions().collect::<Vec<_>>(),
+            vec![InputAction::SwitcherStep {
+                reverse: false,
+                scope: None
+            }]
+        );
+        state.route_physical(up(vk::KEY_W), 110, |k| k == vk::RALT);
+
+        // Releasing Right Alt clears the inferred Left Alt and MUST forward the single commit.
+        let (d_rel, i_rel) = state.route_physical(up(vk::RALT), 120, |_| false);
+        assert!(!d_rel.consume(false));
+        assert_eq!(
+            i_rel
+                .expect("releasing inferred Right Alt must emit SwitcherCommit")
+                .into_actions()
+                .collect::<Vec<_>>(),
+            vec![InputAction::SwitcherCommit]
+        );
+        assert_eq!(state.router.switcher_hold(), None);
     }
 
     #[test]

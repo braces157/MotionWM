@@ -142,6 +142,8 @@ impl LiveSession {
             return;
         }
         if !self.overview.is_shown() {
+            self.cancel_jump();
+            self.cancel_switcher();
             self.end_drags(now_ns);
             self.clear_hover_highlight(now_ns / 1_000_000);
             self.stop_motion();
@@ -158,12 +160,14 @@ impl LiveSession {
             ..self.config.motion
         });
         KeyboardHookGuard::set_in_overview(true);
+        self.sync_overview_jump(false);
     }
 
     pub(super) fn leave_overview(&mut self) {
         if !self.overview.is_open() {
             return;
         }
+        self.cancel_jump();
         self.overview.pressed = None;
         self.overview.held = None;
         self.follow_overview();
@@ -173,17 +177,25 @@ impl LiveSession {
     }
 
     /// Another window has come to the front, and that was no command. Its user cannot see it
-    /// below the overview.
+    /// below the overview or navigation overlays.
     pub(super) fn make_way_for(&mut self, foreground: Option<isize>) {
         // This is also the case on an empty workspace.
-        if !self.overview.is_open() || self.controller.backend().is_keyboard_lost() {
+        if self.controller.backend().is_keyboard_lost() {
             return;
         }
         let app = foreground.map(Win32Backend::root_owner);
         let app = app.and_then(|hwnd| self.windows.by_hwnd.get(&hwnd));
         let focused = self.controller.model().focused_window();
         if app.is_none_or(|app| focused != Some(app.window_id)) {
-            self.leave_overview();
+            if self.overview.is_open() {
+                self.leave_overview();
+            }
+            if self.jump.is_desktop_active() {
+                self.cancel_jump();
+            }
+            if self.switcher.is_open() {
+                self.cancel_switcher();
+            }
         }
     }
 
@@ -235,6 +247,7 @@ impl LiveSession {
     }
 
     fn overview_is_gone(&mut self) {
+        self.cancel_jump();
         self.overview = Overview::default();
         self.check_floats(self.origin.elapsed().as_millis() as u64);
         self.controller.set_motion(self.config.motion);
@@ -269,6 +282,9 @@ impl LiveSession {
         if self.overview.phase == Phase::Closing && self.renderer.is_overview_back() {
             self.overview.phase = Phase::Back;
             self.check_floats(now_ns / 1_000_000);
+        }
+        if self.overview.is_open() {
+            self.sync_overview_jump(false);
         }
         if !is_there {
             self.overview_is_gone();

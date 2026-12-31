@@ -72,6 +72,13 @@ pub enum CompatCommand {
     Redraw,
     /// All workspaces at once, or back to one.
     ToggleOverview,
+    /// Open EasyMotion jump labels across visible windows.
+    JumpWindow,
+    /// Open or step the live App Switcher.
+    Switcher {
+        reverse: bool,
+        scope: Option<crate::config::SwitcherScope>,
+    },
     /// Show or hide the Windows taskbar.
     ToggleTaskbar,
     DisableBindingMode {
@@ -1476,8 +1483,46 @@ pub fn parse_compat_command(args: &[&str]) -> Option<CompatCommand> {
         ["wm-reload-app"] => Some(CompatCommand::ReloadApp),
         ["wm-redraw"] => Some(CompatCommand::Redraw),
         ["toggle-overview"] => Some(CompatCommand::ToggleOverview),
+        ["jump-window"] => Some(CompatCommand::JumpWindow),
+        ["switcher"] => Some(CompatCommand::Switcher {
+            reverse: false,
+            scope: None,
+        }),
+        ["switcher", dir @ ("--next" | "--previous" | "--prev")] => Some(CompatCommand::Switcher {
+            reverse: *dir != "--next",
+            scope: None,
+        }),
+        ["switcher", "--scope", scope] => Some(CompatCommand::Switcher {
+            reverse: false,
+            scope: Some(parse_switcher_scope(scope)?),
+        }),
+        [
+            "switcher",
+            dir @ ("--next" | "--previous" | "--prev"),
+            "--scope",
+            scope,
+        ]
+        | [
+            "switcher",
+            "--scope",
+            scope,
+            dir @ ("--next" | "--previous" | "--prev"),
+        ] => Some(CompatCommand::Switcher {
+            reverse: *dir != "--next",
+            scope: Some(parse_switcher_scope(scope)?),
+        }),
         ["toggle-taskbar"] => Some(CompatCommand::ToggleTaskbar),
         ["wm-exit"] => Some(CompatCommand::Exit),
+        _ => None,
+    }
+}
+
+fn parse_switcher_scope(raw: &str) -> Option<crate::config::SwitcherScope> {
+    match raw.to_ascii_lowercase().as_str() {
+        "all" => Some(crate::config::SwitcherScope::All),
+        "monitor" => Some(crate::config::SwitcherScope::Monitor),
+        "workspace" => Some(crate::config::SwitcherScope::Workspace),
+        "grouped" => Some(crate::config::SwitcherScope::Grouped),
         _ => None,
     }
 }

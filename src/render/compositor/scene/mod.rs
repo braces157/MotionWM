@@ -26,6 +26,7 @@ mod prepare;
 mod presentation;
 mod stage;
 mod stand_by;
+mod switcher;
 #[cfg(test)]
 mod tests;
 mod workspace;
@@ -514,6 +515,13 @@ pub struct HybridCompositor {
     /// All workspaces of each display, while the user looks at them.
     views: Vec<overview::View>,
     unseen_views: Option<overview::Unseen>,
+    /// Native GPU-composited jump badges mounted inside the open Overview views.
+    overview_badges: HashMap<WindowId, overview::OverviewBadgeSpec>,
+    /// Live DComp App Switcher popup overlay, while open.
+    switcher: Option<switcher::SwitcherScene>,
+    /// Long-lived hidden preview sign so closing the switcher notifies Chromium via `show(false)`
+    /// without destroying the window (avoiding a 50 ms desktop-thread sleep on every close).
+    switcher_preview_sign: Option<crate::win32::previews::PreviewSign>,
     pool: GpuTexturePool,
     edge_fills: EdgeFills,
     app_colors: app_color::AppColors,
@@ -583,6 +591,9 @@ impl HybridCompositor {
             carriers: Vec::new(),
             views: Vec::new(),
             unseen_views: None,
+            overview_badges: HashMap::new(),
+            switcher: None,
+            switcher_preview_sign: None,
             pool,
             edge_fills: EdgeFills::default(),
             app_colors: app_color::AppColors::default(),
@@ -1069,6 +1080,10 @@ impl HybridCompositor {
         self.edge_fills.clear();
         self.frame_skins.clear();
         self.last_warm_attempt.clear();
+        self.switcher = None;
+        if let Some(sign) = &self.switcher_preview_sign {
+            sign.show(false);
+        }
         self.dev = SharedCompositorDevice::new()?;
         self.renew_stages(displays)
     }

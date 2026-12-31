@@ -12,6 +12,7 @@ pub mod recovery;
 pub mod render;
 pub mod rules;
 pub mod runtime;
+pub mod switcher;
 pub mod timeline;
 pub mod win32;
 

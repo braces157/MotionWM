@@ -277,8 +277,13 @@ impl WorkspaceModel {
     }
 
     pub fn stack_bar_height(&self, id: WindowId) -> i32 {
+        if self.is_stashed_scratchpad(id) {
+            return 0;
+        }
         let Some(w) = self.window(id) else { return 0 };
-        let mon = &self.monitors[w.monitor];
+        let Some(mon) = self.monitors.get(w.monitor) else {
+            return 0;
+        };
         if w.mode != WindowMode::Tiling {
             return 0;
         }
@@ -309,7 +314,10 @@ impl WorkspaceModel {
                 .map_or(0, |tile| mon.reserved_tab_height(ws, tile));
         }
         let i = usize::from(w.workspace - 1);
-        let h = mon.tab_height(&mon.workspaces[i], id);
+        let Some(ws) = mon.workspaces.get(i) else {
+            return 0;
+        };
+        let h = mon.tab_height(ws, id);
         if h == 0 {
             return 0;
         }
@@ -528,14 +536,21 @@ impl WorkspaceModel {
     }
 
     pub(crate) fn float_refusing_window(&mut self, id: WindowId, actual: Rect) -> bool {
+        if self.is_stashed_scratchpad(id) || self.is_in_special_workspace(id) {
+            return false;
+        }
         let Some(w) = self.windows.get_mut(&id) else {
             return false;
         };
         if w.mode != WindowMode::Tiling || actual.is_empty() {
             return false;
         }
-        let m = &mut self.monitors[w.monitor];
-        let ws = &mut m.workspaces[usize::from(w.workspace - 1)];
+        let Some(m) = self.monitors.get_mut(w.monitor) else {
+            return false;
+        };
+        let Some(ws) = m.workspaces.get_mut(usize::from(w.workspace - 1)) else {
+            return false;
+        };
         if !ws.tiling_contains(id) {
             return false;
         }

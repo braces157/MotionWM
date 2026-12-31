@@ -477,6 +477,12 @@ impl WorkspaceModel {
             .windows
             .get(&window)
             .ok_or(LayoutError::WindowNotFound(window))?;
+        if matches!(
+            managed.mode,
+            WindowMode::Minimized { .. } | WindowMode::NativeFullscreen { .. }
+        ) {
+            return Ok(());
+        }
         let target_mon = self.focused_monitor;
         let existing_rect = match managed.mode {
             WindowMode::Floating { rect, .. } => Some(rect),
@@ -628,6 +634,12 @@ impl WorkspaceModel {
             self.scratchpad.named.remove(&slot);
             return Ok(false);
         };
+        if matches!(
+            managed.mode,
+            WindowMode::Minimized { .. } | WindowMode::NativeFullscreen { .. }
+        ) {
+            return Ok(true);
+        }
         let target_mon = self.focused_monitor;
         let active_ws = (self.monitors[target_mon].active_workspace + 1) as u8;
         let is_focused_here = !state.hidden

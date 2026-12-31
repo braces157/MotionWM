@@ -1790,3 +1790,187 @@ fn phase1_round2_minor_review_regressions() {
         normal_before.iter().map(|(id, _)| *id).collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn phase1_round3_pin_stash_and_special_guards() {
+    // 1. Cross-monitor send (follow=false) of an active floating pin lands on the destination
+    //    monitor's active workspace instead of an inactive workspace that collapse_trailing_empty
+    //    would truncate.
+    let cfg_nonpersistent = MotionConfig::from_toml_str(
+        r#"
+        [layout]
+        persistent_empty_workspaces = false
+        local_workspaces_per_monitor = 1
+        "#,
+    )
+    .unwrap();
+    let mut m = WorkspaceModel::new(
+        vec![monitor("m0", 0, 1200, 800), monitor("m1", 1200, 1200, 800)],
+        0,
+    )
+    .unwrap();
+    m.follow_config(None, &cfg_nonpersistent, true);
+    m.open_window(WindowId(1), Some(fp(1)), Some(0), Some(1), None)
+        .unwrap();
+    m.open_window(WindowId(2), Some(fp(2)), Some(1), Some(1), None)
+        .unwrap();
+    CommandDispatcher::dispatch(
+        &mut m,
+        ManagerCommand::FocusWindow {
+            window: WindowId(1),
+        },
+        1,
+    )
+    .unwrap();
+    CommandDispatcher::dispatch(&mut m, ManagerCommand::TogglePin, 2).unwrap();
+    assert!(m.is_pinned(WindowId(1)));
+    CommandDispatcher::dispatch(
+        &mut m,
+        ManagerCommand::SendToWorkspace {
+            monitor: Some(1),
+            workspace: 2,
+        },
+        3,
+    )
+    .unwrap();
+    assert_eq!(m.window(WindowId(1)).unwrap().monitor, 1);
+    assert_eq!(m.window(WindowId(1)).unwrap().workspace, 1);
+    assert!(visible(&m).iter().any(|p| p.window == WindowId(1)));
+    CommandDispatcher::dispatch(
+        &mut m,
+        ManagerCommand::FocusWindow {
+            window: WindowId(1),
+        },
+        4,
+    )
+    .unwrap();
+    assert_eq!(m.focused_window(), Some(WindowId(1)));
+
+    // 2. Stashing the sole window on workspace 3 in Niri and switching to workspace 1 (shrinking
+    //    the workspace list) must not panic in stack_members / tab_members / stack_bar_height.
+    let cfg_niri = MotionConfig::from_toml_str(
+        r#"
+        [layout]
+        style = "niri"
+        "#,
+    )
+    .unwrap();
+    let mut niri = WorkspaceModel::new(vec![monitor("m0", 0, 1200, 800)], 0).unwrap();
+    niri.follow_config(None, &cfg_niri, true);
+    niri.open_window(WindowId(10), Some(fp(10)), Some(0), Some(1), None)
+        .unwrap();
+    niri.open_window(WindowId(11), Some(fp(11)), Some(0), Some(2), None)
+        .unwrap();
+    CommandDispatcher::dispatch(
+        &mut niri,
+        ManagerCommand::SwitchWorkspace {
+            monitor: Some(0),
+            workspace: 3,
+        },
+        1,
+    )
+    .unwrap();
+    niri.open_window(WindowId(12), Some(fp(12)), Some(0), Some(3), None)
+        .unwrap();
+    CommandDispatcher::dispatch(&mut niri, ManagerCommand::MoveToScratchpad, 2).unwrap();
+    CommandDispatcher::dispatch(
+        &mut niri,
+        ManagerCommand::SwitchWorkspace {
+            monitor: Some(0),
+            workspace: 1,
+        },
+        3,
+    )
+    .unwrap();
+    assert!(niri.stack_members(WindowId(12)).is_none());
+    assert!(niri.tab_members(WindowId(12)).is_empty());
+    assert_eq!(niri.stack_bar_height(WindowId(12)), 0);
+
+    // 3. Move batching (MoveToSlot / linear_slot) is disabled while special focus is active so
+    //    queued moves cannot mutate the normal workspace underneath.
+    let mut batch_m = WorkspaceModel::new(vec![monitor("m0", 0, 1200, 800)], 0).unwrap();
+    for id in 1..=3 {
+        batch_m
+            .open_window(WindowId(id), Some(fp(id)), Some(0), Some(1), None)
+            .unwrap();
+    }
+    let before_order: Vec<WindowId> = visible(&batch_m).into_iter().map(|p| p.window).collect();
+    batch_m
+        .open_window(WindowId(10), Some(fp(10)), Some(0), Some(1), None)
+        .unwrap();
+    CommandDispatcher::dispatch(&mut batch_m, ManagerCommand::MoveToSpecialWorkspace, 1).unwrap();
+    CommandDispatcher::dispatch(&mut batch_m, ManagerCommand::ToggleSpecialWorkspace, 2).unwrap();
+    CommandDispatcher::dispatch(&mut batch_m, ManagerCommand::MoveToSlot { slot: 2 }, 3).unwrap();
+    CommandDispatcher::dispatch(&mut batch_m, ManagerCommand::ToggleSpecialWorkspace, 4).unwrap();
+    let after_order: Vec<WindowId> = visible(&batch_m).into_iter().map(|p| p.window).collect();
+    assert_eq!(after_order, before_order);
+
+    // 4. Named scratchpad bind & toggle must not flip a minimized window to Floating without a
+    //    native restore.
+    let cfg_named = MotionConfig::from_toml_str(
+        r#"
+        [[scratchpads]]
+        name = "music"
+        process_equals = "spotify"
+        "#,
+    )
+    .unwrap();
+    let mut nm = WorkspaceModel::new(vec![monitor("m0", 0, 1200, 800)], 0).unwrap();
+    nm.follow_config(None, &cfg_named, true);
+    nm.open_window(WindowId(20), Some(fp(20)), Some(0), Some(1), None)
+        .unwrap();
+    nm.open_window(WindowId(21), Some(fp(21)), Some(0), Some(1), None)
+        .unwrap();
+    CommandDispatcher::dispatch(
+        &mut nm,
+        ManagerCommand::MinimizeWindow {
+            window: WindowId(20),
+        },
+        1,
+    )
+    .unwrap();
+    CommandDispatcher::dispatch(
+        &mut nm,
+        ManagerCommand::BindScratchpad {
+            slot: 0,
+            window: WindowId(20),
+            show: true,
+        },
+        2,
+    )
+    .unwrap();
+    assert!(matches!(
+        nm.window(WindowId(20)).unwrap().mode,
+        WindowMode::Minimized { .. }
+    ));
+    assert_eq!(nm.scratchpad_window(0), None);
+
+    CommandDispatcher::dispatch(
+        &mut nm,
+        ManagerCommand::BindScratchpad {
+            slot: 0,
+            window: WindowId(21),
+            show: true,
+        },
+        3,
+    )
+    .unwrap();
+    CommandDispatcher::dispatch(
+        &mut nm,
+        ManagerCommand::MinimizeWindow {
+            window: WindowId(21),
+        },
+        4,
+    )
+    .unwrap();
+    CommandDispatcher::dispatch(
+        &mut nm,
+        ManagerCommand::ToggleScratchpad { slot: Some(0) },
+        5,
+    )
+    .unwrap();
+    assert!(matches!(
+        nm.window(WindowId(21)).unwrap().mode,
+        WindowMode::Minimized { .. }
+    ));
+}

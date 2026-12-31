@@ -160,17 +160,20 @@ impl WorkspaceModel {
         if dst_mon >= self.monitors.len() {
             return Err(LayoutError::InvalidMonitor(dst_mon).into());
         }
+        let was_in_special = self.scratchpad.is_in_special(id);
+        let active_pin = !was_in_special && managed.mode.is_pinned();
+        let workspace = if active_pin && !follow {
+            (self.monitors[dst_mon].active_workspace + 1) as u8
+        } else {
+            workspace
+        };
         let dst_ws_idx = self.monitors[dst_mon].ensure_workspace(workspace)?;
         let src_ws_idx = (managed.workspace - 1) as usize;
-        let was_in_special = self.scratchpad.is_in_special(id);
 
         if !was_in_special && managed.monitor == dst_mon && src_ws_idx == dst_ws_idx {
             if follow {
                 self.focus_window(id)?;
             }
-            return Ok(());
-        }
-        if !was_in_special && managed.monitor == dst_mon && !follow && managed.mode.is_pinned() {
             return Ok(());
         }
 
@@ -218,8 +221,8 @@ impl WorkspaceModel {
             WindowMode::Tiling => {
                 dst_ws.insert_tiled(id, dst_usable, dst_gap)?;
             }
-            WindowMode::Floating { .. } => {
-                dst_ws.push_float(id, follow);
+            WindowMode::Floating { pinned, .. } => {
+                dst_ws.push_float(id, follow || pinned);
                 dst_ws.set_focus(Some(id));
             }
             WindowMode::Fullscreen {
@@ -1005,7 +1008,7 @@ impl WorkspaceModel {
 
     /// Only a flat row/column can fold adjacent swaps into a single insertion.
     pub(crate) fn linear_slot(&self) -> Option<(SplitAxis, usize, usize)> {
-        if self.paused || self.dragging_window.is_some() {
+        if self.paused || self.dragging_window.is_some() || self.is_special_focused() {
             return None;
         }
         let mon = &self.monitors[self.focused_monitor];

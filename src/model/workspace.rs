@@ -154,6 +154,9 @@ impl WorkspaceModel {
     }
 
     pub fn stack_members(&self, id: WindowId) -> Option<&[WindowId]> {
+        if self.is_stashed_scratchpad(id) {
+            return None;
+        }
         if self.is_in_special_workspace(id) {
             return self
                 .scratchpad
@@ -165,7 +168,10 @@ impl WorkspaceModel {
                 .map(Vec::as_slice);
         }
         let w = self.window(id)?;
-        self.monitors[w.monitor].workspaces[usize::from(w.workspace - 1)]
+        self.monitors
+            .get(w.monitor)?
+            .workspaces
+            .get(usize::from(w.workspace - 1))?
             .stacks
             .iter()
             .find(|s| s.contains(&id))
@@ -174,6 +180,9 @@ impl WorkspaceModel {
 
     /// Members shown in a clickable tab bar: explicit stacks first, then Deck secondary cards.
     pub fn tab_members(&self, id: WindowId) -> Vec<WindowId> {
+        if self.is_stashed_scratchpad(id) {
+            return Vec::new();
+        }
         if let Some(stack) = self.stack_members(id) {
             return stack.to_vec();
         }
@@ -183,14 +192,19 @@ impl WorkspaceModel {
         if w.mode != WindowMode::Tiling {
             return Vec::new();
         }
-        let mon = &self.monitors[w.monitor];
+        let Some(mon) = self.monitors.get(w.monitor) else {
+            return Vec::new();
+        };
         if !mon.options.deck_tabs() {
             return Vec::new();
         }
         let ws = if self.is_in_special_workspace(id) {
             &self.scratchpad.special.workspace
         } else {
-            &mon.workspaces[usize::from(w.workspace - 1)]
+            let Some(ws) = mon.workspaces.get(usize::from(w.workspace - 1)) else {
+                return Vec::new();
+            };
+            ws
         };
         if ws.mode == LayoutMode::Deck
             && ws.equal_tiles.len() >= 3

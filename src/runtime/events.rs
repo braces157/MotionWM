@@ -656,28 +656,57 @@ impl LiveSession {
         if self.controller.model().is_paused() {
             return None;
         }
-        if self.controller.model().scratchpad_window(slot).is_some() {
+        if let Some(bound) = self.controller.model().scratchpad_window(slot) {
             if let Some(rule) = self.config.scratchpads.get(usize::from(slot)) {
                 self.pending_scratchpads
                     .retain(|(name, _)| !name.eq_ignore_ascii_case(&rule.name));
             }
+            if let Some(win) = self.controller.model().window(bound)
+                && matches!(win.mode, WindowMode::Minimized { .. })
+            {
+                if let Some(fp) = win.handle
+                    && self.controller.backend().is_window_valid(fp)
+                {
+                    use windows::Win32::Foundation::HWND;
+                    use windows::Win32::UI::WindowsAndMessaging::{SW_RESTORE, ShowWindowAsync};
+                    let _ = unsafe { ShowWindowAsync(HWND(fp.hwnd as *mut _), SW_RESTORE) };
+                }
+                return None;
+            }
             return Some(ManagerCommand::ToggleScratchpad { slot: Some(slot) });
         }
         let rule = self.config.scratchpads.get(usize::from(slot))?;
-        if let Some(window) = self
-            .windows
-            .by_hwnd
-            .values()
-            .find(|meta| rule.matches(&meta.identity()))
-            .map(|meta| meta.window_id)
-        {
-            self.pending_scratchpads
-                .retain(|(name, _)| !name.eq_ignore_ascii_case(&rule.name));
-            return Some(ManagerCommand::BindScratchpad {
-                slot,
-                window,
-                show: true,
-            });
+        let mut minimized_match = None;
+        for meta in self.windows.by_hwnd.values() {
+            if !rule.matches(&meta.identity()) {
+                continue;
+            }
+            let Some(win) = self.controller.model().window(meta.window_id) else {
+                continue;
+            };
+            match win.mode {
+                WindowMode::Minimized { .. } => {
+                    minimized_match.get_or_insert(meta.fingerprint);
+                }
+                WindowMode::NativeFullscreen { .. } => {}
+                _ => {
+                    self.pending_scratchpads
+                        .retain(|(name, _)| !name.eq_ignore_ascii_case(&rule.name));
+                    return Some(ManagerCommand::BindScratchpad {
+                        slot,
+                        window: meta.window_id,
+                        show: true,
+                    });
+                }
+            }
+        }
+        if let Some(fp) = minimized_match {
+            if self.controller.backend().is_window_valid(fp) {
+                use windows::Win32::Foundation::HWND;
+                use windows::Win32::UI::WindowsAndMessaging::{SW_RESTORE, ShowWindowAsync};
+                let _ = unsafe { ShowWindowAsync(HWND(fp.hwnd as *mut _), SW_RESTORE) };
+            }
+            return None;
         }
         self.pending_scratchpads.retain(|(_, exp)| *exp > now_ms);
         if self

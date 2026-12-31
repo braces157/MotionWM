@@ -405,6 +405,21 @@ impl LeftWin {
             self.last_hook = Some((t, false));
         }
     }
+
+    fn clear_held_at(&mut self, now: u32) {
+        self.clear_held();
+        // Preserve (or advance to `now`) the stale-packet timestamp guard so
+        // pre-reset WM_INPUT Left Win key-downs still queued on the hook thread
+        // cannot revive a released Win press after reinstall.
+        let guard_time = match self.last_hook {
+            Some((t, _)) => {
+                let ahead = t.wrapping_sub(now) as i32;
+                if ahead > 0 && ahead <= 1_000 { t } else { now }
+            }
+            None => now,
+        };
+        self.last_hook = Some((guard_time, false));
+    }
 }
 
 #[cfg(windows)]
@@ -441,17 +456,21 @@ impl HookState {
             || self.win.raw_down_at.is_some()
     }
 
-    fn clear_stale_state(&mut self) -> bool {
+    fn clear_stale_state_at(&mut self, now: u32, is_down: impl Fn(u16) -> bool) -> bool {
         let old_mode = self.router.custom_mode_id();
         let had_jump = self.router.in_jump_mode();
         let had_switcher_epoch = self
             .router
             .switcher_hold()
             .map(|_| self.router.switcher_epoch());
-        self.router.reset_modifiers();
-        self.win = LeftWin::default();
-        self.modifiers = HeldModifiers::default();
-        self.inferred_alt = false;
+        if !is_down(vk::LWIN) {
+            self.win.clear_held_at(now);
+        }
+        if self.inferred_alt && !is_down(vk::LALT) {
+            self.inferred_alt = false;
+        }
+        self.router.reconcile_for_reinstall(&is_down);
+        self.modifiers.prune(|key| self.router.is_held(key));
         self.pending_synthetic_win_up = 0;
         self.wheel = Wheel::default();
         let mut wake_ui = old_mode != self.router.custom_mode_id();
@@ -466,6 +485,11 @@ impl HookState {
             wake_ui = true;
         }
         wake_ui
+    }
+
+    #[cfg(test)]
+    fn clear_stale_state(&mut self) -> bool {
+        self.clear_stale_state_at(0, |_| false)
     }
 
     #[cfg(test)]
@@ -886,14 +910,18 @@ fn pass_on(
 
 #[cfg(windows)]
 fn clear_stale_state_on_reinstall() {
+    let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount() };
     let wake_ui = {
         let mut guard = KEYBOARD_STATE
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        HOLDS_WINDOW.store(false, Ordering::Release);
-        guard
-            .as_mut()
-            .and_then(|state| state.clear_stale_state().then_some(state.ui_thread))
+        let Some(state) = guard.as_mut() else {
+            HOLDS_WINDOW.store(false, Ordering::Release);
+            return;
+        };
+        let wake_ui = state.clear_stale_state_at(now, is_key_physically_down);
+        HOLDS_WINDOW.store(state.router.holds_window(), Ordering::Release);
+        wake_ui.then_some(state.ui_thread)
     };
     if let Some(ui_thread) = wake_ui {
         wake(ui_thread);
@@ -2835,10 +2863,10 @@ mod tests {
         assert!(state.win.raw_down_at.is_some());
         assert!(state.modifiers.down_at.iter().any(Option::is_some));
 
-        assert!(!state.clear_stale_state());
+        assert!(!state.clear_stale_state_at(115, |_| false));
         assert!(!state.router.win_down());
         assert!(!state.router.is_held(vk::LSHIFT));
-        assert!(state.win.last_hook.is_none());
+        assert_eq!(state.win.last_hook, Some((115, false)));
         assert!(state.win.raw_down_at.is_none());
         assert!(state.win.confirmed_at.is_none());
         assert!(!state.win.first);
@@ -2929,6 +2957,61 @@ mod tests {
             vec![InputAction::SwitcherCancel]
         );
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn reinstall_preserves_held_close_repeat_suppression_and_rejects_delayed_raw_win_down() {
+        // 1. Holding Win+Q across a hook reinstall must not fire a second CloseWindow on repeat.
+        let mut state = hook();
+        state.route_physical(down(vk::LWIN), 100, |_| false);
+        let (first, first_in) = state.route_physical(down(vk::KEY_Q), 110, |k| k == vk::LWIN);
+        assert_eq!(
+            first.action,
+            InputAction::Command(ManagerCommand::CloseWindow { window: None })
+        );
+        assert!(first_in.is_some());
+        state.router.mask_delivered();
+
+        // Reinstall runs while LWIN and swallowed Q are still physically held.
+        assert!(!state.clear_stale_state_at(150, |k| k == vk::LWIN));
+        assert!(state.router.win_down());
+
+        // OS key-repeat of Q must be suppressed (no second CloseWindow).
+        let (repeat, repeat_in) = state.route_physical(down(vk::KEY_Q), 180, |k| k == vk::LWIN);
+        assert_eq!(repeat.action, InputAction::Consume);
+        assert!(repeat_in.is_none());
+
+        // Releasing Q and LWIN returns to normal pass-through.
+        assert_eq!(
+            state
+                .route_physical(up(vk::KEY_Q), 200, |k| k == vk::LWIN)
+                .0
+                .action,
+            InputAction::Consume
+        );
+        assert_eq!(
+            state.route_physical(up(vk::LWIN), 210, |_| false).0.action,
+            InputAction::PassThrough
+        );
+        assert_eq!(
+            state
+                .route_physical(down(vk::KEY_Q), 220, |_| false)
+                .0
+                .action,
+            InputAction::PassThrough
+        );
+
+        // 2. A queued pre-reset WM_INPUT LWIN key-down cannot revive Win after reinstall.
+        let mut state = hook();
+        state.route_physical(down(vk::LWIN), 100, |_| false);
+        state.route_physical(up(vk::LWIN), 110, |_| false);
+        assert!(!state.clear_stale_state_at(115, |_| false));
+        // Delayed raw LWIN down stamped 100 arrives after reinstall -> must be rejected.
+        state.win.raw(true, 100);
+        assert!(state.win.raw_down_at.is_none());
+        let (plain_q, plain_q_in) = state.route_physical(down(vk::KEY_Q), 120, |_| false);
+        assert_eq!(plain_q.action, InputAction::PassThrough);
+        assert!(plain_q_in.is_none());
     }
 
     #[cfg(windows)]

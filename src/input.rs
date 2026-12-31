@@ -620,6 +620,26 @@ impl HotkeyRouter {
         }
     }
 
+    /// Clears transient modal state and reconciles held/Win keys against physical OS
+    /// state during a `WH_KEYBOARD_LL` reinstall, preserving `KeyState::Consumed`
+    /// repeat suppression for any chord still physically held.
+    pub fn reconcile_for_reinstall(&mut self, is_physically_down: impl Fn(u16) -> bool) {
+        self.pending_binding = None;
+        self.aim = None;
+        self.below_wheel = None;
+        self.wheel_stepped = None;
+        if self.resize_mode || self.custom_mode.is_some() {
+            self.resize_mode = false;
+            self.custom_mode = None;
+            self.mode_epoch = self.mode_epoch.wrapping_add(1);
+        }
+        self.jump_mode = false;
+        if self.switcher_hold.take().is_some() {
+            self.switcher_epoch = self.switcher_epoch.wrapping_add(1);
+        }
+        self.reconcile_after_uipi(is_physically_down);
+    }
+
     /// Pure read-only check of whether pressing `key` with the current modifiers/mode
     /// would match a consuming binding rather than passing through to applications.
     fn would_consume(&self, key: u16) -> bool {

@@ -153,6 +153,7 @@ pub(super) fn changes_layout(old: &MotionConfig, new: &MotionConfig, displays: u
         || old.auto_layouts != new.auto_layouts
         || old.gaps != new.gaps
         || old.workspaces != new.workspaces
+        || old.tag_rules != new.tag_rules
         || old.appearance != new.appearance
         || old.scratchpad != new.scratchpad
         || old.scratchpads != new.scratchpads

@@ -290,6 +290,20 @@ impl WorkspaceModel {
             }
             _ => {}
         }
+        if self.is_tag_mode(managed.monitor) && !self.is_pinned(id) {
+            let old_mask = self.window_tags(id);
+            let current_tag = (ws_idx + 1) as u8;
+            if let Some(new_mask) = TagMask::single(current_tag)
+                && let Some(ts) = self.monitors[managed.monitor].tag_state.as_mut()
+            {
+                ts.window_tags.insert(id, new_mask);
+            }
+            if let Some(old) = old_mask {
+                for tag in old.iter().filter(|&t| t != current_tag) {
+                    self.reconcile_canonical_tag(managed.monitor, tag, false);
+                }
+            }
+        }
         self.sync_window_across_tags(managed.monitor, id);
         self.collapse_trailing_empty(managed.monitor);
         Ok(())
@@ -914,8 +928,9 @@ impl WorkspaceModel {
     }
 
     pub fn toggle_split_axis(&mut self) {
-        let mon = &mut self.monitors[self.focused_monitor];
-        let ws = &mut mon.workspaces[mon.active_workspace];
-        ws.set_manual(ws.mode.toggled());
+        let mon_idx = self.focused_monitor;
+        let ws_idx = self.monitors[mon_idx].active_workspace;
+        let next = self.monitors[mon_idx].workspaces[ws_idx].mode.toggled();
+        let _ = self.set_workspace_layout_mode(mon_idx, (ws_idx + 1) as u8, next);
     }
 }

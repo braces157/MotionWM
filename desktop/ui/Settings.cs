@@ -597,7 +597,14 @@ namespace MotionWM.Desktop
                         Choice("layout", "default_mode", "Starting layout", Layouts, "equal_columns");
                         Number("layout", "scrolling_columns", "Visible columns in scrolling layout", 1, 8, 2);
                         Choice("layout", "scrolling_direction", "Direction of scrolling columns", Directions, "auto");
-                        Number("layout", "max_workspaces_per_monitor", "Tags per display", 1, 10, 10);
+                        Number("layout", "max_workspaces_per_monitor", "Tags per display", 1, 10, 10, delegate
+                        {
+                            int maxWs;
+                            if (!Int32.TryParse(document.Get("layout", "max_workspaces_per_monitor", ""), out maxWs)) maxWs = 10;
+                            int localWs;
+                            if (!Int32.TryParse(document.Get("layout", "local_workspaces_per_monitor", ""), out localWs)) localWs = 4;
+                            if (localWs > maxWs) Set("layout", "local_workspaces_per_monitor", maxWs.ToString());
+                        });
                     }
                     else
                     {

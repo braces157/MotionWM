@@ -774,7 +774,7 @@ impl WorkspaceModel {
         ws: &AuthoritativeWorkspace,
     ) -> Vec<TilePlacement> {
         let mon = &self.monitors[index];
-        let (area, gap) = mon.slot_area(i);
+        let (area, gap) = mon.slot_area_for(i, ws);
         let mut tiles = Vec::with_capacity(ws.equal_tiles.len());
         ws.emit_tiles(&self.windows, (index, i), area, gap, &mut tiles);
         if mon.has_tab_bars(ws) {

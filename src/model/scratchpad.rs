@@ -393,7 +393,13 @@ impl WorkspaceModel {
         (rect, centered, topmost)
     }
 
-    fn show_floating_on_active(&mut self, id: WindowId, rect: Rect, centered: bool, topmost: bool) {
+    pub(super) fn show_floating_on_active(
+        &mut self,
+        id: WindowId,
+        rect: Rect,
+        centered: bool,
+        topmost: bool,
+    ) {
         let target_mon = self.focused_monitor;
         let ws_idx = self.monitors[target_mon].active_workspace;
         let ws_num = (ws_idx + 1) as u8;

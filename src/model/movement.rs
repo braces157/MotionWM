@@ -376,22 +376,7 @@ impl WorkspaceModel {
                     rect,
                 );
             }
-            let ws_idx = self.monitors[target_mon].active_workspace;
-            self.scratchpad.special.focused = false;
-            let ws = &mut self.monitors[target_mon].workspaces[ws_idx];
-            ws.push_float(window, true);
-            ws.set_focus(Some(window));
-            if let Some(win) = self.windows.get_mut(&window) {
-                win.monitor = target_mon;
-                win.workspace = (ws_idx + 1) as u8;
-                win.mode = WindowMode::Floating {
-                    rect,
-                    centered,
-                    topmost,
-                    pinned: false,
-                };
-            }
-            self.auto_hide_scratchpads_except(Some(window));
+            self.show_floating_on_active(window, rect, centered, topmost);
             return Ok(());
         }
         self.scratchpad.special.focused = false;
@@ -1668,22 +1653,36 @@ impl WorkspaceModel {
         }
 
         if self.is_tag_mode(fallback_idx) {
+            let fallback_max = self.monitors[fallback_idx].max_workspaces;
+            let removed_tags = removed.tag_state.as_ref().map(|ts| &ts.window_tags);
+            let mut affected_tags = HashSet::new();
             for w in self.windows.values() {
                 if w.monitor == fallback_idx
                     && !self.is_in_special_workspace(w.id)
                     && !self.is_stashed_scratchpad(w.id)
-                    && let Some(mask) = TagMask::single(w.workspace)
                     && let Some(ts) = self.monitors[fallback_idx].tag_state.as_mut()
                 {
-                    ts.window_tags.entry(w.id).or_insert(mask);
+                    let mask = removed_tags
+                        .and_then(|map| map.get(&w.id).copied())
+                        .map(|m| m.clamp_to_count(fallback_max))
+                        .or_else(|| TagMask::single(w.workspace));
+                    if let Some(mask) = mask {
+                        let inserted = ts.window_tags.entry(w.id).or_insert(mask);
+                        for t in inserted.iter() {
+                            affected_tags.insert(t);
+                        }
+                    }
                 }
+            }
+            for tag in affected_tags {
+                self.reconcile_canonical_tag(fallback_idx, tag, false);
             }
             if let Some((vm, pt)) = self.monitors[fallback_idx]
                 .tag_state
                 .as_ref()
                 .map(|ts| (ts.view_mask, ts.primary_tag))
             {
-                let _ = self.apply_tag_view(fallback_idx, vm, pt, false);
+                let _ = self.apply_tag_view_inner(fallback_idx, vm, pt, false, false);
             }
         }
         self.migrate_scratchpads_on_monitor_remove(

@@ -84,7 +84,13 @@ impl Session {
                     .filter(|w| w.monitor == index)
                     .map(|w| (w.id, w.mode))
                     .collect(),
-                tag_state: mon.tag_state.as_ref().map(|ts| ts.snapshot_for_session()),
+                tag_state: mon.tag_state.as_ref().map(|ts| {
+                    let live_focus = mon
+                        .workspaces
+                        .get(mon.active_workspace)
+                        .and_then(|ws| ws.focused_window);
+                    ts.snapshot_for_session(live_focus)
+                }),
             })
             .collect();
         let scratchpad_modes = model
@@ -215,13 +221,14 @@ impl Session {
                 *ws = AuthoritativeWorkspace::with_mode(ws.mode);
             }
         }
-        let mut detached_pins: HashMap<WindowId, (WindowMode, Rect)> = HashMap::new();
-        for screen in &detached {
+        let mut saved_pins: HashMap<WindowId, (WindowMode, Rect, Option<usize>)> = HashMap::new();
+        for screen in &self.screens {
+            let target_mon = keys.iter().position(|k| k == &screen.key);
             for (&old_id, &mode) in &screen.modes {
                 if mode.is_active_pin()
                     && let Some(&live_id) = ids.get(&old_id)
                 {
-                    detached_pins.insert(live_id, (mode, screen.area));
+                    saved_pins.insert(live_id, (mode, screen.area, target_mon));
                 }
             }
         }
@@ -253,11 +260,15 @@ impl Session {
             .copied()
             .collect();
         extra.sort_by_key(|w| w.id);
+        let mut rebuild_combined = HashSet::new();
         for mut w in extra {
-            let index = w.monitor;
+            let mut index = w.monitor;
             let mut src_area = model.monitors[index].usable_rect;
             let mut above = false;
-            if let Some(&(saved_mode, saved_area)) = detached_pins.get(&w.id) {
+            if let Some(&(saved_mode, saved_area, saved_mon)) = saved_pins.get(&w.id) {
+                if let Some(m) = saved_mon {
+                    index = m;
+                }
                 w.mode = saved_mode;
                 w.min_size = None;
                 if !saved_area.is_empty() {
@@ -265,14 +276,38 @@ impl Session {
                 }
                 above = true;
             }
+            let live_tags = if routed.contains(&w.id) && !w.mode.is_active_pin() {
+                model.window_tags(w.id)
+            } else {
+                None
+            };
             let target_ws = if w.mode.is_active_pin() {
                 next.active_workspace(index).unwrap()
+            } else if let Some(tags) = live_tags {
+                tags.first_tag()
             } else if routed.contains(&w.id) {
                 w.workspace
             } else {
                 next.active_workspace(index).unwrap()
             };
-            next.append_unmatched(w, index, target_ws, src_area, above);
+            next.append_unmatched(w, index, target_ws, src_area, above, live_tags);
+            if next
+                .monitors
+                .get(index)
+                .and_then(|m| m.tag_state.as_ref())
+                .is_some_and(|ts| ts.saved_primary.is_some())
+            {
+                rebuild_combined.insert(index);
+            }
+        }
+        for index in rebuild_combined {
+            if let Some((vm, pt)) = next.monitors[index]
+                .tag_state
+                .as_ref()
+                .map(|ts| (ts.view_mask, ts.primary_tag))
+            {
+                let _ = next.apply_tag_view_inner(index, vm, pt, false, false);
+            }
         }
         restore_fallback_scratchpads(
             &mut next,
@@ -308,6 +343,13 @@ impl Session {
         ids: &HashMap<WindowId, WindowId>,
         restart: bool,
     ) -> bool {
+        for mon in &mut next.monitors {
+            if let Some(ts) = mon.tag_state.as_mut() {
+                ts.window_tags.clear();
+                ts.focused_per_view.clear();
+                ts.saved_primary = None;
+            }
+        }
         let mut assigned = HashSet::new();
         for screen in self.screens {
             let Some(index) = keys.iter().position(|k| k == &screen.key) else {
@@ -513,20 +555,23 @@ impl Session {
                     mon.workspaces.push(ws);
                 }
             }
-            if mon.is_tag_mode()
-                && let Some(mut saved_ts) = saved_tag_state
-            {
-                saved_ts.window_tags = saved_ts
-                    .window_tags
-                    .into_iter()
-                    .filter_map(|(old, mask)| Some((*ids.get(&old)?, mask)))
-                    .collect();
-                saved_ts.focused_per_view = saved_ts
-                    .focused_per_view
-                    .into_iter()
-                    .filter_map(|(mask, old)| Some((mask, *ids.get(&old)?)))
-                    .collect();
-                next.apply_restored_tag_state(index, saved_ts);
+            if mon.is_tag_mode() {
+                if let Some(mut saved_ts) = saved_tag_state {
+                    saved_ts.window_tags = saved_ts
+                        .window_tags
+                        .into_iter()
+                        .filter_map(|(old, mask)| Some((*ids.get(&old)?, mask)))
+                        .collect();
+                    saved_ts.focused_per_view = saved_ts
+                        .focused_per_view
+                        .into_iter()
+                        .filter_map(|(mask, old)| Some((mask, *ids.get(&old)?)))
+                        .collect();
+                    next.apply_restored_tag_state(index, saved_ts);
+                } else {
+                    next.monitors[index].tag_state = None;
+                    next.enter_tag_mode(index);
+                }
             }
         }
         if let Some(index) = keys.iter().position(|k| k == &self.focused) {
@@ -810,9 +855,14 @@ impl Disconnected {
             } else {
                 w.workspace
             };
+            let live_tags = if active_pin {
+                None
+            } else {
+                old.window_tags(w.id)
+            };
             let ws = home.workspaces.get(usize::from(w.workspace - 1));
             let above = active_pin || ws.is_some_and(|ws| ws.above_fullscreen.contains(&w.id));
-            next.append_unmatched(w, index, fallback_ws, home.usable_rect, above);
+            next.append_unmatched(w, index, fallback_ws, home.usable_rect, above, live_tags);
         }
         // Preserve shown unnamed and named scratchpad memberships for surviving windows that
         // landed via fallback placement from a disconnected monitor.
@@ -885,6 +935,7 @@ impl WorkspaceModel {
         workspace: u8,
         from: Rect,
         above_fullscreen: bool,
+        live_tags: Option<TagMask>,
     ) {
         let mon = &mut self.monitors[monitor];
         let workspace = workspace.min(mon.max_workspaces as u8);
@@ -940,19 +991,29 @@ impl WorkspaceModel {
         ws.ensure_focus();
         let added_id = win.id;
         let added_ws = win.workspace;
+        let is_pin = win.mode.is_active_pin();
         self.windows.insert(added_id, win);
         if self.is_tag_mode(monitor) {
-            if let Some(mask) = TagMask::single(added_ws)
-                && let Some(ts) = self.monitors[monitor].tag_state.as_mut()
-            {
-                ts.window_tags.entry(added_id).or_insert(mask);
-            }
-            if self.monitors[monitor]
-                .tag_state
-                .as_ref()
-                .is_some_and(|ts| ts.saved_primary.is_some())
-            {
-                self.reconcile_canonical_tag(monitor, added_ws, false);
+            let max_ws = self.monitors[monitor].max_workspaces;
+            let assigned = live_tags
+                .map(|m| m.clamp_to_count(max_ws))
+                .or_else(|| TagMask::single(added_ws));
+            if let Some(mask) = assigned {
+                if let Some(ts) = self.monitors[monitor].tag_state.as_mut() {
+                    ts.window_tags.entry(added_id).or_insert(mask);
+                }
+                if !is_pin {
+                    let is_multi = self.monitors[monitor]
+                        .tag_state
+                        .as_ref()
+                        .is_some_and(|ts| ts.saved_primary.is_some());
+                    for tag in mask.iter() {
+                        if !is_multi && tag == added_ws {
+                            continue;
+                        }
+                        self.reconcile_canonical_tag(monitor, tag, false);
+                    }
+                }
             }
         }
     }
@@ -2127,9 +2188,22 @@ mod tests {
             false,
         )
         .unwrap();
+        orig.open_with_tags(
+            WindowId(3),
+            Some(HandleFingerprint { hwnd: 103, pid: 13 }),
+            Some(0),
+            TagMask::single(1).unwrap(),
+            None,
+            true,
+        )
+        .unwrap();
+        orig.toggle_pin().unwrap(); // W3 pinned from tiling!
         orig.view_tag(Some(0), 3).unwrap();
         orig.view_tag(Some(0), 1).unwrap();
         orig.toggle_view_tag(Some(0), 2).unwrap();
+        // Focus W2 (on tag 2) inside the combined {1, 2} view so live combined focus != tag 1 focus.
+        orig.focus_window(WindowId(2)).unwrap();
+        assert_eq!(orig.focused_window(), Some(WindowId(2)));
 
         let mon_keys = vec!["main".to_owned()];
         let session = Session::capture(&orig, &mon_keys, ids(&orig));
@@ -2137,9 +2211,17 @@ mod tests {
         let raw = serde_json::to_string(&session).unwrap();
         let loaded: Session = serde_json::from_str(&raw).unwrap();
 
+        // Malformed TagMask values (0 or bits > 10) must fail deserialization cleanly.
+        assert!(serde_json::from_str::<TagMask>("0").is_err());
+        assert!(serde_json::from_str::<TagMask>("1024").is_err());
+        assert_eq!(
+            serde_json::from_str::<TagMask>("5").unwrap(),
+            TagMask::from_tags(&[1, 3]).unwrap()
+        );
+
         let mut restarted = WorkspaceModel::new(vec![spec("main", 0, 1920, 1080, 96)], 0).unwrap();
         restarted.follow_config(None, &cfg, false);
-        for (old_id, new_id) in [(1, 10), (2, 20)] {
+        for (old_id, new_id) in [(1, 10), (2, 20), (3, 30)] {
             restarted
                 .open_window(
                     WindowId(new_id),
@@ -2150,12 +2232,23 @@ mod tests {
                 )
                 .unwrap();
         }
+        // Also add an unmatched newly routed multi-tag window (40) on tags {2, 4}!
+        restarted
+            .open_with_tags(
+                WindowId(40),
+                Some(HandleFingerprint { hwnd: 104, pid: 14 }),
+                Some(0),
+                TagMask::from_tags(&[2, 4]).unwrap(),
+                None,
+                false,
+            )
+            .unwrap();
         let live_ids = ids(&restarted);
         assert!(loaded.restore(
             &mut restarted,
             &mon_keys,
             live_ids,
-            &[],
+            &[WindowId(40)],
             &mut Disconnected::default()
         ));
         assert_eq!(restarted.tag_view_mask(0), TagMask::from_tags(&[1, 2]));
@@ -2164,22 +2257,87 @@ mod tests {
             restarted.prev_tag_view(0),
             Some((TagMask::single(1).unwrap(), 1))
         );
+        assert_eq!(restarted.focused_window(), Some(WindowId(20)));
+        assert!(
+            restarted.is_pinned(WindowId(30)),
+            "pinned window must remain pinned across combined-view restart"
+        );
         assert_eq!(
             restarted.window_tags(WindowId(10)),
             TagMask::from_tags(&[1, 3])
         );
         assert_eq!(restarted.window_tags(WindowId(20)), TagMask::single(2));
+        assert_eq!(
+            restarted.window_tags(WindowId(40)),
+            TagMask::from_tags(&[2, 4]),
+            "unmatched routed window must retain its full multi-tag mask"
+        );
         let vis: Vec<WindowId> = visible(&restarted).into_iter().map(|(id, _)| id).collect();
         assert!(vis.contains(&WindowId(10)));
         assert!(vis.contains(&WindowId(20)));
+        assert!(vis.contains(&WindowId(30)));
+        assert!(
+            vis.contains(&WindowId(40)),
+            "unmatched routed window on displayed tag 2 must be visible in combined {{1, 2}} view"
+        );
 
-        // Legacy v1 JSON (missing `tag_state`) loads cleanly into tag mode without losing windows.
-        let mut v1_val: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        v1_val["version"] = serde_json::json!(1);
-        for screen in v1_val["screens"].as_array_mut().unwrap() {
-            screen.as_object_mut().unwrap().remove("tag_state");
+        // Restoring into a smaller tag limit (max = 2) clamps window_tags cleanly!
+        let small_cfg = crate::config::MotionConfig::from_toml_str(
+            "[layout]\nstyle = \"tags\"\nlocal_workspaces_per_monitor = 2\nmax_workspaces_per_monitor = 2\n",
+        )
+        .unwrap();
+        let mut small = WorkspaceModel::new(vec![spec("main", 0, 1920, 1080, 96)], 0).unwrap();
+        small.follow_config(None, &small_cfg, false);
+        for (old_id, new_id) in [(1, 10), (2, 20)] {
+            small
+                .open_window(
+                    WindowId(new_id),
+                    orig.window(WindowId(old_id)).unwrap().handle,
+                    Some(0),
+                    Some(1),
+                    None,
+                )
+                .unwrap();
         }
-        let v1_session: Session = serde_json::from_value(v1_val).unwrap();
+        let small_loaded: Session = serde_json::from_str(&raw).unwrap();
+        let small_live = ids(&small);
+        assert!(small_loaded.restore(
+            &mut small,
+            &mon_keys,
+            small_live,
+            &[],
+            &mut Disconnected::default()
+        ));
+        assert_eq!(
+            small.window_tags(WindowId(10)),
+            TagMask::single(1),
+            "out-of-range tag 3 must be clamped to max_workspaces=2"
+        );
+
+        // Legacy v1 session (saved from Hyprland with W1 on WS 1, W2 on WS 2) restores exact tags!
+        let mut hypr = WorkspaceModel::new(vec![spec("main", 0, 1920, 1080, 96)], 0).unwrap();
+        hypr.open_window(
+            WindowId(1),
+            Some(HandleFingerprint { hwnd: 201, pid: 21 }),
+            Some(0),
+            Some(1),
+            None,
+        )
+        .unwrap();
+        hypr.open_window(
+            WindowId(2),
+            Some(HandleFingerprint { hwnd: 202, pid: 22 }),
+            Some(0),
+            Some(2),
+            None,
+        )
+        .unwrap();
+        hypr.switch_workspace(Some(0), 2).unwrap();
+        let v1_raw =
+            serde_json::to_string(&Session::capture(&hypr, &mon_keys, ids(&hypr))).unwrap();
+        let v1_session: Session = serde_json::from_str(&v1_raw).unwrap();
+        assert_eq!(v1_session.version, 1);
+
         let mut restarted_v1 =
             WorkspaceModel::new(vec![spec("main", 0, 1920, 1080, 96)], 0).unwrap();
         restarted_v1.follow_config(None, &cfg, false);
@@ -2187,7 +2345,7 @@ mod tests {
             restarted_v1
                 .open_window(
                     WindowId(new_id),
-                    orig.window(WindowId(old_id)).unwrap().handle,
+                    hypr.window(WindowId(old_id)).unwrap().handle,
                     Some(0),
                     Some(1),
                     None,
@@ -2202,7 +2360,24 @@ mod tests {
             &[],
             &mut Disconnected::default()
         ));
-        assert!(restarted_v1.window_tags(WindowId(10)).is_some());
-        assert!(restarted_v1.window_tags(WindowId(20)).is_some());
+        assert_eq!(restarted_v1.primary_tag(0), Some(2));
+        assert_eq!(restarted_v1.tag_view_mask(0), TagMask::single(2));
+        assert_eq!(restarted_v1.window_tags(WindowId(10)), TagMask::single(1));
+        assert_eq!(restarted_v1.window_tags(WindowId(20)), TagMask::single(2));
+        assert_eq!(
+            visible(&restarted_v1)
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>(),
+            vec![WindowId(20)]
+        );
+        restarted_v1.view_tag(Some(0), 1).unwrap();
+        assert_eq!(
+            visible(&restarted_v1)
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>(),
+            vec![WindowId(10)]
+        );
     }
 }

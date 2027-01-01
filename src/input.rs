@@ -1037,11 +1037,9 @@ impl HotkeyRouter {
                 | ManagerCommand::ResizePx { .. },
             ) => KeyState::Resize,
             InputAction::Grab(_) => KeyState::Grab,
-            InputAction::Command(ManagerCommand::SwitchWorkspace { .. })
-                if self.win_down() && self.is_workspace_digit(ev.vk) =>
-            {
-                KeyState::WorkspaceDigit
-            }
+            InputAction::Command(
+                ManagerCommand::SwitchWorkspace { .. } | ManagerCommand::ViewTag { .. },
+            ) if self.win_down() && self.is_workspace_digit(ev.vk) => KeyState::WorkspaceDigit,
             _ => KeyState::Consumed,
         };
         if matches!(action, InputAction::Grab(_)) {

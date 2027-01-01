@@ -394,6 +394,9 @@ impl ManagerCommand {
             Self::FocusWindow { window } => {
                 let win = model.window(window)?;
                 if model.is_tag_mode(win.monitor) {
+                    if model.is_pinned(window) {
+                        return None;
+                    }
                     let tags = model.window_tags(window)?;
                     let target = tags.first_tag();
                     tag_disjoint(win.monitor, tags, target)

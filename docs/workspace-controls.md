@@ -54,7 +54,7 @@ Set `style = "tags"` under `[layout]` to replace exclusive numbered workspaces w
 | --- | --- | --- |
 | **Win + 1…9** | `view-tag N` | View tag `N` exclusively (slides when disjoint) |
 | **Win + 0** | `view-all-tags` | View all tags simultaneously (in-place reflow) |
-| **Win + Ctrl + 1…9** | `toggle-view-tag N` | Toggle tag `N` into or out of the active view without leaving the primary tag |
+| **Win + Ctrl + 1…9** | `toggle-view-tag N` | Toggle tag `N` into or out of the active view without clearing the last viewed tag |
 | **Win + Shift + 1…9** | `set-window-tag N` | Assign the focused window exclusively to tag `N` (stays on current view) |
 | **Win + Shift + 0** | `set-window-all-tags` | Show the focused window on every tag |
 | **Win + Ctrl + Shift + 1…9** | `toggle-window-tag N` | Add or remove tag `N` on the focused window |
@@ -205,7 +205,7 @@ Use the commands below as binding values. On the bar WebSocket, prefix them with
 | `toggle-maximize-edges` (or `maximize-to-edges`) | Maximize the focused window to the monitor work area edges (zero outer gaps, keeping taskbar/bars visible) and back |
 | `close-all` (or `close-workspace`) | Close all active (non-pinned) windows on the active workspace (or focused special workspace) |
 | `toggle-monocle` | Toggle [monocle mode](#monocle-mode) on the active workspace in Hyprland style; in Niri style, exits monocle only if already active |
-| `view-tag 2`, `view-all-tags`, `toggle-view-tag 3`, `recent-tag-view` | View a single tag, view all tags, toggle a tag into/out of the active view, or toggle the previous tag view (`style = "tags"`; accepts optional `--monitor N`) |
+| `view-tag 2`, `view-all-tags`, `toggle-view-tag 3`, `recent-tag-view` | View a single tag, view all tags, toggle a tag into/out of the active view, or toggle the previous tag view (`style = "tags"`; `view-tag`, `view-all-tags`, and `toggle-view-tag` accept optional `--monitor N`) |
 | `set-window-tag 2`, `set-window-all-tags`, `toggle-window-tag 3` | Assign the focused window to one tag, all tags, or toggle an additional tag on it (`style = "tags"`) |
 | `toggle-overview` | [See all workspaces](#see-all-workspaces), or go back |
 

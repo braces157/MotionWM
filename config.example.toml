@@ -304,17 +304,25 @@ action = "ignore"
 # tags = [1, 2]
 
 # Per-tag layout and gap overrides used when style = "tags" (tag 1..=max_workspaces_per_monitor).
+# Optional fields fall back to [layout] / [gaps] defaults when omitted:
+#   monitor (omit to apply on all displays), name, mode, smart_gaps,
+#   scrolling_columns (1..=8), scrolling_direction ("auto", "right", "down"),
+#   inner_logical_px (0..=128), outer_logical_px (0..=128).
 # [[tag_rules]]
 # tag = 1
+# monitor = 0
 # name = "code"
 # mode = "scrolling"
 # scrolling_columns = 2
+# scrolling_direction = "auto"
 
 # [[tag_rules]]
 # tag = 2
 # name = "web"
 # mode = "dwindle"
 # smart_gaps = true
+# inner_logical_px = 6
+# outer_logical_px = 4
 
 # [[tag_rules]]
 # tag = 3

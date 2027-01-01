@@ -175,7 +175,11 @@ impl AuthoritativeMonitor {
     }
     /// The area of all tiles on a workspace, and the gap between them.
     pub(super) fn slot_area(&self, i: usize) -> (Rect, i32) {
-        let ws = &self.workspaces[i];
+        self.slot_area_for(i, &self.workspaces[i])
+    }
+
+    /// Computes tile area and gap for `ws` using slot `i`'s tag/workspace profile settings.
+    pub(super) fn slot_area_for(&self, i: usize, ws: &AuthoritativeWorkspace) -> (Rect, i32) {
         let tag_rule = self
             .options
             .is_tags()
@@ -236,6 +240,11 @@ impl WorkspaceModel {
         config: &MotionConfig,
         tabs: bool,
     ) {
+        if config.layout.style != LayoutStyle::Tags {
+            for index in 0..self.monitor_count() {
+                self.leave_tag_mode(index);
+            }
+        }
         let layout = &config.layout;
         let stay = if layout.persistent_empty_workspaces {
             layout.local_workspaces_per_monitor
@@ -299,15 +308,16 @@ impl WorkspaceModel {
                     ws.apply_default(mode);
                 }
             }
-            if let Some(ref mut ts) = mon.tag_state
-                && let Some((saved_idx, ref mut saved_ws)) = ts.saved_primary
+            if let Some((saved_idx, mode)) = mon
+                .tag_state
+                .as_ref()
+                .and_then(|ts| ts.saved_primary.as_ref())
+                .map(|(saved_idx, _)| (*saved_idx, mon.default_mode_for(*saved_idx)))
                 && (mon.options.mode_override(saved_idx).is_some()
                     || old_options.mode_override(saved_idx).is_some())
+                && let Some(ref mut ts) = mon.tag_state
+                && let Some((_, ref mut saved_ws)) = ts.saved_primary
             {
-                let mode = mon
-                    .options
-                    .mode_override(saved_idx)
-                    .unwrap_or(mon.default_mode);
                 saved_ws.apply_default(mode);
             }
         }

@@ -994,7 +994,15 @@ impl WorkspaceModel {
         let usable = mon.usable_rect;
         let gap = mon.inner_gap_px;
         if follow {
-            self.activate_workspace(target_mon, ws_idx);
+            if self.is_tag_mode(target_mon)
+                && let Some(target_tag) = workspace
+                && let Some(target_mask) = TagMask::single(target_tag)
+                && self.tag_view_mask(target_mon) != Some(target_mask)
+            {
+                self.apply_tag_view(target_mon, target_mask, target_tag, true)?;
+            } else {
+                self.activate_workspace(target_mon, ws_idx);
+            }
             if floating.is_none() {
                 self.leave_fullscreen(target_mon, ws_idx)?;
             }
@@ -1043,12 +1051,29 @@ impl WorkspaceModel {
             {
                 ts.window_tags.entry(window).or_insert(mask);
             }
-            if self.monitors[target_mon]
+            let view_info = self.monitors[target_mon]
                 .tag_state
                 .as_ref()
-                .is_some_and(|ts| ts.saved_primary.is_some())
-            {
-                self.reconcile_canonical_tag(target_mon, tag_num, false);
+                .map(|ts| (ts.view_mask, ts.primary_tag, ts.saved_primary.is_some()));
+            if let Some((view_mask, primary_tag, is_multi)) = view_info {
+                if is_multi {
+                    self.reconcile_canonical_tag(target_mon, tag_num, false);
+                    if view_mask.contains(tag_num)
+                        && ws_idx != self.monitors[target_mon].active_workspace
+                    {
+                        let _ = self.apply_tag_view(target_mon, view_mask, primary_tag, false);
+                        if follow {
+                            let active_ws = self.monitors[target_mon].active_workspace;
+                            let ws = &mut self.monitors[target_mon].workspaces[active_ws];
+                            ws.select_member(window);
+                            ws.set_focus(Some(window));
+                            if ws.mode == LayoutMode::Dwindle {
+                                let _ = ws.dwindle.set_focus(window);
+                            }
+                        }
+                    }
+                }
+                self.sync_managed_workspaces(target_mon);
             }
         }
         self.collapse_trailing_empty(target_mon);

@@ -5,9 +5,22 @@ use serde::{Deserialize, Serialize};
 use super::*;
 
 /// Non-empty 10-bit tag bitmask (bit 0 = tag 1 .. bit 9 = tag 10).
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Serialize)]
 #[serde(transparent)]
 pub struct TagMask(u16);
+
+impl<'de> Deserialize<'de> for TagMask {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = u16::deserialize(deserializer)?;
+        if raw == 0 || (raw & !Self::ALL_BITS) != 0 {
+            return Err(serde::de::Error::custom(format!(
+                "invalid tag bitmask {raw}: must be non-empty and within tags 1..={}",
+                Self::MAX_TAGS
+            )));
+        }
+        Ok(Self(raw))
+    }
+}
 
 impl TagMask {
     pub const MAX_TAGS: u8 = MAX_LOCAL_WORKSPACES as u8;
@@ -231,14 +244,18 @@ impl TagMonitorState {
     }
 
     /// Snapshot safe for `Session` serialization (no duplicate `saved_primary` payload).
-    pub(super) fn snapshot_for_session(&self) -> Self {
+    pub(super) fn snapshot_for_session(&self, live_focus: Option<WindowId>) -> Self {
+        let mut focused_per_view = self.focused_per_view.clone();
+        if let Some(fw) = live_focus {
+            focused_per_view.insert(self.view_mask, fw);
+        }
         Self {
             view_mask: self.view_mask,
             prev_view_mask: self.prev_view_mask,
             prev_primary_tag: self.prev_primary_tag,
             primary_tag: self.primary_tag,
             window_tags: self.window_tags.clone(),
-            focused_per_view: self.focused_per_view.clone(),
+            focused_per_view,
             saved_primary: None,
         }
     }
@@ -329,18 +346,36 @@ impl WorkspaceModel {
         if mon.tag_state.is_some() {
             // Clamp masks/tags if max_workspaces shrank and ensure all tags exist.
             let _ = self.monitors[monitor].ensure_workspace(max_ws as u8);
-            if let Some(ts) = self.monitors[monitor].tag_state.as_mut() {
-                ts.view_mask = ts.view_mask.clamp_to_count(max_ws);
+            let mut changed = false;
+            let (view_mask, primary_tag) = {
+                let ts = self.monitors[monitor].tag_state.as_mut().unwrap();
+                let next_view = ts.view_mask.clamp_to_count(max_ws);
+                if next_view != ts.view_mask {
+                    ts.view_mask = next_view;
+                    changed = true;
+                }
                 ts.prev_view_mask = ts.prev_view_mask.clamp_to_count(max_ws);
                 if !ts.view_mask.contains(ts.primary_tag) {
                     ts.primary_tag = ts.view_mask.first_tag();
+                    changed = true;
                 }
                 if !ts.prev_view_mask.contains(ts.prev_primary_tag) {
                     ts.prev_primary_tag = ts.prev_view_mask.first_tag();
                 }
                 for mask in ts.window_tags.values_mut() {
-                    *mask = mask.clamp_to_count(max_ws);
+                    let clamped = mask.clamp_to_count(max_ws);
+                    if clamped != *mask {
+                        *mask = clamped;
+                        changed = true;
+                    }
                 }
+                (ts.view_mask, ts.primary_tag)
+            };
+            if changed {
+                for tag in 1..=(max_ws as u8) {
+                    self.reconcile_canonical_tag(monitor, tag, false);
+                }
+                let _ = self.apply_tag_view_inner(monitor, view_mask, primary_tag, false, false);
             }
             return;
         }
@@ -372,9 +407,11 @@ impl WorkspaceModel {
         };
         let active_idx = usize::from(ts.primary_tag.saturating_sub(1))
             .min(self.monitors[monitor].workspaces.len().saturating_sub(1));
-        if let Some((saved_idx, saved_ws)) = ts.saved_primary.take()
+        if let Some((saved_idx, mut saved_ws)) = ts.saved_primary.take()
             && saved_idx < self.monitors[monitor].workspaces.len()
         {
+            let mode = self.monitors[monitor].default_mode_for(saved_idx);
+            saved_ws.apply_default(mode);
             self.monitors[monitor].workspaces[saved_idx] = saved_ws;
         }
         self.monitors[monitor].active_workspace = active_idx;
@@ -665,7 +702,7 @@ impl WorkspaceModel {
     /// Updates `managed.workspace` on `monitor` so every window visible in `view_mask` reports
     /// `primary_tag` (matching `mon.active_workspace + 1`), while hidden windows report their
     /// lowest assigned tag.
-    fn sync_managed_workspaces(&mut self, monitor: usize) {
+    pub(super) fn sync_managed_workspaces(&mut self, monitor: usize) {
         let Some(ts) = self
             .monitors
             .get(monitor)
@@ -704,6 +741,17 @@ impl WorkspaceModel {
         new_primary: u8,
         record_prev: bool,
     ) -> Result<(), ModelError> {
+        self.apply_tag_view_inner(monitor, new_mask, new_primary, record_prev, true)
+    }
+
+    pub(super) fn apply_tag_view_inner(
+        &mut self,
+        monitor: usize,
+        new_mask: TagMask,
+        new_primary: u8,
+        record_prev: bool,
+        record_old_focus: bool,
+    ) -> Result<(), ModelError> {
         if monitor >= self.monitors.len() {
             return Err(LayoutError::InvalidMonitor(monitor).into());
         }
@@ -731,9 +779,9 @@ impl WorkspaceModel {
             )
         };
 
-        // Record focus for the view we are leaving.
+        // Record focus for the view we are leaving (skipped during session restore / clamp rebuild).
         if let Some(ref mut ts) = self.monitors[monitor].tag_state {
-            if let Some(fw) = old_focus {
+            if record_old_focus && let Some(fw) = old_focus {
                 ts.focused_per_view.insert(old_mask, fw);
             }
             if record_prev && old_mask != new_mask {
@@ -812,8 +860,16 @@ impl WorkspaceModel {
                 (ws.owns_slot(id) || ws.floating.contains(&id) || ws.fullscreen == Some(id))
                     && ws.can_focus(windows, id)
             };
+            // When restoring from a session (`!record_old_focus`), prefer the saved view focus.
             let target = focused_pinned
                 .filter(|&id| keep_candidate(id, ws, &self.windows))
+                .or_else(|| {
+                    if !record_old_focus {
+                        remembered.filter(|&id| keep_candidate(id, ws, &self.windows))
+                    } else {
+                        None
+                    }
+                })
                 .or_else(|| old_focus.filter(|&id| keep_candidate(id, ws, &self.windows)))
                 .or_else(|| remembered.filter(|&id| keep_candidate(id, ws, &self.windows)));
             if let Some(id) = target {
@@ -870,9 +926,16 @@ impl WorkspaceModel {
                 }
                 if combined.fullscreen.is_none()
                     && let Some(fs) = other_ws.fullscreen
-                    && seen.insert(fs)
                 {
+                    seen.insert(fs);
                     combined.fullscreen = Some(fs);
+                    for &above in &other_ws.above_fullscreen {
+                        if combined.floating.contains(&above)
+                            && !combined.above_fullscreen.contains(&above)
+                        {
+                            combined.above_fullscreen.push(above);
+                        }
+                    }
                 }
             }
 
@@ -891,9 +954,17 @@ impl WorkspaceModel {
                 (ws.owns_slot(id) || ws.floating.contains(&id) || ws.fullscreen == Some(id))
                     && ws.can_focus(windows, id)
             };
-            // When adding/removing a tag in a multi-tag view, prefer keeping current focus if still visible!
+            // When adding/removing a tag in a multi-tag view, prefer keeping current focus if still visible;
+            // during session restore (`!record_old_focus`), honor the saved combined-view focus first.
             let target = focused_pinned
                 .filter(|&id| keep_candidate(id, &combined, &self.windows))
+                .or_else(|| {
+                    if !record_old_focus {
+                        remembered.filter(|&id| keep_candidate(id, &combined, &self.windows))
+                    } else {
+                        None
+                    }
+                })
                 .or_else(|| old_focus.filter(|&id| keep_candidate(id, &combined, &self.windows)))
                 .or_else(|| remembered.filter(|&id| keep_candidate(id, &combined, &self.windows)));
             if let Some(id) = target {
@@ -1057,7 +1128,9 @@ impl WorkspaceModel {
             return self.move_to(Some(id), Some(dst_mon), new_mask.first_tag(), follow);
         }
         let max_ws = self.monitors[dst_mon].max_workspaces;
-        let new_mask = new_mask.clamp_to_count(max_ws);
+        if usize::from(new_mask.highest_tag()) > max_ws {
+            return Err(LayoutError::InvalidWorkspace(new_mask.highest_tag()).into());
+        }
         for tag in new_mask.iter() {
             let _ = self.monitors[dst_mon].ensure_workspace(tag)?;
         }
@@ -1110,9 +1183,11 @@ impl WorkspaceModel {
                 self.scratchpad.special.focused = false;
             }
         } else if managed.monitor != dst_mon {
+            self.remove_window_from_all_tags(managed.monitor, id);
+        }
+        if managed.monitor != dst_mon {
             let src_usable = self.monitors[managed.monitor].usable_rect;
             let dst_usable = self.monitors[dst_mon].usable_rect;
-            self.remove_window_from_all_tags(managed.monitor, id);
             if let Some(entry) = self.windows.get_mut(&id) {
                 entry.mode.relocate_float(src_usable, dst_usable);
                 if entry.mode.has_float() {
@@ -1359,13 +1434,16 @@ impl WorkspaceModel {
         state
             .window_tags
             .retain(|id, _| self.windows.get(id).is_some_and(|w| w.monitor == monitor));
+        for mask in state.window_tags.values_mut() {
+            *mask = mask.clamp_to_count(max_ws);
+        }
         state
             .focused_per_view
             .retain(|_, id| self.windows.get(id).is_some_and(|w| w.monitor == monitor));
         let view_mask = state.view_mask;
         let primary_tag = state.primary_tag;
         self.monitors[monitor].tag_state = Some(state);
-        let _ = self.apply_tag_view(monitor, view_mask, primary_tag, false);
+        let _ = self.apply_tag_view_inner(monitor, view_mask, primary_tag, false, false);
     }
 }
 

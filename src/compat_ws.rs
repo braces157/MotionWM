@@ -214,9 +214,11 @@ impl BarStateSnapshot {
                         continue;
                     }
                     let win_tags = model.window_tags(managed.id);
+                    let in_special = model.is_in_special_workspace(managed.id);
                     let belongs = if is_tag_mode {
                         win_tags.is_some_and(|m| m.contains(ws_num))
                             || (model.is_pinned(managed.id) && ws_num == primary_tag)
+                            || (in_special && managed.workspace == ws_num)
                     } else {
                         managed.workspace == ws_num
                     };
@@ -238,7 +240,9 @@ impl BarStateSnapshot {
                     };
                     let win_has_focus = if focused_win == Some(managed.id) && m_idx == focused_mon {
                         if is_tag_mode {
-                            if win_tags.is_some_and(|m| m.contains(primary_tag))
+                            if in_special {
+                                ws_num == managed.workspace
+                            } else if win_tags.is_some_and(|m| m.contains(primary_tag))
                                 || model.is_pinned(managed.id)
                             {
                                 ws_num == primary_tag
@@ -390,7 +394,13 @@ impl BarStateSnapshot {
                     .filter(|w| w.window_id == window_id)
                     .map(move |w| (w.has_focus, ws.is_displayed, w))
             })
-            .max_by_key(|&(has_focus, is_displayed, _)| (has_focus, is_displayed))
+            .reduce(|best, candidate| {
+                if (candidate.0, candidate.1) > (best.0, best.1) {
+                    candidate
+                } else {
+                    best
+                }
+            })
             .map(|(_, _, w)| window_to_json(w))
     }
 
@@ -402,7 +412,13 @@ impl BarStateSnapshot {
                 let win = ws.windows.iter().find(|w| w.window_id == window_id)?;
                 Some((win.has_focus, ws.is_displayed, ws))
             })
-            .max_by_key(|&(has_focus, is_displayed, _)| (has_focus, is_displayed))
+            .reduce(|best, candidate| {
+                if (candidate.0, candidate.1) > (best.0, best.1) {
+                    candidate
+                } else {
+                    best
+                }
+            })
             .map(|(_, _, ws)| workspace_to_json(ws))
     }
 

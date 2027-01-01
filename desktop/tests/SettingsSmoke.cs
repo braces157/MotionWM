@@ -586,6 +586,30 @@ static class SettingsSmoke
             Check(doc.Get("tags.bindings","Win+Alt+Y","") == "view-all-tags" &&
                 doc.Get("tags.bindings","Win+0","") == "unbind",
                 "tags shortcuts write into [tags.bindings]");
+            Check(Find<KeyField>(f, "Win+Ctrl+1").Shown == "Win+Ctrl+1" &&
+                Find<KeyField>(f, "Win+Ctrl+Shift+1").Shown == "Win+Ctrl+Shift+1",
+                "tags shortcuts expose Win+Ctrl+1..9 and Win+Ctrl+Shift+1..9");
+
+            // Selecting Tags and lowering Tags per display below 4 keeps local_workspaces_per_monitor valid!
+            string tagsLimitPath = Path.Combine(Path.GetDirectoryName(path), "tags-limit.toml");
+            File.WriteAllText(tagsLimitPath, "[layout]\nstyle = \"tags\"\nlocal_workspaces_per_monitor = 4\nmax_workspaces_per_monitor = 10\n");
+            try
+            {
+                string updatedTags;
+                using (var tf = new Settings(tagsLimitPath))
+                {
+                    tf.Navigate(0);
+                    Find<NumericUpDown>(tf, "max_workspaces_per_monitor").Value = 2;
+                    var tDoc = (Document)field.GetValue(tf);
+                    Check(tDoc.Get("layout", "max_workspaces_per_monitor", "") == "2" &&
+                        tDoc.Get("layout", "local_workspaces_per_monitor", "") == "2",
+                        "lowering Tags per display clamps retained local_workspaces_per_monitor");
+                    updatedTags = tDoc.Text;
+                }
+                System.Threading.SynchronizationContext.SetSynchronizationContext(null);
+                ConfigStore.Validate(tagsLimitPath, File.ReadAllText(tagsLimitPath), updatedTags, false).GetAwaiter().GetResult();
+            }
+            finally { if (File.Exists(tagsLimitPath)) File.Delete(tagsLimitPath); }
             f.Navigate(1);
             Find<NumericUpDown>(f, "border_width").Value = 3;
             Find<CheckBox>(f, "custom_border_radius").Checked = true;

@@ -1698,3 +1698,466 @@ outer_logical_px = 20
     drop(live);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn phase6_review_regressions_edge_cases() {
+    let toml = r#"
+[layout]
+style = "tags"
+default_mode = "equal_columns"
+workspace_modes = ["rows", "dwindle", "deck", "equal_columns", "equal_columns"]
+max_workspaces_per_monitor = 5
+
+[[tag_rules]]
+tag = 1
+mode = "equal_columns"
+smart_gaps = true
+"#;
+    let mut ctl = tag_controller(
+        toml,
+        vec![
+            monitor("M0", 0, 1920, 1080),
+            monitor("M1", 1920, 1920, 1080),
+        ],
+    );
+
+    // 1. Routed window to tag 2 while viewing {1, 2} (primary 1) opens visible immediately!
+    exec(
+        &mut ctl,
+        ManagerCommand::OpenWindow {
+            window: WindowId(1),
+            handle: Some(fp(1)),
+            monitor: Some(0),
+            workspace: None,
+            floating: None,
+        },
+    );
+    exec(
+        &mut ctl,
+        ManagerCommand::ToggleViewTag {
+            monitor: Some(0),
+            tag: 2,
+        },
+    );
+    exec(
+        &mut ctl,
+        ManagerCommand::RouteWindow {
+            window: WindowId(2),
+            handle: fp(2),
+            monitor: 0,
+            workspace: 2,
+        },
+    );
+    assert!(
+        visible_ids(ctl.model()).contains(&WindowId(2)),
+        "routed app on displayed tag 2 must be visible in combined {{1, 2}} view"
+    );
+    assert_eq!(
+        ctl.model().window(WindowId(2)).map(|w| w.workspace),
+        Some(1)
+    );
+
+    // 2. Canonical Overview smart_gaps on tag 1 uses canonical single-tile ws (work_rect), not 2-tile combined ws!
+    let mut canon_t1 = Vec::new();
+    ctl.model().collect_all_places(0, 1, &mut canon_t1);
+    assert_eq!(canon_t1.len(), 1);
+    assert_eq!(
+        canon_t1[0].rect,
+        Rect::new(0, 0, 1920, 1080),
+        "canonical single tile with smart_gaps=true fills display even during combined {{1, 2}} view"
+    );
+
+    // 3. toggle_split_axis in combined {1, 2} persists on primary tag 1 after leaving combined view!
+    exec(&mut ctl, ManagerCommand::ToggleSplitAxis);
+    let toggled_mode = ctl.model().workspace_layout_mode(0, 1);
+    assert_eq!(toggled_mode, Some(LayoutMode::Rows));
+    exec(
+        &mut ctl,
+        ManagerCommand::ToggleViewTag {
+            monitor: Some(0),
+            tag: 2,
+        },
+    );
+    assert_eq!(
+        ctl.model().workspace_layout_mode(0, 1),
+        Some(LayoutMode::Rows)
+    );
+
+    // 4. Secondary tag fullscreen tiled window stays fullscreen when toggled into combined view!
+    exec(
+        &mut ctl,
+        ManagerCommand::ViewTag {
+            monitor: Some(0),
+            tag: 2,
+        },
+    );
+    exec(
+        &mut ctl,
+        ManagerCommand::FocusWindow {
+            window: WindowId(2),
+        },
+    );
+    exec(&mut ctl, ManagerCommand::ToggleFullscreen);
+    exec(
+        &mut ctl,
+        ManagerCommand::ViewTag {
+            monitor: Some(0),
+            tag: 1,
+        },
+    );
+    exec(
+        &mut ctl,
+        ManagerCommand::ToggleViewTag {
+            monitor: Some(0),
+            tag: 2,
+        },
+    );
+    let mut vis_fs = Vec::new();
+    ctl.model().collect_visible_placements(&mut vis_fs);
+    assert_eq!(
+        vis_fs
+            .iter()
+            .map(|p| (p.window, p.rect))
+            .collect::<Vec<_>>(),
+        vec![(WindowId(2), Rect::new(0, 0, 1920, 1080))],
+        "secondary-tag tiled fullscreen window must stay fullscreen in combined view"
+    );
+    exec(&mut ctl, ManagerCommand::ToggleFullscreen);
+
+    // 5. Special workspace window: visible in BarStateSnapshot in tag mode AND crosses monitors cleanly!
+    exec(
+        &mut ctl,
+        ManagerCommand::FocusWindow {
+            window: WindowId(2),
+        },
+    );
+    exec(&mut ctl, ManagerCommand::MoveToSpecialWorkspace);
+    exec(&mut ctl, ManagerCommand::ToggleSpecialWorkspace);
+    let sp_snap = BarStateSnapshot::from_model(ctl.model(), false, &|_| None);
+    assert_eq!(
+        sp_snap.focused_json()["focused"]["id"],
+        "win-2",
+        "open special-workspace window must appear focused in BarStateSnapshot"
+    );
+    exec(
+        &mut ctl,
+        ManagerCommand::MoveAndFollow {
+            window: Some(WindowId(2)),
+            monitor: Some(1),
+            workspace: 2,
+        },
+    );
+    assert_eq!(ctl.model().window(WindowId(2)).map(|w| w.monitor), Some(1));
+    assert_eq!(ctl.model().window_tags(WindowId(2)), TagMask::single(2));
+    assert!(visible_ids(ctl.model()).contains(&WindowId(2)));
+
+    // 6. Explicit MoveAndFollow above max_workspaces_per_monitor is rejected cleanly (no silent clamp!).
+    let bad_move = ctl.execute_command(
+        ManagerCommand::MoveAndFollow {
+            window: Some(WindowId(2)),
+            monitor: Some(1),
+            workspace: 6,
+        },
+        999,
+    );
+    assert!(
+        bad_move.is_err(),
+        "explicit move above max_workspaces_per_monitor must error instead of clamping to tag 1"
+    );
+    assert_eq!(ctl.model().window_tags(WindowId(2)), TagMask::single(2));
+
+    // 7. BarStateSnapshot tie-breaking consistency for unfocused multi-tag windows.
+    exec(
+        &mut ctl,
+        ManagerCommand::RouteWindowTags {
+            window: WindowId(3),
+            handle: fp(3),
+            monitor: 0,
+            tags: TagMask::from_tags(&[1, 2]).unwrap(),
+        },
+    );
+    exec(
+        &mut ctl,
+        ManagerCommand::FocusWindow {
+            window: WindowId(1),
+        },
+    );
+    let tie_snap = BarStateSnapshot::from_model(ctl.model(), false, &|_| None);
+    let from_list = tie_snap.windows_json()["windows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["id"] == "win-3")
+        .unwrap()["parentId"]
+        .clone();
+    let from_single = tie_snap.window_json(WindowId(3)).unwrap()["parentId"].clone();
+    let from_ws = tie_snap.workspace_json_for_window(WindowId(3)).unwrap()["id"].clone();
+    assert_eq!(from_list, from_single);
+    assert_eq!(from_list, from_ws);
+
+    // 8. Pinned window: FocusWindow predicts workspace_switch == None, and unpinning on tag 3 keeps tag 3!
+    exec(
+        &mut ctl,
+        ManagerCommand::ViewTag {
+            monitor: Some(0),
+            tag: 1,
+        },
+    );
+    exec(
+        &mut ctl,
+        ManagerCommand::FocusWindow {
+            window: WindowId(1),
+        },
+    );
+    exec(&mut ctl, ManagerCommand::TogglePin);
+    exec(
+        &mut ctl,
+        ManagerCommand::ViewTag {
+            monitor: Some(0),
+            tag: 3,
+        },
+    );
+    assert!(
+        ManagerCommand::FocusWindow {
+            window: WindowId(1)
+        }
+        .workspace_switch(ctl.model())
+        .is_none(),
+        "focusing pinned window on another tag must not predict a workspace slide"
+    );
+    exec(
+        &mut ctl,
+        ManagerCommand::FocusWindow {
+            window: WindowId(1),
+        },
+    );
+    exec(&mut ctl, ManagerCommand::TogglePin); // unpin on tag 3!
+    assert_eq!(ctl.model().window_tags(WindowId(1)), TagMask::single(3));
+    exec(
+        &mut ctl,
+        ManagerCommand::ViewTag {
+            monitor: Some(0),
+            tag: 1,
+        },
+    );
+    assert!(!visible_ids(ctl.model()).contains(&WindowId(1)));
+    exec(
+        &mut ctl,
+        ManagerCommand::ViewTag {
+            monitor: Some(0),
+            tag: 3,
+        },
+    );
+    assert!(visible_ids(ctl.model()).contains(&WindowId(1)));
+
+    // 9. Focusing a stashed scratchpad in tag mode registers its tag assignment!
+    exec(&mut ctl, ManagerCommand::MoveToScratchpad);
+    exec(
+        &mut ctl,
+        ManagerCommand::ViewTag {
+            monitor: Some(0),
+            tag: 4,
+        },
+    );
+    exec(
+        &mut ctl,
+        ManagerCommand::FocusWindow {
+            window: WindowId(1),
+        },
+    );
+    assert_eq!(ctl.model().window_tags(WindowId(1)), TagMask::single(4));
+    exec(
+        &mut ctl,
+        ManagerCommand::ViewTag {
+            monitor: Some(0),
+            tag: 1,
+        },
+    );
+    exec(
+        &mut ctl,
+        ManagerCommand::ViewTag {
+            monitor: Some(0),
+            tag: 4,
+        },
+    );
+    assert!(visible_ids(ctl.model()).contains(&WindowId(1)));
+
+    // 10. open_window(..., workspace = Some(2)) syncs view_mask & primary_tag so view_tag(1) works!
+    exec(
+        &mut ctl,
+        ManagerCommand::ViewTag {
+            monitor: Some(0),
+            tag: 1,
+        },
+    );
+    exec(
+        &mut ctl,
+        ManagerCommand::OpenWindow {
+            window: WindowId(4),
+            handle: Some(fp(4)),
+            monitor: Some(0),
+            workspace: Some(2),
+            floating: None,
+        },
+    );
+    assert_eq!(ctl.model().tag_view_mask(0), TagMask::single(2));
+    assert_eq!(ctl.model().primary_tag(0), Some(2));
+    exec(
+        &mut ctl,
+        ManagerCommand::ViewTag {
+            monitor: Some(0),
+            tag: 1,
+        },
+    );
+    assert_eq!(ctl.model().tag_view_mask(0), TagMask::single(1));
+
+    // 11. Reload removing tag_rule while viewing {1, 2} restores workspace_modes[0] ("rows") on tag 1,
+    //     and switching from combined {1, 2} directly to Niri resets tag 1 to Scrolling!
+    exec(
+        &mut ctl,
+        ManagerCommand::ToggleViewTag {
+            monitor: Some(0),
+            tag: 2,
+        },
+    );
+    let prev_layout = MotionConfig::from_toml_str(toml).unwrap().layout.clone();
+    let no_tag_rule_cfg = MotionConfig::from_toml_str(
+        r#"
+[layout]
+style = "tags"
+default_mode = "equal_columns"
+workspace_modes = ["rows", "dwindle", "deck", "equal_columns", "equal_columns"]
+max_workspaces_per_monitor = 5
+"#,
+    )
+    .unwrap();
+    ctl.model_mut()
+        .follow_config(Some(&prev_layout), &no_tag_rule_cfg, false);
+    exec(
+        &mut ctl,
+        ManagerCommand::ViewTag {
+            monitor: Some(0),
+            tag: 1,
+        },
+    );
+    assert_eq!(
+        ctl.model().workspace_layout_mode(0, 1),
+        Some(LayoutMode::Rows),
+        "removing tag_rule while viewing {{1, 2}} must fall back to workspace_modes[0] (rows)"
+    );
+
+    // Combine {1, 2} again, then switch directly to Niri -> tag 1 must become Scrolling!
+    exec(
+        &mut ctl,
+        ManagerCommand::ToggleViewTag {
+            monitor: Some(0),
+            tag: 2,
+        },
+    );
+    let niri_cfg = MotionConfig::from_toml_str("[layout]\nstyle = \"niri\"\n").unwrap();
+    ctl.model_mut()
+        .follow_config(Some(&no_tag_rule_cfg.layout), &niri_cfg, false);
+    assert!(!ctl.model().is_tag_mode(0));
+    assert_eq!(
+        ctl.model().workspace_layout_mode(0, 1),
+        Some(LayoutMode::Scrolling),
+        "leaving combined tag view into Niri must reset restored primary workspace to Scrolling"
+    );
+
+    // 12. remove_monitor preserves multi-tag assignments {1, 3} on fallback monitor!
+    let tags_cfg =
+        MotionConfig::from_toml_str("[layout]\nstyle = \"tags\"\nmax_workspaces_per_monitor = 5\n")
+            .unwrap();
+    let mut rm_ctl = tag_controller(
+        "[layout]\nstyle = \"tags\"\nmax_workspaces_per_monitor = 5\n",
+        vec![
+            monitor("M0", 0, 1920, 1080),
+            monitor("M1", 1920, 1920, 1080),
+        ],
+    );
+    exec(
+        &mut rm_ctl,
+        ManagerCommand::RouteWindowTags {
+            window: WindowId(10),
+            handle: fp(10),
+            monitor: 1,
+            tags: TagMask::from_tags(&[1, 3]).unwrap(),
+        },
+    );
+    rm_ctl.model_mut().remove_monitor(1).unwrap();
+    assert_eq!(
+        rm_ctl.model().window_tags(WindowId(10)),
+        TagMask::from_tags(&[1, 3]),
+        "remove_monitor must preserve multi-tag assignment on fallback monitor"
+    );
+
+    // 13. Reload clamping max_workspaces_per_monitor reconciles canonical tag 1 & rematerializes view!
+    exec(
+        &mut rm_ctl,
+        ManagerCommand::RouteWindowTags {
+            window: WindowId(11),
+            handle: fp(11),
+            monitor: 0,
+            tags: TagMask::single(5).unwrap(),
+        },
+    );
+    exec(
+        &mut rm_ctl,
+        ManagerCommand::ToggleViewTag {
+            monitor: Some(0),
+            tag: 5,
+        },
+    );
+    let shrink_cfg = MotionConfig::from_toml_str(
+        "[layout]\nstyle = \"tags\"\nlocal_workspaces_per_monitor = 3\nmax_workspaces_per_monitor = 3\n",
+    )
+    .unwrap();
+    rm_ctl
+        .model_mut()
+        .follow_config(Some(&tags_cfg.layout), &shrink_cfg, false);
+    assert_eq!(rm_ctl.model().window_tags(WindowId(11)), TagMask::single(1));
+    let mut t1_after_clamp = Vec::new();
+    rm_ctl.model().collect_all_places(0, 1, &mut t1_after_clamp);
+    assert!(
+        t1_after_clamp.iter().any(|p| p.window == WindowId(11)),
+        "clamped window must appear in canonical tag 1 for Overview"
+    );
+
+    // 14. Default ViewTag digit recovers after a missed key-up (WorkspaceDigit parity)!
+    let mut router = HotkeyRouter::default();
+    router.configure(&tags_cfg).unwrap();
+    let _ = router.on_key(KeyEvent {
+        vk: vk::LWIN,
+        is_key_down: true,
+    });
+    assert_eq!(
+        router.on_key(KeyEvent {
+            vk: vk::KEY_1,
+            is_key_down: true,
+        }),
+        InputAction::Command(ManagerCommand::ViewTag {
+            monitor: None,
+            tag: 1,
+        })
+    );
+    // Simulate missed KEY_1 key-up, then release LWIN and press Win+1 again!
+    let _ = router.on_key(KeyEvent {
+        vk: vk::LWIN,
+        is_key_down: false,
+    });
+    let _ = router.on_key(KeyEvent {
+        vk: vk::LWIN,
+        is_key_down: true,
+    });
+    assert_eq!(
+        router.on_key(KeyEvent {
+            vk: vk::KEY_1,
+            is_key_down: true,
+        }),
+        InputAction::Command(ManagerCommand::ViewTag {
+            monitor: None,
+            tag: 1,
+        }),
+        "default Win+1 ViewTag must recover cleanly after a missed digit key-up"
+    );
+}

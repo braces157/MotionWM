@@ -1215,6 +1215,37 @@ impl WorkspaceModel {
                 let (from, to) = area.span(ws.strip.axis);
                 ws.settle_view(windows, (to - from, gap));
             }
+            if let Some((saved_idx, strip_opts)) = mon
+                .tag_state
+                .as_ref()
+                .and_then(|ts| ts.saved_primary.as_ref())
+                .map(|(idx, _)| {
+                    (
+                        *idx,
+                        StripOptions {
+                            holds: self.holds_views,
+                            ..mon.options.strip(*idx, &mon.spec)
+                        },
+                    )
+                })
+            {
+                let settle_area = mon
+                    .tag_state
+                    .as_ref()
+                    .and_then(|ts| ts.saved_primary.as_ref())
+                    .map(|(_, ws)| mon.slot_area_for(saved_idx, ws));
+                if let Some(ref mut ts) = mon.tag_state
+                    && let Some((_, ref mut saved_ws)) = ts.saved_primary
+                {
+                    saved_ws.strip = strip_opts;
+                    if saved_ws.scrolls()
+                        && let Some((area, gap)) = settle_area
+                    {
+                        let (from, to) = area.span(saved_ws.strip.axis);
+                        saved_ws.settle_view(windows, (to - from, gap));
+                    }
+                }
+            }
         }
     }
 
@@ -1223,8 +1254,16 @@ impl WorkspaceModel {
     /// would run away below the pointer, and the click would miss.
     pub fn hold_views(&mut self, on: bool) {
         self.holds_views = on;
-        let workspaces = self.monitors.iter_mut().flat_map(|m| &mut m.workspaces);
-        workspaces.for_each(|ws| ws.strip.holds = on);
+        for mon in &mut self.monitors {
+            for ws in &mut mon.workspaces {
+                ws.strip.holds = on;
+            }
+            if let Some(ref mut ts) = mon.tag_state
+                && let Some((_, ref mut saved_ws)) = ts.saved_primary
+            {
+                saved_ws.strip.holds = on;
+            }
+        }
     }
 
     pub fn holds_views(&self) -> bool {

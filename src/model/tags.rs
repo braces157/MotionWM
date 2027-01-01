@@ -1226,6 +1226,14 @@ impl WorkspaceModel {
                 self.apply_tag_view(dst_mon, view_mask, primary_tag, false)?;
             }
             let active_ws = self.monitors[dst_mon].active_workspace;
+            if !self.windows.get(&id).is_some_and(|w| {
+                matches!(
+                    w.mode,
+                    WindowMode::Floating { .. } | WindowMode::Fullscreen { .. }
+                )
+            }) {
+                self.leave_fullscreen(dst_mon, active_ws)?;
+            }
             let ws = &mut self.monitors[dst_mon].workspaces[active_ws];
             ws.select_member(id);
             ws.set_focus(Some(id));
@@ -1240,7 +1248,16 @@ impl WorkspaceModel {
                 .tag_state
                 .as_ref()
                 .is_some_and(|ts| ts.saved_primary.is_some());
-            if was_visible != now_visible {
+            if active_pin {
+                let dst_active = self.monitors[dst_mon].active_workspace;
+                let ws = &mut self.monitors[dst_mon].workspaces[dst_active];
+                if !ws.floating.contains(&id) {
+                    ws.push_float(id, false);
+                }
+                if ws.fullscreen.is_some() && !ws.above_fullscreen.contains(&id) {
+                    ws.above_fullscreen.push(id);
+                }
+            } else if was_visible != now_visible {
                 if is_multi {
                     for tag in affected {
                         self.reconcile_canonical_tag(dst_mon, tag, false);

@@ -1573,6 +1573,7 @@ impl WorkspaceModel {
 
         // Migrate every window from the disconnected monitor to the fallback monitor's matching workspace.
         let fallback_gap = self.monitors[fallback_idx].inner_gap_px;
+        let mut relocated_floats = HashSet::new();
         for (ws_idx, ws) in removed.workspaces.into_iter().enumerate() {
             if ws.equal_tiles.is_empty() && ws.floating.is_empty() && ws.fullscreen.is_none() {
                 continue;
@@ -1601,8 +1602,10 @@ impl WorkspaceModel {
             for fl in ws.floating {
                 dst_ws.floating.push(fl);
                 if let Some(w) = self.windows.get_mut(&fl) {
-                    w.mode.relocate_float(removed.usable_rect, fallback_usable);
-                    w.min_size = None;
+                    if relocated_floats.insert(fl) {
+                        w.mode.relocate_float(removed.usable_rect, fallback_usable);
+                        w.min_size = None;
+                    }
                     w.monitor = fallback_idx;
                 }
                 migrated += 1;
@@ -1612,7 +1615,9 @@ impl WorkspaceModel {
                 let fills = dst_ws.fullscreen.is_none();
                 let demoted_float = if !fills {
                     self.windows.get_mut(&fs_id).and_then(|w| {
-                        w.mode.relocate_float(removed.usable_rect, fallback_usable);
+                        if relocated_floats.insert(fs_id) {
+                            w.mode.relocate_float(removed.usable_rect, fallback_usable);
+                        }
                         match w.mode {
                             WindowMode::Fullscreen {
                                 previous_was_floating: true,
@@ -1635,7 +1640,7 @@ impl WorkspaceModel {
                 }
                 if let Some(w) = self.windows.get_mut(&fs_id) {
                     w.monitor = fallback_idx;
-                    if fills {
+                    if fills && relocated_floats.insert(fs_id) {
                         w.mode.relocate_float(removed.usable_rect, fallback_usable);
                     }
                     if w.mode.has_float() {
@@ -1655,7 +1660,6 @@ impl WorkspaceModel {
         if self.is_tag_mode(fallback_idx) {
             let fallback_max = self.monitors[fallback_idx].max_workspaces;
             let removed_tags = removed.tag_state.as_ref().map(|ts| &ts.window_tags);
-            let mut affected_tags = HashSet::new();
             for w in self.windows.values() {
                 if w.monitor == fallback_idx
                     && !self.is_in_special_workspace(w.id)
@@ -1667,15 +1671,13 @@ impl WorkspaceModel {
                         .map(|m| m.clamp_to_count(fallback_max))
                         .or_else(|| TagMask::single(w.workspace));
                     if let Some(mask) = mask {
-                        let inserted = ts.window_tags.entry(w.id).or_insert(mask);
-                        for t in inserted.iter() {
-                            affected_tags.insert(t);
-                        }
+                        ts.window_tags.entry(w.id).or_insert(mask);
                     }
                 }
             }
-            for tag in affected_tags {
-                self.reconcile_canonical_tag(fallback_idx, tag, false);
+            let ws_count = self.monitors[fallback_idx].workspaces.len();
+            for ws_i in 0..ws_count {
+                self.reconcile_canonical_tag(fallback_idx, (ws_i + 1) as u8, false);
             }
             if let Some((vm, pt)) = self.monitors[fallback_idx]
                 .tag_state

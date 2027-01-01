@@ -2161,3 +2161,340 @@ max_workspaces_per_monitor = 5
         "default Win+1 ViewTag must recover cleanly after a missed digit key-up"
     );
 }
+
+#[test]
+fn phase6_round2_review_regressions() {
+    let toml = r#"
+[layout]
+style = "tags"
+default_mode = "equal_columns"
+max_workspaces_per_monitor = 5
+
+[[tag_rules]]
+tag = 1
+mode = "scrolling"
+scrolling_direction = "right"
+"#;
+    let mut ctl = tag_controller(
+        toml,
+        vec![
+            monitor("M0", 0, 1920, 1080),
+            monitor("M1", 1920, 1920, 1080),
+        ],
+    );
+
+    // 1. TogglePin on a Fullscreen window with tags {1, 2} must NOT wipe its {1, 2} tags!
+    exec(
+        &mut ctl,
+        ManagerCommand::RouteWindowTags {
+            window: WindowId(1),
+            handle: fp(1),
+            monitor: 0,
+            tags: TagMask::from_tags(&[1, 2]).unwrap(),
+        },
+    );
+    exec(
+        &mut ctl,
+        ManagerCommand::FocusWindow {
+            window: WindowId(1),
+        },
+    );
+    exec(&mut ctl, ManagerCommand::ToggleFullscreen);
+    exec(&mut ctl, ManagerCommand::TogglePin);
+    assert_eq!(
+        ctl.model().window_tags(WindowId(1)),
+        TagMask::from_tags(&[1, 2]),
+        "no-op TogglePin on Fullscreen window must preserve multi-tag assignment"
+    );
+
+    // 2. leave_fullscreen (via focusing a second tile on tag 1) syncs demoted window across tag 2!
+    exec(
+        &mut ctl,
+        ManagerCommand::OpenWindow {
+            window: WindowId(2),
+            handle: Some(fp(2)),
+            monitor: Some(0),
+            workspace: None,
+            floating: None,
+        },
+    );
+    assert_eq!(
+        ctl.model().window(WindowId(1)).map(|w| w.mode),
+        Some(WindowMode::Tiling)
+    );
+    let mut tag2_places = Vec::new();
+    ctl.model().collect_all_places(0, 2, &mut tag2_places);
+    assert!(
+        tag2_places
+            .iter()
+            .any(|p| p.window == WindowId(1) && p.rect != Rect::new(0, 0, 1920, 1080)),
+        "demoting fullscreen W1 on tag 1 must clear its fullscreen marker on tag 2 too"
+    );
+
+    // 3. ToggleFloating on an active pinned window on tag 3 reassigns it to tag 3!
+    exec(
+        &mut ctl,
+        ManagerCommand::FocusWindow {
+            window: WindowId(2),
+        },
+    );
+    exec(&mut ctl, ManagerCommand::TogglePin);
+    exec(
+        &mut ctl,
+        ManagerCommand::ViewTag {
+            monitor: Some(0),
+            tag: 3,
+        },
+    );
+    exec(
+        &mut ctl,
+        ManagerCommand::FocusWindow {
+            window: WindowId(2),
+        },
+    );
+    exec(&mut ctl, ManagerCommand::ToggleFloating); // active pin -> tiled on tag 3
+    assert!(!ctl.model().is_pinned(WindowId(2)));
+    assert_eq!(ctl.model().window_tags(WindowId(2)), TagMask::single(3));
+    exec(
+        &mut ctl,
+        ManagerCommand::ViewTag {
+            monitor: Some(0),
+            tag: 1,
+        },
+    );
+    exec(
+        &mut ctl,
+        ManagerCommand::ViewTag {
+            monitor: Some(0),
+            tag: 3,
+        },
+    );
+    assert!(visible_ids(ctl.model()).contains(&WindowId(2)));
+
+    // 4. MoveAndFollow of a tiled window to a tag with a fullscreen window clears fullscreen!
+    exec(
+        &mut ctl,
+        ManagerCommand::FocusWindow {
+            window: WindowId(2),
+        },
+    );
+    exec(&mut ctl, ManagerCommand::ToggleFullscreen);
+    exec(
+        &mut ctl,
+        ManagerCommand::ViewTag {
+            monitor: Some(0),
+            tag: 1,
+        },
+    );
+    exec(
+        &mut ctl,
+        ManagerCommand::MoveAndFollow {
+            window: Some(WindowId(1)),
+            monitor: Some(0),
+            workspace: 3,
+        },
+    );
+    assert!(
+        visible_ids(ctl.model()).contains(&WindowId(1)),
+        "MoveAndFollow to a fullscreen tag must leave fullscreen so the moved tile is visible"
+    );
+    assert_eq!(ctl.model().focused_window(), Some(WindowId(1)));
+    assert_eq!(
+        ctl.model().window(WindowId(2)).map(|w| w.mode),
+        Some(WindowMode::Tiling)
+    );
+
+    // 5. Cross-monitor non-following SetWindowTag of a pinned window carries it into dst live ws!
+    exec(
+        &mut ctl,
+        ManagerCommand::FocusWindow {
+            window: WindowId(1),
+        },
+    );
+    exec(&mut ctl, ManagerCommand::TogglePin);
+    exec(
+        &mut ctl,
+        ManagerCommand::SetWindowTag {
+            monitor: Some(1),
+            tag: 2, // M1 currently displays tag 1!
+        },
+    );
+    assert_eq!(ctl.model().window(WindowId(1)).map(|w| w.monitor), Some(1));
+    assert!(
+        visible_ids(ctl.model()).contains(&WindowId(1)),
+        "pinned window sent to M1 tag 2 while M1 views tag 1 must remain visible on M1"
+    );
+
+    // 6. Changed [[tag_rules]] mode overrides manual layout on that tag, while unchanged tags keep theirs!
+    exec(
+        &mut ctl,
+        ManagerCommand::ViewTag {
+            monitor: Some(0),
+            tag: 1,
+        },
+    );
+    exec(
+        &mut ctl,
+        ManagerCommand::SetLayoutMode {
+            monitor: 0,
+            workspace: 1,
+            mode: LayoutMode::Rows,
+        },
+    );
+    exec(
+        &mut ctl,
+        ManagerCommand::SetLayoutMode {
+            monitor: 0,
+            workspace: 2,
+            mode: LayoutMode::Grid,
+        },
+    );
+    exec(
+        &mut ctl,
+        ManagerCommand::ToggleViewTag {
+            monitor: Some(0),
+            tag: 2,
+        },
+    );
+    let prev_cfg = MotionConfig::from_toml_str(toml).unwrap();
+    let changed_rule_cfg = MotionConfig::from_toml_str(
+        r#"
+[layout]
+style = "tags"
+default_mode = "equal_columns"
+max_workspaces_per_monitor = 5
+
+[[tag_rules]]
+tag = 1
+mode = "deck"
+"#,
+    )
+    .unwrap();
+    ctl.model_mut()
+        .follow_config(Some(&prev_cfg.layout), &changed_rule_cfg, false);
+    exec(
+        &mut ctl,
+        ManagerCommand::ViewTag {
+            monitor: Some(0),
+            tag: 1,
+        },
+    );
+    assert_eq!(
+        ctl.model().workspace_layout_mode(0, 1),
+        Some(LayoutMode::Deck),
+        "changed [[tag_rules]] mode must override manual layout on tag 1"
+    );
+    assert_eq!(
+        ctl.model().workspace_layout_mode(0, 2),
+        Some(LayoutMode::Grid),
+        "unchanged tag 2 must preserve its manual Grid layout"
+    );
+
+    // Strip direction change while viewing {1, 2} refreshes saved_primary strip!
+    let scroll_right = MotionConfig::from_toml_str(
+        "[layout]\nstyle = \"tags\"\n[[tag_rules]]\ntag = 1\nmode = \"scrolling\"\nscrolling_direction = \"right\"\n",
+    )
+    .unwrap();
+    let scroll_down = MotionConfig::from_toml_str(
+        "[layout]\nstyle = \"tags\"\n[[tag_rules]]\ntag = 1\nmode = \"scrolling\"\nscrolling_direction = \"down\"\n",
+    )
+    .unwrap();
+    let mut strip_ctl = tag_controller(
+        "[layout]\nstyle = \"tags\"\n[[tag_rules]]\ntag = 1\nmode = \"scrolling\"\nscrolling_direction = \"right\"\n",
+        vec![monitor("M0", 0, 1920, 1080)],
+    );
+    for id in 1..=2 {
+        exec(
+            &mut strip_ctl,
+            ManagerCommand::OpenWindow {
+                window: WindowId(id),
+                handle: Some(fp(id)),
+                monitor: Some(0),
+                workspace: None,
+                floating: None,
+            },
+        );
+    }
+    exec(
+        &mut strip_ctl,
+        ManagerCommand::ToggleViewTag {
+            monitor: Some(0),
+            tag: 2,
+        },
+    );
+    strip_ctl
+        .model_mut()
+        .follow_config(Some(&scroll_right.layout), &scroll_down, false);
+    let mut canon_down = Vec::new();
+    strip_ctl.model().collect_all_places(0, 1, &mut canon_down);
+    assert_eq!(canon_down.len(), 2);
+    assert!(
+        canon_down[0].rect.y != canon_down[1].rect.y
+            && canon_down[0].rect.x == canon_down[1].rect.x,
+        "reloading scrolling_direction=down while viewing {{1, 2}} must refresh canonical saved_primary strip: {canon_down:?}"
+    );
+
+    // 7. remove_monitor relocates a multi-tag floating window ONCE and scrubs stale copied slots!
+    let mut rm_ctl = tag_controller(
+        "[layout]\nstyle = \"tags\"\nmax_workspaces_per_monitor = 5\n",
+        vec![
+            monitor("M0", 0, 1920, 1080),
+            monitor("M1", 1920, 1920, 1080),
+        ],
+    );
+    exec(
+        &mut rm_ctl,
+        ManagerCommand::ViewTag {
+            monitor: Some(0),
+            tag: 2,
+        },
+    );
+    exec(
+        &mut rm_ctl,
+        ManagerCommand::OpenWindow {
+            window: WindowId(20),
+            handle: Some(fp(20)),
+            monitor: Some(1),
+            workspace: Some(1),
+            floating: Some(Rect::new(2100, 120, 400, 300)),
+        },
+    );
+    exec(
+        &mut rm_ctl,
+        ManagerCommand::ToggleWindowTag {
+            window: Some(WindowId(20)),
+            tag: 3,
+        },
+    );
+    exec(
+        &mut rm_ctl,
+        ManagerCommand::RouteWindowTags {
+            window: WindowId(21),
+            handle: fp(21),
+            monitor: 1,
+            tags: TagMask::single(3).unwrap(),
+        },
+    );
+    exec(
+        &mut rm_ctl,
+        ManagerCommand::ToggleViewTag {
+            monitor: Some(1),
+            tag: 3,
+        },
+    );
+    rm_ctl.model_mut().remove_monitor(1).unwrap();
+    let migrated_rect = match rm_ctl.model().window(WindowId(20)).map(|w| w.mode) {
+        Some(WindowMode::Floating { rect, .. }) => rect,
+        other => panic!("expected floating window 20, got {other:?}"),
+    };
+    assert_eq!(
+        migrated_rect.x, 180,
+        "multi-tag floating window must be relocated once (2100 -> 180), not twice (-> 0)"
+    );
+    let mut m0_tag1 = Vec::new();
+    rm_ctl.model().collect_all_places(0, 1, &mut m0_tag1);
+    assert!(
+        !m0_tag1.iter().any(|p| p.window == WindowId(21)),
+        "tag-3-only window copied from combined {{1, 3}} view must not linger on fallback tag 1"
+    );
+}

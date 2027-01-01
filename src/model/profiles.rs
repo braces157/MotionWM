@@ -300,10 +300,20 @@ impl WorkspaceModel {
             );
             mon.usable_rect = mon.spec.usable_rect();
             mon.inner_gap_px = mon.spec.inner_gap_px();
+            let both_tags = mon.options.is_tags() && old_options.is_tags();
             for i in 0..mon.workspaces.len() {
                 let mode = mon.default_mode_for(i);
+                let tag_mode_changed = both_tags
+                    && mon.options.tag_rule(i).and_then(|t| t.mode)
+                        != old_options.tag_rule(i).and_then(|t| t.mode);
                 let ws = &mut mon.workspaces[i];
-                if mon.options.mode_override(i).is_some() || old_options.mode_override(i).is_some()
+                if tag_mode_changed {
+                    ws.layout_source = LayoutSource::Default;
+                    ws.preselect = None;
+                    ws.pre_monocle = None;
+                    ws.mode = mode;
+                } else if mon.options.mode_override(i).is_some()
+                    || old_options.mode_override(i).is_some()
                 {
                     ws.apply_default(mode);
                 }
@@ -313,12 +323,24 @@ impl WorkspaceModel {
                 .as_ref()
                 .and_then(|ts| ts.saved_primary.as_ref())
                 .map(|(saved_idx, _)| (*saved_idx, mon.default_mode_for(*saved_idx)))
-                && (mon.options.mode_override(saved_idx).is_some()
-                    || old_options.mode_override(saved_idx).is_some())
-                && let Some(ref mut ts) = mon.tag_state
-                && let Some((_, ref mut saved_ws)) = ts.saved_primary
             {
-                saved_ws.apply_default(mode);
+                let tag_mode_changed = both_tags
+                    && mon.options.tag_rule(saved_idx).and_then(|t| t.mode)
+                        != old_options.tag_rule(saved_idx).and_then(|t| t.mode);
+                let has_override = mon.options.mode_override(saved_idx).is_some()
+                    || old_options.mode_override(saved_idx).is_some();
+                if let Some(ref mut ts) = mon.tag_state
+                    && let Some((_, ref mut saved_ws)) = ts.saved_primary
+                {
+                    if tag_mode_changed {
+                        saved_ws.layout_source = LayoutSource::Default;
+                        saved_ws.preselect = None;
+                        saved_ws.pre_monocle = None;
+                        saved_ws.mode = mode;
+                    } else if has_override {
+                        saved_ws.apply_default(mode);
+                    }
+                }
             }
         }
         let want_tags = cfg.layout.style == LayoutStyle::Tags;

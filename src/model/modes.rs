@@ -290,23 +290,29 @@ impl WorkspaceModel {
             }
             _ => {}
         }
-        if self.is_tag_mode(managed.monitor) && !self.is_pinned(id) {
-            let old_mask = self.window_tags(id);
-            let current_tag = (ws_idx + 1) as u8;
-            if let Some(new_mask) = TagMask::single(current_tag)
-                && let Some(ts) = self.monitors[managed.monitor].tag_state.as_mut()
-            {
-                ts.window_tags.insert(id, new_mask);
-            }
-            if let Some(old) = old_mask {
-                for tag in old.iter().filter(|&t| t != current_tag) {
-                    self.reconcile_canonical_tag(managed.monitor, tag, false);
-                }
-            }
+        if managed.mode.is_active_pin() && !self.is_pinned(id) {
+            self.reassign_unpinned_tag(managed.monitor, id, (ws_idx + 1) as u8);
         }
         self.sync_window_across_tags(managed.monitor, id);
         self.collapse_trailing_empty(managed.monitor);
         Ok(())
+    }
+
+    fn reassign_unpinned_tag(&mut self, monitor: usize, id: WindowId, current_tag: u8) {
+        if !self.is_tag_mode(monitor) {
+            return;
+        }
+        let old_mask = self.window_tags(id);
+        if let Some(new_mask) = TagMask::single(current_tag)
+            && let Some(ts) = self.monitors[monitor].tag_state.as_mut()
+        {
+            ts.window_tags.insert(id, new_mask);
+        }
+        if let Some(old) = old_mask {
+            for tag in old.iter().filter(|&t| t != current_tag) {
+                self.reconcile_canonical_tag(monitor, tag, false);
+            }
+        }
     }
 
     /// Whether this window floats above all normal tiles (topmost floats or open special workspace).
@@ -465,6 +471,9 @@ impl WorkspaceModel {
 
         if let Some(entry) = self.windows.get_mut(&id) {
             entry.mode = new_mode;
+        }
+        if managed.mode.is_active_pin() && !self.is_pinned(id) {
+            self.reassign_unpinned_tag(managed.monitor, id, (ws_idx + 1) as u8);
         }
         self.sync_window_across_tags(managed.monitor, id);
         Ok(())
@@ -691,6 +700,7 @@ impl WorkspaceModel {
         if let Some(entry) = self.windows.get_mut(&full) {
             entry.mode = new_mode;
         }
+        self.sync_window_across_tags(monitor, full);
         Ok(())
     }
 

@@ -225,6 +225,16 @@ impl RecoveryJournal {
         Ok(())
     }
 
+    pub fn backdrop_record(&self, fp: HandleFingerprint) -> Option<BackdropRecovery> {
+        let key: JournalEntry = fp.into();
+        self.state
+            .lock()
+            .expect("recovery journal lock poisoned")
+            .backdrops
+            .get(&key)
+            .copied()
+    }
+
     pub fn record_backdrop_restored(&self, fp: HandleFingerprint) {
         let key: JournalEntry = fp.into();
         let mut guard = self.state.lock().expect("recovery journal lock poisoned");

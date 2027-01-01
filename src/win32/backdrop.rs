@@ -341,6 +341,8 @@ mod win_impl {
                 original_system_backdrop: Some(original_system_backdrop),
                 restore_legacy_blur: false,
             };
+            let had_journal_record =
+                recovery.is_some_and(|journal| journal.backdrop_record(fp).is_some());
             // Persist recovery obligation BEFORE mutating the HWND so crashes remain recoverable.
             if let Some(journal) = recovery
                 && journal.record_backdrop(pending_recovery).is_err()
@@ -361,6 +363,7 @@ mod win_impl {
                 };
                 self.styled.insert(fp, tracked);
             } else if prev.is_none()
+                && !had_journal_record
                 && let Some(journal) = recovery
             {
                 journal.record_backdrop_restored(fp);
@@ -381,15 +384,24 @@ mod win_impl {
             fp: HandleFingerprint,
             valid: bool,
             recovery: Option<&RecoveryJournal>,
-            restore_fn: impl Fn(isize, BackdropRecovery) -> bool,
+            mut restore_fn: impl FnMut(isize, BackdropRecovery) -> bool,
         ) {
-            let Some(&prev) = self.styled.get(&fp) else {
-                if let Some(journal) = recovery {
-                    journal.record_backdrop_restored(fp);
-                }
-                return;
+            let tracked = self.styled.get(&fp).copied();
+            let journal_record = recovery.and_then(|journal| journal.backdrop_record(fp));
+            let record = match (tracked, journal_record) {
+                (Some(prev), Some(j)) => BackdropRecovery {
+                    hwnd: fp.hwnd,
+                    pid: fp.pid,
+                    original_system_backdrop: j
+                        .original_system_backdrop
+                        .or(Some(prev.original_system_backdrop)),
+                    restore_legacy_blur: j.restore_legacy_blur,
+                },
+                (Some(prev), None) => prev.to_recovery(fp),
+                (None, Some(j)) => j,
+                (None, None) => return,
             };
-            if valid && !restore_fn(fp.hwnd, prev.to_recovery(fp)) {
+            if valid && !restore_fn(fp.hwnd, record) {
                 // Retain both in-memory tracking and the crash-recovery journal entry so a later
                 // clear, restore_all, or `motionwm recover` can retry restoring the window.
                 return;
@@ -416,7 +428,20 @@ mod win_impl {
         ) {
             let mut failed = Vec::new();
             for (fp, prev) in self.styled.drain() {
-                if is_valid(fp) && !restore_fn(fp.hwnd, prev.to_recovery(fp)) {
+                let record = recovery
+                    .and_then(|journal| journal.backdrop_record(fp))
+                    .map_or_else(
+                        || prev.to_recovery(fp),
+                        |j| BackdropRecovery {
+                            hwnd: fp.hwnd,
+                            pid: fp.pid,
+                            original_system_backdrop: j
+                                .original_system_backdrop
+                                .or(Some(prev.original_system_backdrop)),
+                            restore_legacy_blur: j.restore_legacy_blur,
+                        },
+                    );
+                if is_valid(fp) && !restore_fn(fp.hwnd, record) {
                     failed.push((fp, prev));
                     continue;
                 }
@@ -830,17 +855,30 @@ mod win_impl {
                     "cleanup must restore the app's original system backdrop value"
                 );
             }
-            // Backward-compatible crash recovery still clears `restore_legacy_blur` records
-            // written by older versions.
-            assert!(restore_backdrop_record(
-                fp.hwnd,
-                BackdropRecovery {
-                    hwnd: fp.hwnd,
-                    pid: fp.pid,
-                    original_system_backdrop: pre_override.then_some(DWMSBT_TABBEDWINDOW),
-                    restore_legacy_blur: true,
-                },
-            ));
+            // Backward-compatible crash recovery: a journal-only legacy_blur record from an
+            // older version must be restored before being retired, and retained if restore fails.
+            let legacy_rec = BackdropRecovery {
+                hwnd: fp.hwnd,
+                pid: fp.pid,
+                original_system_backdrop: pre_override.then_some(DWMSBT_TABBEDWINDOW),
+                restore_legacy_blur: true,
+            };
+            journal.record_backdrop(legacy_rec).unwrap();
+            assert_eq!(tracker.len(), 0);
+            assert_eq!(journal.backdrop_count(), 1);
+            tracker.clear_one_with(fp, true, Some(&journal), |_, _| false);
+            assert_eq!(
+                journal.backdrop_count(),
+                1,
+                "failed restore on a journal-only record must retain it for retry"
+            );
+            let mut restored_rec = None;
+            tracker.clear_one_with(fp, true, Some(&journal), |_, rec| {
+                restored_rec = Some(rec);
+                restore_backdrop_record(fp.hwnd, rec)
+            });
+            assert_eq!(restored_rec, Some(legacy_rec));
+            assert_eq!(journal.backdrop_count(), 0);
             let _ = unsafe { DestroyWindow(hwnd) };
         }
 

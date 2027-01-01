@@ -1306,6 +1306,7 @@ impl LiveSession {
             && matches!(command, ManagerCommand::CloseWindow { .. })
             && transition.focused_window_before.is_some()
             && transition.focused_window_after.is_none()
+            && !self.is_unmanaged_foreground(self.controller.backend().foreground_hwnd())
         {
             self.controller.backend_mut().focus_desktop();
         }

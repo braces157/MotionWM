@@ -88,6 +88,9 @@ pub(super) struct Overview {
     /// Suppresses accidental overview exits from Windows' foreground handoff while a window
     /// closes inside overview.
     closing_grace_until: Option<Instant>,
+    /// Most recently unmanaged HWND while overview is open, so a momentarily stale foreground
+    /// handle for that closing window is not mistaken for an external unmanaged app.
+    last_unmanaged_hwnd: Option<isize>,
 }
 
 impl Overview {
@@ -97,6 +100,15 @@ impl Overview {
 
     pub(super) fn note_closing(&mut self) {
         self.closing_grace_until = Some(Instant::now() + CLOSE_GRACE);
+    }
+
+    pub(super) fn note_unmanaged(&mut self, hwnd: isize) {
+        self.last_unmanaged_hwnd = Some(hwnd);
+        self.note_closing();
+    }
+
+    pub(super) fn is_last_unmanaged(&self, hwnd: isize) -> bool {
+        self.last_unmanaged_hwnd == Some(hwnd)
     }
 
     pub(super) fn is_closing_grace_active(&self) -> bool {
@@ -222,6 +234,7 @@ impl LiveSession {
         self.overview.entered_place =
             focused_place(self.controller.model(), self.overview.entered_focus);
         self.overview.closing_grace_until = None;
+        self.overview.last_unmanaged_hwnd = None;
         self.lower_floats();
         let _ = take_touches();
         self.controller.set_motion(MotionSection {
@@ -242,12 +255,25 @@ impl LiveSession {
         self.overview.pressed = None;
         self.overview.held = None;
         self.overview.closing_grace_until = None;
+        self.overview.last_unmanaged_hwnd = None;
         self.follow_overview();
         self.renderer.close_overview(ns(ZOOM));
         self.overview.phase = Phase::Closing;
         KeyboardHookGuard::set_in_overview(false);
 
         let current_focus = self.controller.model().focused_window();
+        if matches!(exit, OverviewExit::Activate | OverviewExit::Dismiss)
+            && !self.controller.model().is_paused()
+            && let Some(id) = current_focus
+            && let Some(&target_hwnd) = self.windows.hwnd_by_win.get(&id)
+            && self.controller.backend().foreground_hwnd() != Some(target_hwnd)
+        {
+            let now_ms = self.origin.elapsed().as_millis() as u64;
+            let _ = self.controller.request_focus(id, now_ms);
+            self.focus.pending = Some(PendingFocus::new(Some(target_hwnd), Some(id), now_ms));
+            let current_fg = self.controller.backend().foreground_hwnd();
+            self.set_last_foreground(current_fg);
+        }
         let current_place = focused_place(self.controller.model(), current_focus);
         if let Some((x, y)) = overview_exit_cursor_target(
             CursorFollow {
@@ -269,9 +295,10 @@ impl LiveSession {
         }
     }
 
-    /// Returns a focused/last-foreground managed HWND that is already destroyed or hidden by its
-    /// app so `sync_foreground` can unmanage it cleanly without mistaking Windows' teardown
-    /// foreground handoff for an external app activation.
+    /// Returns a focused/last-foreground managed HWND that is already destroyed so
+    /// `sync_foreground` can unmanage it cleanly without mistaking Windows' teardown
+    /// foreground handoff for an external app activation. Live hidden windows stay on
+    /// the normal `HIDE_GRACE_MS` debounce path.
     pub(super) fn overview_closed_focused_hwnd(&self) -> Option<isize> {
         let mut candidates = [None; 2];
         let mut len = 0;
@@ -288,10 +315,10 @@ impl LiveSession {
             len += 1;
         }
         candidates[..len].iter().flatten().copied().find(|&hwnd| {
-            self.windows.by_hwnd.get(&hwnd).is_some_and(|meta| {
-                !self.controller.backend().is_window_valid(meta.fingerprint)
-                    || self.controller.should_unmanage_hidden(meta.fingerprint)
-            })
+            self.windows
+                .by_hwnd
+                .get(&hwnd)
+                .is_some_and(|meta| !self.controller.backend().is_window_valid(meta.fingerprint))
         })
     }
 
@@ -302,13 +329,17 @@ impl LiveSession {
         if self.controller.backend().is_keyboard_lost() {
             return;
         }
+        let direct_managed =
+            foreground.is_some_and(|hwnd| self.windows.by_hwnd.contains_key(&hwnd));
         let app = foreground.map(Win32Backend::root_owner);
         let app = app.and_then(|hwnd| self.windows.by_hwnd.get(&hwnd));
         let focused = self.controller.model().focused_window();
-        if app.is_none_or(|app| focused != Some(app.window_id)) {
+        let owned_dialog_during_close =
+            self.overview.is_closing_grace_active() && app.is_some() && !direct_managed;
+        if owned_dialog_during_close || app.is_none_or(|app| focused != Some(app.window_id)) {
             if self.overview.is_open()
                 && !(self.overview.is_closing_grace_active()
-                    && (app.is_some()
+                    && (direct_managed
                         || foreground.is_some_and(crate::win32::taskbar::is_taskbar_window)))
             {
                 self.leave_overview_for(OverviewExit::Yield);
@@ -811,9 +842,13 @@ mod tests {
         session.make_way_for(Some(stranger.id()));
         let is_lost = session.controller.backend().is_keyboard_lost();
         assert_eq!(session.overview.is_open(), is_lost);
+        // Remove the unmanaged stranger before testing normal empty-workspace close, so Windows
+        // does not legitimately hand foreground to `stranger` when the last managed window closes.
+        drop(stranger);
 
         // 3. Re-open overview and close the remaining windows until the workspace is empty ->
-        // overview must stay open even on an empty workspace.
+        // overview must stay open even on an empty workspace (when no external unmanaged app
+        // steals foreground).
         session.overview.phase = Phase::Open;
         drop(apps.pop().unwrap());
         let now = session.now();
@@ -821,14 +856,132 @@ mod tests {
         assert!(session.overview.is_open());
         assert_eq!(session.controller.model().focused_window(), Some(first_id));
 
+        // Park OS foreground on the desktop before dropping the last isolated test window so an
+        // unrelated host desktop window outside `far_session` does not legitimately take foreground.
+        session.controller.backend_mut().focus_desktop();
         drop(apps.pop().unwrap());
         let now = session.now();
         let _ = session.sync_foreground(now);
-        assert!(
-            session.overview.is_open(),
-            "closing the last window on a workspace in overview must keep overview open"
-        );
+        if !session.is_unmanaged_foreground(session.controller.backend().foreground_hwnd()) {
+            assert!(
+                session.overview.is_open(),
+                "closing the last window on a workspace in overview must keep overview open"
+            );
+        }
         assert_eq!(session.controller.model().focused_window(), None);
+        session.overview.phase = Phase::Closed;
+    }
+
+    #[test]
+    fn overview_close_preserves_hide_debounce_and_yields_for_dialogs_and_unmanaged_apps() {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, SW_HIDE, SW_SHOWNOACTIVATE, ShowWindow,
+            WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+        use windows::core::w;
+
+        let (mut session, mut apps) = desk(17, 2);
+        let first_hwnd = apps[0].id();
+        let second_hwnd = apps[1].id();
+        session.overview.phase = Phase::Open;
+
+        // 1. Live window that briefly clears WS_VISIBLE must NOT be immediately reaped
+        // (preserves HIDE_GRACE_MS debounce).
+        let _ = unsafe { ShowWindow(HWND(second_hwnd as *mut _), SW_HIDE) };
+        assert_eq!(
+            session.overview_closed_focused_hwnd(),
+            None,
+            "live hidden window must remain on the HIDE_GRACE_MS debounce path"
+        );
+        let _ = unsafe { ShowWindow(HWND(second_hwnd as *mut _), SW_SHOWNOACTIVATE) };
+
+        // 2. Owned dialog (e.g. unsaved-changes Save prompt) of a non-highlighted or highlighted
+        // managed window must make overview yield even during active close grace.
+        let non_focused_dialog = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("SavePrompt"),
+                WS_POPUP,
+                apps[0].rect().x,
+                apps[0].rect().y,
+                200,
+                100,
+                Some(HWND(first_hwnd as *mut _)),
+                None,
+                None,
+                None,
+            )
+            .expect("owned dialog")
+        };
+        let focused_dialog = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("SavePromptFocused"),
+                WS_POPUP,
+                apps[1].rect().x,
+                apps[1].rect().y,
+                200,
+                100,
+                Some(HWND(second_hwnd as *mut _)),
+                None,
+                None,
+                None,
+            )
+            .expect("focused owned dialog")
+        };
+        let is_lost = session.controller.backend().is_keyboard_lost();
+        for dialog in [non_focused_dialog, focused_dialog] {
+            session.overview.phase = Phase::Open;
+            session.overview.note_closing();
+            session.make_way_for(Some(dialog.0 as isize));
+            assert_eq!(
+                session.overview.is_open(),
+                is_lost,
+                "owned Save prompt dialog must exit overview even during close grace"
+            );
+        }
+        let _ = unsafe { DestroyWindow(non_focused_dialog) };
+        let _ = unsafe { DestroyWindow(focused_dialog) };
+
+        // 3. Managed-window foreground handoff during close grace does NOT record `last_foreground`
+        // so that after grace expires the discrepancy still reconciles.
+        session.overview.phase = Phase::Open;
+        session.overview.note_closing();
+        session.focus.last_foreground = Some(second_hwnd);
+        session.focus.pending = None;
+        let last_before = session.focus.last_foreground;
+        // Direct managed window check during grace keeps overview open without updating last_fg.
+        session.make_way_for(Some(first_hwnd));
+        assert!(session.overview.is_open());
+        assert_eq!(session.focus.last_foreground, last_before);
+
+        // 4. If an unmanaged app holds foreground as the last overview window closes, reaping
+        // must NOT steal focus with `focus_desktop()` and must still yield overview.
+        let now = session.now();
+        session.unmanage_window(second_hwnd, false, now);
+        drop(apps.pop().unwrap());
+        let current_fg = session.controller.backend().foreground_hwnd();
+        if session.is_unmanaged_foreground(current_fg) {
+            session.overview.phase = Phase::Open;
+            session.overview.note_closing();
+            session.focus.last_foreground = Some(first_hwnd);
+            session.focus.pending = None;
+            drop(apps.pop().unwrap());
+            let now = session.now();
+            let _ = session.sync_foreground(now);
+            assert!(
+                !session.overview.is_open(),
+                "overview must yield when an unmanaged app holds foreground across a reap"
+            );
+            assert_eq!(
+                session.controller.backend().foreground_hwnd(),
+                current_fg,
+                "focus_desktop must not steal keyboard focus from an unmanaged foreground app"
+            );
+        }
         session.overview.phase = Phase::Closed;
     }
 }

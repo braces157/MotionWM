@@ -217,7 +217,7 @@ impl LiveSession {
             && close_style != crate::config::AnimationStyle::None;
 
         if self.overview.is_open() {
-            self.overview.note_closing();
+            self.overview.note_unmanaged(hwnd);
         }
         self.overview.forget_held(id);
 

@@ -596,12 +596,24 @@ pub mod live {
             }
         }
 
+        pub(super) fn is_unmanaged_foreground(&self, foreground: Option<isize>) -> bool {
+            let Some(hwnd) = foreground else {
+                return false;
+            };
+            !self.controller.backend().is_keyboard_lost()
+                && Win32Backend::current_pid(hwnd).is_some()
+                && !self.windows.by_hwnd.contains_key(&hwnd)
+                && !crate::win32::taskbar::is_taskbar_window(hwnd)
+                && !self.overview.is_last_unmanaged(hwnd)
+        }
+
         fn sync_foreground(&mut self, now_ns: u64) -> Option<isize> {
             let now_ms = now_ns / 1_000_000;
             // Alt+Tab can reveal a shell-cloaked HWND before the workspace changes.
             // Ignore stale foreground handles during our own focus transition grace window.
             let mut foreground = self.controller.backend().foreground_hwnd();
             if self.overview.is_open() {
+                let pre_reap_last_fg = self.focus.last_foreground;
                 let mut closed_any = false;
                 while let Some(closing_hwnd) = self.overview_closed_focused_hwnd() {
                     self.unmanage_window(closing_hwnd, false, now_ns);
@@ -609,6 +621,12 @@ pub mod live {
                 }
                 if closed_any {
                     foreground = self.controller.backend().foreground_hwnd();
+                    if foreground != pre_reap_last_fg && self.is_unmanaged_foreground(foreground) {
+                        self.make_way_for(foreground);
+                        if !self.overview.is_open() {
+                            self.focus.pending = None;
+                        }
+                    }
                 }
             }
             if foreground != self.focus.last_foreground {
@@ -700,10 +718,9 @@ pub mod live {
                     && self.controller.backend().is_revealed(meta.fingerprint)
                 {
                     if self.overview.is_open() && self.overview.is_closing_grace_active() {
-                        // A window in overview just closed or is mid-teardown; Windows'
-                        // automatic Z-order handoff to another managed window must not
-                        // hijack focus or exit overview.
-                        self.set_last_foreground(foreground);
+                        // A window in overview just closed or is mid-teardown; defer without
+                        // overwriting `last_foreground` so genuine external activations
+                        // (e.g. Alt+Tab) or unresolved handoffs reconcile once grace ends.
                     } else {
                         let window = meta.window_id;
                         if mouse_pressed() {
@@ -713,6 +730,13 @@ pub mod live {
                         self.leave_overview_for(OverviewExit::Yield);
                     }
                 } else {
+                    let deferred_managed_handoff = self.overview.is_open()
+                        && self.overview.is_closing_grace_active()
+                        && foreground
+                            .and_then(|hwnd| self.windows.by_hwnd.get(&hwnd))
+                            .is_some_and(|meta| {
+                                self.controller.model().focused_window() != Some(meta.window_id)
+                            });
                     if foreground != self.focus.last_foreground {
                         self.make_way_for(foreground);
                     }
@@ -739,7 +763,9 @@ pub mod live {
                         }
                         self.sync_border_overlays();
                     }
-                    self.focus.last_foreground = foreground;
+                    if !deferred_managed_handoff {
+                        self.focus.last_foreground = foreground;
+                    }
                 }
             }
 

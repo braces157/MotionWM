@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
-    Render, StatefulInteractiveElement, Styled, Window, div, px,
+    Render, ScrollHandle, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use motionwm::config::{ColumnPercent, Easing, LayoutStyle};
 use motionwm::displays::{DisplayInfo, inspect_displays};
@@ -96,6 +96,7 @@ pub struct SettingsApp {
     pub palette_query: String,
     pub palette_focus: FocusHandle,
     pub palette_sel: usize,
+    pub palette_scroll: ScrollHandle,
 
     // Motion tab
     pub motion_event: MotionEvent,
@@ -169,6 +170,7 @@ pub struct SettingsApp {
     pub new_import: String,
     pub new_opt_import: String,
     pub startup_enabled: Option<bool>,
+    pub startup_error: Option<String>,
     startup_loading: bool,
     startup_dirty: bool,
     save_seq: u64,
@@ -244,6 +246,7 @@ impl SettingsApp {
                 .map(|s| s.to_string())
                 .unwrap_or_default(),
             startup_enabled: None,
+            startup_error: None,
             startup_loading: false,
             startup_dirty: false,
             save_seq: 0,
@@ -278,6 +281,7 @@ impl SettingsApp {
             palette_query: String::new(),
             palette_focus: cx.focus_handle(),
             palette_sel: 0,
+            palette_scroll: ScrollHandle::new(),
             motion_event: MotionEvent::Open,
             ease_target_workspace: false,
             motion_speed: 1.0,
@@ -371,13 +375,22 @@ impl SettingsApp {
         self.startup_loading = true;
         self.startup_dirty = false;
         cx.spawn(async move |weak, cx| {
-            let enabled = cx
+            let result = cx
                 .background_executor()
                 .spawn(async { crate::startup::is_startup_enabled() })
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 this.startup_loading = false;
-                this.startup_enabled = Some(enabled);
+                match result {
+                    Ok(enabled) => {
+                        this.startup_enabled = Some(enabled);
+                        this.startup_error = None;
+                    }
+                    Err(err) => {
+                        this.startup_enabled = None;
+                        this.startup_error = Some(err);
+                    }
+                }
                 cx.notify();
             });
         })
@@ -817,7 +830,8 @@ impl Render for SettingsApp {
         self.advance_motion();
 
         if self.active_tab == Tab::About
-            && (self.startup_enabled.is_none() || self.startup_dirty)
+            && ((self.startup_enabled.is_none() && self.startup_error.is_none())
+                || self.startup_dirty)
             && !self.startup_loading
         {
             self.refresh_startup_async(cx);
@@ -886,6 +900,7 @@ impl Render for SettingsApp {
                         this.palette_open = !this.palette_open;
                         this.palette_query.clear();
                         this.palette_sel = 0;
+                        this.palette_scroll.scroll_to_item(0);
                         if this.palette_open {
                             this.palette_tw = Tween {
                                 from: 0.0,

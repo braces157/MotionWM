@@ -203,9 +203,9 @@ fn decode_windows_text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-fn query_startup_task_state() -> StartupTaskState {
+fn query_startup_task_state() -> Result<StartupTaskState, String> {
     let Some(task) = startup_task_name() else {
-        return StartupTaskState::Missing;
+        return Ok(StartupTaskState::Missing);
     };
     let tn = format!(r"\{task}");
     let Ok(out) = Command::new(system_schtasks_path())
@@ -213,20 +213,20 @@ fn query_startup_task_state() -> StartupTaskState {
         .creation_flags(CREATE_NO_WINDOW)
         .output()
     else {
-        return StartupTaskState::Missing;
+        return Err("Could not run schtasks.exe to inspect startup registration".to_owned());
     };
     if !out.status.success() {
-        return StartupTaskState::Missing;
+        return Ok(StartupTaskState::Missing);
     }
     // Parse the locale-independent `<Enabled>` element from Task Scheduler XML.
     let xml = decode_windows_text(&out.stdout).to_ascii_lowercase();
     if xml.contains("<enabled>false</enabled>") {
-        StartupTaskState::Disabled
+        Ok(StartupTaskState::Disabled)
     } else if xml.contains("<enabled>true</enabled>") || xml.contains("<settings>") {
         // Task Scheduler omits `<Enabled>` when it defaults to true.
-        StartupTaskState::Enabled
+        Ok(StartupTaskState::Enabled)
     } else {
-        StartupTaskState::Missing
+        Err("Unrecognized XML output from schtasks.exe while checking startup task".to_owned())
     }
 }
 
@@ -318,17 +318,17 @@ fn ensure_startup_link(tray_path: &Path, work_dir: &Path) -> Result<(), String> 
     create_shortcut_lnk(&dst, tray_path, work_dir)
 }
 
-pub fn is_startup_enabled() -> bool {
+pub fn is_startup_enabled() -> Result<bool, String> {
     if startup_link_path().is_some_and(|p| p.exists()) && is_startup_link_approved() {
-        return true;
+        return Ok(true);
     }
-    query_startup_task_state() == StartupTaskState::Enabled
+    Ok(query_startup_task_state()? == StartupTaskState::Enabled)
 }
 
 pub fn set_startup_enabled(enable: bool, want_admin: bool) -> Result<String, String> {
     let link_path = startup_link_path().ok_or("APPDATA is not set")?;
     let link_exists = link_path.exists();
-    let task_state = query_startup_task_state();
+    let task_state = query_startup_task_state()?;
 
     if !enable {
         if task_state == StartupTaskState::Enabled {

@@ -336,29 +336,80 @@ pub fn motion_hero_canvas(
                         );
                     }
                     MotionEvent::Swap => {
-                        let ps = if style == AnimationStyle::None {
-                            1.0
-                        } else {
-                            p
+                        let move_pose = |before, after, prog| match style {
+                            AnimationStyle::Slide => {
+                                Pose::interpolate(Pose::opaque(before), Pose::opaque(after), prog)
+                            }
+                            AnimationStyle::None => Pose::opaque(after),
+                            AnimationStyle::Fade => {
+                                Pose::interpolate(Pose::new(after, 0), Pose::opaque(after), prog)
+                            }
+                            AnimationStyle::Zoom => Pose::interpolate(
+                                Pose::scaled_from_center(after, zoom_start_percent, 255),
+                                Pose::opaque(after),
+                                prog,
+                            ),
+                            AnimationStyle::PopIn => Pose::interpolate(
+                                Pose::scaled_from_center(after, zoom_start_percent, 0),
+                                Pose::opaque(after),
+                                prog,
+                            ),
                         };
                         if let Some(pg) = p_ghost
                             && progress_t < 0.99
                             && style != AnimationStyle::None
                         {
-                            let gp =
-                                Pose::interpolate(Pose::opaque(slot_l), Pose::opaque(slot_rf), pg);
-                            paint_tile(window, gp.rect, 0.85, true, None, true, 0.38);
+                            let gp = move_pose(slot_l, slot_rf, pg);
+                            paint_tile(
+                                window,
+                                gp.rect,
+                                (gp.alpha as f32 / 255.0) * 0.85,
+                                true,
+                                None,
+                                true,
+                                0.38,
+                            );
                         }
-                        let b = Pose::interpolate(Pose::opaque(slot_rf), Pose::opaque(slot_l), ps);
-                        let a = Pose::interpolate(Pose::opaque(slot_l), Pose::opaque(slot_rf), ps);
-                        paint_tile(window, b.rect, u_op, false, None, false, 0.34);
-                        paint_tile(window, a.rect, f_op, true, None, false, 0.38);
+                        let b = move_pose(slot_rf, slot_l, p);
+                        let a = move_pose(slot_l, slot_rf, p);
+                        paint_tile(
+                            window,
+                            b.rect,
+                            (b.alpha as f32 / 255.0) * u_op,
+                            false,
+                            None,
+                            false,
+                            0.34,
+                        );
+                        paint_tile(
+                            window,
+                            a.rect,
+                            (a.alpha as f32 / 255.0) * f_op,
+                            true,
+                            None,
+                            false,
+                            0.38,
+                        );
                     }
                     MotionEvent::Move => {
-                        let ps = if style == AnimationStyle::None {
-                            1.0
-                        } else {
-                            p
+                        let move_pose = |before, after, prog| match style {
+                            AnimationStyle::Slide => {
+                                Pose::interpolate(Pose::opaque(before), Pose::opaque(after), prog)
+                            }
+                            AnimationStyle::None => Pose::opaque(after),
+                            AnimationStyle::Fade => {
+                                Pose::interpolate(Pose::new(after, 0), Pose::opaque(after), prog)
+                            }
+                            AnimationStyle::Zoom => Pose::interpolate(
+                                Pose::scaled_from_center(after, zoom_start_percent, 255),
+                                Pose::opaque(after),
+                                prog,
+                            ),
+                            AnimationStyle::PopIn => Pose::interpolate(
+                                Pose::scaled_from_center(after, zoom_start_percent, 0),
+                                Pose::opaque(after),
+                                prog,
+                            ),
                         };
                         let narrow_l = frect_to_rect(sx, sy, sw * 0.36, sh);
                         let wide_r = frect_to_rect(sx + sw * 0.36 + gap, sy, sw * 0.64 - gap, sh);
@@ -366,16 +417,37 @@ pub fn motion_hero_canvas(
                             && progress_t < 0.99
                             && style != AnimationStyle::None
                         {
-                            let gp =
-                                Pose::interpolate(Pose::opaque(slot_rf), Pose::opaque(wide_r), pg);
-                            paint_tile(window, gp.rect, 0.85, true, None, true, 0.38);
+                            let gp = move_pose(slot_rf, wide_r, pg);
+                            paint_tile(
+                                window,
+                                gp.rect,
+                                (gp.alpha as f32 / 255.0) * 0.85,
+                                true,
+                                None,
+                                true,
+                                0.38,
+                            );
                         }
-                        let l_pose =
-                            Pose::interpolate(Pose::opaque(slot_l), Pose::opaque(narrow_l), ps);
-                        let r_pose =
-                            Pose::interpolate(Pose::opaque(slot_rf), Pose::opaque(wide_r), ps);
-                        paint_tile(window, l_pose.rect, u_op, false, None, false, 0.30);
-                        paint_tile(window, r_pose.rect, f_op, true, None, false, 0.38);
+                        let l_pose = move_pose(slot_l, narrow_l, p);
+                        let r_pose = move_pose(slot_rf, wide_r, p);
+                        paint_tile(
+                            window,
+                            l_pose.rect,
+                            (l_pose.alpha as f32 / 255.0) * u_op,
+                            false,
+                            None,
+                            false,
+                            0.30,
+                        );
+                        paint_tile(
+                            window,
+                            r_pose.rect,
+                            (r_pose.alpha as f32 / 255.0) * f_op,
+                            true,
+                            None,
+                            false,
+                            0.38,
+                        );
                     }
                     MotionEvent::Workspace => {
                         // Match `src/timeline/mod.rs::workspace_style`: legacy `glide` overrides `slide` to `fade`.

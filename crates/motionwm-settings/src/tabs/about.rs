@@ -104,10 +104,13 @@ pub fn render(
         );
 
     let startup_on = app.startup_enabled.unwrap_or(false);
-    let startup_sub = if app.startup_enabled.is_none() {
-        "Checking Windows startup registration…"
+    let startup_sub = if let Some(err) = app.startup_error.clone() {
+        err
+    } else if app.startup_enabled.is_none() {
+        "Checking Windows startup registration…".to_owned()
     } else {
         "Launches MotionWMTray at sign-in (uses a scheduled task when administrator mode is saved)"
+            .to_owned()
     };
     let adm_on = cfg.app.always_run_as_admin;
     let upd_on = cfg.updates.check_on_startup;
@@ -118,11 +121,16 @@ pub fn render(
                 app,
                 "ab-startup",
                 "Start with Windows",
-                startup_sub,
+                startup_sub.as_str(),
                 startup_on,
                 t,
                 cx,
                 move |this, cx| {
+                    if let Some(err) = this.startup_error.clone() {
+                        this.toast(err, true, cx);
+                        this.refresh_startup_async(cx);
+                        return;
+                    }
                     let Some(cur_state) = this.startup_enabled else {
                         this.toast(
                             "Still checking Windows startup status — try again in a moment",

@@ -114,7 +114,7 @@ pub fn patch_toml(
         orig_doc.as_table_mut(),
         base_doc.as_table(),
         cur_doc.as_table(),
-    );
+    )?;
     Ok(orig_doc.to_string())
 }
 
@@ -183,10 +183,11 @@ fn patch_value_in_place(orig: &mut Value, next: &Value) {
 }
 
 fn patch_array_of_tables(
+    key: &str,
     orig_arr: &mut ArrayOfTables,
     base_arr: &ArrayOfTables,
     cur_arr: &ArrayOfTables,
-) {
+) -> Result<(), String> {
     let entry_name = |t: &Table| -> Option<String> {
         t.get("name")
             .and_then(Item::as_value)
@@ -208,6 +209,25 @@ fn patch_array_of_tables(
 
     let orig_by_name = build_unique_map(orig_arr);
     let base_by_name = build_unique_map(base_arr);
+    // Mark which baseline entries originate in the root file vs an imported file.
+    let mut base_is_root = vec![false; base_arr.len()];
+    for orig_tbl in orig_arr.iter() {
+        if let Some(name) = entry_name(orig_tbl)
+            && orig_by_name.contains_key(&name)
+            && let Some(&bi) = base_by_name.get(&name)
+        {
+            base_is_root[bi] = true;
+            continue;
+        }
+        if let Some(bi) = base_arr
+            .iter()
+            .enumerate()
+            .find_map(|(j, bt)| (!base_is_root[j] && tables_equal(orig_tbl, bt)).then_some(j))
+        {
+            base_is_root[bi] = true;
+        }
+    }
+
     let mut orig_used = vec![false; orig_arr.len()];
     let mut base_used = vec![false; base_arr.len()];
     let mut next = ArrayOfTables::new();
@@ -217,20 +237,26 @@ fn patch_array_of_tables(
             if let (Some(&oi), Some(&bi)) = (orig_by_name.get(&name), base_by_name.get(&name))
                 && let (Some(orig_tbl), Some(base_tbl)) = (orig_arr.get(oi), base_arr.get(bi))
             {
+                orig_used[oi] = true;
+                base_used[bi] = true;
                 if tables_equal(base_tbl, cur_tbl) {
                     next.push(orig_tbl.clone());
                 } else {
                     let mut patched = orig_tbl.clone();
-                    patch_table(&mut patched, base_tbl, cur_tbl);
+                    patch_table(&mut patched, base_tbl, cur_tbl)?;
                     next.push(patched);
                 }
-            } else if base_by_name
-                .get(&name)
-                .and_then(|&bi| base_arr.get(bi))
-                .is_some_and(|bt| tables_equal(bt, cur_tbl))
+            } else if let Some(&bi) = base_by_name.get(&name)
+                && !base_is_root[bi]
             {
-                // Unchanged record inherited from an imported file — keep it out of root.
-                continue;
+                base_used[bi] = true;
+                if base_arr.get(bi).is_some_and(|bt| tables_equal(bt, cur_tbl)) {
+                    // Unchanged record inherited from an imported file — keep it out of root.
+                    continue;
+                }
+                return Err(format!(
+                    "'{name}' in [[{key}]] is defined in an imported config file. Edit it in that file instead."
+                ));
             } else {
                 next.push(cur_tbl.clone());
             }
@@ -243,11 +269,13 @@ fn patch_array_of_tables(
             && idx < orig_arr.len()
             && let (Some(orig_tbl), Some(base_tbl)) = (orig_arr.get(idx), base_arr.get(idx))
         {
+            orig_used[idx] = true;
+            base_used[idx] = true;
             if tables_equal(base_tbl, cur_tbl) {
                 next.push(orig_tbl.clone());
             } else {
                 let mut patched = orig_tbl.clone();
-                patch_table(&mut patched, base_tbl, cur_tbl);
+                patch_table(&mut patched, base_tbl, cur_tbl)?;
                 next.push(patched);
             }
         } else if let Some(oi) = orig_arr
@@ -277,7 +305,22 @@ fn patch_array_of_tables(
         }
     }
 
+    // Refuse silently dropping or overwriting imported records from the root file.
+    for (j, base_tbl) in base_arr.iter().enumerate() {
+        if !base_is_root[j] && !base_used[j] {
+            if let Some(name) = entry_name(base_tbl) {
+                return Err(format!(
+                    "'{name}' in [[{key}]] is defined in an imported config file. Remove or edit it in that file instead."
+                ));
+            }
+            return Err(format!(
+                "An entry in [[{key}]] is defined in an imported config file. Edit or remove it in that file instead."
+            ));
+        }
+    }
+
     *orig_arr = next;
+    Ok(())
 }
 
 fn patch_inline_table(orig: &mut InlineTable, base: &Table, cur: &Table) {
@@ -327,7 +370,7 @@ fn patch_inline_table(orig: &mut InlineTable, base: &Table, cur: &Table) {
     }
 }
 
-fn patch_table(orig: &mut Table, base: &Table, cur: &Table) {
+fn patch_table(orig: &mut Table, base: &Table, cur: &Table) -> Result<(), String> {
     let to_remove: Vec<String> = base
         .iter()
         .filter(|(k, _)| cur.get(k).is_none())
@@ -348,7 +391,7 @@ fn patch_table(orig: &mut Table, base: &Table, cur: &Table) {
             base_item.and_then(Item::as_table),
             cur_item.as_table(),
         ) {
-            patch_table(orig_tbl, base_tbl, cur_tbl);
+            patch_table(orig_tbl, base_tbl, cur_tbl)?;
             continue;
         }
 
@@ -368,7 +411,7 @@ fn patch_table(orig: &mut Table, base: &Table, cur: &Table) {
             base_item.and_then(Item::as_array_of_tables),
             cur_item.as_array_of_tables(),
         ) {
-            patch_array_of_tables(orig_arr, base_arr, cur_arr);
+            patch_array_of_tables(key, orig_arr, base_arr, cur_arr)?;
             continue;
         }
 
@@ -380,7 +423,7 @@ fn patch_table(orig: &mut Table, base: &Table, cur: &Table) {
                 (base_item.and_then(Item::as_table), cur_item.as_table())
         {
             let mut empty = Table::new();
-            patch_table(&mut empty, base_tbl, cur_tbl);
+            patch_table(&mut empty, base_tbl, cur_tbl)?;
             if !empty.is_empty() {
                 orig.insert(key, Item::Table(empty));
             }
@@ -394,9 +437,29 @@ fn patch_table(orig: &mut Table, base: &Table, cur: &Table) {
             )
         {
             let mut empty = ArrayOfTables::new();
-            patch_array_of_tables(&mut empty, base_arr, cur_arr);
+            patch_array_of_tables(key, &mut empty, base_arr, cur_arr)?;
             if !empty.is_empty() {
                 orig.insert(key, Item::ArrayOfTables(empty));
+            }
+            continue;
+        }
+
+        // Clearing an entire array serializes `cur_item` as `[]` (`Value::Array`),
+        // not an `ArrayOfTables`. Run the imported-record guard before clearing.
+        if let (Some(base_arr), Some(cur_empty)) = (
+            base_item.and_then(Item::as_array_of_tables),
+            cur_item
+                .as_value()
+                .and_then(Value::as_array)
+                .filter(|a| a.is_empty()),
+        ) {
+            let _ = cur_empty;
+            let empty_cur = ArrayOfTables::new();
+            if let Some(orig_arr) = orig.get_mut(key).and_then(Item::as_array_of_tables_mut) {
+                patch_array_of_tables(key, orig_arr, base_arr, &empty_cur)?;
+            } else {
+                let mut empty_orig = ArrayOfTables::new();
+                patch_array_of_tables(key, &mut empty_orig, base_arr, &empty_cur)?;
             }
             continue;
         }
@@ -418,6 +481,7 @@ fn patch_table(orig: &mut Table, base: &Table, cur: &Table) {
 
         orig.insert(key, cur_item.clone());
     }
+    Ok(())
 }
 
 fn backup_path_for(path: &Path) -> PathBuf {
@@ -634,9 +698,16 @@ impl ConfigStore {
             .unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent).map_err(|e| format!("could not create config folder: {e}"))?;
 
-        if !self.existed_on_disk && self.path.exists() {
+        let exists_now = self.path.exists();
+        if !self.existed_on_disk && exists_now {
             return Err(
                 "config.toml was created on disk after Settings opened. Reload it before saving."
+                    .to_owned(),
+            );
+        }
+        if self.existed_on_disk && !exists_now {
+            return Err(
+                "config.toml was deleted on disk after Settings opened. Reload it before saving."
                     .to_owned(),
             );
         }
@@ -788,23 +859,101 @@ impl ConfigStore {
     }
 }
 
-/// Sends `ReloadChecked` to the running MotionWM pipe, distinguishing an absent pipe
-/// from real I/O or permission errors.
+const RELOAD_IPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Sends `ReloadChecked` to the running MotionWM pipe with a bounded wait,
+/// distinguishing an absent pipe from timeouts and real I/O or permission errors.
 pub fn send_reload_ipc(path: PathBuf, sha256: String, warn_suffix: &str) -> String {
-    match send_request(
+    send_reload_ipc_with_timeout(
         DEFAULT_IPC_PIPE,
-        &IpcRequest::ReloadChecked { path, sha256 },
-    ) {
-        Ok(resp) if resp.ok => format!("Saved & applied live{warn_suffix}"),
-        Ok(resp) => format!("Saved to disk (reload note: {}){warn_suffix}", resp.message),
-        Err(motionwm::ipc::IpcError::ConnectFailed(msg))
+        path,
+        sha256,
+        warn_suffix,
+        RELOAD_IPC_TIMEOUT,
+    )
+}
+
+fn send_reload_ipc_with_timeout(
+    pipe_name: &str,
+    path: PathBuf,
+    sha256: String,
+    warn_suffix: &str,
+    timeout: std::time::Duration,
+) -> String {
+    use std::sync::mpsc;
+    let pipe = pipe_name.to_owned();
+    let (htx, hrx) = mpsc::channel::<isize>();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        #[cfg(windows)]
+        {
+            use windows::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
+            use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread};
+            let mut dup = HANDLE::default();
+            let dup_ok = unsafe {
+                DuplicateHandle(
+                    GetCurrentProcess(),
+                    GetCurrentThread(),
+                    GetCurrentProcess(),
+                    &mut dup,
+                    0,
+                    false,
+                    DUPLICATE_SAME_ACCESS,
+                )
+            }
+            .is_ok();
+            let _ = htx.send(if dup_ok { dup.0 as isize } else { 0 });
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = htx.send(0);
+        }
+        let res = send_request(&pipe, &IpcRequest::ReloadChecked { path, sha256 });
+        let _ = tx.send(res);
+    });
+
+    let dup_raw = hrx.recv_timeout(timeout).unwrap_or(0);
+    let outcome = rx.recv_timeout(timeout);
+
+    #[cfg(windows)]
+    if dup_raw != 0 {
+        use windows::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows::Win32::System::IO::CancelSynchronousIo;
+        let handle = HANDLE(dup_raw as *mut std::ffi::c_void);
+        if matches!(outcome, Err(mpsc::RecvTimeoutError::Timeout)) {
+            for _ in 0..5 {
+                let _ = unsafe { CancelSynchronousIo(handle) };
+                if rx
+                    .recv_timeout(std::time::Duration::from_millis(20))
+                    .is_ok()
+                {
+                    break;
+                }
+            }
+        }
+        let _ = unsafe { CloseHandle(handle) };
+    }
+
+    match outcome {
+        Ok(Ok(resp)) if resp.ok => format!("Saved & applied live{warn_suffix}"),
+        Ok(Ok(resp)) => format!("Saved to disk (reload note: {}){warn_suffix}", resp.message),
+        Ok(Err(motionwm::ipc::IpcError::ConnectFailed(msg)))
             if msg.contains("cannot find the file")
                 || msg.contains("os error 2")
                 || msg.contains("No such file") =>
         {
             format!("Saved to disk (MotionWM not running){warn_suffix}")
         }
-        Err(err) => format!("Saved to disk (reload error: {err}){warn_suffix}"),
+        Ok(Err(err)) => format!("Saved to disk (reload error: {err}){warn_suffix}"),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            format!(
+                "Saved to disk (live reload timed out after {}s){warn_suffix}",
+                timeout.as_secs().max(1)
+            )
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            format!("Saved to disk (reload worker exited unexpectedly){warn_suffix}")
+        }
     }
 }
 
@@ -1183,7 +1332,106 @@ backdrop = \"mica\"
             fs::read_to_string(&new_path).unwrap(),
             "# created externally\n"
         );
+
+        let del_path = dir.join("deleted.toml");
+        fs::write(&del_path, "[gaps]\ninner_logical_px = 12\n").unwrap();
+        let mut deleted = ConfigStore::load(del_path.clone());
+        fs::remove_file(&del_path).unwrap();
+        deleted.config.gaps.inner_logical_px = 20;
+        let err = deleted
+            .write_validated()
+            .expect_err("must block external deletion");
+        assert!(err.contains("deleted on disk"), "got: {err}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn editing_or_deleting_imported_records_returns_error() {
+        let dir = temp_dir("imported-edit-guard");
+        fs::write(
+            dir.join("rules.toml"),
+            "[[rules]]\nname = \"imp-rule\"\nprocess_equals = \"Discord\"\naction = \"tile\"\n\n[[auto_layouts]]\nworkspace = 1\nmin_tiles = 2\nmode = \"columns\"\n",
+        )
+        .unwrap();
+        let main = dir.join("config.toml");
+        fs::write(&main, "imports = [\"rules.toml\"]\n").unwrap();
+
+        let mut store = ConfigStore::load(main.clone());
+        store.config.rules[0].effects.no_shadow = true;
+        let err = store
+            .current_toml()
+            .expect_err("editing imported rule must error");
+        assert!(err.contains("imp-rule"), "got: {err}");
+
+        let mut store = ConfigStore::load(main.clone());
+        store.config.rules.clear();
+        let err = store
+            .current_toml()
+            .expect_err("deleting imported rule must error");
+        assert!(err.contains("imp-rule"), "got: {err}");
+
+        let mut store = ConfigStore::load(main);
+        store.config.auto_layouts.clear();
+        let err = store
+            .current_toml()
+            .expect_err("deleting imported auto_layout must error");
+        assert!(err.contains("auto_layouts"), "got: {err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn send_reload_ipc_times_out_when_pipe_stalls() {
+        let pipe_name = format!(
+            r"\\.\pipe\motionwm-settings-timeout-test-{}",
+            std::process::id()
+        );
+        let server_pipe = pipe_name.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+            use windows::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+            use windows::Win32::System::Pipes::{
+                ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_MESSAGE, PIPE_TYPE_MESSAGE,
+                PIPE_WAIT,
+            };
+            use windows::core::PCWSTR;
+            let wide: Vec<u16> = server_pipe.encode_utf16().chain(Some(0)).collect();
+            let h = unsafe {
+                CreateNamedPipeW(
+                    PCWSTR(wide.as_ptr()),
+                    PIPE_ACCESS_DUPLEX,
+                    PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+                    1,
+                    4096,
+                    4096,
+                    0,
+                    None,
+                )
+            };
+            let _ = ready_tx.send(());
+            if h != INVALID_HANDLE_VALUE {
+                let _ = unsafe { ConnectNamedPipe(h, None) };
+                // Hold open without responding so the client hits its timeout.
+                std::thread::sleep(std::time::Duration::from_millis(800));
+                let _ = unsafe { CloseHandle(h) };
+            }
+        });
+        ready_rx.recv().unwrap();
+        let start = std::time::Instant::now();
+        let msg = send_reload_ipc_with_timeout(
+            &pipe_name,
+            PathBuf::from("config.toml"),
+            "deadbeef".to_owned(),
+            "",
+            std::time::Duration::from_millis(200),
+        );
+        assert!(msg.contains("timed out"), "got: {msg}");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "timeout took too long: {:?}",
+            start.elapsed()
+        );
+        let _ = server.join();
     }
 
     #[test]

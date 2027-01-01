@@ -175,6 +175,7 @@ pub fn render_palette(
 
     let mut list = div()
         .id("pal-list")
+        .track_scroll(&app.palette_scroll)
         .flex()
         .flex_col()
         .max_h(px(340.0))
@@ -267,6 +268,7 @@ pub fn render_palette(
                     e_nav.update(cx, |this, cx| {
                         if match_len > 0 {
                             this.palette_sel = (this.palette_sel + 1) % match_len;
+                            this.palette_scroll.scroll_to_item(this.palette_sel);
                             cx.notify();
                         }
                     });
@@ -276,6 +278,7 @@ pub fn render_palette(
                     e_nav.update(cx, |this, cx| {
                         if match_len > 0 {
                             this.palette_sel = (this.palette_sel + match_len - 1) % match_len;
+                            this.palette_scroll.scroll_to_item(this.palette_sel);
                             cx.notify();
                         }
                     });
@@ -320,6 +323,7 @@ pub fn render_palette(
                                 e_ed.update(cx, |this, cx| {
                                     this.palette_query = v;
                                     this.palette_sel = 0;
+                                    this.palette_scroll.scroll_to_item(0);
                                     cx.notify();
                                 });
                             },

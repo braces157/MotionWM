@@ -212,7 +212,14 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                 let Some(st) = guard.as_mut() else {
                     return false;
                 };
-                process_key_event(st, info.vkCode, is_down)
+                // Synchronously yield to any newer capture even if Windows delivers
+                // this sent hook callback before the posted WM_QUIT is dequeued.
+                handle_hook_event(
+                    st,
+                    info.vkCode,
+                    is_down,
+                    ACTIVE_CAPTURE_GEN.load(Ordering::Acquire),
+                )
             });
             if swallow {
                 return LRESULT(1);
@@ -220,6 +227,16 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
         }
     }
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+fn handle_hook_event(st: &mut HookState, vk: u32, down: bool, active_gen: u64) -> bool {
+    if active_gen != st.generation {
+        st.done = true;
+        st.held.clear();
+        unsafe { PostQuitMessage(0) };
+        return false;
+    }
+    process_key_event(st, vk, down)
 }
 
 fn process_key_event(st: &mut HookState, vk: u32, down: bool) -> bool {
@@ -402,5 +419,19 @@ mod tests {
         assert!(process_key_event(&mut st, VK_BACK, true));
         assert_eq!(rx.recv().unwrap(), CaptureEvent::Cleared);
         assert!(st.done);
+    }
+
+    #[test]
+    fn superseded_hook_passes_through_fresh_key_and_clears_held() {
+        let (mut st, _rx) = test_state();
+        st.generation = 1;
+        assert!(handle_hook_event(&mut st, VK_LWIN, true, 1));
+        assert!(handle_hook_event(&mut st, b'H' as u32, true, 1));
+        assert!(st.held.contains(&(b'H' as u32)));
+
+        // Once generation advances, even a fresh H press passes through unsuppressed.
+        assert!(!handle_hook_event(&mut st, b'H' as u32, true, 2));
+        assert!(st.done);
+        assert!(st.held.is_empty());
     }
 }

@@ -211,19 +211,33 @@ fn patch_array_of_tables(
     let mut next = ArrayOfTables::new();
 
     for (idx, cur_tbl) in cur_arr.iter().enumerate() {
-        let matched = if let Some(name) = entry_name(cur_tbl) {
-            match (orig_by_name.get(&name), base_by_name.get(&name)) {
-                (Some(&oi), Some(&bi)) => Some((oi, bi)),
-                _ => None,
+        if let Some(name) = entry_name(cur_tbl) {
+            if let (Some(&oi), Some(&bi)) = (orig_by_name.get(&name), base_by_name.get(&name))
+                && let (Some(orig_tbl), Some(base_tbl)) = (orig_arr.get(oi), base_arr.get(bi))
+            {
+                if tables_equal(base_tbl, cur_tbl) {
+                    next.push(orig_tbl.clone());
+                } else {
+                    let mut patched = orig_tbl.clone();
+                    patch_table(&mut patched, base_tbl, cur_tbl);
+                    next.push(patched);
+                }
+            } else if base_by_name
+                .get(&name)
+                .and_then(|&bi| base_arr.get(bi))
+                .is_some_and(|bt| tables_equal(bt, cur_tbl))
+            {
+                // Unchanged record inherited from an imported file — keep it out of root.
+                continue;
+            } else {
+                next.push(cur_tbl.clone());
             }
-        } else if orig_arr.len() == base_arr.len() && idx < orig_arr.len() {
-            Some((idx, idx))
-        } else {
-            None
-        };
+            continue;
+        }
 
-        if let Some((oi, bi)) = matched
-            && let (Some(orig_tbl), Some(base_tbl)) = (orig_arr.get(oi), base_arr.get(bi))
+        if orig_arr.len() == base_arr.len()
+            && idx < orig_arr.len()
+            && let (Some(orig_tbl), Some(base_tbl)) = (orig_arr.get(idx), base_arr.get(idx))
         {
             if tables_equal(base_tbl, cur_tbl) {
                 next.push(orig_tbl.clone());
@@ -232,6 +246,11 @@ fn patch_array_of_tables(
                 patch_table(&mut patched, base_tbl, cur_tbl);
                 next.push(patched);
             }
+        } else if orig_arr.len() < base_arr.len()
+            && base_arr.iter().any(|bt| tables_equal(bt, cur_tbl))
+        {
+            // Unnamed unchanged record inherited from an imported file.
+            continue;
         } else {
             next.push(cur_tbl.clone());
         }
@@ -260,6 +279,21 @@ fn patch_inline_table(orig: &mut InlineTable, base: &Table, cur: &Table) {
             cur_item.as_table(),
         ) {
             patch_inline_table(orig_sub, base_sub, cur_sub);
+            continue;
+        }
+        if orig.get(key).is_none()
+            && let Some(cur_sub) = cur_item.as_table()
+        {
+            let empty_base = Table::new();
+            let mut sub = InlineTable::new();
+            patch_inline_table(
+                &mut sub,
+                base_item.and_then(Item::as_table).unwrap_or(&empty_base),
+                cur_sub,
+            );
+            if !sub.is_empty() {
+                orig.insert(key, Value::InlineTable(sub));
+            }
             continue;
         }
         if let Some(cur_val) = cur_item.as_value() {
@@ -328,6 +362,20 @@ fn patch_table(orig: &mut Table, base: &Table, cur: &Table) {
             patch_table(&mut empty, base_tbl, cur_tbl);
             if !empty.is_empty() {
                 orig.insert(key, Item::Table(empty));
+            }
+            continue;
+        }
+
+        if orig.get(key).is_none()
+            && let (Some(base_arr), Some(cur_arr)) = (
+                base_item.and_then(Item::as_array_of_tables),
+                cur_item.as_array_of_tables(),
+            )
+        {
+            let mut empty = ArrayOfTables::new();
+            patch_array_of_tables(&mut empty, base_arr, cur_arr);
+            if !empty.is_empty() {
+                orig.insert(key, Item::ArrayOfTables(empty));
             }
             continue;
         }
@@ -1191,6 +1239,68 @@ action = \"ignore\"
             !patched.contains("outer_logical_px"),
             "must not write unchanged default into inline table:\n{patched}"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inline_empty_style_table_preserves_new_nested_bindings() {
+        let raw = "hyprland = {}\n";
+        let dir = temp_dir("inline-nested-bind");
+        let path = dir.join("config.toml");
+        fs::write(&path, raw).unwrap();
+
+        let mut store = ConfigStore::load(path);
+        store
+            .config
+            .hyprland
+            .bindings
+            .insert("Win+F12".to_owned(), "close".to_owned());
+        let patched = store.current_toml().unwrap();
+        let parsed = MotionConfig::from_toml_str(&patched).expect("patched TOML must parse");
+        assert_eq!(
+            parsed.hyprland.bindings.get("Win+F12").map(String::as_str),
+            Some("close"),
+            "patched:\n{patched}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adding_rule_does_not_duplicate_imported_rules_into_root() {
+        let dir = temp_dir("imported-rules");
+        fs::write(
+            dir.join("rules.toml"),
+            "[[rules]]\nname = \"imported-rule\"\nprocess_equals = \"Discord\"\naction = \"tile\"\n",
+        )
+        .unwrap();
+        let main = dir.join("config.toml");
+        fs::write(&main, "imports = [\"rules.toml\"]\n").unwrap();
+
+        let mut store = ConfigStore::load(main);
+        assert_eq!(store.config.rules.len(), 1);
+        store.config.rules.push(WindowRule {
+            name: "root-rule".to_owned(),
+            process_equals: Some("Spotify".to_owned()),
+            process_prefix: None,
+            process_contains: None,
+            class_equals: None,
+            class_prefix: None,
+            title_equals: None,
+            title_contains: None,
+            patterns: Default::default(),
+            effects: Default::default(),
+            action: WindowRuleAction::Ignore,
+        });
+        let patched = store.current_toml().unwrap();
+        assert!(patched.contains("root-rule"), "patched:\n{patched}");
+        assert!(
+            !patched.contains("imported-rule"),
+            "must not duplicate imported rule into root:\n{patched}"
+        );
+        let report = store
+            .validate()
+            .expect("split config must validate cleanly");
+        assert_eq!(report.config.rules.len(), 2);
         let _ = fs::remove_dir_all(&dir);
     }
 }

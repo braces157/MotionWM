@@ -11,7 +11,7 @@ use motionwm::config::LayoutStyle;
 
 use crate::app::SettingsApp;
 use crate::shortcuts_data::{
-    KB_ROWS, ShortcutCat, chord_tokens, custom_bindings_with_resolved, find_conflict,
+    KB_ROWS, ShortcutCat, chord_tokens, custom_bindings_with_resolved, find_conflict_with_resolved,
     rebind_shortcut_from, resolve_shortcuts_with_state, table_for_style_mut,
 };
 use crate::theme::{Theme, with_alpha};
@@ -290,27 +290,8 @@ pub fn render(
                                         .find(|e| e.id == entry_id)
                                         .cloned()
                                     {
-                                        // Unbind the conflicting default shortcut if any
+                                        // Unbind the conflicting default shortcut using the displayed stateful map
                                         let norm = crate::shortcuts_data::norm_chord(&new_keys);
-                                        let conflicts: Vec<_> = this
-                                            .default_shortcuts
-                                            .iter()
-                                            .filter(|e| {
-                                                e.scope.applies_to(style) && e.id != entry_id
-                                            })
-                                            .filter(|e| {
-                                                crate::shortcuts_data::effective_keys(
-                                                    &this.store.config,
-                                                    style,
-                                                    e,
-                                                    &this.default_shortcuts,
-                                                )
-                                                .is_some_and(|k| {
-                                                    crate::shortcuts_data::norm_chord(&k) == norm
-                                                })
-                                            })
-                                            .cloned()
-                                            .collect();
                                         let cur_res = resolve_shortcuts_with_state(
                                             &this.store.config,
                                             style,
@@ -318,6 +299,22 @@ pub fn render(
                                             &this.sc_row_chords,
                                             &this.sc_cleared_rows,
                                         );
+                                        let conflicts: Vec<_> = this
+                                            .default_shortcuts
+                                            .iter()
+                                            .filter(|e| {
+                                                e.scope.applies_to(style) && e.id != entry_id
+                                            })
+                                            .filter(|e| {
+                                                cur_res
+                                                    .get(&e.id)
+                                                    .and_then(Option::as_deref)
+                                                    .is_some_and(|k| {
+                                                        crate::shortcuts_data::norm_chord(k) == norm
+                                                    })
+                                            })
+                                            .cloned()
+                                            .collect();
                                         for c in conflicts {
                                             let c_prev =
                                                 cur_res.get(&c.id).and_then(Option::as_deref);
@@ -792,22 +789,23 @@ pub fn render(
                             if let Some(target) =
                                 this.default_shortcuts.iter().find(|e| e.id == eid).cloned()
                             {
-                                if let Some((_, desc)) = find_conflict(
+                                let cur_res = resolve_shortcuts_with_state(
                                     &this.store.config,
                                     this.sc_style,
                                     &this.default_shortcuts,
+                                    &this.sc_row_chords,
+                                    &this.sc_cleared_rows,
+                                );
+                                if let Some((_, desc)) = find_conflict_with_resolved(
+                                    &this.store.config,
+                                    this.sc_style,
+                                    &this.default_shortcuts,
+                                    &cur_res,
                                     &chord,
                                     target.id,
                                 ) {
                                     this.sc_conflict = Some((eid, chord, desc));
                                 } else {
-                                    let cur_res = resolve_shortcuts_with_state(
-                                        &this.store.config,
-                                        this.sc_style,
-                                        &this.default_shortcuts,
-                                        &this.sc_row_chords,
-                                        &this.sc_cleared_rows,
-                                    );
                                     let prev = cur_res.get(&target.id).and_then(Option::as_deref);
                                     rebind_shortcut_from(
                                         &mut this.store.config,

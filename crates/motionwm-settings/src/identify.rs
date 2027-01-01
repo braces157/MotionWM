@@ -1,7 +1,6 @@
 //! Temporary topmost click-through identification overlays shown on every physical monitor.
 
-use std::sync::Once;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, Once};
 use std::thread;
 
 use motionwm::displays::DisplayInfo;
@@ -21,20 +20,31 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
-static ACTIVE_GEN: AtomicU64 = AtomicU64::new(0);
-static ACTIVE_THREAD: AtomicU32 = AtomicU32::new(0);
+struct ActiveBatch {
+    next_gen: u64,
+    current_gen: u64,
+    thread_id: u32,
+}
+
+// Single mutex serializes generation advancement and thread-ID ownership so an
+// older worker can never overwrite or block a newer Identify request.
+static ACTIVE: Mutex<ActiveBatch> = Mutex::new(ActiveBatch {
+    next_gen: 0,
+    current_gen: 0,
+    thread_id: 0,
+});
 static REGISTER_CLASS: Once = Once::new();
+
+fn is_current_gen(my_gen: u64) -> bool {
+    ACTIVE
+        .lock()
+        .map(|st| st.current_gen == my_gen)
+        .unwrap_or(false)
+}
 
 /// Shows a large centered monitor number on each physical display for `duration_ms`.
 /// Cancels any previous Identify batch synchronously before spawning the new one.
 pub fn show_identify_overlays(displays: &[DisplayInfo], duration_ms: u32) {
-    let my_gen = ACTIVE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-    let prev = ACTIVE_THREAD.swap(0, Ordering::AcqRel);
-    if prev != 0 {
-        unsafe {
-            let _ = PostThreadMessageW(prev, WM_QUIT, WPARAM(0), LPARAM(0));
-        }
-    }
     let targets: Vec<(i32, i32, i32, i32, u32, usize)> = displays
         .iter()
         .enumerate()
@@ -51,11 +61,35 @@ pub fn show_identify_overlays(displays: &[DisplayInfo], duration_ms: u32) {
         return;
     }
 
-    thread::spawn(move || {
-        // Bail out immediately if a newer Identify click arrived before this thread ran.
-        if ACTIVE_GEN.load(Ordering::Acquire) != my_gen {
+    let (my_gen, prev_tid) = {
+        let Ok(mut st) = ACTIVE.lock() else {
             return;
+        };
+        st.next_gen = st.next_gen.wrapping_add(1);
+        let g = st.next_gen;
+        let prev = st.thread_id;
+        st.current_gen = g;
+        st.thread_id = 0;
+        (g, prev)
+    };
+    if prev_tid != 0 {
+        unsafe {
+            let _ = PostThreadMessageW(prev_tid, WM_QUIT, WPARAM(0), LPARAM(0));
         }
+    }
+
+    thread::spawn(move || {
+        let tid = unsafe { GetCurrentThreadId() };
+        {
+            let Ok(mut st) = ACTIVE.lock() else {
+                return;
+            };
+            if st.current_gen != my_gen {
+                return;
+            }
+            st.thread_id = tid;
+        }
+
         let class_name = w!("MotionWM_IdentifyOverlay");
         REGISTER_CLASS.call_once(|| {
             let wc = WNDCLASSW {
@@ -68,20 +102,9 @@ pub fn show_identify_overlays(displays: &[DisplayInfo], duration_ms: u32) {
             }
         });
 
-        let tid = unsafe { GetCurrentThreadId() };
-        // Publish our thread id only while still the active generation.
-        if ACTIVE_THREAD
-            .compare_exchange(0, tid, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-            || ACTIVE_GEN.load(Ordering::Acquire) != my_gen
-        {
-            let _ = ACTIVE_THREAD.compare_exchange(tid, 0, Ordering::AcqRel, Ordering::Acquire);
-            return;
-        }
-
         let mut windows_list = Vec::with_capacity(targets.len());
         for (x, y, w, h, dpi, number) in targets {
-            if ACTIVE_GEN.load(Ordering::Acquire) != my_gen {
+            if !is_current_gen(my_gen) {
                 break;
             }
             let label: Vec<u16> = number.to_string().encode_utf16().chain(Some(0)).collect();
@@ -114,7 +137,7 @@ pub fn show_identify_overlays(displays: &[DisplayInfo], duration_ms: u32) {
             }
         }
 
-        if ACTIVE_GEN.load(Ordering::Acquire) == my_gen {
+        if is_current_gen(my_gen) {
             let timer = unsafe { SetTimer(None, 0, duration_ms, None) };
             let mut msg = MSG::default();
             while unsafe { GetMessageW(&mut msg, None, 0, 0).0 } > 0 {
@@ -137,7 +160,12 @@ pub fn show_identify_overlays(displays: &[DisplayInfo], duration_ms: u32) {
                 let _ = DestroyWindow(hwnd);
             }
         }
-        let _ = ACTIVE_THREAD.compare_exchange(tid, 0, Ordering::AcqRel, Ordering::Acquire);
+        if let Ok(mut st) = ACTIVE.lock()
+            && st.current_gen == my_gen
+            && st.thread_id == tid
+        {
+            st.thread_id = 0;
+        }
     });
 }
 

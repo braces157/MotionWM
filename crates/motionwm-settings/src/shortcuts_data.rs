@@ -429,16 +429,16 @@ pub fn custom_bindings_with_resolved(
     out
 }
 
-/// Finds a conflicting command description using `new_keys` in `style`, ignoring `ignore_id`.
-pub fn find_conflict(
+/// Finds a conflicting command description using the already-resolved (session-stateful) row map.
+pub fn find_conflict_with_resolved(
     cfg: &MotionConfig,
     style: LayoutStyle,
     defaults: &[ShortcutEntry],
+    resolved: &BTreeMap<usize, Option<String>>,
     new_keys: &str,
     ignore_id: usize,
 ) -> Option<(String, String)> {
     let target = norm_chord(new_keys);
-    let resolved = resolve_shortcuts(cfg, style, defaults);
     for entry in defaults {
         if !entry.scope.applies_to(style) || entry.id == ignore_id {
             continue;
@@ -451,7 +451,7 @@ pub fn find_conflict(
             return Some((entry.cmd.clone(), entry.desc.clone()));
         }
     }
-    for (k, v, _) in custom_bindings(cfg, style, defaults) {
+    for (k, v, _) in custom_bindings_with_resolved(cfg, style, defaults, resolved) {
         if v.trim() != "unbind" && norm_chord(&k) == target {
             return Some((v.clone(), format!("Custom bind: {v}")));
         }
@@ -721,6 +721,72 @@ mod tests {
             custom_bindings_with_resolved(&cfg, LayoutStyle::Hyprland, &defaults, &resolved);
         assert!(customs.iter().any(|(k, v, _)| k == "Win+A" && v == "close"));
         assert!(!customs.iter().any(|(k, _, _)| k == "Win+Z"));
+    }
+
+    #[test]
+    fn replacing_shared_niri_conflict_uses_stateful_map() {
+        let defaults = default_shortcuts();
+        let left_rows: Vec<_> = defaults
+            .iter()
+            .filter(|e| e.scope.applies_to(LayoutStyle::Niri) && e.cmd == "focus --direction left")
+            .cloned()
+            .collect();
+        let close = defaults
+            .iter()
+            .find(|e| e.scope.applies_to(LayoutStyle::Niri) && e.cmd == "close")
+            .unwrap()
+            .clone();
+        let mut cfg = MotionConfig::default();
+        let mut pinned = BTreeMap::new();
+        let mut cleared = HashSet::new();
+
+        // Rebind row 0 -> Win+Alt+2, row 1 -> Win+Alt+1.
+        rebind_shortcut_from(
+            &mut cfg,
+            LayoutStyle::Niri,
+            &defaults,
+            &left_rows[0],
+            Some(&left_rows[0].default_keys),
+            Some("Win+Alt+2"),
+        );
+        pinned.insert(left_rows[0].id, "Win+Alt+2".to_owned());
+        rebind_shortcut_from(
+            &mut cfg,
+            LayoutStyle::Niri,
+            &defaults,
+            &left_rows[1],
+            Some(&left_rows[1].default_keys),
+            Some("Win+Alt+1"),
+        );
+        pinned.insert(left_rows[1].id, "Win+Alt+1".to_owned());
+
+        let cur_res =
+            resolve_shortcuts_with_state(&cfg, LayoutStyle::Niri, &defaults, &pinned, &cleared);
+        let norm = norm_chord("Win+Alt+1");
+        let conflicts: Vec<_> = defaults
+            .iter()
+            .filter(|e| e.scope.applies_to(LayoutStyle::Niri) && e.id != close.id)
+            .filter(|e| {
+                cur_res
+                    .get(&e.id)
+                    .and_then(Option::as_deref)
+                    .is_some_and(|k| norm_chord(k) == norm)
+            })
+            .cloned()
+            .collect();
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].id, left_rows[1].id);
+
+        for c in conflicts {
+            let c_prev = cur_res.get(&c.id).and_then(Option::as_deref);
+            rebind_shortcut_from(&mut cfg, LayoutStyle::Niri, &defaults, &c, c_prev, None);
+            pinned.remove(&c.id);
+            cleared.insert(c.id);
+        }
+        let after =
+            resolve_shortcuts_with_state(&cfg, LayoutStyle::Niri, &defaults, &pinned, &cleared);
+        assert_eq!(after[&left_rows[0].id].as_deref(), Some("Win+Alt+2"));
+        assert_eq!(after[&left_rows[1].id], None);
     }
 
     #[test]

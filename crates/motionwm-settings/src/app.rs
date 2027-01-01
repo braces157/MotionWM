@@ -20,8 +20,8 @@ use crate::key_capture::{CaptureEvent, KeyCapture};
 use crate::palette::{PaletteEntry, render_palette};
 use crate::previews::{MotionEvent, fallback_displays, layout_preview_rects};
 use crate::shortcuts_data::{
-    ShortcutCat, ShortcutEntry, default_shortcuts, find_conflict, rebind_shortcut_from,
-    resolve_shortcuts_with_state,
+    ShortcutCat, ShortcutEntry, default_shortcuts, find_conflict_with_resolved,
+    rebind_shortcut_from, resolve_shortcuts_with_state,
 };
 use crate::store::{ConfigStore, DiffKind, DiffLine};
 use crate::tabs;
@@ -567,22 +567,23 @@ impl SettingsApp {
                         && let Some(target) =
                             self.default_shortcuts.iter().find(|e| e.id == eid).cloned()
                     {
-                        if let Some((_, desc)) = find_conflict(
+                        let cur_res = resolve_shortcuts_with_state(
                             &self.store.config,
                             self.sc_style,
                             &self.default_shortcuts,
+                            &self.sc_row_chords,
+                            &self.sc_cleared_rows,
+                        );
+                        if let Some((_, desc)) = find_conflict_with_resolved(
+                            &self.store.config,
+                            self.sc_style,
+                            &self.default_shortcuts,
+                            &cur_res,
                             &chord,
                             target.id,
                         ) {
                             self.sc_conflict = Some((eid, chord, desc));
                         } else {
-                            let cur_res = resolve_shortcuts_with_state(
-                                &self.store.config,
-                                self.sc_style,
-                                &self.default_shortcuts,
-                                &self.sc_row_chords,
-                                &self.sc_cleared_rows,
-                            );
                             let prev = cur_res.get(&target.id).and_then(Option::as_deref);
                             rebind_shortcut_from(
                                 &mut self.store.config,

@@ -423,13 +423,23 @@ fn patch_array_of_tables(
     Ok(())
 }
 
-fn patch_inline_table(orig: &mut InlineTable, base: &Table, cur: &Table) {
+fn patch_inline_table(
+    orig: &mut InlineTable,
+    base: &Table,
+    cur: &Table,
+    imports_active: bool,
+) -> Result<(), String> {
     let to_remove: Vec<String> = base
         .iter()
         .filter(|(k, _)| cur.get(k).is_none())
         .map(|(k, _)| k.to_owned())
         .collect();
     for key in to_remove {
+        if imports_active && orig.get(&key).is_none() {
+            return Err(format!(
+                "'{key}' is set in an imported config file. Remove or clear it in that file instead."
+            ));
+        }
         orig.remove(&key);
     }
     for (key, cur_item) in cur.iter() {
@@ -442,7 +452,7 @@ fn patch_inline_table(orig: &mut InlineTable, base: &Table, cur: &Table) {
             base_item.and_then(Item::as_table),
             cur_item.as_table(),
         ) {
-            patch_inline_table(orig_sub, base_sub, cur_sub);
+            patch_inline_table(orig_sub, base_sub, cur_sub, imports_active)?;
             continue;
         }
         if orig.get(key).is_none()
@@ -454,7 +464,8 @@ fn patch_inline_table(orig: &mut InlineTable, base: &Table, cur: &Table) {
                 &mut sub,
                 base_item.and_then(Item::as_table).unwrap_or(&empty_base),
                 cur_sub,
-            );
+                imports_active,
+            )?;
             if !sub.is_empty() {
                 orig.insert(key, Value::InlineTable(sub));
             }
@@ -468,6 +479,7 @@ fn patch_inline_table(orig: &mut InlineTable, base: &Table, cur: &Table) {
             }
         }
     }
+    Ok(())
 }
 
 fn patch_table(
@@ -520,7 +532,7 @@ fn patch_table(
             base_item.and_then(Item::as_table),
             cur_item.as_table(),
         ) {
-            patch_inline_table(orig_itbl, base_tbl, cur_tbl);
+            patch_inline_table(orig_itbl, base_tbl, cur_tbl, imports_active)?;
             continue;
         }
 
@@ -702,6 +714,54 @@ impl ConfigStore {
 
     pub fn current_toml(&self) -> Result<String, String> {
         if self.existed_on_disk && self.parse_error.is_none() {
+            // If the user removed some imports while keeping others, re-resolve the
+            // remaining imports so removed-file records are no longer guarded.
+            if (self.config.imports != self.baseline.imports
+                || self.config.optional_imports != self.baseline.optional_imports)
+                && (!self.config.imports.is_empty() || !self.config.optional_imports.is_empty())
+                && let Ok(mut doc) = self.raw_original.parse::<DocumentMut>()
+            {
+                let to_arr = |items: &[String]| {
+                    let mut a = Array::new();
+                    for s in items {
+                        a.push(s.as_str());
+                    }
+                    Item::Value(Value::Array(a))
+                };
+                if self.config.imports.is_empty() {
+                    doc.remove("imports");
+                } else {
+                    doc.insert("imports", to_arr(&self.config.imports));
+                }
+                if self.config.optional_imports.is_empty() {
+                    doc.remove("optional_imports");
+                } else {
+                    doc.insert("optional_imports", to_arr(&self.config.optional_imports));
+                }
+                static REBASE_SEQ: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let seq = REBASE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let check_dir = env::temp_dir().join(format!(
+                    "motionwm-settings-rebase-{}-{seq}",
+                    std::process::id()
+                ));
+                if fs::create_dir_all(&check_dir).is_ok() {
+                    let tmp = check_dir.join("rebase.toml");
+                    let root = if self.path.parent().is_none_or(|p| p.as_os_str().is_empty()) {
+                        Path::new(".").join(&self.path)
+                    } else {
+                        self.path.clone()
+                    };
+                    let rebased = fs::write(&tmp, doc.to_string())
+                        .ok()
+                        .and_then(|_| MotionConfig::check_file_with_root(&tmp, &root).ok())
+                        .map(|r| (*r.config).clone());
+                    let _ = fs::remove_dir_all(&check_dir);
+                    if let Some(rem_base) = rebased {
+                        return patch_toml(&doc.to_string(), &rem_base, &self.config);
+                    }
+                }
+            }
             return patch_toml(&self.raw_original, &self.baseline, &self.config);
         }
         serialize_config(&self.config)
@@ -1992,6 +2052,58 @@ mode = \"columns\"
             .current_toml()
             .expect_err("clearing inherited optional key must error");
         assert!(err.contains("floating_move_step"), "got: {err}");
+
+        // Same check when the root file defines `[input]` as an inline table.
+        let main_inline = dir.join("config_inline.toml");
+        fs::write(
+            &main_inline,
+            "imports = [\"imp.toml\"]\ninput = { drag_with_win = false }\n",
+        )
+        .unwrap();
+        let mut store = ConfigStore::load(main_inline);
+        store.config.input.floating_move_step = None;
+        let err = store
+            .current_toml()
+            .expect_err("clearing inherited key inside inline table must error");
+        assert!(err.contains("floating_move_step"), "got: {err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn removing_one_import_and_its_rule_keeps_other_import_guarded() {
+        let dir = temp_dir("partial-import-rm");
+        fs::write(
+            dir.join("a.toml"),
+            "[[rules]]\nname = \"rule-a\"\nprocess_equals = \"A\"\naction = \"tile\"\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("b.toml"),
+            "[[rules]]\nname = \"rule-b\"\nprocess_equals = \"B\"\naction = \"tile\"\n",
+        )
+        .unwrap();
+        let main = dir.join("config.toml");
+        fs::write(&main, "imports = [\"a.toml\", \"b.toml\"]\n").unwrap();
+
+        let mut store = ConfigStore::load(main);
+        assert_eq!(store.config.rules.len(), 2);
+        // Removing a.toml AND rule-a while keeping b.toml + rule-b must succeed.
+        store.config.imports.retain(|s| s != "a.toml");
+        store.config.rules.retain(|r| r.name != "rule-a");
+        let patched = store
+            .current_toml()
+            .expect("removing a.toml and its rule must succeed");
+        assert!(!patched.contains("a.toml"), "patched:\n{patched}");
+        assert!(patched.contains("b.toml"), "patched:\n{patched}");
+        assert!(!patched.contains("rule-a"), "patched:\n{patched}");
+        assert!(!patched.contains("rule-b"), "patched:\n{patched}");
+
+        // Removing b.toml's rule while retaining b.toml must still fail.
+        store.config.rules.retain(|r| r.name != "rule-b");
+        let err = store
+            .current_toml()
+            .expect_err("removing rule from still-imported b.toml must error");
+        assert!(err.contains("rule-b"), "got: {err}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

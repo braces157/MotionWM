@@ -208,6 +208,8 @@ fn patch_array_of_tables(
 
     let orig_by_name = build_unique_map(orig_arr);
     let base_by_name = build_unique_map(base_arr);
+    let mut orig_used = vec![false; orig_arr.len()];
+    let mut base_used = vec![false; base_arr.len()];
     let mut next = ArrayOfTables::new();
 
     for (idx, cur_tbl) in cur_arr.iter().enumerate() {
@@ -235,6 +237,8 @@ fn patch_array_of_tables(
             continue;
         }
 
+        // Unnamed tables (e.g. `[[tag_rules]]`, `[[auto_layouts]]`):
+        // track used `orig` and `base` entries so root entries survive alongside imports.
         if orig_arr.len() == base_arr.len()
             && idx < orig_arr.len()
             && let (Some(orig_tbl), Some(base_tbl)) = (orig_arr.get(idx), base_arr.get(idx))
@@ -246,10 +250,27 @@ fn patch_array_of_tables(
                 patch_table(&mut patched, base_tbl, cur_tbl);
                 next.push(patched);
             }
-        } else if orig_arr.len() < base_arr.len()
-            && base_arr.iter().any(|bt| tables_equal(bt, cur_tbl))
+        } else if let Some(oi) = orig_arr
+            .iter()
+            .enumerate()
+            .find_map(|(i, ot)| (!orig_used[i] && tables_equal(ot, cur_tbl)).then_some(i))
         {
-            // Unnamed unchanged record inherited from an imported file.
+            orig_used[oi] = true;
+            if let Some(bi) = base_arr
+                .iter()
+                .enumerate()
+                .find_map(|(j, bt)| (!base_used[j] && tables_equal(bt, cur_tbl)).then_some(j))
+            {
+                base_used[bi] = true;
+            }
+            next.push(orig_arr.get(oi).unwrap().clone());
+        } else if let Some(bi) = base_arr
+            .iter()
+            .enumerate()
+            .find_map(|(j, bt)| (!base_used[j] && tables_equal(bt, cur_tbl)).then_some(j))
+        {
+            base_used[bi] = true;
+            // Unchanged unnamed record inherited from an imported file — keep it out of root.
             continue;
         } else {
             next.push(cur_tbl.clone());
@@ -563,9 +584,12 @@ impl ConfigStore {
     pub fn validate(&self) -> Result<ConfigCheckReport, String> {
         let text = self.current_toml()?;
         if self.has_imports() {
-            // Keep the temp file outside the config directory so `imports = ["*"]` never pulls it in.
+            // Keep the temp file outside the config directory so `imports = ["*"]` never pulls it in,
+            // and suffix with a sequence counter so concurrent validations never collide.
+            static CHECK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = CHECK_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let tmp = env::temp_dir().join(format!(
-                "motionwm-settings-check-{}.toml",
+                "motionwm-settings-check-{}-{seq}.toml",
                 std::process::id()
             ));
             fs::write(&tmp, &text).map_err(|e| format!("failed to write temp check file: {e}"))?;
@@ -1301,6 +1325,45 @@ action = \"ignore\"
             .validate()
             .expect("split config must validate cleanly");
         assert_eq!(report.config.rules.len(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unnamed_root_and_imported_auto_layouts_both_survive_on_add() {
+        let dir = temp_dir("unnamed-auto-layouts");
+        fs::write(
+            dir.join("layouts.toml"),
+            "[[auto_layouts]]\nworkspace = 1\nmin_tiles = 2\nmode = \"columns\"\n",
+        )
+        .unwrap();
+        let main = dir.join("config.toml");
+        fs::write(
+            &main,
+            "imports = [\"layouts.toml\"]\n\n[[auto_layouts]]\n# keep root auto-layout\nworkspace = 1\nmin_tiles = 3\nmode = \"rows\"\n",
+        )
+        .unwrap();
+
+        let mut store = ConfigStore::load(main);
+        assert_eq!(store.config.auto_layouts.len(), 2);
+        store.config.auto_layouts.push(motionwm::model::AutoLayout {
+            monitor: None,
+            workspace: 1,
+            min_tiles: 4,
+            mode: motionwm::model::LayoutMode::Grid,
+        });
+        let patched = store.current_toml().unwrap();
+        assert!(
+            patched.contains("# keep root auto-layout"),
+            "patched:\n{patched}"
+        );
+        assert!(patched.contains("min_tiles = 3"), "patched:\n{patched}");
+        assert!(patched.contains("min_tiles = 4"), "patched:\n{patched}");
+        assert!(
+            !patched.contains("min_tiles = 2"),
+            "must not duplicate imported auto_layout into root:\n{patched}"
+        );
+        let report = store.validate().expect("split config must validate");
+        assert_eq!(report.config.auto_layouts.len(), 3);
         let _ = fs::remove_dir_all(&dir);
     }
 }

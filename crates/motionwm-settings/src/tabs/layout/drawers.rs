@@ -269,6 +269,9 @@ pub fn workspaces_drawer(
                                 motionwm::rules::WindowRuleAction::Route { workspace, .. } => {
                                     Some(usize::from(workspace))
                                 }
+                                motionwm::rules::WindowRuleAction::RouteTags { tags, .. } => {
+                                    Some(usize::from(tags.highest_tag()))
+                                }
                                 _ => None,
                             }),
                     )

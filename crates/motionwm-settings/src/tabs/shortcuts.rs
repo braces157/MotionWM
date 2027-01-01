@@ -11,8 +11,8 @@ use motionwm::config::LayoutStyle;
 
 use crate::app::SettingsApp;
 use crate::shortcuts_data::{
-    KB_ROWS, ShortcutCat, chord_tokens, custom_bindings, find_conflict, rebind_shortcut,
-    resolve_shortcuts_with_state, table_for_style_mut,
+    KB_ROWS, ShortcutCat, chord_tokens, custom_bindings_with_resolved, find_conflict,
+    rebind_shortcut_from, resolve_shortcuts_with_state, table_for_style_mut,
 };
 use crate::theme::{Theme, with_alpha};
 use crate::widgets::{
@@ -311,22 +311,35 @@ pub fn render(
                                             })
                                             .cloned()
                                             .collect();
+                                        let cur_res = resolve_shortcuts_with_state(
+                                            &this.store.config,
+                                            style,
+                                            &this.default_shortcuts,
+                                            &this.sc_row_chords,
+                                            &this.sc_cleared_rows,
+                                        );
                                         for c in conflicts {
-                                            rebind_shortcut(
+                                            let c_prev =
+                                                cur_res.get(&c.id).and_then(Option::as_deref);
+                                            rebind_shortcut_from(
                                                 &mut this.store.config,
                                                 style,
                                                 &this.default_shortcuts,
                                                 &c,
+                                                c_prev,
                                                 None,
                                             );
                                             this.sc_row_chords.remove(&c.id);
                                             this.sc_cleared_rows.insert(c.id);
                                         }
-                                        rebind_shortcut(
+                                        let t_prev =
+                                            cur_res.get(&target.id).and_then(Option::as_deref);
+                                        rebind_shortcut_from(
                                             &mut this.store.config,
                                             style,
                                             &this.default_shortcuts,
                                             &target,
+                                            t_prev,
                                             Some(&new_keys),
                                         );
                                         this.sc_cleared_rows.remove(&target.id);
@@ -583,9 +596,14 @@ pub fn render(
     let rec_fh = app.focus_for("sc_rec_capture", cx);
 
     // Custom bindings first when present
-    for (idx, (k, v, tbl)) in custom_bindings(&app.store.config, sc_style, &app.default_shortcuts)
-        .into_iter()
-        .enumerate()
+    for (idx, (k, v, tbl)) in custom_bindings_with_resolved(
+        &app.store.config,
+        sc_style,
+        &app.default_shortcuts,
+        &resolved,
+    )
+    .into_iter()
+    .enumerate()
     {
         if !query.is_empty()
             && !k.to_ascii_lowercase().contains(&query)
@@ -743,11 +761,20 @@ pub fn render(
                             if let Some(target) =
                                 this.default_shortcuts.iter().find(|e| e.id == eid).cloned()
                             {
-                                rebind_shortcut(
+                                let cur_res = resolve_shortcuts_with_state(
+                                    &this.store.config,
+                                    this.sc_style,
+                                    &this.default_shortcuts,
+                                    &this.sc_row_chords,
+                                    &this.sc_cleared_rows,
+                                );
+                                let prev = cur_res.get(&target.id).and_then(Option::as_deref);
+                                rebind_shortcut_from(
                                     &mut this.store.config,
                                     this.sc_style,
                                     &this.default_shortcuts,
                                     &target,
+                                    prev,
                                     None,
                                 );
                                 this.sc_row_chords.remove(&target.id);
@@ -774,11 +801,20 @@ pub fn render(
                                 ) {
                                     this.sc_conflict = Some((eid, chord, desc));
                                 } else {
-                                    rebind_shortcut(
+                                    let cur_res = resolve_shortcuts_with_state(
+                                        &this.store.config,
+                                        this.sc_style,
+                                        &this.default_shortcuts,
+                                        &this.sc_row_chords,
+                                        &this.sc_cleared_rows,
+                                    );
+                                    let prev = cur_res.get(&target.id).and_then(Option::as_deref);
+                                    rebind_shortcut_from(
                                         &mut this.store.config,
                                         this.sc_style,
                                         &this.default_shortcuts,
                                         &target,
+                                        prev,
                                         Some(&chord),
                                     );
                                     this.sc_cleared_rows.remove(&target.id);
@@ -817,11 +853,20 @@ pub fn render(
                             this.default_shortcuts.iter().find(|e| e.id == eid).cloned()
                         {
                             let def = target.default_keys.clone();
-                            rebind_shortcut(
+                            let cur_res = resolve_shortcuts_with_state(
+                                &this.store.config,
+                                this.sc_style,
+                                &this.default_shortcuts,
+                                &this.sc_row_chords,
+                                &this.sc_cleared_rows,
+                            );
+                            let prev = cur_res.get(&target.id).and_then(Option::as_deref);
+                            rebind_shortcut_from(
                                 &mut this.store.config,
                                 this.sc_style,
                                 &this.default_shortcuts,
                                 &target,
+                                prev,
                                 Some(&def),
                             );
                             this.sc_cleared_rows.remove(&target.id);

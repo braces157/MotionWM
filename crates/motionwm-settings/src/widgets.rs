@@ -864,25 +864,25 @@ pub fn text_input_box(
                 "left" => {
                     if pos > 0 {
                         set_pos(pos - 1);
-                        window.request_animation_frame();
+                        window.refresh();
                     }
                     cx.stop_propagation();
                 }
                 "right" => {
                     if pos < len_chars {
                         set_pos(pos + 1);
-                        window.request_animation_frame();
+                        window.refresh();
                     }
                     cx.stop_propagation();
                 }
                 "home" => {
                     set_pos(0);
-                    window.request_animation_frame();
+                    window.refresh();
                     cx.stop_propagation();
                 }
                 "end" => {
                     set_pos(len_chars);
-                    window.request_animation_frame();
+                    window.refresh();
                     cx.stop_propagation();
                 }
                 "backspace" => {

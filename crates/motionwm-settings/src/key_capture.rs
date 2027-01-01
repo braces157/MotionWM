@@ -12,7 +12,6 @@ use std::thread;
 
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, KBDLLHOOKSTRUCT, KillTimer,
     MSG, PostQuitMessage, PostThreadMessageW, SetTimer, SetWindowsHookExW, TranslateMessage,
@@ -98,8 +97,6 @@ impl KeyCapture {
                             return true;
                         };
                         st.done = true;
-                        st.held
-                            .retain(|&vk| unsafe { GetAsyncKeyState(vk as i32) } < 0);
                         st.held.is_empty()
                     });
                     if quit_now {
@@ -114,10 +111,8 @@ impl KeyCapture {
                             return true;
                         };
                         if st.done {
-                            // Only drop keys that are no longer physically pressed (handles lost key-ups
-                            // without ever cutting off a legitimately held chord past a fixed timer).
-                            st.held
-                                .retain(|&vk| unsafe { GetAsyncKeyState(vk as i32) } < 0);
+                            // Keep swallowed keys tracked until their actual key-up arrives
+                            // (`GetAsyncKeyState` can report swallowed keys as up while held).
                             return st.held.is_empty();
                         }
                         if st.target_hwnd != 0 {
@@ -125,8 +120,6 @@ impl KeyCapture {
                             if fg != st.target_hwnd {
                                 st.done = true;
                                 let _ = st.tx.send(CaptureEvent::LostFocus);
-                                st.held
-                                    .retain(|&vk| unsafe { GetAsyncKeyState(vk as i32) } < 0);
                                 return st.held.is_empty();
                             }
                         }

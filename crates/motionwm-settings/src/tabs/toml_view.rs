@@ -471,7 +471,10 @@ pub fn render(
         match res {
             Ok(msg) => page = page.child(helper_bar(BannerKind::Ok, msg.clone(), None, t)),
             Err(msg) => {
-                let action = if msg.contains("changed on disk") || msg.contains("created on disk") {
+                let action = if msg.contains("changed on disk")
+                    || msg.contains("created on disk")
+                    || msg.contains("deleted on disk")
+                {
                     let e_rl = ent.clone();
                     Some(
                         btn_ghost(

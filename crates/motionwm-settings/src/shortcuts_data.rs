@@ -369,21 +369,31 @@ pub fn effective_keys(
 }
 
 /// Returns custom bindings in `style` or `[bindings]` that don't match one of the default entries.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn custom_bindings(
     cfg: &MotionConfig,
     style: LayoutStyle,
     defaults: &[ShortcutEntry],
+) -> Vec<(String, String, &'static str)> {
+    let resolved = resolve_shortcuts(cfg, style, defaults);
+    custom_bindings_with_resolved(cfg, style, defaults, &resolved)
+}
+
+/// Returns custom bindings using the already-resolved (session-stateful) row map so
+/// extra bindings for catalog commands whose rows are pinned elsewhere stay visible.
+pub fn custom_bindings_with_resolved(
+    cfg: &MotionConfig,
+    style: LayoutStyle,
+    defaults: &[ShortcutEntry],
+    resolved: &BTreeMap<usize, Option<String>>,
 ) -> Vec<(String, String, &'static str)> {
     let default_norms: HashSet<String> = defaults
         .iter()
         .filter(|e| e.scope.applies_to(style))
         .map(|e| norm_chord(&e.default_keys))
         .collect();
-    let claimed_norms: HashSet<String> = resolve_shortcuts(cfg, style, defaults)
-        .into_values()
-        .flatten()
-        .map(|k| norm_chord(&k))
-        .collect();
+    let claimed_norms: HashSet<String> =
+        resolved.values().flatten().map(|k| norm_chord(k)).collect();
     let style_map = table_for_style(cfg, style);
 
     let mut out = Vec::new();
@@ -451,6 +461,7 @@ pub fn find_conflict(
 
 /// Rebinds only `entry`'s previous chord to `new_keys` inside `style`, writing
 /// `"unbind"` over inherited defaults/global `[bindings]` and leaving other rows intact.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn rebind_shortcut(
     cfg: &mut MotionConfig,
     style: LayoutStyle,
@@ -459,9 +470,22 @@ pub fn rebind_shortcut(
     new_keys: Option<&str>,
 ) {
     let prev = effective_keys(cfg, style, entry, defaults);
+    rebind_shortcut_from(cfg, style, defaults, entry, prev.as_deref(), new_keys);
+}
+
+/// Rebinds using an explicit caller-tracked `prev_chord` (from stateful row resolution)
+/// so clearing an already-unbound shared-command row never steals a sibling row's chord.
+pub fn rebind_shortcut_from(
+    cfg: &mut MotionConfig,
+    style: LayoutStyle,
+    defaults: &[ShortcutEntry],
+    entry: &ShortcutEntry,
+    prev_chord: Option<&str>,
+    new_keys: Option<&str>,
+) {
     let new_norm = new_keys.map(norm_chord);
 
-    if let Some(prev_k) = prev.as_deref() {
+    if let Some(prev_k) = prev_chord {
         let prev_norm = norm_chord(prev_k);
         if new_norm.as_deref() != Some(prev_norm.as_str()) {
             let inherited = inherited_cmd(cfg, defaults, style, prev_k);
@@ -650,6 +674,53 @@ mod tests {
             resolve_shortcuts_with_state(&cfg, LayoutStyle::Niri, &defaults, &pinned, &cleared);
         assert_eq!(res2[&left_rows[0].id], None);
         assert_eq!(res2[&left_rows[1].id].as_deref(), Some("Win+Alt+2"));
+        // Clearing row 0 a second time must ALSO leave row 1's binding untouched.
+        let prev_second = res2[&left_rows[0].id].clone();
+        rebind_shortcut_from(
+            &mut cfg,
+            LayoutStyle::Niri,
+            &defaults,
+            &left_rows[0],
+            prev_second.as_deref(),
+            None,
+        );
+        let res3 =
+            resolve_shortcuts_with_state(&cfg, LayoutStyle::Niri, &defaults, &pinned, &cleared);
+        assert_eq!(res3[&left_rows[0].id], None);
+        assert_eq!(res3[&left_rows[1].id].as_deref(), Some("Win+Alt+2"));
+    }
+
+    #[test]
+    fn custom_bindings_uses_stateful_resolved_map() {
+        let defaults = default_shortcuts();
+        let close = defaults
+            .iter()
+            .find(|e| e.scope.applies_to(LayoutStyle::Hyprland) && e.cmd == "close")
+            .unwrap()
+            .clone();
+        let mut cfg = MotionConfig::default();
+        let mut pinned = BTreeMap::new();
+        let cleared = HashSet::new();
+
+        rebind_shortcut(
+            &mut cfg,
+            LayoutStyle::Hyprland,
+            &defaults,
+            &close,
+            Some("Win+Z"),
+        );
+        pinned.insert(close.id, "Win+Z".to_owned());
+        cfg.hyprland
+            .bindings
+            .insert("Win+A".to_owned(), "close".to_owned());
+
+        let resolved =
+            resolve_shortcuts_with_state(&cfg, LayoutStyle::Hyprland, &defaults, &pinned, &cleared);
+        assert_eq!(resolved[&close.id].as_deref(), Some("Win+Z"));
+        let customs =
+            custom_bindings_with_resolved(&cfg, LayoutStyle::Hyprland, &defaults, &resolved);
+        assert!(customs.iter().any(|(k, v, _)| k == "Win+A" && v == "close"));
+        assert!(!customs.iter().any(|(k, _, _)| k == "Win+Z"));
     }
 
     #[test]

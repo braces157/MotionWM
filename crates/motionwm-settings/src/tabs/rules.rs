@@ -108,6 +108,8 @@ pub fn render(
         .items_center()
         .gap(px(6.0))
         .child(sec_note("One-click presets:", t));
+    let max_ws_preset = app.store.config.layout.max_workspaces_per_monitor.max(1);
+    let max_ws_u8 = max_ws_preset.min(10) as u8;
     for (idx, (label, id)) in presets.into_iter().enumerate() {
         let e_p = ent.clone();
         preset_row = preset_row.child(btn_ghost(("r-pre", idx), label, true, t, move |_, cx| {
@@ -118,7 +120,7 @@ pub fn render(
                         r.name = "discord-ws3".to_owned();
                         r.process_equals = Some("Discord".to_owned());
                         r.action = WindowRuleAction::Route {
-                            workspace: 3,
+                            workspace: 3u8.min(max_ws_u8),
                             monitor: None,
                         };
                     }
@@ -137,7 +139,7 @@ pub fn render(
                         r.process_equals = Some("Spotify".to_owned());
                         r.effects.no_shadow = true;
                         r.action = WindowRuleAction::Route {
-                            workspace: 4,
+                            workspace: 4u8.min(max_ws_u8),
                             monitor: None,
                         };
                     }
@@ -150,8 +152,15 @@ pub fn render(
                     "termtags" => {
                         r.name = "terminal-tags".to_owned();
                         r.process_equals = Some("WindowsTerminal".to_owned());
+                        let tag_list: Vec<u8> = [1u8, 2u8]
+                            .into_iter()
+                            .filter(|&tg| tg <= max_ws_u8)
+                            .collect();
+                        let mask =
+                            TagMask::from_tags(if tag_list.is_empty() { &[1] } else { &tag_list })
+                                .unwrap();
                         r.action = WindowRuleAction::RouteTags {
-                            tags: TagMask::from_tags(&[1, 2]).unwrap(),
+                            tags: mask,
                             monitor: None,
                         };
                     }
@@ -505,14 +514,24 @@ pub fn render(
                             .into_any_element(),
                     )
                 }
-                WindowRuleAction::Route { workspace, .. } => {
+                WindowRuleAction::Route {
+                    workspace,
+                    ref monitor,
+                } => {
                     let e_wm = ent.clone();
                     let e_wp = ent.clone();
+                    let e_mon = ent.clone();
                     let max_ws = app.store.config.layout.max_workspaces_per_monitor;
+                    let mon_label = monitor.map_or_else(|| "Any".to_owned(), |m| format!("#{m}"));
+                    let mon_choices: Vec<Option<usize>> = std::iter::once(None)
+                        .chain((0..app.displays.len()).map(Some))
+                        .collect();
+                    let cur_mon = *monitor;
                     Some(
                         div()
                             .flex()
                             .flex_row()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(6.0))
                             .child(
@@ -545,10 +564,38 @@ pub fn render(
                                     cx.notify();
                                 });
                             }))
+                            .child(btn_ghost(
+                                ("re-rmon", idx),
+                                format!("Monitor: {mon_label}"),
+                                true,
+                                t,
+                                move |_, cx| {
+                                    e_mon.update(cx, |this, cx| {
+                                        if let Some(r) = this.store.config.rules.get_mut(idx)
+                                            && let WindowRuleAction::Route { monitor, .. } =
+                                                &mut r.action
+                                        {
+                                            let pos = mon_choices
+                                                .iter()
+                                                .position(|m| m == &cur_mon)
+                                                .unwrap_or(0);
+                                            *monitor = mon_choices[(pos + 1) % mon_choices.len()];
+                                        }
+                                        cx.notify();
+                                    });
+                                },
+                            ))
                             .into_any_element(),
                     )
                 }
-                WindowRuleAction::RouteTags { tags, .. } => {
+                WindowRuleAction::RouteTags { tags, ref monitor } => {
+                    let max_ws = app.store.config.layout.max_workspaces_per_monitor.min(10) as u8;
+                    let mon_label = monitor.map_or_else(|| "Any".to_owned(), |m| format!("#{m}"));
+                    let mon_choices: Vec<Option<usize>> = std::iter::once(None)
+                        .chain((0..app.displays.len()).map(Some))
+                        .collect();
+                    let cur_mon = *monitor;
+                    let e_mon = ent.clone();
                     let mut row = div()
                         .flex()
                         .flex_row()
@@ -556,8 +603,9 @@ pub fn render(
                         .items_center()
                         .gap(px(4.0))
                         .child(div().text_size(px(11.5)).text_color(t.ink_2).child("Tags:"));
-                    for n in 1..=9u8 {
+                    for n in 1..=10u8 {
                         let on = tags.contains(n);
+                        let over_limit = n > max_ws;
                         let e_tg = ent.clone();
                         row = row.child(if on {
                             btn_primary(
@@ -586,6 +634,21 @@ pub fn render(
                                 },
                             )
                             .into_any_element()
+                        } else if over_limit {
+                            div()
+                                .h(px(26.0))
+                                .px(px(9.0))
+                                .rounded(px(7.0))
+                                .border_1()
+                                .border_color(t.line)
+                                .text_size(px(11.5))
+                                .text_color(t.ink_3)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .opacity(0.4)
+                                .child(n.to_string())
+                                .into_any_element()
                         } else {
                             btn_ghost(
                                 ("re-tg", idx * 16 + usize::from(n)),
@@ -612,6 +675,25 @@ pub fn render(
                             .into_any_element()
                         });
                     }
+                    row = row.child(btn_ghost(
+                        ("re-tmon", idx),
+                        format!("Monitor: {mon_label}"),
+                        true,
+                        t,
+                        move |_, cx| {
+                            e_mon.update(cx, |this, cx| {
+                                if let Some(r) = this.store.config.rules.get_mut(idx)
+                                    && let WindowRuleAction::RouteTags { monitor, .. } =
+                                        &mut r.action
+                                {
+                                    let pos =
+                                        mon_choices.iter().position(|m| m == &cur_mon).unwrap_or(0);
+                                    *monitor = mon_choices[(pos + 1) % mon_choices.len()];
+                                }
+                                cx.notify();
+                            });
+                        },
+                    ));
                     Some(row.into_any_element())
                 }
                 _ => None,
@@ -737,13 +819,26 @@ pub fn render(
                                                 1 => WindowRuleAction::Tile,
                                                 2 => WindowRuleAction::Ignore,
                                                 3 => WindowRuleAction::Route {
-                                                    workspace: 3,
+                                                    workspace: 3u8.min(max_ws_u8),
                                                     monitor: None,
                                                 },
-                                                _ => WindowRuleAction::RouteTags {
-                                                    tags: TagMask::from_tags(&[1, 2]).unwrap(),
-                                                    monitor: None,
-                                                },
+                                                _ => {
+                                                    let tag_list: Vec<u8> = [1u8, 2u8]
+                                                        .into_iter()
+                                                        .filter(|&tg| tg <= max_ws_u8)
+                                                        .collect();
+                                                    WindowRuleAction::RouteTags {
+                                                        tags: TagMask::from_tags(
+                                                            if tag_list.is_empty() {
+                                                                &[1]
+                                                            } else {
+                                                                &tag_list
+                                                            },
+                                                        )
+                                                        .unwrap(),
+                                                        monitor: None,
+                                                    }
+                                                }
                                             };
                                         }
                                     }

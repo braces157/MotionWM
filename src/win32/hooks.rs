@@ -466,10 +466,14 @@ impl HookState {
         if !is_down(vk::LWIN) {
             self.win.clear_held_at(now);
         }
-        if self.inferred_alt && !is_down(vk::LALT) {
+        if self.inferred_alt && !is_down(vk::LALT) && !is_down(vk::RALT) {
             self.inferred_alt = false;
         }
-        self.router.reconcile_for_reinstall(&is_down);
+        let inferred_alt = self.inferred_alt;
+        self.router.reconcile_for_reinstall(|key| match key {
+            vk::LALT => is_down(vk::LALT) || (inferred_alt && is_down(vk::RALT)),
+            _ => is_down(key),
+        });
         self.modifiers.prune(|key| self.router.is_held(key));
         self.pending_synthetic_win_up = 0;
         self.wheel = Wheel::default();
@@ -3012,6 +3016,30 @@ mod tests {
         let (plain_q, plain_q_in) = state.route_physical(down(vk::KEY_Q), 120, |_| false);
         assert_eq!(plain_q.action, InputAction::PassThrough);
         assert!(plain_q_in.is_none());
+
+        // 3. Holding RALT+W (inferred_alt via LLKHF_ALTDOWN) across reinstall cancels
+        // the switcher and keeps W repeat suppressed instead of reopening it.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut state = HookState { tx, ..hook() };
+        let (first_w, _) =
+            state.route_physical_with_flags(down(vk::KEY_W), 100, true, |k| k == vk::RALT);
+        assert!(matches!(first_w.action, InputAction::SwitcherStep { .. }));
+        assert!(state.inferred_alt);
+        assert!(state.clear_stale_state_at(150, |k| k == vk::RALT));
+        assert!(state.inferred_alt);
+        assert_eq!(state.router.switcher_hold(), None);
+        assert_eq!(
+            rx.try_recv()
+                .expect("SwitcherCancel must be queued")
+                .into_actions()
+                .collect::<Vec<_>>(),
+            vec![InputAction::SwitcherCancel]
+        );
+        let (repeat_w, repeat_w_in) =
+            state.route_physical_with_flags(down(vk::KEY_W), 260, true, |k| k == vk::RALT);
+        assert_eq!(repeat_w.action, InputAction::Consume);
+        assert!(repeat_w_in.is_none());
+        assert_eq!(state.router.switcher_hold(), None);
     }
 
     #[cfg(windows)]

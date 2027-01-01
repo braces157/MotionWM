@@ -1677,7 +1677,19 @@ style = "niri"
         "exiting maximize-to-edges restores normal tiled slot: {r30_restored:?}"
     );
 
-    // close-all closes win-30 and win-31 on workspace 1 while keeping pinned win-32 alive.
+    // close-all closes win-30 and win-31 on workspace 1 while keeping pinned win-32 alive —
+    // even when pinned win-32 is currently in maximize-to-edges (pin preserved in SavedFloat).
+    bar_ctrl
+        .execute_command(
+            ManagerCommand::FocusWindow {
+                window: WindowId(32),
+            },
+            405_000_000,
+        )
+        .unwrap();
+    bar_ctrl
+        .execute_command(ManagerCommand::ToggleMaximizeEdges, 408_000_000)
+        .unwrap();
     bar_ctrl
         .execute_command(ManagerCommand::CloseAll, 410_000_000)
         .unwrap();
@@ -1685,7 +1697,142 @@ style = "niri"
     assert!(bar_ctrl.model().window(WindowId(31)).is_none());
     assert!(
         bar_ctrl.model().window(WindowId(32)).is_some(),
-        "close-all must preserve pinned windows"
+        "close-all must preserve pinned windows even while maximized-to-edges or fullscreen"
+    );
+
+    // 8b. focus --recent-window switches cleanly between members of a tabbed stack.
+    let mut stack_ctrl = Controller::new(
+        WorkspaceModel::new(vec![monitor("m0", 0, 1920, 1080)], 0).unwrap(),
+        MockBackend::default(),
+        RecoveryJournal::in_memory(),
+    );
+    stack_ctrl.set_motion(MotionSection {
+        enabled: false,
+        ..MotionSection::DEFAULT
+    });
+    for id in 80..=81 {
+        stack_ctrl
+            .execute_command(
+                ManagerCommand::OpenWindow {
+                    window: WindowId(id),
+                    handle: Some(fp(id)),
+                    monitor: Some(0),
+                    workspace: Some(1),
+                    floating: None,
+                },
+                u64::from(id) * 10_000_000,
+            )
+            .unwrap();
+    }
+    stack_ctrl
+        .execute_command(ManagerCommand::Stack(Direction::Left), 900_000_000)
+        .unwrap();
+    assert_eq!(stack_ctrl.model().focused_window(), Some(WindowId(81)));
+    stack_ctrl
+        .execute_command(ManagerCommand::CycleStack { reverse: false }, 910_000_000)
+        .unwrap();
+    assert_eq!(stack_ctrl.model().focused_window(), Some(WindowId(80)));
+    stack_ctrl
+        .execute_command(ManagerCommand::FocusRecentWindow, 920_000_000)
+        .unwrap();
+    assert_eq!(
+        stack_ctrl.model().focused_window(),
+        Some(WindowId(81)),
+        "focus --recent-window must return to the previous stack member"
+    );
+    stack_ctrl
+        .execute_command(ManagerCommand::FocusRecentWindow, 930_000_000)
+        .unwrap();
+    assert_eq!(stack_ctrl.model().focused_window(), Some(WindowId(80)));
+
+    // 8c. column --expand respects workspace-specific [[workspaces]] inner_logical_px overrides.
+    let ws_gap_mon = MonitorSpec {
+        id: "wsgap".into(),
+        monitor_rect: Rect::new(0, 0, 1000, 800),
+        work_rect: Rect::new(0, 0, 1000, 800),
+        dpi: 96,
+        inner_gap_logical_px: 0,
+        outer_gap_logical_px: 0,
+        initial_workspace: 1,
+    };
+    let ws_gap_cfg = MotionConfig::from_toml_str(
+        r#"
+[layout]
+style = "niri"
+
+[gaps]
+inner_logical_px = 0
+outer_logical_px = 0
+
+[[workspaces]]
+workspace = 1
+name = "wide-gap"
+inner_logical_px = 100
+"#,
+    )
+    .unwrap();
+    let mut wgm = WorkspaceModel::new(vec![ws_gap_mon], 0).unwrap();
+    wgm.follow_config(None, &ws_gap_cfg, false);
+    let mut wgctrl = Controller::new(wgm, MockBackend::default(), RecoveryJournal::in_memory());
+    wgctrl.set_motion(MotionSection {
+        enabled: false,
+        ..MotionSection::DEFAULT
+    });
+    for (id, pct) in [(90, 40), (91, 20), (92, 20), (93, 40)] {
+        wgctrl
+            .execute_command(
+                ManagerCommand::OpenWindow {
+                    window: WindowId(id),
+                    handle: Some(fp(id)),
+                    monitor: Some(0),
+                    workspace: Some(1),
+                    floating: None,
+                },
+                u64::from(id) * 10_000_000,
+            )
+            .unwrap();
+        wgctrl
+            .execute_command(
+                ManagerCommand::Column(ColumnChange::Width(pct)),
+                u64::from(id) * 10_000_000 + 5_000_000,
+            )
+            .unwrap();
+    }
+    wgctrl
+        .execute_command(
+            ManagerCommand::FocusWindow {
+                window: WindowId(91),
+            },
+            950_000_000,
+        )
+        .unwrap();
+    wgctrl
+        .execute_command(ManagerCommand::Column(ColumnChange::Expand), 960_000_000)
+        .unwrap();
+    let mut wgvis = Vec::new();
+    wgctrl.model().collect_visible_placements(&mut wgvis);
+    let r91 = wgvis
+        .iter()
+        .find(|p| p.window == WindowId(91))
+        .unwrap()
+        .rect;
+    let r92 = wgvis
+        .iter()
+        .find(|p| p.window == WindowId(92))
+        .unwrap()
+        .rect;
+    let r93 = wgvis
+        .iter()
+        .find(|p| p.window == WindowId(93))
+        .unwrap()
+        .rect;
+    assert_eq!(r91.x, 0);
+    assert_eq!(r91.right() + 100, r92.x);
+    assert_eq!(r92.right() + 100, r93.x);
+    assert_eq!(
+        r93.right(),
+        1000,
+        "workspace-specific inner gap override must keep col 4 inside the 1000px viewport"
     );
 
     // 9. Focus commands (focus --next, focus --recent-window, column --first) auto-hide

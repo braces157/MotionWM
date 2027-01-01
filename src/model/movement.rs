@@ -546,11 +546,13 @@ impl WorkspaceModel {
             let _ = ws.dwindle.set_focus(target);
         }
         self.auto_hide_scratchpads_except(Some(target));
+        self.sync_focus_mru();
         Ok(())
     }
 
     /// Focuses the previously focused focusable window on the active workspace (or focused
-    /// special workspace), toggling between the two most recently focused windows.
+    /// special workspace), toggling between the two most recently focused windows (including
+    /// inactive members of a tabbed stack).
     pub fn focus_recent_window(&mut self) -> Result<(), ModelError> {
         if self.paused {
             return Ok(());
@@ -567,11 +569,18 @@ impl WorkspaceModel {
             return Ok(());
         }
         let current = ws.focused_window;
-        let Some(target) = ws.recent_focus.iter().copied().find(|&id| {
+        let is_candidate = |&id: &WindowId| {
             Some(id) != current
-                && (ws.tiling_contains(id) || ws.floating.contains(&id))
+                && (ws.owns_slot(id) || ws.floating.contains(&id))
                 && ws.can_focus(&self.windows, id)
-        }) else {
+        };
+        let Some(target) = self
+            .focus_mru
+            .iter()
+            .copied()
+            .find(&is_candidate)
+            .or_else(|| ws.recent_focus.iter().copied().find(&is_candidate))
+        else {
             return Ok(());
         };
         let ws = if special {
@@ -585,6 +594,7 @@ impl WorkspaceModel {
             let _ = ws.dwindle.set_focus(target);
         }
         self.auto_hide_scratchpads_except(Some(target));
+        self.sync_focus_mru();
         Ok(())
     }
 

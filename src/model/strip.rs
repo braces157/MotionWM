@@ -1314,11 +1314,8 @@ impl WorkspaceModel {
                 return;
             }
             let mon_idx = self.focused_monitor;
-            let (usable, gap) = (
-                self.monitors[mon_idx].usable_rect,
-                self.monitors[mon_idx].inner_gap_px,
-            );
             let ws_idx = self.monitors[mon_idx].active_workspace;
+            let (usable, gap) = self.monitors[mon_idx].slot_area(ws_idx);
             let ws = &self.monitors[mon_idx].workspaces[ws_idx];
             if !ws.scrolls() || ws.fullscreen.is_some() {
                 return;
@@ -1416,6 +1413,7 @@ impl WorkspaceModel {
             let next_focus = self.focused_window();
             if next_focus != prev_focus {
                 self.auto_hide_scratchpads_except(next_focus);
+                self.sync_focus_mru();
             }
         }
     }

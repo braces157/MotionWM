@@ -607,7 +607,7 @@ impl WorkspaceModel {
         };
         let mut out = Vec::new();
         let mut push_unique = |id: WindowId| {
-            if (special || !self.is_pinned(id)) && !out.contains(&id) {
+            if (special || !self.has_pinned_state(id)) && !out.contains(&id) {
                 out.push(id);
             }
         };

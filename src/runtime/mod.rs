@@ -900,10 +900,15 @@ pub mod live {
                 let Some(managed) = model.window(p.window) else {
                     continue;
                 };
+                let is_to_edges =
+                    matches!(managed.mode, WindowMode::Fullscreen { to_edges: true, .. });
                 if matches!(
                     managed.mode,
                     WindowMode::NativeFullscreen { .. }
-                        | WindowMode::Fullscreen { .. }
+                        | WindowMode::Fullscreen {
+                            to_edges: false,
+                            ..
+                        }
                         | WindowMode::Minimized { .. }
                 ) {
                     continue;
@@ -922,7 +927,7 @@ pub mod live {
                     .filter(|r| !r.is_empty())
                     .unwrap_or(p.rect);
                 let is_focused = focused_win == Some(p.window);
-                if want_borders {
+                if want_borders && !is_to_edges {
                     let stacked = model.tab_members(p.window).len() > 1;
                     let is_highlighted = highlighted == Some(p.window);
                     let rgb = appearance
@@ -959,6 +964,7 @@ pub mod live {
                     }
                 }
                 if want_shadows
+                    && !is_to_edges
                     && !meta.rule_effects.no_shadow
                     && !rect_covers_display(model, p.rect, p.monitor)
                 {
@@ -1097,7 +1103,11 @@ pub mod live {
         };
         if matches!(
             managed.mode,
-            WindowMode::NativeFullscreen { .. } | WindowMode::Fullscreen { .. }
+            WindowMode::NativeFullscreen { .. }
+                | WindowMode::Fullscreen {
+                    to_edges: false,
+                    ..
+                }
         ) {
             return crate::config::BackdropStyle::None;
         }
@@ -1247,11 +1257,20 @@ pub mod live {
                         | ManagerCommand::ToggleSpecialWorkspace
                         | ManagerCommand::MoveToSpecialWorkspace
                         | ManagerCommand::ToggleFullscreen
+                        | ManagerCommand::ToggleMaximizeEdges
                         | ManagerCommand::MoveWorkspace { .. }
                         | ManagerCommand::MoveAndFollow { .. }
+                        | ManagerCommand::TargetMonitor { .. }
                         | ManagerCommand::DropOnWorkspace { .. }
                         | ManagerCommand::FocusWindow { .. }
                         | ManagerCommand::FocusDirection { .. }
+                        | ManagerCommand::CycleFocus { .. }
+                        | ManagerCommand::FocusRecentWindow
+                        | ManagerCommand::CenterFloating
+                        | ManagerCommand::Column(
+                            crate::model::ColumnChange::FocusFirst
+                                | crate::model::ColumnChange::FocusLast,
+                        )
                 )
             {
                 schedule_decorate(after, &mut self.controller);
@@ -1274,6 +1293,7 @@ pub mod live {
                     | ManagerCommand::CycleStack { .. }
                     | ManagerCommand::Column(crate::model::ColumnChange::ToggleTabbed)
                     | ManagerCommand::CloseWindow { .. }
+                    | ManagerCommand::CloseAll
                     | ManagerCommand::SendToWorkspace { .. }
                     | ManagerCommand::RouteWindow { .. }
                     | ManagerCommand::ToggleFloating
@@ -1287,10 +1307,16 @@ pub mod live {
                     | ManagerCommand::FloatRefusing { .. }
                     | ManagerCommand::MoveWorkspace { .. }
                     | ManagerCommand::MoveAndFollow { .. }
+                    | ManagerCommand::TargetMonitor {
+                        action: crate::commands::MonitorAction::MoveAndFollow
+                            | crate::commands::MonitorAction::Send,
+                        ..
+                    }
                     | ManagerCommand::StepWorkspace {
                         takes_window: true,
                         ..
                     }
+                    | ManagerCommand::SendStepWorkspace { .. }
                     | ManagerCommand::DropOnWorkspace { .. }
                     | ManagerCommand::Layout(_)
                     | ManagerCommand::CycleLayout { .. }

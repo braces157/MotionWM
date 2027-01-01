@@ -63,6 +63,9 @@ impl HotkeyRouter {
 
     /// Whether the wheel belongs to MotionWM now. The app below does not hear of it then.
     pub fn owns_wheel(&self, key: u16) -> bool {
+        if self.switcher_hold.is_some() || self.jump_mode || self.is_held(vk::RWIN) {
+            return false;
+        }
         let held = self.modifiers();
         self.is_bound(key, held)
             .unwrap_or_else(|| self.turn(key, held).is_some())

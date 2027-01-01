@@ -155,6 +155,8 @@ static class SettingsSmoke
             !new Document("app.always_run_as_admin = true").CanEdit &&
             !new Document("app = { always_run_as_admin = true }").CanEdit &&
             !new Document("scratchpad = { special_mode = \"deck\" }").CanEdit &&
+            !new Document("imports = [\"theme.toml\"]").CanEdit &&
+            !new Document("optional_imports = [\"local.toml\"]").CanEdit &&
             !new Document("[scratchpad]\n\"special_mode\" = \"deck\"").CanEdit &&
             new Document("[scratchpad]\nspecial_mode = \"deck\"").CanEdit &&
             new Document("[app]\nalways_run_as_admin = true").CanEdit &&

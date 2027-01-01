@@ -143,7 +143,7 @@ namespace MotionWM.Desktop
                         style = StyleSection.IsMatch(header);
                     }
                     else if (style || checkKeys && !SimpleKey.IsMatch(s)) return false;
-                    else if (root && Regex.IsMatch(s, @"^(layout|gaps|appearance|input|switcher|motion|updates|app|scratchpad|bar_compat|bindings|hyprland|niri)\s*=")) return false;
+                    else if (root && Regex.IsMatch(s, @"^(imports|optional_imports|layout|gaps|appearance|input|switcher|motion|updates|app|scratchpad|bar_compat|bindings|hyprland|niri)\s*=")) return false;
                     else bracketDepth = UpdateBracketDepth(s, 0);
                 }
                 return bracketDepth == 0;
@@ -569,7 +569,7 @@ namespace MotionWM.Desktop
             try
             {
                 File.WriteAllBytes(temp, bytes);
-                string result = await Engine("config-check \"" + temp + "\"");
+                string result = await Engine("config-check \"" + temp + "\" --root \"" + path + "\"");
                 if (!save) return result;
             }
             finally { if (File.Exists(temp)) File.Delete(temp); }

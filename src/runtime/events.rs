@@ -931,10 +931,20 @@ pub(super) fn cursor_follow_target(
             ManagerCommand::MoveDirection { .. }
                 | ManagerCommand::MoveToSlot { .. }
                 | ManagerCommand::SwapDirection { .. }
+                | ManagerCommand::SwapMaster
                 | ManagerCommand::MoveWorkspace { .. }
                 | ManagerCommand::MoveAndFollow { .. }
+                | ManagerCommand::TargetMonitor {
+                    action: crate::commands::MonitorAction::MoveAndFollow,
+                    ..
+                }
         )
-        || (matches!(command, ManagerCommand::Column(ColumnChange::Center)) && before != after);
+        || (matches!(
+            command,
+            ManagerCommand::Column(
+                ColumnChange::Center | ColumnChange::MoveFirst | ColumnChange::MoveLast
+            ) | ManagerCommand::CenterFloating
+        ) && before != after);
     if !follows {
         return None;
     }
@@ -1608,15 +1618,27 @@ pub(super) fn bar_events(
         {
             "focused_container_moved"
         }
-        ManagerCommand::SwitchWorkspace { .. } | ManagerCommand::RecentWorkspace => {
-            "workspace_activated"
-        }
+        ManagerCommand::SwitchWorkspace { .. }
+        | ManagerCommand::RecentWorkspace
+        | ManagerCommand::TargetMonitor {
+            action: crate::commands::MonitorAction::Focus,
+            ..
+        } => "workspace_activated",
         ManagerCommand::MoveWorkspace { .. }
         | ManagerCommand::SendToWorkspace { .. }
+        | ManagerCommand::SendStepWorkspace { .. }
         | ManagerCommand::MoveAndFollow { .. }
+        | ManagerCommand::TargetMonitor {
+            action:
+                crate::commands::MonitorAction::MoveAndFollow | crate::commands::MonitorAction::Send,
+            ..
+        }
         | ManagerCommand::DropOnWorkspace { .. }
         | ManagerCommand::MoveToSlot { .. }
         | ManagerCommand::SwapDirection { .. }
+        | ManagerCommand::SwapMaster
+        | ManagerCommand::CenterFloating
+        | ManagerCommand::Column(ColumnChange::MoveFirst | ColumnChange::MoveLast)
         | ManagerCommand::MoveDirection { .. } => "focused_container_moved",
         ManagerCommand::TogglePause => "pause_changed",
         ManagerCommand::ToggleSplitAxis
@@ -1629,6 +1651,9 @@ pub(super) fn bar_events(
         | ManagerCommand::FocusWindow { .. }
         | ManagerCommand::ToggleFocusFloating
         | ManagerCommand::CycleFloating { .. }
+        | ManagerCommand::CycleFocus { .. }
+        | ManagerCommand::FocusRecentWindow
+        | ManagerCommand::Column(ColumnChange::FocusFirst | ColumnChange::FocusLast)
         | ManagerCommand::ScrollStrip { .. } => "focus_changed",
         _ => "workspace_updated",
     };

@@ -1139,6 +1139,27 @@ impl LiveSession {
             }
             return true;
         }
+        if matches!(command, ManagerCommand::CloseAll) {
+            self.clear_hover_highlight(now_ns / 1_000_000);
+            if !self.controller.model().is_paused() {
+                let targets = self.controller.model().active_workspace_closable_windows();
+                for id in targets {
+                    if let Some(meta) = self.windows.get(id)
+                        && self.controller.backend().is_window_valid(meta.fingerprint)
+                    {
+                        let _ = unsafe {
+                            PostMessageW(
+                                Some(HWND(meta.fingerprint.hwnd as *mut _)),
+                                WM_CLOSE,
+                                WPARAM(0),
+                                LPARAM(0),
+                            )
+                        };
+                    }
+                }
+            }
+            return true;
+        }
         let ends_pause =
             matches!(command, ManagerCommand::TogglePause) && self.controller.model().is_paused();
         let now_ns = if ends_pause {

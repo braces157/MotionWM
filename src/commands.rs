@@ -4,6 +4,22 @@ use crate::model::{
     diff_visibility,
 };
 
+/// Which monitor a direct monitor command targets.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum MonitorTarget {
+    Index(usize),
+    Direction(Direction),
+    Step { forward: bool },
+}
+
+/// What a direct monitor command does on the target monitor's active workspace.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum MonitorAction {
+    Focus,
+    MoveAndFollow,
+    Send,
+}
+
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum ManagerCommand {
     FloatRefusing {
@@ -48,6 +64,8 @@ pub enum ManagerCommand {
     CloseWindow {
         window: Option<WindowId>,
     },
+    /// Close all active (non-pinned) windows on the active workspace (or focused special workspace).
+    CloseAll,
     FocusWindow {
         window: WindowId,
     },
@@ -66,6 +84,13 @@ pub enum ManagerCommand {
     },
     SwapDirection {
         direction: Direction,
+    },
+    /// Swap the focused tiled window with the master (first) slot.
+    SwapMaster,
+    /// Focus another monitor's active workspace, or move/send the focused window there directly.
+    TargetMonitor {
+        target: MonitorTarget,
+        action: MonitorAction,
     },
     Resize {
         axis: ResizeAxis,
@@ -104,6 +129,11 @@ pub enum ManagerCommand {
         forward: bool,
         takes_window: bool,
     },
+    /// Send the focused window to the previous or next workspace without following it.
+    SendStepWorkspace {
+        monitor: Option<usize>,
+        forward: bool,
+    },
     /// Atomic move-and-follow: moves window and follows focus in one generation.
     MoveAndFollow {
         window: Option<WindowId>,
@@ -140,7 +170,17 @@ pub enum ManagerCommand {
     CycleFloating {
         reverse: bool,
     },
+    /// Cycle focus across all focusable windows (tiled and floating) on the active workspace.
+    CycleFocus {
+        reverse: bool,
+    },
+    /// Toggle focus to the previously focused window on the active workspace.
+    FocusRecentWindow,
+    /// Re-center the focused floating window inside the monitor's usable work area.
+    CenterFloating,
     ToggleFullscreen,
+    /// Maximize the focused window to the monitor work area edges (zero outer gaps, bars visible).
+    ToggleMaximizeEdges,
     SetNativeFullscreen {
         window: WindowId,
         active: bool,
@@ -209,6 +249,38 @@ impl ManagerCommand {
                 forward,
                 takes_window,
             } => step(monitor, forward, takes_window).unwrap_or(self),
+            Self::SendStepWorkspace { monitor, forward } => {
+                let shown = monitor.unwrap_or_else(|| model.focused_monitor());
+                model
+                    .next_workspace(shown, forward)
+                    .map_or(self, |workspace| Self::SendToWorkspace {
+                        monitor,
+                        workspace,
+                    })
+            }
+            Self::TargetMonitor { target, action } => {
+                let Some(dst_mon) = model.target_monitor(target) else {
+                    return self;
+                };
+                let Some(workspace) = model.active_workspace(dst_mon) else {
+                    return self;
+                };
+                match action {
+                    MonitorAction::Focus => Self::SwitchWorkspace {
+                        monitor: Some(dst_mon),
+                        workspace,
+                    },
+                    MonitorAction::MoveAndFollow => Self::MoveAndFollow {
+                        window: None,
+                        monitor: Some(dst_mon),
+                        workspace,
+                    },
+                    MonitorAction::Send => Self::SendToWorkspace {
+                        monitor: Some(dst_mon),
+                        workspace,
+                    },
+                }
+            }
             Self::FocusDirection { direction } if model.leaves_workspace(direction, false) => {
                 step(None, direction == Direction::Down, false).unwrap_or(self)
             }
@@ -351,8 +423,10 @@ impl CommandDispatcher {
             ManagerCommand::LoadLayout => model.load_layout(),
             ManagerCommand::Column(change) => model.change_column(change),
             ManagerCommand::ScrollStrip { monitor, steps } => model.scroll(monitor, steps)?,
-            // There is no workspace on this side.
-            ManagerCommand::StepWorkspace { .. } => {}
+            // There is no workspace or monitor on this side.
+            ManagerCommand::StepWorkspace { .. }
+            | ManagerCommand::SendStepWorkspace { .. }
+            | ManagerCommand::TargetMonitor { .. } => {}
             ManagerCommand::Stack(direction) => model.stack(direction)?,
             ManagerCommand::CycleStack { reverse } => model.cycle_stack(reverse)?,
             ManagerCommand::Unstack => model.unstack()?,
@@ -380,6 +454,11 @@ impl CommandDispatcher {
             }
             ManagerCommand::CloseWindow { window } => {
                 let _ = model.close_window(window)?;
+            }
+            ManagerCommand::CloseAll => {
+                for id in model.active_workspace_closable_windows() {
+                    let _ = model.close_window(Some(id))?;
+                }
             }
             ManagerCommand::FocusWindow { window } => {
                 model.focus_window(window)?;
@@ -411,6 +490,13 @@ impl CommandDispatcher {
                     reflow_suppressed_by_drag = true;
                 } else {
                     model.swap_direction(direction)?;
+                }
+            }
+            ManagerCommand::SwapMaster => {
+                if model.dragging_window().is_some() {
+                    reflow_suppressed_by_drag = true;
+                } else {
+                    model.swap_master()?;
                 }
             }
             ManagerCommand::Resize {
@@ -484,8 +570,24 @@ impl CommandDispatcher {
             ManagerCommand::CycleFloating { reverse } => {
                 model.cycle_focus_floating(reverse)?;
             }
+            ManagerCommand::CycleFocus { reverse } => {
+                model.cycle_focus_window(reverse)?;
+            }
+            ManagerCommand::FocusRecentWindow => {
+                model.focus_recent_window()?;
+            }
+            ManagerCommand::CenterFloating => {
+                if model.dragging_window().is_some() {
+                    reflow_suppressed_by_drag = true;
+                } else {
+                    model.center_focused_floating()?;
+                }
+            }
             ManagerCommand::ToggleFullscreen => {
                 model.toggle_fullscreen()?;
+            }
+            ManagerCommand::ToggleMaximizeEdges => {
+                model.toggle_maximize_edges()?;
             }
             ManagerCommand::SetNativeFullscreen { window, active } => {
                 let _ = model.set_native_fullscreen(window, active)?;

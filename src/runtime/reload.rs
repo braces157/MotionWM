@@ -199,7 +199,12 @@ pub(super) fn reload_config(
     if &crate::hex_bytes(&Sha256::digest(contents.as_bytes())) != sha256 {
         return Err("configuration changed after save. Reload the file in Settings.".into());
     }
-    PreparedConfig::from_toml_str(&contents).map_err(|e| e.to_string())
+    let (prepared, summary) =
+        PreparedConfig::from_toml_str_with_base(&contents, active).map_err(|e| e.to_string())?;
+    for warning in &summary.warnings {
+        eprintln!("MotionWM config warning: {warning}");
+    }
+    Ok(prepared)
 }
 
 /// Looks at the animation switch of Windows. Returns whether that changes anything.

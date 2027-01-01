@@ -19,7 +19,7 @@ fn main() -> ExitCode {
     match args.first().map(String::as_str) {
         Some("inspect") => cmd_inspect(&args[1..]),
         Some("replay") => cmd_replay(&args[1..]),
-        Some("config-check") => cmd_config_check(&args[1..]),
+        Some("config-check" | "check-config") => cmd_config_check(&args[1..]),
         Some("session") => cmd_session(&args[1..]),
         Some("explain") => {
             let hwnd = match &args[1..] {
@@ -96,7 +96,7 @@ Usage: motionwm <command>
   stop                                Stop tiling and bring all windows back
   recover [--unless-running]          Show windows that a crashed session left hidden
   explain [<window handle>]           Show the rule and the place of the focused window
-  config-check <file>                 Check a configuration file
+  check-config [--path <file>]        Validate a configuration file and its imports (alias: config-check)
   inspect [--json]                    Show the displays and their free room
   replay <file>                       Replay a recorded layout without touching windows
 
@@ -284,20 +284,91 @@ fn cmd_replay(args: &[String]) -> ExitCode {
     }
 }
 
+fn default_config_path() -> Option<PathBuf> {
+    env::var_os("APPDATA").map(|dir| PathBuf::from(dir).join("MotionWM").join("config.toml"))
+}
+
 fn cmd_config_check(args: &[String]) -> ExitCode {
-    let Some(path_str) = args.first() else {
-        eprintln!("error: missing TOML config path");
-        return ExitCode::FAILURE;
+    let mut path: Option<PathBuf> = None;
+    let mut root_path: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--path" => {
+                let Some(file) = args.get(i + 1) else {
+                    eprintln!(
+                        "usage: motionwm check-config [--root <root-file>] [--path <file> | <file>]"
+                    );
+                    return ExitCode::FAILURE;
+                };
+                if path.replace(PathBuf::from(file)).is_some() {
+                    eprintln!(
+                        "usage: motionwm check-config [--root <root-file>] [--path <file> | <file>]"
+                    );
+                    return ExitCode::FAILURE;
+                }
+                i += 2;
+            }
+            "--root" => {
+                let Some(file) = args.get(i + 1) else {
+                    eprintln!(
+                        "usage: motionwm check-config [--root <root-file>] [--path <file> | <file>]"
+                    );
+                    return ExitCode::FAILURE;
+                };
+                if root_path.replace(PathBuf::from(file)).is_some() {
+                    eprintln!(
+                        "usage: motionwm check-config [--root <root-file>] [--path <file> | <file>]"
+                    );
+                    return ExitCode::FAILURE;
+                }
+                i += 2;
+            }
+            other if !other.starts_with('-') => {
+                if path.replace(PathBuf::from(other)).is_some() {
+                    eprintln!(
+                        "usage: motionwm check-config [--root <root-file>] [--path <file> | <file>]"
+                    );
+                    return ExitCode::FAILURE;
+                }
+                i += 1;
+            }
+            _ => {
+                eprintln!(
+                    "usage: motionwm check-config [--root <root-file>] [--path <file> | <file>]"
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    let path = match path.or_else(default_config_path) {
+        Some(p) => p,
+        None => {
+            eprintln!("error: missing TOML config path (pass --path <file> or <file>)");
+            return ExitCode::FAILURE;
+        }
     };
-    match MotionConfig::load_file(Path::new(path_str)) {
-        Ok(cfg) => {
+    let effective_root = root_path.as_deref().unwrap_or(path.as_path());
+    match MotionConfig::check_file_with_root(&path, effective_root) {
+        Ok(report) => {
+            let cfg = &report.config;
             println!(
-                "Config valid: mode={:?}, gaps={}/{} logical px, rules={} (+ built-in safety exclusions)",
+                "Config valid: style={:?}, mode={:?}, gaps={}/{} logical px, rules={} (+ built-in safety exclusions), bindings={} (mouse/wheel={}), imports={}",
+                cfg.layout.style,
                 cfg.layout.common_mode(),
                 cfg.gaps.inner_logical_px,
                 cfg.gaps.outer_logical_px,
-                cfg.rules.len()
+                cfg.rules.len(),
+                report.binding_count,
+                report.mouse_binding_count,
+                report.imported_files.len(),
             );
+            for imported in &report.imported_files {
+                println!("  import: {}", imported.display());
+            }
+            for warning in &report.warnings {
+                eprintln!("warning: {warning}");
+            }
             ExitCode::SUCCESS
         }
         Err(err) => {

@@ -298,6 +298,45 @@ style = "niri"
         is_key_down: false,
     });
 
+    // Mouse button bound to a resize command stays owned until release and emits Release.
+    let resize_mouse_cfg = MotionConfig::from_toml_str(
+        r#"
+[bindings]
+"Win+MouseMiddle" = "resize --width step"
+"#,
+    )
+    .expect("valid mouse resize config");
+    let mut resize_mouse = HotkeyRouter::default();
+    resize_mouse.configure(&resize_mouse_cfg).unwrap();
+    resize_mouse.on_key(KeyEvent {
+        vk: vk::LWIN,
+        is_key_down: true,
+    });
+    assert_eq!(
+        resize_mouse.on_key(KeyEvent {
+            vk: vk::MBUTTON,
+            is_key_down: true,
+        }),
+        InputAction::Command(motionwm::commands::ManagerCommand::ResizeStep {
+            axis: motionwm::layout::ResizeAxis::Width,
+            grow: true,
+        })
+    );
+    assert!(resize_mouse.owns_button(vk::MBUTTON));
+    assert!(resize_mouse.owns_a_button());
+    assert_eq!(
+        resize_mouse.on_key(KeyEvent {
+            vk: vk::MBUTTON,
+            is_key_down: false,
+        }),
+        InputAction::Release
+    );
+    assert!(!resize_mouse.owns_a_button());
+    resize_mouse.on_key(KeyEvent {
+        vk: vk::LWIN,
+        is_key_down: false,
+    });
+
     // Modal mouse bindings only activate while inside the custom mode.
     let modal_toml = r#"
 [bindings]
@@ -735,17 +774,73 @@ action = "float"
         assert!(stderr.contains("warning:"));
     }
 
-    // Self-skipping wildcard `imports = ["*.toml"]` in root directory does not cycle.
+    // Self-skipping wildcard `imports = ["*.toml"]` in root directory does not cycle,
+    // and validating a temp copy with `--root` preserves self-skipping without duplicating [[workspaces]].
     let glob_dir = temp_dir("self-glob");
     write(
         &glob_dir.join("extra.toml"),
-        "[gaps]\ninner_logical_px = 16\n",
+        "[gaps]\ninner_logical_px = 16\n\n[[workspaces]]\nworkspace = 2\nname = \"work\"\n",
     );
     let glob_root = glob_dir.join("config.toml");
-    write(&glob_root, "imports = [\"*.toml\"]\n");
+    let glob_text = "imports = [\"*.toml\"]\n";
+    write(&glob_root, glob_text);
     let glob_report = MotionConfig::check_file(&glob_root).expect("self-skipping glob works");
     assert_eq!(glob_report.config.gaps.inner_logical_px, 16);
     assert_eq!(glob_report.imported_files.len(), 1);
+    let glob_tmp = glob_dir.join("config.toml.deadbeef.tmp");
+    write(&glob_tmp, glob_text);
+    let tmp_report =
+        MotionConfig::check_file_with_root(&glob_tmp, &glob_root).expect("temp check with root");
+    assert_eq!(tmp_report.imported_files.len(), 1);
+    assert_eq!(tmp_report.config.workspaces.len(), 1);
+    let tmp_cli = Command::new(bin)
+        .args([
+            "check-config",
+            "--root",
+            glob_root.to_str().unwrap(),
+            glob_tmp.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run check-config --root");
+    assert!(
+        tmp_cli.status.success(),
+        "check-config --root failed: {}",
+        String::from_utf8_lossy(&tmp_cli.stderr)
+    );
+
+    // Imported [app] and [updates] sections are rejected because MotionWMTray reads only root config.toml.
+    let tray_dir = temp_dir("root-only-sections");
+    write(
+        &tray_dir.join("app.toml"),
+        "[app]\nalways_run_as_admin = true\n",
+    );
+    write(
+        &tray_dir.join("root_app.toml"),
+        "imports = [\"app.toml\"]\n",
+    );
+    let app_err = MotionConfig::check_file(&tray_dir.join("root_app.toml"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        app_err.contains("[app]"),
+        "expected [app] error, got: {app_err}"
+    );
+    write(
+        &tray_dir.join("updates.toml"),
+        "updates.auto_install = false\n",
+    );
+    write(
+        &tray_dir.join("root_updates.toml"),
+        "imports = [\"updates.toml\"]\n",
+    );
+    let upd_err = MotionConfig::check_file(&tray_dir.join("root_updates.toml"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        upd_err.contains("[updates]"),
+        "expected [updates] error, got: {upd_err}"
+    );
+    let _ = fs::remove_dir_all(&tray_dir);
 
     // Cycle detection (a -> b -> a).
     let cyc_dir = temp_dir("cycle");
@@ -1131,6 +1226,194 @@ style = "niri"
     assert_eq!(r10.width + 10 + r11.width, 1900);
     assert_eq!(r11.right(), 1910);
 
+    // 4b. column --expand with center_focused_column = true keeps the visible neighbor unclipped!
+    let mut centered_model = WorkspaceModel::new(vec![monitor("m0", 0, 1920, 1080)], 0).unwrap();
+    let centered_cfg = MotionConfig::from_toml_str(
+        "[layout]\nstyle = \"niri\"\ncenter_focused_column = true\n[gaps]\ninner_logical_px = 10\nouter_logical_px = 10\n",
+    )
+    .unwrap();
+    centered_model.follow_config(None, &centered_cfg, false);
+    let mut centered_ctrl = Controller::new(
+        centered_model,
+        MockBackend::default(),
+        RecoveryJournal::in_memory(),
+    );
+    centered_ctrl.set_motion(MotionSection {
+        enabled: false,
+        ..MotionSection::DEFAULT
+    });
+    for (i, w) in [WindowId(40), WindowId(41)].into_iter().enumerate() {
+        centered_ctrl
+            .execute_command(
+                ManagerCommand::OpenWindow {
+                    window: w,
+                    handle: Some(fp(40 + i as u32)),
+                    monitor: Some(0),
+                    workspace: Some(1),
+                    floating: None,
+                },
+                (i as u64 + 1) * 10_000_000,
+            )
+            .unwrap();
+        centered_ctrl
+            .execute_command(
+                ManagerCommand::Column(ColumnChange::Width(30)),
+                (i as u64 + 1) * 10_000_000 + 5_000_000,
+            )
+            .unwrap();
+    }
+    centered_ctrl
+        .execute_command(ManagerCommand::Column(ColumnChange::Expand), 50_000_000)
+        .unwrap();
+    let mut cvis = Vec::new();
+    centered_ctrl.model().collect_visible_placements(&mut cvis);
+    let cr40 = cvis
+        .iter()
+        .find(|p| p.window == WindowId(40))
+        .expect("win-40 must remain fully visible under center_focused_column=true")
+        .rect;
+    let cr41 = cvis
+        .iter()
+        .find(|p| p.window == WindowId(41))
+        .expect("win-41 expanded")
+        .rect;
+    assert_eq!(cr40.x, 10, "left neighbor must not be clipped");
+    assert_eq!(cr40.right() + 10, cr41.x);
+    assert_eq!(cr40.width + 10 + cr41.width, 1900);
+    assert_eq!(cr41.right(), 1910);
+
+    // 4c. column --expand preserves visible right-hand siblings when scrolled ([400,200,200,400] on 1000px)
+    // and never shrinks a column constrained by a neighbor's minimum size ([33%,33%,34%] + 500px min).
+    let zero_gap = MonitorSpec {
+        id: "z".into(),
+        monitor_rect: Rect::new(0, 0, 1000, 800),
+        work_rect: Rect::new(0, 0, 1000, 800),
+        dpi: 96,
+        inner_gap_logical_px: 0,
+        outer_gap_logical_px: 0,
+        initial_workspace: 1,
+    };
+    let mut zmodel = WorkspaceModel::new(vec![zero_gap.clone()], 0).unwrap();
+    let zcfg = MotionConfig::from_toml_str(
+        "[layout]\nstyle = \"niri\"\n[gaps]\ninner_logical_px = 0\nouter_logical_px = 0\n",
+    )
+    .unwrap();
+    zmodel.follow_config(None, &zcfg, false);
+    let mut zctrl = Controller::new(zmodel, MockBackend::default(), RecoveryJournal::in_memory());
+    zctrl.set_motion(MotionSection {
+        enabled: false,
+        ..MotionSection::DEFAULT
+    });
+    for (id, pct) in [(50, 40), (51, 20), (52, 20), (53, 40)] {
+        zctrl
+            .execute_command(
+                ManagerCommand::OpenWindow {
+                    window: WindowId(id),
+                    handle: Some(fp(id)),
+                    monitor: Some(0),
+                    workspace: Some(1),
+                    floating: None,
+                },
+                u64::from(id) * 10_000_000,
+            )
+            .unwrap();
+        zctrl
+            .execute_command(
+                ManagerCommand::Column(ColumnChange::Width(pct)),
+                u64::from(id) * 10_000_000 + 5_000_000,
+            )
+            .unwrap();
+    }
+    // Viewport is [200,1200] with win-53 focused; focusing win-51 keeps [200,1200] so 51, 52, 53 are visible.
+    zctrl
+        .execute_command(
+            ManagerCommand::FocusWindow {
+                window: WindowId(51),
+            },
+            600_000_000,
+        )
+        .unwrap();
+    zctrl
+        .execute_command(ManagerCommand::Column(ColumnChange::Expand), 610_000_000)
+        .unwrap();
+    let mut zvis = Vec::new();
+    zctrl.model().collect_visible_placements(&mut zvis);
+    let zr51 = zvis.iter().find(|p| p.window == WindowId(51)).unwrap().rect;
+    let zr52 = zvis.iter().find(|p| p.window == WindowId(52)).unwrap().rect;
+    let zr53 = zvis.iter().find(|p| p.window == WindowId(53)).unwrap().rect;
+    assert_eq!(zr51, Rect::new(0, 0, 400, 800));
+    assert_eq!(zr52, Rect::new(400, 0, 200, 800));
+    assert_eq!(zr53, Rect::new(600, 0, 400, 800));
+
+    // Minimum-size borrowing guard: expanding an already-constrained column must not shrink it.
+    let mut mmodel = WorkspaceModel::new(vec![zero_gap], 0).unwrap();
+    mmodel.follow_config(None, &zcfg, false);
+    let mut mctrl = Controller::new(mmodel, MockBackend::default(), RecoveryJournal::in_memory());
+    mctrl.set_motion(MotionSection {
+        enabled: false,
+        ..MotionSection::DEFAULT
+    });
+    for (id, pct) in [(60, 33), (61, 33), (62, 34)] {
+        mctrl
+            .execute_command(
+                ManagerCommand::OpenWindow {
+                    window: WindowId(id),
+                    handle: Some(fp(id)),
+                    monitor: Some(0),
+                    workspace: Some(1),
+                    floating: None,
+                },
+                u64::from(id) * 10_000_000,
+            )
+            .unwrap();
+        mctrl
+            .execute_command(
+                ManagerCommand::Column(ColumnChange::Width(pct)),
+                u64::from(id) * 10_000_000 + 5_000_000,
+            )
+            .unwrap();
+    }
+    mctrl
+        .execute_command(
+            ManagerCommand::LearnMinimum {
+                window: WindowId(60),
+                size: (500, 200),
+            },
+            700_000_000,
+        )
+        .unwrap();
+    mctrl
+        .execute_command(
+            ManagerCommand::FocusWindow {
+                window: WindowId(61),
+            },
+            710_000_000,
+        )
+        .unwrap();
+    let mut before_min = Vec::new();
+    mctrl.model().collect_visible_placements(&mut before_min);
+    let w61_before = before_min
+        .iter()
+        .find(|p| p.window == WindowId(61))
+        .unwrap()
+        .rect
+        .width;
+    mctrl
+        .execute_command(ManagerCommand::Column(ColumnChange::Expand), 720_000_000)
+        .unwrap();
+    let mut after_min = Vec::new();
+    mctrl.model().collect_visible_placements(&mut after_min);
+    let w61_after = after_min
+        .iter()
+        .find(|p| p.window == WindowId(61))
+        .unwrap()
+        .rect
+        .width;
+    assert_eq!(
+        w61_after, w61_before,
+        "expanding a min-size-constrained column must not shrink it"
+    );
+
     // 5. focus --next / focus --prev (cycles tiles + floats) and focus --recent-window (A <-> B).
     ctrl.execute_command(
         ManagerCommand::OpenWindow {
@@ -1289,4 +1572,159 @@ style = "niri"
     .unwrap();
     assert_eq!(niri.model().active_workspace(0), Some(1));
     assert_eq!(niri.model().window(WindowId(22)).unwrap().workspace, 2);
+
+    // 8. Issue #50: maximize-to-edges (work_rect with 0 outer gaps, bars visible) and close-all.
+    assert_eq!(
+        parse_compat_command(&["maximize-to-edges"]),
+        Some(CompatCommand::Direct(ManagerCommand::ToggleMaximizeEdges))
+    );
+    assert_eq!(
+        parse_compat_command(&["toggle-maximize-edges"]),
+        Some(CompatCommand::Direct(ManagerCommand::ToggleMaximizeEdges))
+    );
+    assert_eq!(
+        parse_compat_command(&["close-all"]),
+        Some(CompatCommand::Direct(ManagerCommand::CloseAll))
+    );
+    assert_eq!(
+        parse_compat_command(&["close-workspace"]),
+        Some(CompatCommand::Direct(ManagerCommand::CloseAll))
+    );
+
+    // Monitor with a 48px bottom taskbar (monitor_rect 1920x1080, work_rect 1920x1032, outer gap 10).
+    let bar_spec = MonitorSpec {
+        id: "bar-mon".into(),
+        monitor_rect: Rect::new(0, 0, 1920, 1080),
+        work_rect: Rect::new(0, 0, 1920, 1032),
+        dpi: 96,
+        inner_gap_logical_px: 10,
+        outer_gap_logical_px: 10,
+        initial_workspace: 1,
+    };
+    let bar_model = WorkspaceModel::new(vec![bar_spec], 0).unwrap();
+    let mut bar_ctrl = Controller::new(
+        bar_model,
+        MockBackend::default(),
+        RecoveryJournal::in_memory(),
+    );
+    bar_ctrl.set_motion(MotionSection {
+        enabled: false,
+        ..MotionSection::DEFAULT
+    });
+    for id in 30..=32 {
+        bar_ctrl
+            .execute_command(
+                ManagerCommand::OpenWindow {
+                    window: WindowId(id),
+                    handle: Some(fp(id)),
+                    monitor: Some(0),
+                    workspace: Some(1),
+                    floating: None,
+                },
+                u64::from(id) * 10_000_000,
+            )
+            .unwrap();
+    }
+    // Pin win-32 so we can also prove close-all leaves pinned windows untouched.
+    bar_ctrl
+        .execute_command(ManagerCommand::TogglePin, 350_000_000)
+        .unwrap();
+    bar_ctrl
+        .execute_command(
+            ManagerCommand::FocusWindow {
+                window: WindowId(30),
+            },
+            360_000_000,
+        )
+        .unwrap();
+
+    // Maximize-to-edges fills work_rect (0,0,1920,1032) with zero outer gaps, keeping the 48px bar visible!
+    bar_ctrl
+        .execute_command(ManagerCommand::ToggleMaximizeEdges, 370_000_000)
+        .unwrap();
+    let mut vis = Vec::new();
+    bar_ctrl.model().collect_visible_placements(&mut vis);
+    let r30 = vis.iter().find(|p| p.window == WindowId(30)).unwrap().rect;
+    assert_eq!(r30, Rect::new(0, 0, 1920, 1032));
+
+    // Switching directly from maximize-to-edges to true fullscreen expands to monitor_rect (1920x1080).
+    bar_ctrl
+        .execute_command(ManagerCommand::ToggleFullscreen, 380_000_000)
+        .unwrap();
+    vis.clear();
+    bar_ctrl.model().collect_visible_placements(&mut vis);
+    let r30_full = vis.iter().find(|p| p.window == WindowId(30)).unwrap().rect;
+    assert_eq!(r30_full, Rect::new(0, 0, 1920, 1080));
+
+    // Toggling maximize-to-edges from true fullscreen switches back to work_rect; pressing it again exits.
+    bar_ctrl
+        .execute_command(ManagerCommand::ToggleMaximizeEdges, 390_000_000)
+        .unwrap();
+    vis.clear();
+    bar_ctrl.model().collect_visible_placements(&mut vis);
+    assert_eq!(
+        vis.iter().find(|p| p.window == WindowId(30)).unwrap().rect,
+        Rect::new(0, 0, 1920, 1032)
+    );
+    bar_ctrl
+        .execute_command(ManagerCommand::ToggleMaximizeEdges, 400_000_000)
+        .unwrap();
+    vis.clear();
+    bar_ctrl.model().collect_visible_placements(&mut vis);
+    let r30_restored = vis.iter().find(|p| p.window == WindowId(30)).unwrap().rect;
+    assert!(
+        r30_restored.width < 1920 && r30_restored.x >= 10,
+        "exiting maximize-to-edges restores normal tiled slot: {r30_restored:?}"
+    );
+
+    // close-all closes win-30 and win-31 on workspace 1 while keeping pinned win-32 alive.
+    bar_ctrl
+        .execute_command(ManagerCommand::CloseAll, 410_000_000)
+        .unwrap();
+    assert!(bar_ctrl.model().window(WindowId(30)).is_none());
+    assert!(bar_ctrl.model().window(WindowId(31)).is_none());
+    assert!(
+        bar_ctrl.model().window(WindowId(32)).is_some(),
+        "close-all must preserve pinned windows"
+    );
+
+    // 9. Focus commands (focus --next, focus --recent-window, column --first) auto-hide
+    // visible unpinned scratchpads when auto_hide_on_focus_loss = true.
+    let sp_cfg = MotionConfig::from_toml_str(
+        r#"
+[layout]
+style = "niri"
+
+[scratchpad]
+auto_hide_on_focus_loss = true
+"#,
+    )
+    .unwrap();
+    let mut sp_model = WorkspaceModel::new(vec![monitor("m0", 0, 1920, 1080)], 0).unwrap();
+    sp_model.follow_config(None, &sp_cfg, true);
+    sp_model
+        .open_window(WindowId(70), Some(fp(70)), Some(0), Some(1), None)
+        .unwrap();
+    sp_model
+        .open_window(WindowId(71), Some(fp(71)), Some(0), Some(1), None)
+        .unwrap();
+    sp_model.move_to_scratchpad().unwrap();
+    // Show scratchpad (focuses win-71), then focus --next -> hides win-71.
+    sp_model.toggle_scratchpad(None).unwrap();
+    assert_eq!(sp_model.focused_window(), Some(WindowId(71)));
+    sp_model.cycle_focus_window(false).unwrap();
+    assert_eq!(sp_model.focused_window(), Some(WindowId(70)));
+    assert!(sp_model.is_stashed_scratchpad(WindowId(71)));
+    // Show again, then focus --recent-window -> hides win-71.
+    sp_model.toggle_scratchpad(None).unwrap();
+    assert_eq!(sp_model.focused_window(), Some(WindowId(71)));
+    sp_model.focus_recent_window().unwrap();
+    assert_eq!(sp_model.focused_window(), Some(WindowId(70)));
+    assert!(sp_model.is_stashed_scratchpad(WindowId(71)));
+    // Show again, then column --first -> hides win-71.
+    sp_model.toggle_scratchpad(None).unwrap();
+    assert_eq!(sp_model.focused_window(), Some(WindowId(71)));
+    sp_model.change_column(ColumnChange::FocusFirst);
+    assert_eq!(sp_model.focused_window(), Some(WindowId(70)));
+    assert!(sp_model.is_stashed_scratchpad(WindowId(71)));
 }

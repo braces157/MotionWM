@@ -237,11 +237,19 @@ impl WorkspaceModel {
             return;
         }
         if let Some(fs_id) = ws.fullscreen {
+            let rect = if matches!(
+                self.windows.get(&fs_id).map(|w| w.mode),
+                Some(WindowMode::Fullscreen { to_edges: true, .. })
+            ) {
+                mon.spec.work_rect
+            } else {
+                mon.spec.monitor_rect
+            };
             out.push(TilePlacement {
                 window: fs_id,
                 monitor,
                 workspace: ws_num,
-                rect: mon.spec.monitor_rect,
+                rect,
             });
         } else {
             let mut tiles = Vec::with_capacity(ws.equal_tiles.len());

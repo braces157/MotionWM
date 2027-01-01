@@ -778,11 +778,19 @@ impl WorkspaceModel {
         let ws = &mon.workspaces[ws_idx];
 
         if let Some(fs_id) = ws.fullscreen {
+            let rect = if matches!(
+                self.windows.get(&fs_id).map(|w| w.mode),
+                Some(WindowMode::Fullscreen { to_edges: true, .. })
+            ) {
+                mon.spec.work_rect
+            } else {
+                mon.spec.monitor_rect
+            };
             out.push(TilePlacement {
                 window: fs_id,
                 monitor: m_idx,
                 workspace: ws_num,
-                rect: mon.spec.monitor_rect,
+                rect,
             });
         } else {
             self.append_tiles(m_idx, ws_idx, out);

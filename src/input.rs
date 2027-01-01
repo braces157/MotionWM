@@ -485,6 +485,19 @@ impl HotkeyRouter {
         self.is_bound(button, self.modifiers()) == Some(true)
     }
 
+    /// Whether pressing `button` with the current modifiers has any configured entry
+    /// (including explicit `unbind`, so `Win+MouseLeft = "unbind"` still marks `Win` as used).
+    pub fn has_configured_button_entry(&self, button: u16) -> bool {
+        if !vk::is_button(button)
+            || self.switcher_hold.is_some()
+            || self.jump_mode
+            || self.is_held(vk::RWIN)
+        {
+            return false;
+        }
+        self.is_bound(button, self.modifiers()).is_some()
+    }
+
     /// Whether pressing `button` with the current modifiers would initiate a default `Win+drag`
     /// grab rather than triggering a custom mouse binding or passing through.
     pub fn would_grab_button(&self, button: u16) -> bool {
@@ -509,7 +522,7 @@ impl HotkeyRouter {
     pub fn owns_button(&self, button: u16) -> bool {
         matches!(
             self.keys[usize::from(button)],
-            KeyState::Grab | KeyState::Consumed
+            KeyState::Grab | KeyState::Consumed | KeyState::Resize
         )
     }
 
@@ -632,7 +645,9 @@ impl HotkeyRouter {
             self.default_win_binding(key, held),
             InputAction::PassThrough
                 | InputAction::ExitManager
-                | InputAction::Command(ManagerCommand::CloseWindow { .. })
+                | InputAction::Command(
+                    ManagerCommand::CloseWindow { .. } | ManagerCommand::CloseAll,
+                )
         )
     }
 

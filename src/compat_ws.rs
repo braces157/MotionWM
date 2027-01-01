@@ -1540,6 +1540,8 @@ pub fn parse_compat_command(args: &[&str]) -> Option<CompatCommand> {
         ["toggle-special-workspace"] => Some(CompatCommand::ToggleSpecialWorkspace),
         ["move-to-special-workspace"] => Some(CompatCommand::MoveToSpecialWorkspace),
         ["toggle-fullscreen"] => Some(CompatCommand::ToggleFullscreen),
+        ["toggle-maximize-edges" | "maximize-to-edges"] => Some(Direct(M::ToggleMaximizeEdges)),
+        ["close-all" | "close-workspace"] => Some(Direct(M::CloseAll)),
         ["toggle-minimized"] => Some(CompatCommand::ToggleMinimized),
         ["wm-disable-binding-mode", "--name", name] => Some(CompatCommand::DisableBindingMode {
             name: (*name).to_owned(),

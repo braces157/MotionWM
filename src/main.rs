@@ -289,22 +289,67 @@ fn default_config_path() -> Option<PathBuf> {
 }
 
 fn cmd_config_check(args: &[String]) -> ExitCode {
-    let path = match args {
-        [] => match default_config_path() {
-            Some(p) => p,
-            None => {
-                eprintln!("error: missing TOML config path (pass --path <file> or <file>)");
+    let mut path: Option<PathBuf> = None;
+    let mut root_path: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--path" => {
+                let Some(file) = args.get(i + 1) else {
+                    eprintln!(
+                        "usage: motionwm check-config [--root <root-file>] [--path <file> | <file>]"
+                    );
+                    return ExitCode::FAILURE;
+                };
+                if path.replace(PathBuf::from(file)).is_some() {
+                    eprintln!(
+                        "usage: motionwm check-config [--root <root-file>] [--path <file> | <file>]"
+                    );
+                    return ExitCode::FAILURE;
+                }
+                i += 2;
+            }
+            "--root" => {
+                let Some(file) = args.get(i + 1) else {
+                    eprintln!(
+                        "usage: motionwm check-config [--root <root-file>] [--path <file> | <file>]"
+                    );
+                    return ExitCode::FAILURE;
+                };
+                if root_path.replace(PathBuf::from(file)).is_some() {
+                    eprintln!(
+                        "usage: motionwm check-config [--root <root-file>] [--path <file> | <file>]"
+                    );
+                    return ExitCode::FAILURE;
+                }
+                i += 2;
+            }
+            other if !other.starts_with('-') => {
+                if path.replace(PathBuf::from(other)).is_some() {
+                    eprintln!(
+                        "usage: motionwm check-config [--root <root-file>] [--path <file> | <file>]"
+                    );
+                    return ExitCode::FAILURE;
+                }
+                i += 1;
+            }
+            _ => {
+                eprintln!(
+                    "usage: motionwm check-config [--root <root-file>] [--path <file> | <file>]"
+                );
                 return ExitCode::FAILURE;
             }
-        },
-        [flag, file] if flag == "--path" => PathBuf::from(file),
-        [file] if !file.starts_with('-') => PathBuf::from(file),
-        _ => {
-            eprintln!("usage: motionwm check-config [--path <file> | <file>]");
+        }
+    }
+    let path = match path.or_else(default_config_path) {
+        Some(p) => p,
+        None => {
+            eprintln!("error: missing TOML config path (pass --path <file> or <file>)");
             return ExitCode::FAILURE;
         }
     };
-    match MotionConfig::check_file(&path) {
+    let effective_root = root_path.as_deref().unwrap_or(path.as_path());
+    match MotionConfig::check_file_with_root(&path, effective_root) {
         Ok(report) => {
             let cfg = &report.config;
             println!(

@@ -64,6 +64,8 @@ pub enum ManagerCommand {
     CloseWindow {
         window: Option<WindowId>,
     },
+    /// Close all active (non-pinned) windows on the active workspace (or focused special workspace).
+    CloseAll,
     FocusWindow {
         window: WindowId,
     },
@@ -177,6 +179,8 @@ pub enum ManagerCommand {
     /// Re-center the focused floating window inside the monitor's usable work area.
     CenterFloating,
     ToggleFullscreen,
+    /// Maximize the focused window to the monitor work area edges (zero outer gaps, bars visible).
+    ToggleMaximizeEdges,
     SetNativeFullscreen {
         window: WindowId,
         active: bool,
@@ -451,6 +455,11 @@ impl CommandDispatcher {
             ManagerCommand::CloseWindow { window } => {
                 let _ = model.close_window(window)?;
             }
+            ManagerCommand::CloseAll => {
+                for id in model.active_workspace_closable_windows() {
+                    let _ = model.close_window(Some(id))?;
+                }
+            }
             ManagerCommand::FocusWindow { window } => {
                 model.focus_window(window)?;
             }
@@ -576,6 +585,9 @@ impl CommandDispatcher {
             }
             ManagerCommand::ToggleFullscreen => {
                 model.toggle_fullscreen()?;
+            }
+            ManagerCommand::ToggleMaximizeEdges => {
+                model.toggle_maximize_edges()?;
             }
             ManagerCommand::SetNativeFullscreen { window, active } => {
                 let _ = model.set_native_fullscreen(window, active)?;

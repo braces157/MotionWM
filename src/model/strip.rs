@@ -105,6 +105,9 @@ pub(super) struct View {
     start: i32,
     /// This window stays in the middle until another one gets the focus.
     centered: Option<WindowId>,
+    /// Suppresses `strip.centers` for this window until another one gets the focus
+    /// (e.g. after `column --expand` preserves visible neighbors alongside it).
+    uncentered: Option<WindowId>,
 }
 
 impl View {
@@ -114,6 +117,9 @@ impl View {
         }
         if self.centered == Some(old) {
             self.centered = Some(new);
+        }
+        if self.uncentered == Some(old) {
+            self.uncentered = Some(new);
         }
         for (id, _) in &mut self.order {
             if *id == old {
@@ -129,6 +135,9 @@ impl View {
         if self.centered == Some(id) {
             self.centered = None;
         }
+        if self.uncentered == Some(id) {
+            self.uncentered = None;
+        }
         self.order.retain(|&(w, _)| w != id);
     }
 
@@ -138,6 +147,9 @@ impl View {
         }
         if self.centered.is_some_and(|w| removed.contains(&w)) {
             self.centered = Some(kept_id);
+        }
+        if self.uncentered.is_some_and(|w| removed.contains(&w)) {
+            self.uncentered = Some(kept_id);
         }
         let mut emitted = false;
         self.order.retain_mut(|entry| {
@@ -705,7 +717,9 @@ impl AuthoritativeWorkspace {
             return at;
         }
         if let Some((window, column)) = self.column_in_use(columns) {
-            if self.strip.centers || self.view.centered == Some(window) {
+            if (self.strip.centers && self.view.uncentered != Some(window))
+                || self.view.centered == Some(window)
+            {
                 return column.start - (space - column.length) / 2;
             }
             // Something before it has gone. The user looks at this one.
@@ -748,6 +762,10 @@ impl AuthoritativeWorkspace {
             kept,
             start: start.unwrap_or(0),
             centered: self.view.centered.filter(|_| self.view.centered == kept),
+            uncentered: self
+                .view
+                .uncentered
+                .filter(|_| self.view.uncentered == kept),
         };
     }
 
@@ -943,8 +961,15 @@ impl AuthoritativeWorkspace {
             }
             ColumnChange::Fill => self.equal_tiles[head].width.fills = true,
             ColumnChange::Center => {
-                let is_centered = self.view.centered == self.focused_window;
-                self.view.centered = self.focused_window.filter(|_| !is_centered);
+                if self.strip.centers {
+                    let is_uncentered = self.view.uncentered == self.focused_window;
+                    self.view.uncentered = self.focused_window.filter(|_| !is_uncentered);
+                    self.view.centered = None;
+                } else {
+                    let is_centered = self.view.centered == self.focused_window;
+                    self.view.centered = self.focused_window.filter(|_| !is_centered);
+                    self.view.uncentered = None;
+                }
             }
             ColumnChange::Width(percent) => self.set_share(head, i32::from(percent) * 100),
             ColumnChange::NextWidth | ColumnChange::PreviousWidth => {
@@ -1315,14 +1340,19 @@ impl WorkspaceModel {
             let view_end = view_start + space;
             let mut others_len = 0i32;
             let mut others_count = 0i32;
+            let mut first_visible_idx = i;
             for (idx, col) in columns.iter().enumerate() {
                 if idx != i && col.start >= view_start && col.end() <= view_end {
                     others_len += col.length;
                     others_count += 1;
+                    first_visible_idx = first_visible_idx.min(idx);
                 }
             }
             let available = space - others_len - others_count * gap;
             let target_len = available.max(columns[i].length).min(space);
+            if target_len <= columns[i].length {
+                return;
+            }
             let mut share =
                 share_of(target_len, space, gap).clamp(i32::from(NARROWEST), i32::from(WHOLE));
             while share > i32::from(NARROWEST)
@@ -1331,10 +1361,24 @@ impl WorkspaceModel {
             {
                 share -= 1;
             }
+            let old_width = ws.equal_tiles[head].width;
+            let orig_len = columns[i].length;
+            let first_visible_start = columns[first_visible_idx].start;
             let ws = &mut self.monitors[mon_idx].workspaces[ws_idx];
             ws.set_share(head, share);
-            if others_count > 0 && ws.view.centered == ws.focused_window {
-                ws.view.centered = None;
+            let after = ws.lay_columns(&self.windows, space, gap);
+            if !after.get(i).is_some_and(|c| c.length > orig_len) {
+                ws.equal_tiles[head].width = old_width;
+                return;
+            }
+            if others_count > 0 {
+                if ws.view.centered == ws.focused_window {
+                    ws.view.centered = None;
+                }
+                if ws.strip.centers {
+                    ws.view.uncentered = ws.focused_window;
+                }
+                ws.view.at = first_visible_start;
             }
             return;
         }
@@ -1363,9 +1407,16 @@ impl WorkspaceModel {
                 return;
             }
         }
+        let prev_focus = self.focused_window();
         let widths = self.monitors[self.focused_monitor].options.widths();
         if let Some(ws) = self.focused_strip() {
             ws.change_column(change, &widths);
+        }
+        if matches!(change, ColumnChange::FocusFirst | ColumnChange::FocusLast) {
+            let next_focus = self.focused_window();
+            if next_focus != prev_focus {
+                self.auto_hide_scratchpads_except(next_focus);
+            }
         }
     }
 

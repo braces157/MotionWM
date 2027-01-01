@@ -511,7 +511,7 @@ static class AppLifecycle
         {
             File.WriteAllText(tempPath, updated, utf8NoBom);
             if (!String.IsNullOrEmpty(enginePath) && File.Exists(enginePath))
-                ValidateConfigWithEngine(enginePath, tempPath);
+                ValidateConfigWithEngine(enginePath, tempPath, fullPath);
             if (File.Exists(fullPath))
                 File.Replace(tempPath, fullPath, null);
             else
@@ -527,9 +527,11 @@ static class AppLifecycle
         }
     }
 
-    static void ValidateConfigWithEngine(string enginePath, string configPath)
+    static void ValidateConfigWithEngine(string enginePath, string configPath, string rootPath)
     {
-        var info = new ProcessStartInfo(enginePath, "config-check \"" + configPath + "\"");
+        var info = new ProcessStartInfo(
+            enginePath,
+            "config-check \"" + configPath + "\" --root \"" + rootPath + "\"");
         info.UseShellExecute = false;
         info.CreateNoWindow = true;
         info.RedirectStandardOutput = true;

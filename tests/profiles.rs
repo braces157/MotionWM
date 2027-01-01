@@ -1403,6 +1403,7 @@ mod dragged_edges {
             WindowMode::Fullscreen {
                 previous_was_floating: true,
                 floating: Some(_),
+                ..
             }
         ));
         model.toggle_fullscreen().unwrap();

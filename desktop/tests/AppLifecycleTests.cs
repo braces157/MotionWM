@@ -523,7 +523,18 @@ static class AppLifecycleTests
     {
         if (args != null && args.Length >= 2 && String.Equals(args[0], "config-check", StringComparison.Ordinal))
         {
-            string cfg = File.ReadAllText(args[1], Encoding.UTF8);
+            string target = args[1];
+            for (int i = 1; i < args.Length; ++i)
+            {
+                if (String.Equals(args[i], "--root", StringComparison.Ordinal) || String.Equals(args[i], "--path", StringComparison.Ordinal))
+                {
+                    ++i;
+                    continue;
+                }
+                target = args[i];
+                break;
+            }
+            string cfg = File.ReadAllText(target, Encoding.UTF8);
             if (cfg.IndexOf("invalid_marker", StringComparison.Ordinal) >= 0)
             {
                 Console.Error.WriteLine("simulated validation error");

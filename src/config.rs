@@ -1536,7 +1536,18 @@ impl MotionConfig {
 
     /// Loads, expands modular imports, validates, and returns a detailed check report.
     pub fn check_file(path: &Path) -> Result<ConfigCheckReport, ConfigError> {
-        let (prepared, summary) = PreparedConfig::load_file_with_report(path)?;
+        Self::check_file_with_root(path, path)
+    }
+
+    /// Reads TOML from `path`, expands modular imports relative to `root_path` (using `root_path`
+    /// as the root identity for self-skipping globs and cycle checks), and validates the result.
+    pub fn check_file_with_root(
+        path: &Path,
+        root_path: &Path,
+    ) -> Result<ConfigCheckReport, ConfigError> {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| ConfigError::Io(format!("{}: {e}", path.display())))?;
+        let (prepared, summary) = PreparedConfig::from_toml_str_with_base(&raw, root_path)?;
         Ok(ConfigCheckReport {
             config: prepared.config,
             imported_files: summary.imported_files,

@@ -228,6 +228,7 @@ impl WorkspaceModel {
             WindowMode::Fullscreen {
                 previous_was_floating,
                 floating,
+                ..
             } => {
                 // Only one app can fill the display. Without the user, the one that is
                 // there stays.
@@ -544,6 +545,7 @@ impl WorkspaceModel {
         if ws.mode == LayoutMode::Dwindle {
             let _ = ws.dwindle.set_focus(target);
         }
+        self.auto_hide_scratchpads_except(Some(target));
         Ok(())
     }
 
@@ -582,6 +584,7 @@ impl WorkspaceModel {
         if ws.mode == LayoutMode::Dwindle {
             let _ = ws.dwindle.set_focus(target);
         }
+        self.auto_hide_scratchpads_except(Some(target));
         Ok(())
     }
 
@@ -1591,6 +1594,7 @@ impl WorkspaceModel {
                             WindowMode::Fullscreen {
                                 previous_was_floating: true,
                                 floating,
+                                ..
                             } => Some(WindowMode::restore_float(floating, fallback_usable)),
                             _ => None,
                         }

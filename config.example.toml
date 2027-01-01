@@ -4,8 +4,9 @@
 # Validate your config and all imports anytime with `motionwm check-config [--path <file>]`.
 
 # Modular config imports (resolved relative to this file; applied before keys in this file
-# so overrides here always win). Tables deep-merge, [[rules]]/[[workspaces]] concatenate,
-# and scalar arrays replace. Missing literal `imports` error; `optional_imports` skip silently.
+# so table/scalar overrides here win; `[[rules]]` concatenates with imported rules first, and
+# app routing is first-match-wins). Missing literal `imports` error; `optional_imports` skip silently.
+# Note: app and updates sections must stay in the root config.toml (MotionWMTray reads them before startup).
 # imports = ["theme.toml", "rules/*.toml"]
 # optional_imports = ["local.toml"]
 
@@ -321,6 +322,8 @@ action = "ignore"
 # "Win+Alt+PageDown" = "send --next-workspace"
 # "Win+Alt+PageUp" = "send --prev-workspace"
 # "Win+Alt+E" = "column --expand"
+# "Win+M" = "maximize-to-edges"
+# "Ctrl+Shift+Delete" = "close-all"
 # "Win+Home" = "column --first"
 # "Win+End" = "column --last"
 # "Win+Shift+Home" = "column --move-first"

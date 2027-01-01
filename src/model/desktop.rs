@@ -880,6 +880,7 @@ impl WorkspaceModel {
             WindowMode::Fullscreen {
                 previous_was_floating: true,
                 floating,
+                ..
             } => {
                 win.mode = WindowMode::restore_float(floating, mon.usable_rect);
                 ws.floating.push(win.id);
@@ -1543,6 +1544,7 @@ mod tests {
             WindowMode::Fullscreen {
                 previous_was_floating: true,
                 floating: None,
+                to_edges: false,
             }
         );
 

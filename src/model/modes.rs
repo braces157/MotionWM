@@ -371,6 +371,7 @@ impl WorkspaceModel {
                 WindowMode::Fullscreen {
                     previous_was_floating,
                     floating,
+                    ..
                 } => {
                     ws.forget_fullscreen(id);
                     if previous_was_floating {
@@ -428,6 +429,7 @@ impl WorkspaceModel {
             WindowMode::Fullscreen {
                 previous_was_floating,
                 floating,
+                ..
             } => {
                 ws.forget_fullscreen(id);
                 if previous_was_floating {
@@ -453,6 +455,16 @@ impl WorkspaceModel {
     }
 
     pub fn toggle_fullscreen(&mut self) -> Result<(), ModelError> {
+        self.toggle_fullscreen_mode(false)
+    }
+
+    /// Toggles maximizing the focused window to the monitor work area edges (zero outer gaps,
+    /// keeping taskbar/bars visible), matching Niri's `maximize-window-to-edges`.
+    pub fn toggle_maximize_edges(&mut self) -> Result<(), ModelError> {
+        self.toggle_fullscreen_mode(true)
+    }
+
+    fn toggle_fullscreen_mode(&mut self, to_edges: bool) -> Result<(), ModelError> {
         let id = self.focused_window().ok_or(LayoutError::NoFocusedWindow)?;
         let managed = *self
             .windows
@@ -468,7 +480,8 @@ impl WorkspaceModel {
                 self.leave_special_fullscreen(area, gap)?;
             }
             let ws = &mut self.scratchpad.special.workspace;
-            let new_mode = Self::apply_fullscreen_toggle(ws, id, managed.mode, area, gap)?;
+            let new_mode =
+                Self::apply_fullscreen_toggle(ws, id, managed.mode, area, gap, to_edges, false)?;
             ws.set_focus(Some(id));
             if let Some(entry) = self.windows.get_mut(&id) {
                 entry.mode = new_mode;
@@ -492,7 +505,8 @@ impl WorkspaceModel {
         let gap = self.monitors[managed.monitor].inner_gap_px;
         let ws = &mut self.monitors[managed.monitor].workspaces[ws_idx];
 
-        let new_mode = Self::apply_fullscreen_toggle(ws, id, managed.mode, usable, gap)?;
+        let new_mode =
+            Self::apply_fullscreen_toggle(ws, id, managed.mode, usable, gap, to_edges, false)?;
         if matches!(new_mode, WindowMode::Fullscreen { .. }) {
             for pin in pinned_others {
                 if !ws.above_fullscreen.contains(&pin) {
@@ -514,22 +528,35 @@ impl WorkspaceModel {
         mode: WindowMode,
         usable: Rect,
         gap: i32,
+        to_edges: bool,
+        exit_only: bool,
     ) -> Result<WindowMode, ModelError> {
         let new_mode = match mode {
             WindowMode::Fullscreen {
                 previous_was_floating,
                 floating,
+                to_edges: current_edges,
             } => {
-                ws.forget_fullscreen(id);
-                if previous_was_floating {
-                    ws.floating.push(id);
-                    WindowMode::restore_float(floating, usable)
-                } else {
-                    // Sessions saved by older versions do not keep the tile.
-                    if !ws.owns_slot(id) {
-                        ws.insert_tiled(id, usable, gap)?;
+                if !exit_only && current_edges != to_edges {
+                    ws.fullscreen = Some(id);
+                    ws.focused_window = Some(id);
+                    WindowMode::Fullscreen {
+                        previous_was_floating,
+                        floating,
+                        to_edges,
                     }
-                    WindowMode::Tiling
+                } else {
+                    ws.forget_fullscreen(id);
+                    if previous_was_floating {
+                        ws.floating.push(id);
+                        WindowMode::restore_float(floating, usable)
+                    } else {
+                        // Sessions saved by older versions do not keep the tile.
+                        if !ws.owns_slot(id) {
+                            ws.insert_tiled(id, usable, gap)?;
+                        }
+                        WindowMode::Tiling
+                    }
                 }
             }
             WindowMode::Floating {
@@ -550,6 +577,7 @@ impl WorkspaceModel {
                         topmost,
                         pinned,
                     }),
+                    to_edges,
                 }
             }
             WindowMode::Tiling => {
@@ -559,11 +587,45 @@ impl WorkspaceModel {
                 WindowMode::Fullscreen {
                     previous_was_floating: false,
                     floating: None,
+                    to_edges,
                 }
             }
             WindowMode::NativeFullscreen { .. } | WindowMode::Minimized { .. } => mode,
         };
         Ok(new_mode)
+    }
+
+    /// Returns all active (non-minimized, non-pinned) windows belonging to the currently active
+    /// workspace (or the special workspace when it is focused), in deterministic order for `close-all`.
+    pub fn active_workspace_closable_windows(&self) -> Vec<WindowId> {
+        let special = self.is_special_focused();
+        let ws = if special {
+            &self.scratchpad.special.workspace
+        } else {
+            let mon = &self.monitors[self.focused_monitor];
+            &mon.workspaces[mon.active_workspace]
+        };
+        let mut out = Vec::new();
+        let mut push_unique = |id: WindowId| {
+            if (special || !self.is_pinned(id)) && !out.contains(&id) {
+                out.push(id);
+            }
+        };
+        if let Some(fs) = ws.fullscreen {
+            push_unique(fs);
+        }
+        for tile in &ws.equal_tiles {
+            push_unique(tile.id);
+        }
+        for stack in &ws.stacks {
+            for &id in stack {
+                push_unique(id);
+            }
+        }
+        for &id in &ws.floating {
+            push_unique(id);
+        }
+        out
     }
 
     pub(super) fn leave_special_fullscreen(
@@ -580,7 +642,8 @@ impl WorkspaceModel {
         };
         let focused = self.scratchpad.special.workspace.focused_window;
         let ws = &mut self.scratchpad.special.workspace;
-        let new_mode = Self::apply_fullscreen_toggle(ws, full, managed.mode, area, gap)?;
+        let new_mode =
+            Self::apply_fullscreen_toggle(ws, full, managed.mode, area, gap, false, true)?;
         ws.set_focus(focused.or(Some(full)));
         if let Some(entry) = self.windows.get_mut(&full) {
             entry.mode = new_mode;
@@ -605,7 +668,8 @@ impl WorkspaceModel {
         let usable = self.monitors[monitor].usable_rect;
         let gap = self.monitors[monitor].inner_gap_px;
         let ws = &mut self.monitors[monitor].workspaces[ws_idx];
-        let new_mode = Self::apply_fullscreen_toggle(ws, full, managed.mode, usable, gap)?;
+        let new_mode =
+            Self::apply_fullscreen_toggle(ws, full, managed.mode, usable, gap, false, true)?;
         ws.set_focus(focused.or(Some(full)));
         if let Some(entry) = self.windows.get_mut(&full) {
             entry.mode = new_mode;
@@ -801,6 +865,7 @@ impl WorkspaceModel {
             WindowMode::Fullscreen {
                 previous_was_floating,
                 floating,
+                ..
             } => {
                 ws.remove_tiled(id);
                 ws.forget_fullscreen(id);

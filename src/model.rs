@@ -151,6 +151,9 @@ pub enum WindowMode {
         previous_was_floating: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         floating: Option<SavedFloat>,
+        /// Fill the monitor work area (`work_rect`, 0 outer gaps, bars visible) instead of `monitor_rect`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        to_edges: bool,
     },
     NativeFullscreen {
         previous: NativeFullscreenPrevious,

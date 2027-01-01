@@ -1097,7 +1097,11 @@ pub mod live {
         };
         if matches!(
             managed.mode,
-            WindowMode::NativeFullscreen { .. } | WindowMode::Fullscreen { .. }
+            WindowMode::NativeFullscreen { .. }
+                | WindowMode::Fullscreen {
+                    to_edges: false,
+                    ..
+                }
         ) {
             return crate::config::BackdropStyle::None;
         }
@@ -1247,6 +1251,7 @@ pub mod live {
                         | ManagerCommand::ToggleSpecialWorkspace
                         | ManagerCommand::MoveToSpecialWorkspace
                         | ManagerCommand::ToggleFullscreen
+                        | ManagerCommand::ToggleMaximizeEdges
                         | ManagerCommand::MoveWorkspace { .. }
                         | ManagerCommand::MoveAndFollow { .. }
                         | ManagerCommand::TargetMonitor { .. }
@@ -1282,6 +1287,7 @@ pub mod live {
                     | ManagerCommand::CycleStack { .. }
                     | ManagerCommand::Column(crate::model::ColumnChange::ToggleTabbed)
                     | ManagerCommand::CloseWindow { .. }
+                    | ManagerCommand::CloseAll
                     | ManagerCommand::SendToWorkspace { .. }
                     | ManagerCommand::RouteWindow { .. }
                     | ManagerCommand::ToggleFloating

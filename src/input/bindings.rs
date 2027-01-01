@@ -410,7 +410,9 @@ impl HotkeyRouter {
                 action,
                 InputAction::PassThrough
                     | InputAction::ExitManager
-                    | InputAction::Command(ManagerCommand::CloseWindow { .. })
+                    | InputAction::Command(
+                        ManagerCommand::CloseWindow { .. } | ManagerCommand::CloseAll,
+                    )
             ),
             Action::Sequence(_) => false,
         })

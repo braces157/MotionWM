@@ -569,7 +569,7 @@ namespace MotionWM.Desktop
             try
             {
                 File.WriteAllBytes(temp, bytes);
-                string result = await Engine("config-check \"" + temp + "\"");
+                string result = await Engine("config-check \"" + temp + "\" --root \"" + path + "\"");
                 if (!save) return result;
             }
             finally { if (File.Exists(temp)) File.Delete(temp); }

@@ -72,6 +72,14 @@ fn resolve_file(
     let optional_imports = extract_string_array(&own_table, "optional_imports", path)?;
 
     if depth > 0 {
+        for root_only in ["app", "updates"] {
+            if own_table.contains_key(root_only) {
+                return Err(ConfigError::Validation(format!(
+                    "{}: '[{root_only}]' must be defined in the root config.toml (MotionWMTray reads it before startup)",
+                    path.display()
+                )));
+            }
+        }
         // Child import declarations should not override the root file's own `imports` metadata.
         own_table.remove("imports");
         own_table.remove("optional_imports");

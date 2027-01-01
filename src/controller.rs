@@ -1006,7 +1006,10 @@ impl<B: PlatformBackend> Controller<B> {
                 },
             );
             let follows = kind == TransitionKind::MoveAndFollow;
-            if matches!(command, ManagerCommand::ToggleFullscreen) {
+            if matches!(
+                command,
+                ManagerCommand::ToggleFullscreen | ManagerCommand::ToggleMaximizeEdges
+            ) {
                 stay_below_fullscreen(&mut tracks, &seen);
             } else if self.previews[0].timeline.moves_workspaces() {
                 if follows {

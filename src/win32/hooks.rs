@@ -677,6 +677,14 @@ impl HookState {
         (decision, input.or(inferred_alt_input))
     }
 
+    fn reconcile_modifiers(&mut self, time: u32, is_down: impl Fn(u16) -> bool) {
+        self.router.sync_non_win_passed_keys(|key| match key {
+            _ if vk::is_modifier(key) => is_down(key) || self.modifiers.is_fresh(key, time),
+            _ => is_down(key),
+        });
+        self.modifiers.prune(|key| self.router.is_held(key));
+    }
+
     /// Whether the next click could take hold of a window, match a mouse shortcut,
     /// or let the wheel move something.
     fn wants_mouse(&self, now: u32, is_down: impl Fn(u16) -> bool) -> bool {
@@ -748,6 +756,7 @@ pub(super) fn route_button(ev: KeyEvent, at: (i32, i32), time: u32) -> bool {
     } else if !state.wants_mouse(time, is_key_physically_down) {
         return false;
     } else if !state.router.holds_window() {
+        state.reconcile_modifiers(time, is_key_physically_down);
         if state.router.would_grab_button(ev.vk) {
             let Some(window) = window_to_grab(&state.windows, at) else {
                 return false;
@@ -759,7 +768,7 @@ pub(super) fn route_button(ev: KeyEvent, at: (i32, i32), time: u32) -> bool {
                 resizes,
             };
             state.router.aim_at(Some(grab));
-        } else if state.router.has_configured_button_binding(ev.vk) {
+        } else if state.router.has_configured_button_entry(ev.vk) {
             state.router.aim_at(None);
         } else {
             return false;
@@ -1645,6 +1654,37 @@ mod tests {
         assert_eq!(release.action, InputAction::Consume);
         assert!(!state.router.owns_a_button());
         assert!(!state.wants_mouse(5_001, |_| false));
+    }
+
+    #[test]
+    fn mouse_button_preflight_reconciles_stale_modifiers_and_marks_unbound_win_click_used() {
+        // 1. Missed Shift release while Win stays held recovers Win-drag on click preflight.
+        let mut state = hook();
+        state.route_physical(down(vk::LWIN), 100, |k| k == vk::LWIN);
+        state.route_physical(down(vk::LSHIFT), 110, |k| k == vk::LWIN || k == vk::LSHIFT);
+        assert!(!state.router.would_grab_button(vk::LBUTTON));
+        // Past the grace window, Shift is physically up while Win stays held.
+        state.reconcile_modifiers(500, |k| k == vk::LWIN);
+        assert!(state.router.would_grab_button(vk::LBUTTON));
+
+        // 2. Explicit `"Win+MouseLeft" = "unbind"` has a configured entry, forwards the click
+        // without consuming, and transitions Win from Bare to Used so release won't open Wincast.
+        let mut unbind_state = hook();
+        let cfg = crate::config::MotionConfig::from_toml_str(
+            r#"
+            [bindings]
+            "Win+MouseLeft" = "unbind"
+            "#,
+        )
+        .unwrap();
+        unbind_state.router.configure(&cfg).unwrap();
+        unbind_state.route_physical(down(vk::LWIN), 100, |k| k == vk::LWIN);
+        assert!(!unbind_state.router.would_grab_button(vk::LBUTTON));
+        assert!(unbind_state.router.has_configured_button_entry(vk::LBUTTON));
+        let (click, _) = unbind_state.route_physical(down(vk::LBUTTON), 120, |k| k == vk::LWIN);
+        assert_eq!(click.action, InputAction::PassThrough);
+        let (win_up, _) = unbind_state.route_physical(up(vk::LWIN), 150, |_| false);
+        assert_eq!(win_up.action, InputAction::PassThrough);
     }
 
     #[test]

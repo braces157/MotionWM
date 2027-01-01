@@ -87,6 +87,7 @@ impl FocusPolicy {
             | ToggleFloating
             | TogglePin
             | ToggleFullscreen
+            | ToggleMaximizeEdges
             | ToggleMinimized => Self::Navigation(focus_changed),
             ToggleFocusFloating
             | CycleFloating { .. }
@@ -103,7 +104,7 @@ impl FocusPolicy {
                 crate::model::ColumnChange::FocusFirst | crate::model::ColumnChange::FocusLast,
             ) => Self::Passive,
             DropTile { .. } => Self::Drop(focus_changed),
-            CloseWindow { .. } | MinimizeWindow { .. } => Self::Removal {
+            CloseWindow { .. } | CloseAll | MinimizeWindow { .. } => Self::Removal {
                 window_changed,
                 focus_changed,
             },

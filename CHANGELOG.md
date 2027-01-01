@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.2.8
+
+> **Prep release for 0.3.0.** This release ships the full set of MangoWM/Niri/Hyprland workflow features, Windows 10 support, and visual upgrades ahead of the upcoming `0.3.0` milestone so everything can be tested and stabilized before `0.3.0`.
+
+New:
+
+- **Bitmask Tag Mode (`style = "tags"`):** dwm/MangoWM-style tag workflow with multi-tag views (**Win + Ctrl + 1–9**, **Win + 0** view all, **Win + Backspace** previous view), multi-tag window assignment (**Win + Ctrl + Shift + 1–9**, **Win + Shift + 0** sticky), per-tag layouts via `[[tag_rules]]`, `route_tags` window rules, Overview **Ctrl + Drop** tag toggling, and GlazeWM v3 multi-tag bar projection.
+- **Pinned windows, Deck layout, Scratchpads & Special workspace:** pin floating windows across workspaces/tags, use the master + stacked-deck layout (`deck`), stash/cycle unnamed and named scratchpads, and toggle a dedicated special overlay workspace.
+- **EasyMotion jump labels & live App Switcher:** jump directly to any visible window with **Alt + J** (and optional labels inside Overview), and switch windows with live DWM thumbnails via **Alt + W** (with optional **Alt + Tab** replacement in `[switcher]`).
+- **Per-event animation styles, soft drop shadows & DWM frosted-glass backdrops:** configure `open_style`, `close_style`, `move_style`, `workspace_style`, and `scratchpad_style`, render soft drop shadows beneath managed windows, and opt into `mica`, `mica_alt`, `acrylic`, or `legacy_blur` backdrops globally or per-app via `[[rules]]`.
+- **Mouse/wheel bindings, modular config imports & CLI validation:** bind mouse/wheel actions in `[bindings]`, split configuration across files via `imports = [...]`, validate configs with `motionwm check-config`, and use expanded Niri/Hyprland commands (`close-all`, `focus --recent`, `center-floating`, `move-to-slot`, and directional column/workspace helpers).
+- **Windows 10 support:** added compatibility for Windows 10 (build 19045) alongside Windows 11.
+
+Fixed:
+
+- **Workspace Overview (`Win + O`):** activating or navigating to a window from Overview now recenters the pointer when `layout.mouse_follows_focus = true`, and closing windows inside Overview keeps Overview open (while still yielding for Save prompts or external apps).
+- **Backdrop compatibility (`legacy_blur`):** stopped applying `ACCENT_ENABLE_BLURBEHIND` directly onto managed application HWNDs so WinForms/GDI apps (including **MotionWM Settings**) remain opaque and readable while translucent windows continue to render clean behind-window blur.
+- **Keyboard hook reliability:** accepted `WINCAST_REPLAY_TAG` replays and added automatic `WH_KEYBOARD_LL` hook recovery.
+
 ## 0.2.7
 
 New:

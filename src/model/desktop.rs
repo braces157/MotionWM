@@ -158,6 +158,10 @@ impl Session {
         for screen in disconnected.screens.values() {
             let mut saved = screen.clone();
             saved.modes.clear();
+            if let Some(ts) = &mut saved.tag_state {
+                ts.window_tags.clear();
+                ts.focused_per_view.clear();
+            }
             self.screens.push(saved);
         }
         self
@@ -234,7 +238,9 @@ impl Session {
             }
             if let Some(ts) = &screen.tag_state {
                 for (&old_id, &mask) in &ts.window_tags {
-                    if let Some(&live_id) = ids.get(&old_id) {
+                    if screen.modes.contains_key(&old_id)
+                        && let Some(&live_id) = ids.get(&old_id)
+                    {
                         saved_tag_masks.insert(live_id, (mask, target_mon));
                     }
                 }
@@ -331,6 +337,11 @@ impl Session {
                 let _ = next.apply_tag_view_inner(index, vm, pt, false, false);
             }
         }
+        for index in 0..next.monitor_count() {
+            if next.is_tag_mode(index) {
+                next.sync_managed_workspaces(index);
+            }
+        }
         restore_fallback_scratchpads(
             &mut next,
             &ids,
@@ -351,6 +362,10 @@ impl Session {
         *model = next;
         for mut screen in detached {
             screen.modes.clear();
+            if let Some(ts) = &mut screen.tag_state {
+                ts.window_tags.clear();
+                ts.focused_per_view.clear();
+            }
             disconnected.screens.insert(screen.key.clone(), screen);
         }
         restored_windows
@@ -873,12 +888,20 @@ impl Disconnected {
                 w.min_size = None;
             }
             let active_pin = w.mode.is_active_pin();
+            let live_tags = old.window_tags(w.id).map(|m| {
+                if next.is_tag_mode(index) {
+                    m.clamp_to_count(next.monitors[index].max_workspaces)
+                } else {
+                    m
+                }
+            });
             let fallback_ws = if active_pin {
                 next.active_workspace(index).unwrap()
+            } else if let Some(tags) = live_tags {
+                tags.first_tag()
             } else {
                 w.workspace
             };
-            let live_tags = old.window_tags(w.id);
             let ws = home.workspaces.get(usize::from(w.workspace - 1));
             let above = active_pin || ws.is_some_and(|ws| ws.above_fullscreen.contains(&w.id));
             next.append_unmatched(w, index, fallback_ws, home.usable_rect, above, live_tags);
@@ -898,6 +921,11 @@ impl Disconnected {
                 .map(|ts| (ts.view_mask, ts.primary_tag))
             {
                 let _ = next.apply_tag_view_inner(index, vm, pt, false, false);
+            }
+        }
+        for index in 0..next.monitor_count() {
+            if next.is_tag_mode(index) {
+                next.sync_managed_workspaces(index);
             }
         }
         // Preserve shown unnamed and named scratchpad memberships for surviving windows that
@@ -2819,5 +2847,184 @@ mod tests {
         );
         let rec_pin_vis: Vec<WindowId> = visible(&rec_pin).into_iter().map(|(id, _)| id).collect();
         assert!(rec_pin_vis.contains(&WindowId(42)));
+    }
+
+    #[test]
+    fn tag_mode_round4_detached_pin_and_combined_fallback_regressions() {
+        let cfg = crate::config::MotionConfig::from_toml_str(
+            "[layout]\nstyle = \"tags\"\nmax_workspaces_per_monitor = 5\n",
+        )
+        .unwrap();
+
+        // 1. Detached screen metadata must NOT override a live retagged pin's tag mask or monitor!
+        let mut dual = WorkspaceModel::new(
+            vec![
+                spec("main", 0, 1920, 1080, 96),
+                spec("side", 1920, 1920, 1080, 96),
+            ],
+            0,
+        )
+        .unwrap();
+        dual.follow_config(None, &cfg, false);
+        dual.open_with_tags(
+            WindowId(1),
+            Some(HandleFingerprint { hwnd: 801, pid: 81 }),
+            Some(0),
+            TagMask::single(1).unwrap(),
+            None,
+            true,
+        )
+        .unwrap();
+        dual.open_with_tags(
+            WindowId(2),
+            Some(HandleFingerprint { hwnd: 802, pid: 82 }),
+            Some(1),
+            TagMask::single(3).unwrap(),
+            Some(Rect::new(2050, 120, 400, 300)),
+            true,
+        )
+        .unwrap();
+        dual.toggle_pin().unwrap();
+        assert_eq!(dual.window_tags(WindowId(2)), TagMask::single(3));
+
+        // Disconnect "side"; pin falls back onto "main", then user retags pin to tag 2 and views {1, 2}.
+        let mut single_target =
+            WorkspaceModel::new(vec![spec("main", 0, 1920, 1080, 96)], 0).unwrap();
+        single_target.follow_config(None, &cfg, false);
+        let mut disc = Disconnected::default();
+        let mut after_disc = disc
+            .reconcile(
+                &dual,
+                &["main".to_owned(), "side".to_owned()],
+                single_target,
+                &["main".to_owned()],
+            )
+            .unwrap();
+        after_disc.focus_window(WindowId(2)).unwrap();
+        after_disc.set_window_tag(None, 2).unwrap();
+        assert_eq!(after_disc.window_tags(WindowId(2)), TagMask::single(2));
+        after_disc.view_tag(Some(0), 1).unwrap();
+        after_disc.toggle_view_tag(Some(0), 2).unwrap();
+
+        let saved_with_det = Session::capture(&after_disc, &["main".to_owned()], ids(&after_disc))
+            .with_detached(&disc);
+        let mut restarted = WorkspaceModel::new(
+            vec![
+                spec("main", 0, 1920, 1080, 96),
+                spec("side", 1920, 1920, 1080, 96),
+            ],
+            0,
+        )
+        .unwrap();
+        restarted.follow_config(None, &cfg, false);
+        restarted
+            .open_window(
+                WindowId(11),
+                Some(HandleFingerprint { hwnd: 801, pid: 81 }),
+                Some(0),
+                Some(1),
+                None,
+            )
+            .unwrap();
+        restarted
+            .open_window(
+                WindowId(12),
+                Some(HandleFingerprint { hwnd: 802, pid: 82 }),
+                Some(0),
+                Some(1),
+                Some(Rect::new(150, 120, 400, 300)),
+            )
+            .unwrap();
+        let live_ids = ids(&restarted);
+        assert!(saved_with_det.restore(
+            &mut restarted,
+            &["main".to_owned(), "side".to_owned()],
+            live_ids,
+            &[],
+            &mut Disconnected::default()
+        ));
+        assert!(restarted.is_pinned(WindowId(12)));
+        assert_eq!(
+            restarted.window(WindowId(12)).map(|w| w.monitor),
+            Some(0),
+            "detached screen must not steal retagged pin back to side monitor"
+        );
+        assert_eq!(
+            restarted.window_tags(WindowId(12)),
+            TagMask::single(2),
+            "detached screen tag metadata must not overwrite live pin tag mask {{2}}"
+        );
+
+        // 2. Non-pin fallback from a combined source view {1, 2} (primary 1) onto a single-tag
+        // destination viewing tag 1 must place tag-2-only window W on tag 2 (hidden from tag 1)
+        // and synchronize managed.workspace for multi-tag windows!
+        let mut comb_src = WorkspaceModel::new(
+            vec![
+                spec("main", 0, 1920, 1080, 96),
+                spec("side", 1920, 1920, 1080, 96),
+            ],
+            0,
+        )
+        .unwrap();
+        comb_src.follow_config(None, &cfg, false);
+        comb_src
+            .open_with_tags(
+                WindowId(21),
+                Some(HandleFingerprint { hwnd: 901, pid: 91 }),
+                Some(0),
+                TagMask::single(1).unwrap(),
+                None,
+                true,
+            )
+            .unwrap();
+        comb_src
+            .open_with_tags(
+                WindowId(22),
+                Some(HandleFingerprint { hwnd: 902, pid: 92 }),
+                Some(1),
+                TagMask::single(2).unwrap(),
+                None,
+                false,
+            )
+            .unwrap();
+        // View {1, 2} on "side" with primary tag 1 -> sync sets WindowId(22).workspace = 1!
+        comb_src.view_tag(Some(1), 1).unwrap();
+        comb_src.toggle_view_tag(Some(1), 2).unwrap();
+        assert_eq!(comb_src.window(WindowId(22)).map(|w| w.workspace), Some(1));
+        assert_eq!(comb_src.window_tags(WindowId(22)), TagMask::single(2));
+        // Also add a multi-tag {1, 3} window on "side" while main stays on tag 1.
+        comb_src
+            .open_with_tags(
+                WindowId(23),
+                Some(HandleFingerprint { hwnd: 903, pid: 93 }),
+                Some(1),
+                TagMask::from_tags(&[1, 3]).unwrap(),
+                None,
+                false,
+            )
+            .unwrap();
+        comb_src.focus_window(WindowId(21)).unwrap();
+
+        let mut main_only = WorkspaceModel::new(vec![spec("main", 0, 1920, 1080, 96)], 0).unwrap();
+        main_only.follow_config(None, &cfg, false);
+        let mut disc2 = Disconnected::default();
+        let rec = disc2
+            .reconcile(
+                &comb_src,
+                &["main".to_owned(), "side".to_owned()],
+                main_only,
+                &["main".to_owned()],
+            )
+            .unwrap();
+        let vis_ids: Vec<WindowId> = visible(&rec).into_iter().map(|(id, _)| id).collect();
+        assert!(
+            !vis_ids.contains(&WindowId(22)),
+            "tag-2-only fallback window from combined {{1, 2}} source must stay hidden on single-tag 1 destination: {vis_ids:?}"
+        );
+        assert!(vis_ids.contains(&WindowId(21)));
+        assert!(vis_ids.contains(&WindowId(23)));
+        assert_eq!(rec.window_tags(WindowId(22)), TagMask::single(2));
+        assert_eq!(rec.window(WindowId(22)).map(|w| w.workspace), Some(2));
+        assert_eq!(rec.window(WindowId(23)).map(|w| w.workspace), Some(1));
     }
 }

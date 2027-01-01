@@ -2644,8 +2644,20 @@ fn phase6_round3_review_regressions() {
     assert_eq!(float_ctl.model().focused_window(), Some(WindowId(10)));
 
     // 3. MoveAndFollow of a fullscreen window A onto tag 2 already occupied by fullscreen window B
-    // (tagged {2, 3}) must demote B across its tags and give A the fullscreen slot!
+    // (tagged {2, 3}) with an active pinned float P must demote B across its tags, give A the
+    // fullscreen slot, AND keep pinned float P visible above A without another tag switch!
     let mut fs_ctl = tag_controller(toml, vec![monitor("M0", 0, 1920, 1080)]);
+    exec(
+        &mut fs_ctl,
+        ManagerCommand::OpenWindow {
+            window: WindowId(19),
+            handle: Some(fp(19)),
+            monitor: Some(0),
+            workspace: Some(1),
+            floating: Some(Rect::new(80, 80, 320, 220)),
+        },
+    );
+    exec(&mut fs_ctl, ManagerCommand::TogglePin);
     exec(
         &mut fs_ctl,
         ManagerCommand::OpenWindow {
@@ -2730,10 +2742,10 @@ fn phase6_round3_review_regressions() {
     let fs_vis = visible_ids(fs_ctl.model());
     assert_eq!(
         fs_vis,
-        vec![WindowId(20)],
-        "moved fullscreen window A must own tag 2's fullscreen slot: {fs_vis:?}"
+        vec![WindowId(19), WindowId(20)],
+        "moved fullscreen window A must own tag 2's fullscreen slot while keeping pinned float P visible: {fs_vis:?}"
     );
-    // Verify B's demotion also synced to tag 3 (so both B and sibling 22 are visible tiled!).
+    // Verify B's demotion also synced to tag 3 (so pinned P, B, and sibling 22 are all visible!).
     exec(
         &mut fs_ctl,
         ManagerCommand::ViewTag {
@@ -2747,7 +2759,7 @@ fn phase6_round3_review_regressions() {
     );
     assert_eq!(
         visible_ids(fs_ctl.model()),
-        vec![WindowId(21), WindowId(22)],
+        vec![WindowId(19), WindowId(21), WindowId(22)],
         "demoted window B must no longer occupy tag 3's fullscreen slot"
     );
 
@@ -2782,5 +2794,8 @@ fn phase6_round3_review_regressions() {
         ),
         "fullscreen window A already owning tag 2 must not be demoted"
     );
-    assert_eq!(visible_ids(fs_ctl.model()), vec![WindowId(20)]);
+    assert_eq!(
+        visible_ids(fs_ctl.model()),
+        vec![WindowId(19), WindowId(20)]
+    );
 }

@@ -592,6 +592,15 @@ impl WorkspaceModel {
                 WindowMode::Minimized { .. } => {}
             }
         }
+        if ws.fullscreen.is_some() {
+            for &id in &ws.floating {
+                if windows.get(&id).is_some_and(|w| w.mode.is_active_pin())
+                    && !ws.above_fullscreen.contains(&id)
+                {
+                    ws.above_fullscreen.push(id);
+                }
+            }
+        }
         if let Some(prev) = saved_focus
             && (ws.owns_slot(prev) || ws.floating.contains(&prev) || ws.fullscreen == Some(prev))
         {

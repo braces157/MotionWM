@@ -1,6 +1,13 @@
 # MotionWM Example Configuration (TOML)
 # Parsed on startup and explicit reload (`motionwm reload` / Alt+Shift+O),
 # strictly outside the animation frame loop.
+# Validate your config and all imports anytime with `motionwm check-config [--path <file>]`.
+
+# Modular config imports (resolved relative to this file; applied before keys in this file
+# so overrides here always win). Tables deep-merge, [[rules]]/[[workspaces]] concatenate,
+# and scalar arrays replace. Missing literal `imports` error; `optional_imports` skip silently.
+# imports = ["theme.toml", "rules/*.toml"]
+# optional_imports = ["local.toml"]
 
 [layout]
 # How the desktop as a whole behaves:
@@ -302,10 +309,30 @@ action = "ignore"
 # mode = "vertical_stack"
 
 # Shortcuts for both styles. Those of one style count more, see below.
+# Supports keyboard keys (including Grave/`~`, Numpad0..9, Delete, Home/End, Comma/Period),
+# mouse buttons (MouseLeft, MouseRight, MouseMiddle, MouseBack/XButton1, MouseForward/XButton2),
+# and scroll wheel (WheelUp, WheelDown, WheelLeft, WheelRight) with Win, Alt, or Ctrl.
 # [bindings]
 # "Win+Alt+D" = "mode panes"
 # With the dev workspace defined above, open a terminal there.
 # "Win+Alt+T" = "focus --workspace dev ; launch wt.exe -w new"
+# "Win+Grave" = "toggle-overview"
+# "Win+Alt+Enter" = "swap-master"
+# "Win+Alt+PageDown" = "send --next-workspace"
+# "Win+Alt+PageUp" = "send --prev-workspace"
+# "Win+Alt+E" = "column --expand"
+# "Win+Home" = "column --first"
+# "Win+End" = "column --last"
+# "Win+Shift+Home" = "column --move-first"
+# "Win+Shift+End" = "column --move-last"
+# "Alt+Grave" = "focus --recent-window"
+# "Win+Alt+C" = "center-window"
+# "Win+Shift+Left" = "move --monitor-direction left"
+# "Win+Shift+Right" = "move --monitor-direction right"
+# "Win+MouseMiddle" = "close"
+# "Win+MouseBack" = "focus --recent-workspace"
+# "Ctrl+Alt+WheelUp" = "focus --prev-workspace"
+# "Ctrl+Alt+WheelDown" = "focus --next-workspace"
 # "Win+Alt+F5" = "save-layout"
 # "Win+Alt+F6" = "load-layout"
 # "Win+Alt+F7" = "move-workspace --monitor 0"

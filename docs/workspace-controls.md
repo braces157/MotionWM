@@ -86,7 +86,8 @@ Use the TOML editor for multiline strings, quoted table names and quoted or dott
 - **Automatic layouts** use `[[auto_layouts]]` entries. Each specifies `workspace`, `min_tiles`, `mode` and optionally `monitor`. The highest matching threshold wins. At equal thresholds, the monitor-specific entry wins. A group counts as one tile. Below all thresholds, the configured workspace layout applies. Picking a layout manually overrides these rules until `layout auto`.
 - **Pointer focus** follows the cursor over managed windows when `focus_follows_cursor = true` in `[layout]`. It is off by default. **Empty workspaces** keep the configured starting count by default. With `persistent_empty_workspaces = false`, trailing unused workspaces collapse down to the active or highest occupied number, with a minimum of one. With the [style of Niri](scrolling.md#workspaces), there is always one empty workspace at the end instead.
 - **Shortcuts** can differ between the two styles. **Settings → Shortcuts** shows those of the style that you choose at the top. Click one and press the new keys. Backspace takes the shortcut away, and Escape leaves it as it was. If the keys already do something else, that loses them. The file has a list for each style, `[hyprland.bindings]` and `[niri.bindings]`. They count more than `[bindings]`, which is for both.
-- **Bindings** use chords such as `"Win+Alt+D" = "mode panes"` under one of these. Use `unbind` to pass a shortcut to Windows. Global bindings require at least one of Win, Ctrl or Alt. Shift is optional. Keys include letters, digits, arrows, F1 through F24, brackets, plus, minus, Enter, Tab, Space, Backspace, PageUp and PageDown. Together with Win, there are also WheelUp, WheelDown, WheelLeft and WheelRight for the wheel of the mouse.
+- **Bindings** use chords such as `"Win+Alt+D" = "mode panes"` under one of these. Use `unbind` to pass a shortcut to Windows. Global bindings require at least one of Win, Ctrl or Alt. Shift is optional. Keys include letters, digits, `Numpad0`–`Numpad9`, arrows, `F1`–`F24`, `Grave` (`` ` `` / `~`), brackets, punctuation (`Comma`, `Period`, `Slash`, `Semicolon`, `Quote`, `Backslash`), `Plus`/`Equal`, `Minus`, `Enter`, `Tab`, `Space`, `Backspace`, `Insert`, `Delete`, `Home`, `End`, `PageUp`, `PageDown`, mouse buttons (`MouseLeft`, `MouseRight`, `MouseMiddle`, `MouseBack`/`XButton1`, `MouseForward`/`XButton2`), and wheel directions (`WheelUp`, `WheelDown`, `WheelLeft`, `WheelRight`).
+- **Modular imports** let you split `config.toml` across files using top-level `imports = ["theme.toml", "rules/*.toml"]` (errors on missing literal files, warns on empty globs) and `optional_imports = ["local.toml"]` (skips missing files silently). Tables deep-merge, `[[rules]]`/`[[workspaces]]`/`[[scratchpads]]`/`[[auto_layouts]]` concatenate, scalar arrays replace, and values in the root `config.toml` always take precedence. Validate everything with `motionwm check-config [--path <file>]`.
 - **Modes** use tables such as `[modes.panes]`. Single keys are allowed here. Escape and Alt + Tab leave the mode. Unmapped plain keys are consumed while in a mode. Use `mode default` to exit or `mode resize` for built-in resizing. Alt + Tab and the emergency exit **Alt + Shift + Q** are reserved.
 
 ## Appearance and window compatibility
@@ -138,18 +139,27 @@ Use the commands below as binding values. On the bar WebSocket, prefix them with
 | Command | Effect |
 | --- | --- |
 | `focus --workspace 3`, `focus --recent-workspace` | Switch workspace |
+| `focus --next`, `focus --prev` | Cycle focus across all focusable windows (tiled and floating) on the active workspace |
+| `focus --recent-window` (or `focus --last-window`) | Toggle focus back to the previously focused window on the active workspace |
 | `focus --toggle-floating` | Switch focus between the tiled and floating windows |
 | `focus --next-floating`, `focus --prev-floating` | Cycle focus across the floating windows on the active workspace |
 | `focus --next-workspace`, `focus --prev-workspace` | Go to the next or the previous workspace |
 | `move --workspace 3`, `send --workspace 3` | Move with or without following |
 | `move --next-workspace`, `move --prev-workspace` | Take the window to the next or the previous workspace |
+| `send --next-workspace`, `send --prev-workspace` | Send the window to the next or the previous workspace without following |
 | `focus --direction left`, `move --direction left`, `swap --direction left` | Navigate, move or swap (from a float, directional focus checks other floats first, including overlapping and co-centered ones) |
+| `focus --monitor 0`, `focus --next-monitor`, `focus --prev-monitor`, `focus --monitor-direction left` | Focus another monitor's active workspace directly |
+| `move --monitor 0`, `move --next-monitor`, `move --prev-monitor`, `move --monitor-direction right` | Move the focused window directly to another monitor's active workspace and follow |
+| `send --monitor 0`, `send --next-monitor`, `send --prev-monitor`, `send --monitor-direction right` | Send the focused window directly to another monitor's active workspace without following |
+| `swap-master` | Swap the focused tiled window with the master (first) slot |
 | `stack --direction left`, `cycle-stack next`, `cycle-stack previous`, `unstack` | Manage a group |
 | `preselect up`, `preselect cancel` | Choose or cancel the next split |
 | `layout grid`, `layout next`, `layout previous`, `layout auto` | Select a layout or resume automatic selection |
 | `resize --width 5`, `resize --height -5`, `resize --height step`, `resize --width +100px` | Adjust tiled or floating window size in percentage points, DPI-scaled logical pixels, or by `tiled_resize_step` / `floating_resize_step` (fallback `resize_step_percent`) |
 | `resize --width next`, `resize --width previous`, `resize --height next`, `resize --height previous` | Cycle tiled or floating window size through `tiled_resize_presets` / `floating_resize_presets` |
-| `column --width next`, `column --width 40%`, `column --fill`, `column --center`, `column --tabbed` | Change a [scrolling column](scrolling.md); `next`/`previous` also cycle floating widths and non-scrolling tiled presets when configured |
+| `column --width next`, `column --width 40%`, `column --fill` (or `column --maximize`), `column --expand`, `column --center`, `column --tabbed` | Change a [scrolling column](scrolling.md); `expand` grows into remaining viewport space without pushing visible neighbors off-screen; `next`/`previous` also cycle floating widths and non-scrolling tiled presets when configured |
+| `column --first`, `column --last`, `column --move-first`, `column --move-last` | Focus or move the focused column to the first or last position on a scrolling strip |
+| `center-window` (or `center-floating`) | Re-center the focused floating window inside the monitor's usable work area |
 | `toggle-monocle` | Toggle [monocle mode](#monocle-mode) on the active workspace in Hyprland style; in Niri style, exits monocle only if already active |
 | `toggle-overview` | [See all workspaces](#see-all-workspaces), or go back |
 

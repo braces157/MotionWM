@@ -234,6 +234,10 @@ impl LiveSession {
                     ManagerCommand::SwitchWorkspace { monitor, workspace }
                 })
             }
+            ManagerCommand::SendStepWorkspace { monitor, forward } if is_open => {
+                let (monitor, workspace) = to(monitor, forward)?;
+                Some(ManagerCommand::SendToWorkspace { monitor, workspace })
+            }
             _ => Some(command),
         }
     }

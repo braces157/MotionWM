@@ -677,17 +677,26 @@ impl HookState {
         (decision, input.or(inferred_alt_input))
     }
 
-    /// Whether the next click could take hold of a window, or the wheel could move something.
+    /// Whether the next click could take hold of a window, match a mouse shortcut,
+    /// or let the wheel move something.
     fn wants_mouse(&self, now: u32, is_down: impl Fn(u16) -> bool) -> bool {
         // Windows notes the key only after the hook, and nobody may have seen its release.
         let is_new = |(time, down)| down && now.wrapping_sub(time) <= WIN_SNAPSHOT_GRACE_MS;
+        let win_active =
+            self.router.win_down() && (self.win.last_hook.is_some_and(is_new) || is_down(vk::LWIN));
+        let mod_active = |keys: [u16; 3]| {
+            keys.into_iter()
+                .any(|k| self.router.is_held(k) && (self.modifiers.is_fresh(k, now) || is_down(k)))
+        };
+        let held_mask = u8::from(win_active)
+            | (u8::from(mod_active([vk::SHIFT, vk::LSHIFT, vk::RSHIFT])) << 1)
+            | (u8::from(mod_active([vk::ALT, vk::LALT, vk::RALT])) << 2)
+            | (u8::from(mod_active([vk::CTRL, vk::LCTRL, vk::RCTRL])) << 3);
+
         self.router.owns_a_button()
             || self.router.in_overview()
-            || (self.router.win_down()
-                && (self.router.grabs_windows()
-                    || self.router.binds_wheel()
-                    || !self.displays.is_empty())
-                && (self.win.last_hook.is_some_and(is_new) || is_down(vk::LWIN)))
+            || (win_active && (self.router.grabs_windows() || !self.displays.is_empty()))
+            || self.router.binds_mouse_for(held_mask)
     }
 
     /// The wheel turns. Returns the key that this stands for and how often it goes down, unless
@@ -736,17 +745,25 @@ pub(super) fn route_button(ev: KeyEvent, at: (i32, i32), time: u32) -> bool {
         if !state.router.owns_button(ev.vk) {
             return false;
         }
+    } else if !state.wants_mouse(time, is_key_physically_down) {
+        return false;
     } else if !state.router.holds_window() {
-        let Some(window) = window_to_grab(&state.windows, at) else {
+        if state.router.would_grab_button(ev.vk) {
+            let Some(window) = window_to_grab(&state.windows, at) else {
+                return false;
+            };
+            let resizes = ev.vk == vk::RBUTTON;
+            let grab = Grab {
+                window,
+                at,
+                resizes,
+            };
+            state.router.aim_at(Some(grab));
+        } else if state.router.has_configured_button_binding(ev.vk) {
+            state.router.aim_at(None);
+        } else {
             return false;
-        };
-        let resizes = ev.vk == vk::RBUTTON;
-        let grab = Grab {
-            window,
-            at,
-            resizes,
-        };
-        state.router.aim_at(Some(grab));
+        }
     }
     let answer = state.route_physical(ev, time, is_key_physically_down);
     HOLDS_WINDOW.store(state.router.holds_window(), Ordering::Release);
@@ -1281,6 +1298,7 @@ impl KeyboardHookGuard {
             && let Some(state) = guard.as_mut()
         {
             state.router.finish_mode(change);
+            wake(state.hook_thread);
         }
     }
 
@@ -1291,7 +1309,11 @@ impl KeyboardHookGuard {
         let Some(state) = guard.as_mut() else {
             return false;
         };
-        state.router.disable_binding_mode(name)
+        let changed = state.router.disable_binding_mode(name);
+        if changed {
+            wake(state.hook_thread);
+        }
+        changed
     }
 
     pub fn mode_snapshot() -> ((bool, Option<usize>), Option<String>) {
@@ -1338,7 +1360,18 @@ impl KeyboardHookGuard {
         cfg: &crate::config::MotionConfig,
         bindings: crate::input::Bindings,
     ) -> Result<(), &'static str> {
-        self.with_running_router(|router| router.install_bindings(cfg, bindings))
+        let mut guard = KEYBOARD_STATE.lock().map_err(|_| Self::UNAVAILABLE)?;
+        let state = guard.as_mut().ok_or(Self::UNAVAILABLE)?;
+        if self
+            .worker
+            .as_ref()
+            .is_none_or(|worker| worker.is_finished())
+        {
+            return Err(Self::UNAVAILABLE);
+        }
+        state.router.install_bindings(cfg, bindings);
+        wake(state.hook_thread);
+        Ok(())
     }
 
     pub(crate) fn request_stop(&self) {
@@ -1565,6 +1598,53 @@ mod tests {
         assert!(state.wants_mouse(110, |_| true));
         assert_eq!(turn(&mut state, 120, 0), Some((vk::WHEEL_UP, 1)));
         assert_eq!(turn(&mut state, -120, 0), None);
+    }
+
+    #[test]
+    fn mouse_hook_activates_only_for_matching_non_win_modifiers_and_consumed_buttons() {
+        let mut state = hook();
+        let cfg = crate::config::MotionConfig::from_toml_str(
+            r#"
+            [input]
+            drag_with_win = false
+
+            [bindings]
+            "Alt+WheelUp" = "focus --prev-workspace"
+            "Ctrl+Alt+MouseBack" = "focus --recent-workspace"
+            "#,
+        )
+        .unwrap();
+        state.router.configure(&cfg).unwrap();
+
+        // Idle: mouse hook stays off.
+        assert!(!state.wants_mouse(100, |_| false));
+
+        // Plain Alt activates mouse hook (matches Alt+WheelUp).
+        state.route_physical(down(vk::LALT), 100, |_| false);
+        assert!(state.wants_mouse(110, |k| k == vk::LALT));
+        // Missed Alt release over UIPI does not leave the mouse hook stuck after grace window.
+        assert!(!state.wants_mouse(9_000, |_| false));
+        assert_eq!(
+            state.turn_wheel((false, 120), (0, 0), 120),
+            Some((vk::WHEEL_UP, 1))
+        );
+
+        // Ctrl+Alt activates Ctrl+Alt+MouseBack; releasing modifiers while XButton1 is still held
+        // keeps wants_mouse true until XButton1 is released.
+        state.route_physical(down(vk::LCTRL), 130, |k| k == vk::LALT || k == vk::LCTRL);
+        assert!(state.wants_mouse(140, |k| k == vk::LALT || k == vk::LCTRL));
+        let (press, _) =
+            state.route_physical(down(vk::XBUTTON1), 150, |k| k == vk::LALT || k == vk::LCTRL);
+        assert!(press.consume(true));
+        assert!(state.router.owns_button(vk::XBUTTON1));
+
+        state.route_physical(up(vk::LCTRL), 160, |k| k == vk::LALT);
+        state.route_physical(up(vk::LALT), 170, |_| false);
+        assert!(state.wants_mouse(5_000, |_| false));
+        let (release, _) = state.route_physical(up(vk::XBUTTON1), 5_000, |_| false);
+        assert_eq!(release.action, InputAction::Consume);
+        assert!(!state.router.owns_a_button());
+        assert!(!state.wants_mouse(5_001, |_| false));
     }
 
     #[test]

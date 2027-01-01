@@ -57,8 +57,14 @@ pub enum ColumnChange {
     Width(u8),
     /// The whole display, or back to the width before.
     Fill,
+    /// Grow into the remaining viewport space not occupied by other fully visible columns.
+    Expand,
     Center,
     ToggleTabbed,
+    FocusFirst,
+    FocusLast,
+    MoveFirst,
+    MoveLast,
 }
 
 /// How the strip of a workspace behaves.
@@ -906,10 +912,25 @@ impl AuthoritativeWorkspace {
     }
 
     fn change_column(&mut self, change: ColumnChange, widths: &[u16]) {
+        if matches!(change, ColumnChange::FocusFirst | ColumnChange::FocusLast) {
+            let columns = self.columns();
+            let target = if change == ColumnChange::FocusFirst {
+                columns.first()
+            } else {
+                columns.last()
+            };
+            if let Some(col) = target.cloned() {
+                let id = self.last_used_in(col);
+                self.set_focus(Some(id));
+                let _ = self.dwindle.set_focus(id);
+            }
+            return;
+        }
         let Some(index) = self.focused_tile() else {
             return;
         };
-        let head = self.column_of(index).start;
+        let col = self.column_of(index);
+        let head = col.start;
         let width = self.equal_tiles[head].width;
         let now = width.share_or(self.strip.share);
         match change {
@@ -939,7 +960,22 @@ impl AuthoritativeWorkspace {
                     self.set_share(head, i32::from(share));
                 }
             }
-            ColumnChange::ToggleTabbed => {}
+            ColumnChange::MoveFirst => {
+                if col.start > 0 {
+                    self.equal_tiles[0..col.end].rotate_right(col.len());
+                    self.follow_order();
+                }
+            }
+            ColumnChange::MoveLast => {
+                if col.end < self.equal_tiles.len() {
+                    self.equal_tiles[col.start..].rotate_left(col.len());
+                    self.follow_order();
+                }
+            }
+            ColumnChange::Expand
+            | ColumnChange::ToggleTabbed
+            | ColumnChange::FocusFirst
+            | ColumnChange::FocusLast => {}
         }
     }
 }
@@ -1172,6 +1208,9 @@ impl WorkspaceModel {
 
     /// The workspace that has the focus, if it scrolls and nothing fills the display.
     fn focused_strip(&mut self) -> Option<&mut AuthoritativeWorkspace> {
+        if self.is_special_focused() {
+            return None;
+        }
         let mon = &mut self.monitors[self.focused_monitor];
         let ws = &mut mon.workspaces[mon.active_workspace];
         (ws.scrolls() && ws.fullscreen.is_none()).then_some(ws)
@@ -1234,11 +1273,68 @@ impl WorkspaceModel {
     /// `tiled_resize_presets` is configured).
     pub fn change_column(&mut self, change: ColumnChange) {
         if matches!(change, ColumnChange::ToggleTabbed) {
+            if self.is_special_focused() {
+                return;
+            }
             let mon = &mut self.monitors[self.focused_monitor];
             let (usable, gap) = (mon.usable_rect, mon.inner_gap_px);
             let ws = &mut mon.workspaces[mon.active_workspace];
             if ws.scrolls() && ws.fullscreen.is_none() {
                 ws.toggle_column_tabbed(usable, gap);
+            }
+            return;
+        }
+        if matches!(change, ColumnChange::Expand) {
+            if self.is_special_focused() {
+                return;
+            }
+            let mon_idx = self.focused_monitor;
+            let (usable, gap) = (
+                self.monitors[mon_idx].usable_rect,
+                self.monitors[mon_idx].inner_gap_px,
+            );
+            let ws_idx = self.monitors[mon_idx].active_workspace;
+            let ws = &self.monitors[mon_idx].workspaces[ws_idx];
+            if !ws.scrolls() || ws.fullscreen.is_some() {
+                return;
+            }
+            let (from, to) = usable.span(ws.strip.axis);
+            let space = to - from;
+            if space <= 0 {
+                return;
+            }
+            let Some(index) = ws.focused_tile() else {
+                return;
+            };
+            let columns = ws.lay_columns(&self.windows, space, gap);
+            let Some(i) = columns.iter().position(|c| c.tiles.contains(&index)) else {
+                return;
+            };
+            let head = columns[i].tiles.start;
+            let view_start = ws.scroll_for(&columns, space);
+            let view_end = view_start + space;
+            let mut others_len = 0i32;
+            let mut others_count = 0i32;
+            for (idx, col) in columns.iter().enumerate() {
+                if idx != i && col.start >= view_start && col.end() <= view_end {
+                    others_len += col.length;
+                    others_count += 1;
+                }
+            }
+            let available = space - others_len - others_count * gap;
+            let target_len = available.max(columns[i].length).min(space);
+            let mut share =
+                share_of(target_len, space, gap).clamp(i32::from(NARROWEST), i32::from(WHOLE));
+            while share > i32::from(NARROWEST)
+                && (i64::from(space + gap) * i64::from(share) / i64::from(WHOLE)) as i32 - gap
+                    > target_len
+            {
+                share -= 1;
+            }
+            let ws = &mut self.monitors[mon_idx].workspaces[ws_idx];
+            ws.set_share(head, share);
+            if others_count > 0 && ws.view.centered == ws.focused_window {
+                ws.view.centered = None;
             }
             return;
         }

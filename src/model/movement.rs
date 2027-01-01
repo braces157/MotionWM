@@ -490,6 +490,101 @@ impl WorkspaceModel {
         Ok(())
     }
 
+    /// Cycles focus deterministically across all focusable windows (tiled slots followed by
+    /// floating windows) on the active workspace (or focused special workspace).
+    pub fn cycle_focus_window(&mut self, reverse: bool) -> Result<(), ModelError> {
+        if self.paused {
+            return Ok(());
+        }
+        let special = self.is_special_focused();
+        let monitor = self.focused_monitor;
+        let ws_idx = self.monitors[monitor].active_workspace;
+        let ws = if special {
+            &self.scratchpad.special.workspace
+        } else {
+            &self.monitors[monitor].workspaces[ws_idx]
+        };
+        if ws.fullscreen.is_some() {
+            return Ok(());
+        }
+        let mut order: Vec<WindowId> = ws
+            .equal_tiles
+            .iter()
+            .map(|t| t.id)
+            .filter(|&id| ws.can_focus(&self.windows, id))
+            .collect();
+        order.extend(ws.focusable_floats(&self.windows));
+        if order.is_empty() {
+            return Ok(());
+        }
+        let target = if let Some(idx) = ws
+            .focused_window
+            .and_then(|id| order.iter().position(|&w| w == id))
+        {
+            if order.len() == 1 {
+                return Ok(());
+            }
+            if reverse {
+                order[(idx + order.len() - 1) % order.len()]
+            } else {
+                order[(idx + 1) % order.len()]
+            }
+        } else if reverse {
+            *order.last().unwrap()
+        } else {
+            order[0]
+        };
+        let ws = if special {
+            &mut self.scratchpad.special.workspace
+        } else {
+            &mut self.monitors[monitor].workspaces[ws_idx]
+        };
+        ws.select_member(target);
+        ws.set_focus(Some(target));
+        if ws.mode == LayoutMode::Dwindle {
+            let _ = ws.dwindle.set_focus(target);
+        }
+        Ok(())
+    }
+
+    /// Focuses the previously focused focusable window on the active workspace (or focused
+    /// special workspace), toggling between the two most recently focused windows.
+    pub fn focus_recent_window(&mut self) -> Result<(), ModelError> {
+        if self.paused {
+            return Ok(());
+        }
+        let special = self.is_special_focused();
+        let monitor = self.focused_monitor;
+        let ws_idx = self.monitors[monitor].active_workspace;
+        let ws = if special {
+            &self.scratchpad.special.workspace
+        } else {
+            &self.monitors[monitor].workspaces[ws_idx]
+        };
+        if ws.fullscreen.is_some() {
+            return Ok(());
+        }
+        let current = ws.focused_window;
+        let Some(target) = ws.recent_focus.iter().copied().find(|&id| {
+            Some(id) != current
+                && (ws.tiling_contains(id) || ws.floating.contains(&id))
+                && ws.can_focus(&self.windows, id)
+        }) else {
+            return Ok(());
+        };
+        let ws = if special {
+            &mut self.scratchpad.special.workspace
+        } else {
+            &mut self.monitors[monitor].workspaces[ws_idx]
+        };
+        ws.select_member(target);
+        ws.set_focus(Some(target));
+        if ws.mode == LayoutMode::Dwindle {
+            let _ = ws.dwindle.set_focus(target);
+        }
+        Ok(())
+    }
+
     pub fn focus_direction(&mut self, direction: Direction) -> Result<(), ModelError> {
         self.focus_direction_from(direction, None)
     }
@@ -1058,12 +1153,62 @@ impl WorkspaceModel {
         self.move_or_swap(direction, false)
     }
 
+    /// Swaps the focused tiled window with the master (first) slot, or with the next
+    /// slot if the focused window is already in the master slot.
+    pub fn swap_master(&mut self) -> Result<(), ModelError> {
+        let focused = self.focused_window().ok_or(LayoutError::NoFocusedWindow)?;
+        let managed = self
+            .window(focused)
+            .copied()
+            .ok_or(LayoutError::WindowNotFound(focused))?;
+        if managed.mode != WindowMode::Tiling {
+            return Ok(());
+        }
+        let ws = if self.scratchpad.is_in_special(focused) {
+            &mut self.scratchpad.special.workspace
+        } else {
+            let mon = &mut self.monitors[managed.monitor];
+            &mut mon.workspaces[mon.active_workspace]
+        };
+        if ws.fullscreen.is_some() || ws.equal_tiles.len() < 2 {
+            return Ok(());
+        }
+        let Some(from) = ws.index_of(focused) else {
+            return Ok(());
+        };
+        let to = if from == 0 {
+            if ws.scrolls() {
+                let col_end = ws.column_of(0).end;
+                if col_end < ws.equal_tiles.len() {
+                    col_end
+                } else {
+                    1
+                }
+            } else if ws.mode == LayoutMode::Deck {
+                ws.deck_active().and_then(|id| ws.index_of(id)).unwrap_or(1)
+            } else {
+                1
+            }
+        } else {
+            0
+        };
+        let a = ws.equal_tiles[from].id;
+        let b = ws.equal_tiles[to].id;
+        ws.equal_tiles[from].id = b;
+        ws.equal_tiles[to].id = a;
+        let _ = ws.dwindle.swap(a, b);
+        ws.set_focus(Some(focused));
+        let _ = ws.dwindle.set_focus(focused);
+        Ok(())
+    }
+
     fn move_or_swap(&mut self, direction: Direction, promote: bool) -> Result<(), ModelError> {
         let focused = self.focused_window().ok_or(LayoutError::NoFocusedWindow)?;
         let monitor = self.focused_monitor;
         let usable = self.monitors[monitor].usable_rect;
         let managed = self
             .window(focused)
+            .copied()
             .ok_or(LayoutError::WindowNotFound(focused))?;
         match managed.mode {
             WindowMode::Tiling => {}
@@ -1495,7 +1640,29 @@ impl WorkspaceModel {
         Ok(migrated)
     }
 
-    pub(super) fn adjacent_monitor(&self, from: usize, direction: Direction) -> Option<usize> {
+    pub(crate) fn target_monitor(&self, target: crate::commands::MonitorTarget) -> Option<usize> {
+        use crate::commands::MonitorTarget;
+        match target {
+            MonitorTarget::Index(idx) => (idx < self.monitors.len()).then_some(idx),
+            MonitorTarget::Direction(direction) => {
+                self.adjacent_monitor(self.focused_monitor, direction)
+            }
+            MonitorTarget::Step { forward } => {
+                let count = self.monitors.len();
+                if count < 2 {
+                    return None;
+                }
+                let cur = self.focused_monitor;
+                Some(if forward {
+                    (cur + 1) % count
+                } else {
+                    (cur + count - 1) % count
+                })
+            }
+        }
+    }
+
+    pub(crate) fn adjacent_monitor(&self, from: usize, direction: Direction) -> Option<usize> {
         let src = self.monitors[from].spec.monitor_rect;
         self.monitors
             .iter()

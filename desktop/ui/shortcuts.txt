@@ -37,13 +37,20 @@ both | Win+Alt+[ | cycle-stack previous | Previous window of the group
 both | Win+Alt+U | unstack | Out of the group
 both | Win+Alt+W | column --width next | Wider column, one step
 both | Win+Alt+Shift+W | column --width previous | Narrower column, one step
-both | Win+Alt+F | column --fill | Column over the whole display, and back
+both | Win+Alt+F | column --fill | Maximize column across the display, and back
 both | Win+Alt+C | column --center | Column in the middle
 both | Win+Alt+T | column --tabbed | Tab or split the focused column
+both | Win+Alt+Enter | swap-master | Swap window with the master slot
+both | Alt+Comma | focus --prev-monitor | Focus the previous monitor
+both | Alt+Period | focus --next-monitor | Focus the next monitor
+both | Alt+Shift+Comma | move --prev-monitor | Move the window to the previous monitor
+both | Alt+Shift+Period | move --next-monitor | Move the window to the next monitor
 both | Win+PageDown | focus --next-workspace | Next workspace
 both | Win+PageUp | focus --prev-workspace | Previous workspace
 both | Win+Shift+PageDown | move --next-workspace | Take the window to the next workspace
 both | Win+Shift+PageUp | move --prev-workspace | Take the window to the previous workspace
+both | Win+Alt+PageDown | send --next-workspace | Send the window to the next workspace
+both | Win+Alt+PageUp | send --prev-workspace | Send the window to the previous workspace
 both | Win+Backspace | focus --recent-workspace | Back to the last workspace
 both | Win+O | toggle-overview | Show all workspaces
 both | Alt+J | jump-window | Jump directly to any visible window with labels

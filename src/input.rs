@@ -16,6 +16,9 @@ pub use wheel::{Wheel, WheelArea};
 pub mod vk {
     pub const LBUTTON: u16 = 0x01;
     pub const RBUTTON: u16 = 0x02;
+    pub const MBUTTON: u16 = 0x04;
+    pub const XBUTTON1: u16 = 0x05;
+    pub const XBUTTON2: u16 = 0x06;
     pub const LWIN: u16 = 0x5B;
     pub const RWIN: u16 = 0x5C;
     pub const SHIFT: u16 = 0x10;
@@ -33,10 +36,14 @@ pub mod vk {
     pub const SPACE: u16 = 0x20;
     pub const PAGE_UP: u16 = 0x21;
     pub const PAGE_DOWN: u16 = 0x22;
+    pub const END: u16 = 0x23;
+    pub const HOME: u16 = 0x24;
     pub const LEFT: u16 = 0x25;
     pub const UP: u16 = 0x26;
     pub const RIGHT: u16 = 0x27;
     pub const DOWN: u16 = 0x28;
+    pub const INSERT: u16 = 0x2D;
+    pub const DELETE: u16 = 0x2E;
     pub const KEY_0: u16 = 0x30;
     pub const KEY_1: u16 = 0x31;
     pub const KEY_2: u16 = 0x32;
@@ -67,11 +74,19 @@ pub mod vk {
     pub const KEY_V: u16 = 0x56;
     pub const KEY_W: u16 = 0x57;
     pub const KEY_X: u16 = 0x58;
+    pub const NUMPAD0: u16 = 0x60;
+    pub const NUMPAD9: u16 = 0x69;
+    pub const OEM_1: u16 = 0xBA; // ; / :
+    pub const OEM_PLUS: u16 = 0xBB; // = / +
+    pub const OEM_COMMA: u16 = 0xBC; // , / <
+    pub const OEM_MINUS: u16 = 0xBD; // - / _
+    pub const OEM_PERIOD: u16 = 0xBE; // . / >
+    pub const OEM_2: u16 = 0xBF; // / / ?
     pub const OEM_3: u16 = 0xC0; // ` / ~
     pub const OEM_4: u16 = 0xDB; // [
+    pub const OEM_5: u16 = 0xDC; // \
     pub const OEM_6: u16 = 0xDD; // ]
-    pub const OEM_PLUS: u16 = 0xBB;
-    pub const OEM_MINUS: u16 = 0xBD;
+    pub const OEM_7: u16 = 0xDE; // ' / "
     pub const PACKET: u16 = 0xE7;
     // No keyboard has these. They stand for one step of the wheel of the mouse.
     pub const WHEEL_UP: u16 = 0x97;
@@ -87,11 +102,11 @@ pub mod vk {
     }
 
     /// Of the mouse.
-    pub(super) fn is_button(key: u16) -> bool {
-        matches!(key, LBUTTON | RBUTTON)
+    pub(crate) fn is_button(key: u16) -> bool {
+        matches!(key, LBUTTON | RBUTTON | MBUTTON | XBUTTON1 | XBUTTON2)
     }
 
-    pub(super) fn is_wheel(key: u16) -> bool {
+    pub(crate) fn is_wheel(key: u16) -> bool {
         matches!(key, WHEEL_UP..=WHEEL_RIGHT)
     }
 
@@ -307,6 +322,14 @@ impl Default for HotkeyRouter {
     }
 }
 
+const MOUSE_BUTTONS: [u16; 5] = [
+    vk::LBUTTON,
+    vk::RBUTTON,
+    vk::MBUTTON,
+    vk::XBUTTON1,
+    vk::XBUTTON2,
+];
+
 impl HotkeyRouter {
     pub fn new(resize_step_percent: i32) -> Self {
         Self {
@@ -432,15 +455,54 @@ impl HotkeyRouter {
 
     /// Nobody will see the release of the buttons.
     pub fn forget_buttons(&mut self) {
-        for button in [vk::LBUTTON, vk::RBUTTON] {
+        for button in MOUSE_BUTTONS {
             self.keys[usize::from(button)] = KeyState::Up;
         }
     }
 
     pub fn owns_a_button(&self) -> bool {
-        [vk::LBUTTON, vk::RBUTTON]
-            .iter()
-            .any(|&button| self.owns_button(button))
+        MOUSE_BUTTONS.iter().any(|&button| self.owns_button(button))
+    }
+
+    /// Whether a configured mouse button or wheel shortcut is active for `mods` in the current mode.
+    pub fn binds_mouse_for(&self, mods: u8) -> bool {
+        self.switcher_hold.is_none()
+            && !self.jump_mode
+            && !self.is_held(vk::RWIN)
+            && self.bindings.binds_mouse_for(self.custom_mode, mods)
+    }
+
+    /// Whether pressing `button` with the current modifiers would match an active
+    /// configured mouse binding (excluding `unbind` / `PassThrough`).
+    pub fn has_configured_button_binding(&self, button: u16) -> bool {
+        if !vk::is_button(button)
+            || self.switcher_hold.is_some()
+            || self.jump_mode
+            || self.is_held(vk::RWIN)
+        {
+            return false;
+        }
+        self.is_bound(button, self.modifiers()) == Some(true)
+    }
+
+    /// Whether pressing `button` with the current modifiers would initiate a default `Win+drag`
+    /// grab rather than triggering a custom mouse binding or passing through.
+    pub fn would_grab_button(&self, button: u16) -> bool {
+        if !matches!(button, vk::LBUTTON | vk::RBUTTON)
+            || !self.grabs_windows
+            || self.holds_window()
+            || self.switcher_hold.is_some()
+            || self.jump_mode
+            || self.is_held(vk::RWIN)
+        {
+            return false;
+        }
+        let held = self.modifiers();
+        self.win_down()
+            && !held.shift
+            && !held.alt
+            && !held.ctrl
+            && self.is_bound(button, held).is_none()
     }
 
     /// Whether the release of this mouse button belongs to MotionWM.
@@ -713,6 +775,8 @@ impl HotkeyRouter {
                         | vk::KEY_W
                         | vk::OEM_PLUS
                         | vk::OEM_MINUS
+                        | vk::OEM_COMMA
+                        | vk::OEM_PERIOD
                         | vk::KEY_E
                         | vk::KEY_B
                         | vk::KEY_R
@@ -729,6 +793,8 @@ impl HotkeyRouter {
                         | vk::KEY_W
                         | vk::OEM_PLUS
                         | vk::OEM_MINUS
+                        | vk::OEM_COMMA
+                        | vk::OEM_PERIOD
                 )
             };
         }
@@ -984,7 +1050,9 @@ impl HotkeyRouter {
         let mut action = self.binding(key);
         if matches!(
             action,
-            InputAction::Command(ManagerCommand::StepWorkspace { .. })
+            InputAction::Command(
+                ManagerCommand::StepWorkspace { .. } | ManagerCommand::SendStepWorkspace { .. }
+            )
         ) && !self.may_step(now)
         {
             action = InputAction::Consume;
@@ -1030,11 +1098,26 @@ impl HotkeyRouter {
             return InputAction::PassThrough;
         }
         if vk::is_button(key) {
+            let aim = self.aim.take();
+            // One hand is enough. The app must not notice another button while dragging.
+            if self.holds_window() {
+                return InputAction::Consume;
+            }
+            if self.switcher_hold.is_some() || self.jump_mode {
+                return InputAction::PassThrough;
+            }
+            if let Some(a) = self.configured(key, held) {
+                return a;
+            }
             let is_plain_win = self.win_down() && !shift && !alt && !ctrl;
-            return match self.aim.take() {
-                // One hand is enough. The app must not notice the other button either.
-                _ if self.holds_window() => InputAction::Consume,
-                Some(grab) if is_plain_win && self.grabs_windows => InputAction::Grab(grab),
+            return match aim {
+                Some(grab)
+                    if is_plain_win
+                        && self.grabs_windows
+                        && matches!(key, vk::LBUTTON | vk::RBUTTON) =>
+                {
+                    InputAction::Grab(grab)
+                }
                 _ => InputAction::PassThrough,
             };
         }
@@ -1166,6 +1249,14 @@ impl HotkeyRouter {
                         axis: ResizeAxis::Height,
                         grow: false,
                     }),
+                    vk::OEM_COMMA | vk::OEM_PERIOD => {
+                        InputAction::Command(ManagerCommand::TargetMonitor {
+                            target: crate::commands::MonitorTarget::Step {
+                                forward: key == vk::OEM_PERIOD,
+                            },
+                            action: crate::commands::MonitorAction::MoveAndFollow,
+                        })
+                    }
                     vk::KEY_E => {
                         self.change_mode(bindings::Mode::Resize);
                         InputAction::Consume
@@ -1194,6 +1285,14 @@ impl HotkeyRouter {
                     axis: ResizeAxis::Width,
                     grow: false,
                 }),
+                vk::OEM_COMMA | vk::OEM_PERIOD => {
+                    InputAction::Command(ManagerCommand::TargetMonitor {
+                        target: crate::commands::MonitorTarget::Step {
+                            forward: key == vk::OEM_PERIOD,
+                        },
+                        action: crate::commands::MonitorAction::Focus,
+                    })
+                }
                 _ => InputAction::PassThrough,
             };
         }
@@ -1279,6 +1378,15 @@ impl HotkeyRouter {
                 }
                 if key == vk::SPACE {
                     return InputAction::Command(ManagerCommand::ToggleSpecialWorkspace);
+                }
+                if key == vk::RETURN {
+                    return InputAction::Command(ManagerCommand::SwapMaster);
+                }
+                if matches!(key, vk::PAGE_UP | vk::PAGE_DOWN) {
+                    return InputAction::Command(ManagerCommand::SendStepWorkspace {
+                        monitor: None,
+                        forward: key == vk::PAGE_DOWN,
+                    });
                 }
             }
             if shift && key == vk::SPACE {

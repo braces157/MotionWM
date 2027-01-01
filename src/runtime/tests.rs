@@ -1121,6 +1121,28 @@ mod live {
     }
 
     #[test]
+    fn checked_reload_expands_modular_imports() {
+        use sha2::{Digest, Sha256};
+
+        let dir =
+            std::env::temp_dir().join(format!("motionwm-reload-imports-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let child = dir.join("gaps.toml");
+        let root = dir.join("config.toml");
+        std::fs::write(&child, "[gaps]\ninner_logical_px = 18\n").unwrap();
+        let root_text = "imports = [\"gaps.toml\"]\n";
+        std::fs::write(&root, root_text).unwrap();
+        let req = IpcRequest::ReloadChecked {
+            path: root.clone(),
+            sha256: crate::hex_bytes(&Sha256::digest(root_text.as_bytes())),
+        };
+        let prepared = reload_config(Some(&root), &req).expect("checked reload resolves imports");
+        assert_eq!(prepared.config.gaps.inner_logical_px, 18);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn reload_waits_until_windows_reports_the_requested_frame() {
         let fp = HandleFingerprint { hwnd: 41, pid: 22 };
         let target = Rect::new(0, 0, 1200, 600);

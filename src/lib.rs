@@ -1,6 +1,7 @@
 pub mod commands;
 pub mod compat_ws;
 pub mod config;
+pub(crate) mod config_imports;
 pub mod controller;
 pub mod displays;
 pub mod input;

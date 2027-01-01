@@ -1345,6 +1345,10 @@ impl CompatCommand {
                                 takes_window: false,
                                 ..
                             }
+                            | M::TargetMonitor {
+                                action: crate::commands::MonitorAction::Focus,
+                                ..
+                            }
                             | M::SaveLayout
                             | M::LoadLayout,
                     )
@@ -1360,6 +1364,52 @@ pub fn parse_compat_command(args: &[&str]) -> Option<CompatCommand> {
         ["move-workspace", "--monitor", n] => Some(Direct(M::MoveWorkspace {
             monitor: n.parse().ok()?,
         })),
+        [verb @ ("send" | "move" | "focus"), "--monitor", m] => {
+            use crate::commands::{MonitorAction, MonitorTarget};
+            let action = match *verb {
+                "send" => MonitorAction::Send,
+                "move" => MonitorAction::MoveAndFollow,
+                _ => MonitorAction::Focus,
+            };
+            Some(Direct(M::TargetMonitor {
+                target: MonitorTarget::Index(m.parse().ok()?),
+                action,
+            }))
+        }
+        [
+            verb @ ("send" | "move" | "focus"),
+            step @ ("--next-monitor" | "--prev-monitor" | "--previous-monitor"),
+        ] => {
+            use crate::commands::{MonitorAction, MonitorTarget};
+            let action = match *verb {
+                "send" => MonitorAction::Send,
+                "move" => MonitorAction::MoveAndFollow,
+                _ => MonitorAction::Focus,
+            };
+            Some(Direct(M::TargetMonitor {
+                target: MonitorTarget::Step {
+                    forward: *step == "--next-monitor",
+                },
+                action,
+            }))
+        }
+        [
+            verb @ ("send" | "move" | "focus"),
+            "--monitor-direction",
+            dir,
+        ] => {
+            use crate::commands::{MonitorAction, MonitorTarget};
+            let action = match *verb {
+                "send" => MonitorAction::Send,
+                "move" => MonitorAction::MoveAndFollow,
+                _ => MonitorAction::Focus,
+            };
+            Some(Direct(M::TargetMonitor {
+                target: MonitorTarget::Direction(serde_json::from_value(json!(dir)).ok()?),
+                action,
+            }))
+        }
+        ["swap-master"] => Some(Direct(M::SwapMaster)),
         ["save-layout"] => Some(Direct(M::SaveLayout)),
         ["load-layout"] => Some(Direct(M::LoadLayout)),
         [
@@ -1398,6 +1448,9 @@ pub fn parse_compat_command(args: &[&str]) -> Option<CompatCommand> {
             window: WindowId(id.strip_prefix("win-")?.parse().ok()?),
         })),
         ["focus", "--recent-workspace"] => Some(Direct(M::RecentWorkspace)),
+        ["focus", "--recent-window" | "--last-window"] => Some(Direct(M::FocusRecentWindow)),
+        ["focus", "--next"] => Some(Direct(M::CycleFocus { reverse: false })),
+        ["focus", "--prev" | "--previous"] => Some(Direct(M::CycleFocus { reverse: true })),
         ["focus", "--toggle-floating"] => Some(Direct(M::ToggleFocusFloating)),
         ["focus", "--next-floating"] => Some(Direct(M::CycleFloating { reverse: false })),
         ["focus", "--prev-floating"] => Some(Direct(M::CycleFloating { reverse: true })),
@@ -1420,19 +1473,32 @@ pub fn parse_compat_command(args: &[&str]) -> Option<CompatCommand> {
             name: (*name).to_owned(),
         }),
         [
-            verb @ ("focus" | "move"),
+            verb @ ("focus" | "move" | "send"),
             next @ ("--next-workspace"
             | "--next-active-workspace"
             | "--prev-workspace"
             | "--prev-active-workspace"),
-        ] => Some(Direct(M::StepWorkspace {
-            monitor: None,
-            forward: next.starts_with("--next"),
-            takes_window: *verb == "move",
+        ] => Some(Direct(if *verb == "send" {
+            M::SendStepWorkspace {
+                monitor: None,
+                forward: next.starts_with("--next"),
+            }
+        } else {
+            M::StepWorkspace {
+                monitor: None,
+                forward: next.starts_with("--next"),
+                takes_window: *verb == "move",
+            }
         })),
-        ["column", "--fill"] => Some(Direct(M::Column(ColumnChange::Fill))),
+        ["column", "--fill" | "--maximize"] => Some(Direct(M::Column(ColumnChange::Fill))),
+        ["column", "--expand"] => Some(Direct(M::Column(ColumnChange::Expand))),
         ["column", "--center"] => Some(Direct(M::Column(ColumnChange::Center))),
         ["column", "--tabbed"] => Some(Direct(M::Column(ColumnChange::ToggleTabbed))),
+        ["column", "--first"] => Some(Direct(M::Column(ColumnChange::FocusFirst))),
+        ["column", "--last"] => Some(Direct(M::Column(ColumnChange::FocusLast))),
+        ["column", "--move-first"] => Some(Direct(M::Column(ColumnChange::MoveFirst))),
+        ["column", "--move-last"] => Some(Direct(M::Column(ColumnChange::MoveLast))),
+        ["center-window" | "center-floating"] => Some(Direct(M::CenterFloating)),
         ["column", "--width", "next"] => Some(Direct(M::Column(ColumnChange::NextWidth))),
         ["column", "--width", "previous"] => Some(Direct(M::Column(ColumnChange::PreviousWidth))),
         ["column", "--width", raw] => {

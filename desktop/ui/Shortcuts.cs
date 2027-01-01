@@ -284,15 +284,27 @@ namespace MotionWM.Desktop
                 case 0x28: return "Down";
                 case 0x21: return "PageUp";
                 case 0x22: return "PageDown";
+                case 0x23: return "End";
+                case 0x24: return "Home";
+                case 0x2D: return "Insert";
+                case 0x2E: return "Delete";
                 case 0x0D: return "Enter";
                 case 0x20: return "Space";
                 case Tab: return "Tab";
                 case Back: return "Backspace";
+                case 0xBA: return "Semicolon";
+                case 0xBC: return "Comma";
+                case 0xBE: return "Period";
+                case 0xBF: return "Slash";
+                case 0xC0: return "Grave";
                 case 0xDB: return "[";
+                case 0xDC: return "Backslash";
                 case 0xDD: return "]";
+                case 0xDE: return "Quote";
                 case 0xBD: return "Minus";
                 case 0xBB: return "Plus";
             }
+            if (key >= 0x60 && key <= 0x69) return "Numpad" + (key - 0x60);
             if (key >= '0' && key <= '9' || key >= 'A' && key <= 'Z') return ((char)key).ToString();
             return key >= 0x70 && key <= 0x87 ? "F" + (key - 0x6F) : null;
         }

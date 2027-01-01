@@ -3023,6 +3023,7 @@ fn classify_transition(
         | ManagerCommand::ResizeStep { .. }
         | ManagerCommand::ResizePx { .. }
         | ManagerCommand::CycleSize { .. }
+        | ManagerCommand::CenterFloating
         | ManagerCommand::DragEdges { .. }
         | ManagerCommand::EndUserDrag => TransitionKind::SmallAdjustment,
         _ => TransitionKind::ReflowOrSwap,

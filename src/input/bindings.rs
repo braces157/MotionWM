@@ -60,22 +60,47 @@ fn chord(text: &str, modal: bool) -> Option<(u8, u16)> {
         "right" => vk::RIGHT,
         "up" => vk::UP,
         "down" => vk::DOWN,
-        "enter" => vk::RETURN,
-        "space" => 32,
+        "enter" | "return" => vk::RETURN,
+        "escape" | "esc" => vk::ESCAPE,
+        "space" => vk::SPACE,
         "tab" => vk::TAB,
         "backspace" => 8,
+        "insert" | "ins" => vk::INSERT,
+        "delete" | "del" => vk::DELETE,
+        "home" => vk::HOME,
+        "end" => vk::END,
         "pageup" => vk::PAGE_UP,
         "pagedown" => vk::PAGE_DOWN,
-        "wheelup" => vk::WHEEL_UP,
-        "wheeldown" => vk::WHEEL_DOWN,
-        "wheelleft" => vk::WHEEL_LEFT,
-        "wheelright" => vk::WHEEL_RIGHT,
+        "mouseleft" | "mousel" => vk::LBUTTON,
+        "mouseright" | "mouser" => vk::RBUTTON,
+        "mousemiddle" | "mousem" => vk::MBUTTON,
+        "mouseback" | "xbutton1" | "mouse4" => vk::XBUTTON1,
+        "mouseforward" | "xbutton2" | "mouse5" => vk::XBUTTON2,
+        "wheelup" | "wheelscrollup" => vk::WHEEL_UP,
+        "wheeldown" | "wheelscrolldown" => vk::WHEEL_DOWN,
+        "wheelleft" | "wheelscrollleft" => vk::WHEEL_LEFT,
+        "wheelright" | "wheelscrollright" => vk::WHEEL_RIGHT,
+        "`" | "grave" | "tilde" | "~" => vk::OEM_3,
         "[" => vk::OEM_4,
         "]" => vk::OEM_6,
-        "minus" => vk::OEM_MINUS,
-        "plus" => vk::OEM_PLUS,
+        "-" | "minus" => vk::OEM_MINUS,
+        "=" | "equal" | "plus" => vk::OEM_PLUS,
+        "," | "comma" => vk::OEM_COMMA,
+        "." | "period" => vk::OEM_PERIOD,
+        "/" | "slash" => vk::OEM_2,
+        ";" | "semicolon" => vk::OEM_1,
+        "'" | "quote" | "apostrophe" => vk::OEM_7,
+        "\\" | "backslash" => vk::OEM_5,
         k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => {
             k.as_bytes()[0].to_ascii_uppercase() as u16
+        }
+        k if k.starts_with("numpad") || k.starts_with("num") => {
+            let digits = k.strip_prefix("numpad").or_else(|| k.strip_prefix("num"))?;
+            if digits.len() == 1 && digits.as_bytes()[0].is_ascii_digit() {
+                vk::NUMPAD0 + u16::from(digits.as_bytes()[0] - b'0')
+            } else {
+                return None;
+            }
         }
         k => {
             0x6f + k
@@ -88,8 +113,6 @@ fn chord(text: &str, modal: bool) -> Option<(u8, u16)> {
     if (!modal && mods & 13 == 0)
         || (code == vk::TAB && mods & 4 != 0)
         || (mods == 6 && code == vk::KEY_Q)
-        // Nobody listens to the wheel without Win.
-        || (vk::is_wheel(code) && mods & 1 == 0)
     {
         return None;
     }
@@ -99,6 +122,38 @@ fn chord(text: &str, modal: bool) -> Option<(u8, u16)> {
 impl Bindings {
     pub(super) fn keys(&self) -> impl Iterator<Item = u16> {
         self.entries.keys().map(|&(_, _, key)| key)
+    }
+
+    pub(crate) fn count(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(crate) fn mouse_count(&self) -> usize {
+        self.entries
+            .keys()
+            .filter(|&&(_, _, key)| vk::is_button(key) || vk::is_wheel(key))
+            .count()
+    }
+
+    pub(super) fn binds_mouse_for(&self, mode: Option<usize>, mods: u8) -> bool {
+        if self.entries.is_empty() {
+            return false;
+        }
+        const MOUSE_KEYS: [u16; 9] = [
+            vk::LBUTTON,
+            vk::RBUTTON,
+            vk::MBUTTON,
+            vk::XBUTTON1,
+            vk::XBUTTON2,
+            vk::WHEEL_UP,
+            vk::WHEEL_DOWN,
+            vk::WHEEL_LEFT,
+            vk::WHEEL_RIGHT,
+        ];
+        MOUSE_KEYS.into_iter().any(|key| {
+            self.find(mode, mods, key)
+                .is_some_and(|b| !matches!(b.action, Action::Send(InputAction::PassThrough)))
+        })
     }
 
     fn find(&self, mode: Option<usize>, mods: u8, key: u16) -> Option<&Binding> {
@@ -744,7 +799,10 @@ mod tests {
             r#""Win+Q"="close"
         "win+q"="unbind""#,
             r#""Win+Q"="unknown""#,
-            r#""Alt+WheelUp"="close""#,
+            r#""Shift+WheelUp"="close""#,
+            r#""MouseMiddle"="close""#,
+            r#""Win+MouseBack"="close"
+        "win+xbutton1"="unbind""#,
             r#""Win+Q"="column --width 5%""#,
         ] {
             assert!(MotionConfig::from_toml_str(&format!("[bindings]\n{text}")).is_err());

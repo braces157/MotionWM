@@ -1,6 +1,5 @@
 use std::fmt;
-use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1385,6 +1384,12 @@ impl ScratchpadRule {
 #[derive(Clone, Eq, PartialEq, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MotionConfig {
+    /// Additional TOML config files or globs merged before this file (missing literal paths fail).
+    #[serde(default)]
+    pub imports: Vec<String>,
+    /// Optional TOML config files or globs merged before this file (missing paths are skipped).
+    #[serde(default)]
+    pub optional_imports: Vec<String>,
     #[serde(default)]
     pub workspaces: Vec<WorkspaceProfile>,
     #[serde(default)]
@@ -1450,6 +1455,16 @@ impl fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
+/// Detailed summary returned by [`MotionConfig::check_file`].
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub struct ConfigCheckReport {
+    pub config: Arc<MotionConfig>,
+    pub imported_files: Vec<PathBuf>,
+    pub warnings: Vec<String>,
+    pub binding_count: usize,
+    pub mouse_binding_count: usize,
+}
+
 /// The live session installs the same rules and bindings that passed validation.
 #[derive(Debug)]
 pub(crate) struct PreparedConfig {
@@ -1469,13 +1484,44 @@ impl PreparedConfig {
     }
 
     pub fn from_toml_str(input: &str) -> Result<Self, ConfigError> {
-        Self::new(toml::from_str(input).map_err(|e| ConfigError::Parse(e.to_string()))?)
+        let cfg: MotionConfig =
+            toml::from_str(input).map_err(|e| ConfigError::Parse(e.to_string()))?;
+        if !cfg.imports.is_empty() || !cfg.optional_imports.is_empty() {
+            return Err(ConfigError::Validation(
+                "config 'imports' and 'optional_imports' require loading from a file path".into(),
+            ));
+        }
+        Self::new(cfg)
+    }
+
+    pub fn from_toml_str_with_base(
+        input: &str,
+        root_path: &Path,
+    ) -> Result<(Self, crate::config_imports::ConfigImportSummary), ConfigError> {
+        let (merged, summary) =
+            crate::config_imports::load_merged_toml_with_root(root_path, input)?;
+        let cfg: MotionConfig = merged
+            .try_into()
+            .map_err(|e| ConfigError::Parse(format!("{}: {e}", root_path.display())))?;
+        Ok((Self::new(cfg)?, summary))
+    }
+
+    pub fn load_file_with_report(
+        path: &Path,
+    ) -> Result<(Self, crate::config_imports::ConfigImportSummary), ConfigError> {
+        let (merged, summary) = crate::config_imports::load_merged_toml_file(path)?;
+        let cfg: MotionConfig = merged
+            .try_into()
+            .map_err(|e| ConfigError::Parse(format!("{}: {e}", path.display())))?;
+        Ok((Self::new(cfg)?, summary))
     }
 
     pub fn load_file(path: &Path) -> Result<Self, ConfigError> {
-        let raw = fs::read_to_string(path)
-            .map_err(|e| ConfigError::Io(format!("{}: {e}", path.display())))?;
-        Self::from_toml_str(&raw)
+        let (prepared, summary) = Self::load_file_with_report(path)?;
+        for warning in &summary.warnings {
+            eprintln!("MotionWM config warning: {warning}");
+        }
+        Ok(prepared)
     }
 }
 
@@ -1486,6 +1532,18 @@ impl MotionConfig {
 
     pub fn load_file(path: &Path) -> Result<Arc<Self>, ConfigError> {
         Ok(PreparedConfig::load_file(path)?.config)
+    }
+
+    /// Loads, expands modular imports, validates, and returns a detailed check report.
+    pub fn check_file(path: &Path) -> Result<ConfigCheckReport, ConfigError> {
+        let (prepared, summary) = PreparedConfig::load_file_with_report(path)?;
+        Ok(ConfigCheckReport {
+            config: prepared.config,
+            imported_files: summary.imported_files,
+            warnings: summary.warnings,
+            binding_count: prepared.bindings.count(),
+            mouse_binding_count: prepared.bindings.mouse_count(),
+        })
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {

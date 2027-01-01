@@ -1249,9 +1249,17 @@ pub mod live {
                         | ManagerCommand::ToggleFullscreen
                         | ManagerCommand::MoveWorkspace { .. }
                         | ManagerCommand::MoveAndFollow { .. }
+                        | ManagerCommand::TargetMonitor { .. }
                         | ManagerCommand::DropOnWorkspace { .. }
                         | ManagerCommand::FocusWindow { .. }
                         | ManagerCommand::FocusDirection { .. }
+                        | ManagerCommand::CycleFocus { .. }
+                        | ManagerCommand::FocusRecentWindow
+                        | ManagerCommand::CenterFloating
+                        | ManagerCommand::Column(
+                            crate::model::ColumnChange::FocusFirst
+                                | crate::model::ColumnChange::FocusLast,
+                        )
                 )
             {
                 schedule_decorate(after, &mut self.controller);
@@ -1287,10 +1295,16 @@ pub mod live {
                     | ManagerCommand::FloatRefusing { .. }
                     | ManagerCommand::MoveWorkspace { .. }
                     | ManagerCommand::MoveAndFollow { .. }
+                    | ManagerCommand::TargetMonitor {
+                        action: crate::commands::MonitorAction::MoveAndFollow
+                            | crate::commands::MonitorAction::Send,
+                        ..
+                    }
                     | ManagerCommand::StepWorkspace {
                         takes_window: true,
                         ..
                     }
+                    | ManagerCommand::SendStepWorkspace { .. }
                     | ManagerCommand::DropOnWorkspace { .. }
                     | ManagerCommand::Layout(_)
                     | ManagerCommand::CycleLayout { .. }

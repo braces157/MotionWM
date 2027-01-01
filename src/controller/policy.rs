@@ -79,12 +79,29 @@ impl FocusPolicy {
             | MoveDirection { .. }
             | MoveToSlot { .. }
             | SwapDirection { .. }
+            | SwapMaster
+            | CenterFloating
+            | Column(
+                crate::model::ColumnChange::MoveFirst | crate::model::ColumnChange::MoveLast,
+            )
             | ToggleFloating
             | TogglePin
             | ToggleFullscreen
             | ToggleMinimized => Self::Navigation(focus_changed),
-            ToggleFocusFloating | CycleFloating { .. } if focus_changed => Self::Navigation(true),
-            ToggleFocusFloating | CycleFloating { .. } => Self::Passive,
+            ToggleFocusFloating
+            | CycleFloating { .. }
+            | CycleFocus { .. }
+            | FocusRecentWindow
+            | Column(
+                crate::model::ColumnChange::FocusFirst | crate::model::ColumnChange::FocusLast,
+            ) if focus_changed => Self::Navigation(true),
+            ToggleFocusFloating
+            | CycleFloating { .. }
+            | CycleFocus { .. }
+            | FocusRecentWindow
+            | Column(
+                crate::model::ColumnChange::FocusFirst | crate::model::ColumnChange::FocusLast,
+            ) => Self::Passive,
             DropTile { .. } => Self::Drop(focus_changed),
             CloseWindow { .. } | MinimizeWindow { .. } => Self::Removal {
                 window_changed,

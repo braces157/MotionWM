@@ -62,7 +62,7 @@ Use the **left** Windows key. The right one keeps its Windows behavior.
 | <kbd>Win</kbd> + <kbd>1</kbd> … <kbd>9</kbd>, <kbd>0</kbd> | Switch to a workspace on this monitor |
 | <kbd>Win</kbd> + <kbd>Shift</kbd> + <kbd>1</kbd> … <kbd>0</kbd> | Take the focused app there |
 | <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>1</kbd> … <kbd>0</kbd> | Send it there and stay |
-| <kbd>Win</kbd> + <kbd>Page Up</kbd> <kbd>Page Down</kbd> | Go to the previous or the next workspace, with <kbd>Shift</kbd> take the app along |
+| <kbd>Win</kbd> + <kbd>Page Up</kbd> <kbd>Page Down</kbd> | Go to the previous or the next workspace; with <kbd>Shift</kbd> take the app along, with <kbd>Alt</kbd> send it and stay |
 | <kbd>Win</kbd> + <kbd>Backspace</kbd> | Go back to the last workspace |
 | <kbd>Win</kbd> + <kbd>O</kbd> | [See all workspaces](docs/workspace-controls.md#see-all-workspaces), and go back |
 | <kbd>Win</kbd> + <kbd>H</kbd> <kbd>J</kbd> <kbd>K</kbd> <kbd>L</kbd> | Focus left, down, up, right |
@@ -82,6 +82,9 @@ Use the **left** Windows key. The right one keeps its Windows behavior.
 | <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>Space</kbd> | Move the app to or from the special overlay workspace |
 | <kbd>Alt</kbd> + <kbd>J</kbd> | Jump directly to any visible window with EasyMotion labels (also shown automatically in <kbd>Win</kbd> + <kbd>O</kbd> Overview) |
 | <kbd>Alt</kbd> + <kbd>W</kbd> / <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>W</kbd> | Open and step through the live App Switcher (optional `switcher.replace_alt_tab = true` for <kbd>Alt</kbd> + <kbd>Tab</kbd>) |
+| <kbd>Alt</kbd> + <kbd>,</kbd> / <kbd>.</kbd> | Focus the previous or next monitor directly |
+| <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>,</kbd> / <kbd>.</kbd> | Move the focused window to the previous or next monitor directly |
+| <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>Enter</kbd> | Swap the focused window with the master slot |
 | <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>F</kbd> | Fill the display and back |
 | <kbd>Win</kbd> + <kbd>Alt</kbd> + arrow | Group the app with its neighbor |
 | <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>S</kbd> | [Scrolling columns](docs/scrolling.md) on this workspace |
@@ -102,7 +105,7 @@ Right-click the tray icon and choose **Settings**. Changes apply while you work.
 
 <p align="center"><img src="docs/media/settings.png" alt="The Settings window with the layout page" width="640"></p>
 
-Everything lives in one file, `%APPDATA%\MotionWM\config.toml`. **Alt + Shift + O** reloads it. For a look like the demo:
+Everything starts in `%APPDATA%\MotionWM\config.toml` (and can split across modular `imports` / `optional_imports` files). **Alt + Shift + O** reloads it, and `motionwm check-config` validates the full merged configuration and imports without touching a running session. For a look like the demo:
 
 ```toml
 [gaps]

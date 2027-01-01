@@ -153,6 +153,63 @@ impl WorkspaceModel {
             .is_some_and(|w| w.mode.has_pinned_state())
     }
 
+    /// Re-centers the focused floating window inside the monitor's usable work area (or the
+    /// special overlay area when focused in the special workspace), preserving its current size.
+    pub fn center_focused_floating(&mut self) -> Result<(), ModelError> {
+        if self.paused {
+            return Ok(());
+        }
+        let Some(id) = self.focused_window() else {
+            return Ok(());
+        };
+        let Some(managed) = self.windows.get(&id).copied() else {
+            return Ok(());
+        };
+        let WindowMode::Floating {
+            rect,
+            topmost,
+            pinned,
+            ..
+        } = managed.mode
+        else {
+            return Ok(());
+        };
+        let area = if self.is_in_special_workspace(id) {
+            self.special_area(managed.monitor)
+        } else {
+            self.monitors[managed.monitor].usable_rect
+        };
+        if area.is_empty() {
+            return Ok(());
+        }
+        let next_mode = if rect.is_empty() {
+            let mut fallback = WindowMode::centered_float(area);
+            if let WindowMode::Floating {
+                topmost: t,
+                pinned: p,
+                ..
+            } = &mut fallback
+            {
+                *t = topmost;
+                *p = pinned;
+            }
+            fallback
+        } else {
+            let x = area.x + (area.width - rect.width) / 2;
+            let y = (area.y + (area.height - rect.height) / 2).max(area.y);
+            WindowMode::Floating {
+                rect: Rect::new(x, y, rect.width, rect.height),
+                centered: true,
+                topmost,
+                pinned,
+            }
+        };
+        if let Some(entry) = self.windows.get_mut(&id) {
+            entry.mode = next_mode;
+        }
+        Ok(())
+    }
+
     /// Toggles global pinning on the focused window. Tiled windows float first so they can stay
     /// visible across workspace switches and return to tiling when unpinned; already-floating
     /// windows stay floating on the active workspace when unpinned.

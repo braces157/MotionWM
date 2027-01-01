@@ -198,7 +198,11 @@ pub fn gpu_drawer(app: &mut SettingsApp, t: &Theme, cx: &mut Context<SettingsApp
                         (RendererMode::Legacy, "Legacy DWM"),
                         (RendererMode::Native, "Native"),
                     ],
-                    m.renderer.unwrap_or(RendererMode::Hybrid),
+                    m.renderer.unwrap_or(if m.compositor_slides {
+                        RendererMode::Hybrid
+                    } else {
+                        RendererMode::Legacy
+                    }),
                     t,
                     move |v, _, cx| {
                         e_rend.update(cx, |this, cx| {

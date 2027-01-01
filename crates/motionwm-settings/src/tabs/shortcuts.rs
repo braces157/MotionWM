@@ -11,8 +11,8 @@ use motionwm::config::LayoutStyle;
 
 use crate::app::SettingsApp;
 use crate::shortcuts_data::{
-    KB_ROWS, ShortcutCat, chord_tokens, custom_bindings, effective_keys, find_conflict,
-    rebind_shortcut, table_for_style_mut,
+    KB_ROWS, ShortcutCat, chord_tokens, custom_bindings, find_conflict, rebind_shortcut,
+    resolve_shortcuts, table_for_style_mut,
 };
 use crate::theme::{Theme, with_alpha};
 use crate::widgets::{
@@ -43,7 +43,7 @@ fn format_recorded_chord(ev: &KeyDownEvent) -> Option<String> {
     if ks.modifiers.shift {
         parts.push("Shift".to_owned());
     }
-    if parts.is_empty() {
+    if !ks.modifiers.platform && !ks.modifiers.control && !ks.modifiers.alt {
         return None;
     }
     let key_name = match lower.as_str() {
@@ -103,7 +103,7 @@ pub fn render(
         move |val, _, cx| {
             ent_st.update(cx, |this, cx| {
                 this.sc_style = val;
-                this.sc_recording = None;
+                this.stop_shortcut_capture();
                 this.sc_conflict = None;
                 cx.notify();
             });
@@ -117,11 +117,12 @@ pub fn render(
         .filter(|e| e.scope.applies_to(sc_style))
         .cloned()
         .collect();
+    let resolved = resolve_shortcuts(&app.store.config, sc_style, &app.default_shortcuts);
     let mut used_tokens: HashSet<String> = HashSet::new();
     let mut hot_tokens: HashSet<String> = HashSet::new();
     for entry in &applicable {
-        if let Some(keys) = effective_keys(&app.store.config, sc_style, entry) {
-            let toks = chord_tokens(&keys);
+        if let Some(keys) = resolved.get(&entry.id).and_then(Option::as_deref) {
+            let toks = chord_tokens(keys);
             if app.sc_hovered == Some(entry.id) {
                 for tk in &toks {
                     hot_tokens.insert(tk.clone());
@@ -290,11 +291,15 @@ pub fn render(
                                                 e.scope.applies_to(style) && e.id != entry_id
                                             })
                                             .filter(|e| {
-                                                effective_keys(&this.store.config, style, e)
-                                                    .is_some_and(|k| {
-                                                        crate::shortcuts_data::norm_chord(&k)
-                                                            == norm
-                                                    })
+                                                crate::shortcuts_data::effective_keys(
+                                                    &this.store.config,
+                                                    style,
+                                                    e,
+                                                    &this.default_shortcuts,
+                                                )
+                                                .is_some_and(|k| {
+                                                    crate::shortcuts_data::norm_chord(&k) == norm
+                                                })
                                             })
                                             .cloned()
                                             .collect();
@@ -302,6 +307,7 @@ pub fn render(
                                             rebind_shortcut(
                                                 &mut this.store.config,
                                                 style,
+                                                &this.default_shortcuts,
                                                 &c,
                                                 None,
                                             );
@@ -309,6 +315,7 @@ pub fn render(
                                         rebind_shortcut(
                                             &mut this.store.config,
                                             style,
+                                            &this.default_shortcuts,
                                             &target,
                                             Some(&new_keys),
                                         );
@@ -636,7 +643,7 @@ pub fn render(
         if sc_cat != ShortcutCat::All && entry.cat != sc_cat {
             continue;
         }
-        let eff = effective_keys(&app.store.config, sc_style, entry);
+        let eff = resolved.get(&entry.id).cloned().flatten();
         let eff_str = eff.clone().unwrap_or_else(|| "Unbound".to_owned());
         if !query.is_empty()
             && !entry.desc.to_ascii_lowercase().contains(&query)
@@ -713,7 +720,13 @@ pub fn render(
                         cx.stop_propagation();
                         return;
                     }
-                    if k.eq_ignore_ascii_case("backspace") || k.eq_ignore_ascii_case("delete") {
+                    let no_mods = !ev.keystroke.modifiers.control
+                        && !ev.keystroke.modifiers.alt
+                        && !ev.keystroke.modifiers.shift
+                        && !ev.keystroke.modifiers.platform;
+                    if no_mods
+                        && (k.eq_ignore_ascii_case("backspace") || k.eq_ignore_ascii_case("delete"))
+                    {
                         e_key.update(cx, |this, cx| {
                             if let Some(target) =
                                 this.default_shortcuts.iter().find(|e| e.id == eid).cloned()
@@ -721,12 +734,13 @@ pub fn render(
                                 rebind_shortcut(
                                     &mut this.store.config,
                                     this.sc_style,
+                                    &this.default_shortcuts,
                                     &target,
                                     None,
                                 );
                                 this.toast("Shortcut unbound", false, cx);
                             }
-                            this.sc_recording = None;
+                            this.stop_shortcut_capture();
                             cx.notify();
                         });
                         cx.stop_propagation();
@@ -742,23 +756,29 @@ pub fn render(
                                     this.sc_style,
                                     &this.default_shortcuts,
                                     &chord,
-                                    &target.cmd,
+                                    target.id,
                                 ) {
                                     this.sc_conflict = Some((eid, chord, desc));
                                 } else {
                                     rebind_shortcut(
                                         &mut this.store.config,
                                         this.sc_style,
+                                        &this.default_shortcuts,
                                         &target,
                                         Some(&chord),
                                     );
                                     this.toast(format!("Bound to {chord}"), false, cx);
                                 }
                             }
-                            this.sc_recording = None;
+                            this.stop_shortcut_capture();
                             cx.notify();
                         });
                         cx.stop_propagation();
+                    } else if ev.keystroke.modifiers.shift {
+                        e_key.update(cx, |this, cx| {
+                            this.sc_hint = Some("Include Win, Ctrl, or Alt");
+                            cx.notify();
+                        });
                     }
                 });
         }
@@ -784,6 +804,7 @@ pub fn render(
                             rebind_shortcut(
                                 &mut this.store.config,
                                 this.sc_style,
+                                &this.default_shortcuts,
                                 &target,
                                 Some(&def),
                             );

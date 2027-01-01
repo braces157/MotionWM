@@ -2,22 +2,26 @@
 //!
 //! Only installs while the user actively records a shortcut, swallows intercepted
 //! key-down and matching key-up events (preventing Start Menu or MotionWM chords
-//! from firing mid-record), mirrors `desktop/ui/Shortcuts.cs` rules, and always
-//! unhooks cleanly on cancel, focus loss, or drop.
+//! from firing mid-record), mirrors `desktop/ui/Shortcuts.cs` rules, and drains
+//! still-held key releases asynchronously so closing capture never cuts off a key-up.
 
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::thread::{self, JoinHandle};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, KBDLLHOOKSTRUCT, KillTimer,
     MSG, PostQuitMessage, PostThreadMessageW, SetTimer, SetWindowsHookExW, TranslateMessage,
-    UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
     WM_TIMER,
 };
+
+const WM_STOP_RECORDING: u32 = WM_APP + 1;
+const RELEASE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 const VK_BACK: u32 = 0x08;
 const VK_TAB: u32 = 0x09;
@@ -42,6 +46,7 @@ struct HookState {
     target_hwnd: isize,
     held: HashSet<u32>,
     done: bool,
+    drain_deadline: Option<Instant>,
 }
 
 thread_local! {
@@ -51,7 +56,6 @@ thread_local! {
 pub struct KeyCapture {
     rx: Receiver<CaptureEvent>,
     thread_id: u32,
-    join: Option<JoinHandle<()>>,
 }
 
 impl KeyCapture {
@@ -59,7 +63,7 @@ impl KeyCapture {
         let (tx, rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<u32, String>>();
 
-        let join = thread::spawn(move || {
+        thread::spawn(move || {
             let tid = unsafe { GetCurrentThreadId() };
             HOOK_STATE.with(|slot| {
                 *slot.borrow_mut() = Some(HookState {
@@ -67,6 +71,7 @@ impl KeyCapture {
                     target_hwnd,
                     held: HashSet::new(),
                     done: false,
+                    drain_deadline: None,
                 });
             });
 
@@ -89,26 +94,50 @@ impl KeyCapture {
                 if res <= 0 {
                     break;
                 }
+                if msg.message == WM_STOP_RECORDING {
+                    let quit_now = HOOK_STATE.with(|slot| {
+                        let mut guard = slot.borrow_mut();
+                        let Some(st) = guard.as_mut() else {
+                            return true;
+                        };
+                        st.done = true;
+                        if st.held.is_empty() {
+                            true
+                        } else {
+                            st.drain_deadline
+                                .get_or_insert_with(|| Instant::now() + RELEASE_DRAIN_TIMEOUT);
+                            false
+                        }
+                    });
+                    if quit_now {
+                        break;
+                    }
+                    continue;
+                }
                 if msg.message == WM_TIMER {
-                    let lost = HOOK_STATE.with(|slot| {
+                    let should_quit = HOOK_STATE.with(|slot| {
                         let mut guard = slot.borrow_mut();
                         let Some(st) = guard.as_mut() else {
                             return true;
                         };
                         if st.done {
-                            return false;
+                            return st.held.is_empty()
+                                || st.drain_deadline.is_some_and(|d| Instant::now() >= d);
                         }
                         if st.target_hwnd != 0 {
                             let fg = unsafe { GetForegroundWindow().0 as isize };
                             if fg != st.target_hwnd {
                                 st.done = true;
                                 let _ = st.tx.send(CaptureEvent::LostFocus);
-                                return true;
+                                if st.held.is_empty() {
+                                    return true;
+                                }
+                                st.drain_deadline = Some(Instant::now() + RELEASE_DRAIN_TIMEOUT);
                             }
                         }
                         false
                     });
-                    if lost {
+                    if should_quit {
                         break;
                     }
                     continue;
@@ -131,19 +160,9 @@ impl KeyCapture {
         });
 
         match ready_rx.recv() {
-            Ok(Ok(thread_id)) => Ok(Self {
-                rx,
-                thread_id,
-                join: Some(join),
-            }),
-            Ok(Err(err)) => {
-                let _ = join.join();
-                Err(err)
-            }
-            Err(_) => {
-                let _ = join.join();
-                Err("Shortcut capture thread exited unexpectedly".to_owned())
-            }
+            Ok(Ok(thread_id)) => Ok(Self { rx, thread_id }),
+            Ok(Err(err)) => Err(err),
+            Err(_) => Err("Shortcut capture thread exited unexpectedly".to_owned()),
         }
     }
 
@@ -155,12 +174,11 @@ impl KeyCapture {
 impl Drop for KeyCapture {
     fn drop(&mut self) {
         if self.thread_id != 0 {
+            // Stop recording immediately, but let the worker asynchronously drain
+            // any still-held key-ups so intercepted releases stay suppressed.
             unsafe {
-                let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+                let _ = PostThreadMessageW(self.thread_id, WM_STOP_RECORDING, WPARAM(0), LPARAM(0));
             }
-        }
-        if let Some(handle) = self.join.take() {
-            let _ = handle.join();
         }
     }
 }
@@ -214,12 +232,14 @@ fn process_key_event(st: &mut HookState, vk: u32, down: bool) -> bool {
 
     if vk == VK_ESCAPE {
         st.done = true;
+        st.drain_deadline = Some(Instant::now() + RELEASE_DRAIN_TIMEOUT);
         let _ = st.tx.send(CaptureEvent::Cancelled);
         return true;
     }
 
     if mods.is_empty() && (vk == VK_BACK || vk == VK_DELETE) {
         st.done = true;
+        st.drain_deadline = Some(Instant::now() + RELEASE_DRAIN_TIMEOUT);
         let _ = st.tx.send(CaptureEvent::Cleared);
         return true;
     }
@@ -247,6 +267,7 @@ fn process_key_event(st: &mut HookState, vk: u32, down: bool) -> bool {
     chord.push('+');
     chord.push_str(&key_name);
     st.done = true;
+    st.drain_deadline = Some(Instant::now() + RELEASE_DRAIN_TIMEOUT);
     let _ = st.tx.send(CaptureEvent::Recorded(chord));
     true
 }
@@ -318,6 +339,7 @@ mod tests {
                 target_hwnd: 0,
                 held: HashSet::new(),
                 done: false,
+                drain_deadline: None,
             },
             rx,
         )

@@ -207,6 +207,21 @@ fn patch_table(orig: &mut Table, base: &Table, cur: &Table) {
             continue;
         }
 
+        // When the root file omits a section (e.g. values come from `imports`),
+        // create an empty table and write only changed keys so defaults never
+        // override imported settings.
+        if orig.get(key).is_none()
+            && let (Some(base_tbl), Some(cur_tbl)) =
+                (base_item.and_then(Item::as_table), cur_item.as_table())
+        {
+            let mut empty = Table::new();
+            patch_table(&mut empty, base_tbl, cur_tbl);
+            if !empty.is_empty() {
+                orig.insert(key, Item::Table(empty));
+            }
+            continue;
+        }
+
         if let (Some(orig_val), Some(cur_val)) = (
             orig.get_mut(key).and_then(Item::as_value_mut),
             cur_item.as_value(),
@@ -370,16 +385,19 @@ impl ConfigStore {
     /// Validates the current configuration (expanding sibling `imports` when present).
     pub fn validate(&self) -> Result<ConfigCheckReport, String> {
         let text = self.current_toml()?;
-        if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty())
-            && parent.exists()
-            && self.has_imports()
-        {
-            let tmp = parent.join(format!(
-                ".motionwm-settings-check-{}.tmp",
+        if self.has_imports() {
+            // Keep the temp file outside the config directory so `imports = ["*"]` never pulls it in.
+            let tmp = env::temp_dir().join(format!(
+                "motionwm-settings-check-{}.toml",
                 std::process::id()
             ));
             fs::write(&tmp, &text).map_err(|e| format!("failed to write temp check file: {e}"))?;
-            let result = MotionConfig::check_file_with_root(&tmp, &self.path);
+            let root = if self.path.parent().is_none_or(|p| p.as_os_str().is_empty()) {
+                Path::new(".").join(&self.path)
+            } else {
+                self.path.clone()
+            };
+            let result = MotionConfig::check_file_with_root(&tmp, &root);
             let _ = fs::remove_file(&tmp);
             return result.map_err(|e| e.to_string());
         }
@@ -397,9 +415,15 @@ impl ConfigStore {
         })
     }
 
-    /// Checks external disk changes, validates, atomically backs up `config.toml` ->
-    /// `config.toml.bak`, atomically writes `config.toml`, and sends `ReloadChecked`.
-    pub fn save_and_apply(&mut self) -> Result<String, String> {
+    /// Validates, checks parse-error and external-change guards, atomically backs up
+    /// `config.toml` -> `config.toml.bak`, and atomically writes `config.toml`.
+    /// Returns `(path, sha256, warning_suffix)` so callers can run IPC reload off-thread.
+    pub fn write_validated(&mut self) -> Result<(PathBuf, String, String), String> {
+        if let Some(err) = &self.parse_error {
+            return Err(format!(
+                "Cannot save over an unparseable config.toml ({err}). Fix or move it externally, then reload."
+            ));
+        }
         let report = self.validate()?;
         let text = self.current_toml()?;
         let parent = self
@@ -408,6 +432,13 @@ impl ConfigStore {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent).map_err(|e| format!("could not create config folder: {e}"))?;
+
+        if !self.existed_on_disk && self.path.exists() {
+            return Err(
+                "config.toml was created on disk after Settings opened. Reload it before saving."
+                    .to_owned(),
+            );
+        }
 
         if self.existed_on_disk && self.path.exists() {
             let disk_now = fs::read_to_string(&self.path).map_err(|e| {
@@ -448,22 +479,14 @@ impl ConfigStore {
         } else {
             format!(" ({} warning)", report.warnings.len())
         };
+        Ok((self.path.clone(), sha256, warn_suffix))
+    }
 
-        // Ask the live session to reload if running; treat "not running" as a clean save to disk.
-        match send_request(
-            DEFAULT_IPC_PIPE,
-            &IpcRequest::ReloadChecked {
-                path: self.path.clone(),
-                sha256,
-            },
-        ) {
-            Ok(resp) if resp.ok => Ok(format!("Saved & applied live{warn_suffix}")),
-            Ok(resp) => Ok(format!(
-                "Saved to disk (reload note: {}){warn_suffix}",
-                resp.message
-            )),
-            Err(_) => Ok(format!("Saved to disk (MotionWM not running){warn_suffix}")),
-        }
+    /// Saves atomically and immediately asks the live MotionWM session to reload.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn save_and_apply(&mut self) -> Result<String, String> {
+        let (path, sha256, warn_suffix) = self.write_validated()?;
+        Ok(send_reload_ipc(path, sha256, &warn_suffix))
     }
 
     /// Computes a clean line-level diff with 2 lines of context between baseline and current TOML.
@@ -553,6 +576,26 @@ impl ConfigStore {
             .enumerate()
             .filter_map(|(idx, line)| keep[idx].then_some(line))
             .collect()
+    }
+}
+
+/// Sends `ReloadChecked` to the running MotionWM pipe, distinguishing an absent pipe
+/// from real I/O or permission errors.
+pub fn send_reload_ipc(path: PathBuf, sha256: String, warn_suffix: &str) -> String {
+    match send_request(
+        DEFAULT_IPC_PIPE,
+        &IpcRequest::ReloadChecked { path, sha256 },
+    ) {
+        Ok(resp) if resp.ok => format!("Saved & applied live{warn_suffix}"),
+        Ok(resp) => format!("Saved to disk (reload note: {}){warn_suffix}", resp.message),
+        Err(motionwm::ipc::IpcError::ConnectFailed(msg))
+            if msg.contains("cannot find the file")
+                || msg.contains("os error 2")
+                || msg.contains("No such file") =>
+        {
+            format!("Saved to disk (MotionWM not running){warn_suffix}")
+        }
+        Err(err) => format!("Saved to disk (reload error: {err}){warn_suffix}"),
     }
 }
 
@@ -856,5 +899,53 @@ backdrop = \"mica\"
             orig_comments, new_comments,
             "all comment lines must survive"
         );
+    }
+
+    #[test]
+    fn missing_root_section_only_writes_changed_key_preserving_imports() {
+        let dir = temp_dir("missing-sec");
+        fs::write(dir.join("extra.toml"), "[gaps]\nouter_logical_px = 22\n").unwrap();
+        let main = dir.join("config.toml");
+        fs::write(&main, "imports = [\"extra.toml\"]\n").unwrap();
+
+        let mut store = ConfigStore::load(main);
+        store.config.gaps.inner_logical_px = 20;
+        let patched = store.current_toml().unwrap();
+        assert!(
+            patched.contains("inner_logical_px = 20"),
+            "patched:\n{patched}"
+        );
+        assert!(
+            !patched.contains("outer_logical_px"),
+            "must not write unchanged default over imported value:\n{patched}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_blocks_parse_error_and_newly_created_external_file() {
+        let dir = temp_dir("guards");
+        let broken_path = dir.join("broken.toml");
+        fs::write(&broken_path, "[gaps\ninner = ").unwrap();
+        let mut broken = ConfigStore::load(broken_path.clone());
+        let err = broken
+            .write_validated()
+            .expect_err("must block parse error");
+        assert!(err.contains("unparseable"), "got: {err}");
+        assert_eq!(fs::read_to_string(&broken_path).unwrap(), "[gaps\ninner = ");
+
+        let new_path = dir.join("later.toml");
+        let mut store = ConfigStore::load(new_path.clone());
+        assert!(!store.existed_on_disk);
+        fs::write(&new_path, "# created externally\n").unwrap();
+        let err = store
+            .write_validated()
+            .expect_err("must block external creation");
+        assert!(err.contains("created on disk"), "got: {err}");
+        assert_eq!(
+            fs::read_to_string(&new_path).unwrap(),
+            "# created externally\n"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

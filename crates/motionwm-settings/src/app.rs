@@ -162,12 +162,22 @@ pub struct SettingsApp {
     pub rule_test_proc: String,
     pub rule_test_title: String,
 
-    // TOML tab
+    // TOML tab & caches
     pub toml_diff_mode: bool,
     pub toml_validation: Option<Result<String, String>>,
     pub drawer_imports: bool,
     pub new_import: String,
     pub new_opt_import: String,
+    pub startup_enabled: Option<bool>,
+    cached_diff_for: Option<motionwm::config::MotionConfig>,
+    cached_diff_baseline: String,
+    cached_diff_count: usize,
+    // Editable draft strings for SizeAmount fields so partial input isn't discarded
+    pub sp_width_draft: String,
+    pub sp_height_draft: String,
+    pub step_tiled_draft: String,
+    pub step_float_draft: String,
+    pub step_move_draft: String,
 }
 
 impl SettingsApp {
@@ -210,6 +220,30 @@ impl SettingsApp {
         );
 
         Self {
+            sp_width_draft: store.config.scratchpad.special_width.to_string(),
+            sp_height_draft: store.config.scratchpad.special_height.to_string(),
+            step_tiled_draft: store
+                .config
+                .input
+                .tiled_resize_step
+                .map(|s| s.to_string())
+                .unwrap_or_default(),
+            step_float_draft: store
+                .config
+                .input
+                .floating_resize_step
+                .map(|s| s.to_string())
+                .unwrap_or_default(),
+            step_move_draft: store
+                .config
+                .input
+                .floating_move_step
+                .map(|s| s.to_string())
+                .unwrap_or_default(),
+            startup_enabled: None,
+            cached_diff_for: Some(store.config.clone()),
+            cached_diff_baseline: store.baseline_toml.clone(),
+            cached_diff_count: 0,
             store,
             is_light: false,
             active_tab: Tab::Motion,
@@ -297,6 +331,47 @@ impl SettingsApp {
         }
     }
 
+    pub fn sync_drafts_from_config(&mut self) {
+        self.sp_width_draft = self.store.config.scratchpad.special_width.to_string();
+        self.sp_height_draft = self.store.config.scratchpad.special_height.to_string();
+        self.step_tiled_draft = self
+            .store
+            .config
+            .input
+            .tiled_resize_step
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        self.step_float_draft = self
+            .store
+            .config
+            .input
+            .floating_resize_step
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        self.step_move_draft = self
+            .store
+            .config
+            .input
+            .floating_move_step
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        self.cached_diff_for = None;
+    }
+
+    pub fn refresh_startup_async(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |weak, cx| {
+            let enabled = cx
+                .background_executor()
+                .spawn(async { crate::startup::is_startup_enabled() })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.startup_enabled = Some(enabled);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Y offset of each tab row inside the sidebar nav column (32px header, 34px row, 2px gap).
     const fn nav_row_y(tab: Tab) -> f32 {
         match tab {
@@ -343,6 +418,8 @@ impl SettingsApp {
             };
             self.anim_running = self.store.config.motion.enabled;
         }
+        // Refresh cached startup state off-thread when opening About.
+        // Note: callers pass `cx` via `switch_tab_cx` when available; render triggers it if None.
     }
 
     pub fn stop_shortcut_capture(&mut self) {
@@ -414,7 +491,13 @@ impl SettingsApp {
                         && let Some(target) =
                             self.default_shortcuts.iter().find(|e| e.id == eid).cloned()
                     {
-                        rebind_shortcut(&mut self.store.config, self.sc_style, &target, None);
+                        rebind_shortcut(
+                            &mut self.store.config,
+                            self.sc_style,
+                            &self.default_shortcuts,
+                            &target,
+                            None,
+                        );
                         self.toast("Shortcut unbound", false, cx);
                     }
                     self.stop_shortcut_capture();
@@ -431,13 +514,14 @@ impl SettingsApp {
                             self.sc_style,
                             &self.default_shortcuts,
                             &chord,
-                            &target.cmd,
+                            target.id,
                         ) {
                             self.sc_conflict = Some((eid, chord, desc));
                         } else {
                             rebind_shortcut(
                                 &mut self.store.config,
                                 self.sc_style,
+                                &self.default_shortcuts,
                                 &target,
                                 Some(&chord),
                             );
@@ -563,10 +647,28 @@ impl SettingsApp {
     }
 
     pub fn save_now(&mut self, cx: &mut Context<Self>) {
-        match self.store.save_and_apply() {
-            Ok(msg) => {
-                self.toml_validation = Some(Ok(msg.clone()));
-                self.toast(msg, false, cx);
+        match self.store.write_validated() {
+            Ok((path, sha256, warn_suffix)) => {
+                self.cached_diff_for = Some(self.store.config.clone());
+                self.cached_diff_baseline = self.store.baseline_toml.clone();
+                self.cached_diff_count = 0;
+                self.toml_validation =
+                    Some(Ok("Saved to disk — reloading live session…".to_owned()));
+                self.toast("Saved to disk — reloading…", false, cx);
+                cx.spawn(async move |weak, cx| {
+                    let msg =
+                        cx.background_executor()
+                            .spawn(async move {
+                                crate::store::send_reload_ipc(path, sha256, &warn_suffix)
+                            })
+                            .await;
+                    let _ = weak.update(cx, |this, cx| {
+                        this.toml_validation = Some(Ok(msg.clone()));
+                        this.toast(msg, false, cx);
+                        cx.notify();
+                    });
+                })
+                .detach();
             }
             Err(err) => {
                 self.toml_validation = Some(Err(err));
@@ -655,7 +757,19 @@ impl Render for SettingsApp {
         let now = Instant::now();
         self.advance_motion();
 
-        let dirty_count = self.store.dirty_diff_count();
+        if self.active_tab == Tab::About && self.startup_enabled.is_none() {
+            self.refresh_startup_async(cx);
+        }
+
+        // Cache diff count so animation frames never re-serialize/parse/diff TOML.
+        if self.cached_diff_for.as_ref() != Some(&self.store.config)
+            || self.cached_diff_baseline != self.store.baseline_toml
+        {
+            self.cached_diff_count = self.store.dirty_diff_count();
+            self.cached_diff_for = Some(self.store.config.clone());
+            self.cached_diff_baseline = self.store.baseline_toml.clone();
+        }
+        let dirty_count = self.cached_diff_count;
         self.save_bar_tw
             .set(if dirty_count > 0 { 1.0 } else { 0.0 }, 190.0, false, now);
 
@@ -735,6 +849,8 @@ impl Render for SettingsApp {
                     return;
                 }
                 if ks.key.eq_ignore_ascii_case("escape") {
+                    let rf = e_key.read(cx).root_focus.clone();
+                    rf.focus(window, cx);
                     e_key.update(cx, |this, cx| {
                         if this.palette_open {
                             this.palette_open = false;

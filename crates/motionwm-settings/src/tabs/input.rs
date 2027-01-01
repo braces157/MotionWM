@@ -211,6 +211,9 @@ pub fn render(
 
     let tiled_draft = app.new_tiled_preset.clone();
     let float_draft = app.new_float_preset.clone();
+    let step_tiled_draft = app.step_tiled_draft.clone();
+    let step_float_draft = app.step_float_draft.clone();
+    let step_move_draft = app.step_move_draft.clone();
     let steps_card = quiet_list(
         vec![
             slider_row(
@@ -252,25 +255,24 @@ pub fn render(
                 "i-trs",
                 "Custom tiled resize step",
                 "Optional override accepting % or logical px (e.g. 40px)",
-                &inp.tiled_resize_step
-                    .map(|s| s.to_string())
-                    .unwrap_or_default(),
+                &step_tiled_draft,
                 "Use % above",
                 true,
                 Some(140.0),
                 t,
                 window,
                 cx,
-                |this, v| parse_optional_size(&v, &mut this.store.config.input.tiled_resize_step),
+                |this, v| {
+                    this.step_tiled_draft = v.clone();
+                    parse_optional_size(&v, &mut this.store.config.input.tiled_resize_step);
+                },
             ),
             text_row(
                 app,
                 "i-frs",
                 "Custom floating resize step",
                 "Falls back to tiled step when blank (e.g. 80px)",
-                &inp.floating_resize_step
-                    .map(|s| s.to_string())
-                    .unwrap_or_default(),
+                &step_float_draft,
                 "Same as tiled",
                 true,
                 Some(140.0),
@@ -278,7 +280,8 @@ pub fn render(
                 window,
                 cx,
                 |this, v| {
-                    parse_optional_size(&v, &mut this.store.config.input.floating_resize_step)
+                    this.step_float_draft = v.clone();
+                    parse_optional_size(&v, &mut this.store.config.input.floating_resize_step);
                 },
             ),
             text_row(
@@ -286,16 +289,17 @@ pub fn render(
                 "i-fms",
                 "Custom floating move step",
                 "Accepts % or logical px (e.g. 64px)",
-                &inp.floating_move_step
-                    .map(|s| s.to_string())
-                    .unwrap_or_default(),
+                &step_move_draft,
                 "Use % above",
                 true,
                 Some(140.0),
                 t,
                 window,
                 cx,
-                |this, v| parse_optional_size(&v, &mut this.store.config.input.floating_move_step),
+                |this, v| {
+                    this.step_move_draft = v.clone();
+                    parse_optional_size(&v, &mut this.store.config.input.floating_move_step);
+                },
             ),
             preset_editor_row(
                 PresetEditorSpec {

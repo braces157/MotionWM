@@ -11,7 +11,9 @@ use windows::Win32::Foundation::{
 use windows::Win32::System::Threading::{
     CreateEventW, CreateMutexW, SetEvent, WaitForSingleObject,
 };
-use windows::Win32::UI::WindowsAndMessaging::{SW_RESTORE, SetForegroundWindow, ShowWindow};
+use windows::Win32::UI::WindowsAndMessaging::{
+    IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
+};
 use windows::core::w;
 
 pub enum InstanceLock {
@@ -61,7 +63,9 @@ impl SingleInstanceGuard {
                     if raw != 0 {
                         let hwnd = HWND(raw as *mut _);
                         unsafe {
-                            let _ = ShowWindow(hwnd, SW_RESTORE);
+                            if IsIconic(hwnd).as_bool() {
+                                let _ = ShowWindow(hwnd, SW_RESTORE);
+                            }
                             let _ = SetForegroundWindow(hwnd);
                         }
                     }

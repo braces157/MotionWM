@@ -272,8 +272,8 @@ pub fn render(
                             .text_color(t.ink_2)
                             .child(format!(
                                 "{}×{} px",
-                                d.usable_rect_from_work_area.width,
-                                d.usable_rect_from_work_area.height
+                                (d.work_rect.width - scaled_out * 2).max(0),
+                                (d.work_rect.height - scaled_out * 2).max(0)
                             )),
                         t,
                     )

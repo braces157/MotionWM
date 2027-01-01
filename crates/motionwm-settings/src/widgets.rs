@@ -568,10 +568,16 @@ pub fn ruler_slider_interactive(
                         }
                     });
                     if is_dragging {
+                        let ds_m = ds_up.clone();
                         window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
                             if phase == gpui::DispatchPhase::Bubble {
-                                let v = map_x(ev.position.x, bounds.origin.x, bounds.size.width);
-                                cb_m(v, window, cx);
+                                if ev.pressed_button == Some(MouseButton::Left) {
+                                    let v =
+                                        map_x(ev.position.x, bounds.origin.x, bounds.size.width);
+                                    cb_m(v, window, cx);
+                                } else {
+                                    ds_m(false, window, cx);
+                                }
                             }
                         });
                         window.on_mouse_event(

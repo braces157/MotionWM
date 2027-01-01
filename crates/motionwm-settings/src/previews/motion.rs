@@ -336,46 +336,107 @@ pub fn motion_hero_canvas(
                         );
                     }
                     MotionEvent::Swap => {
+                        let ps = if style == AnimationStyle::None {
+                            1.0
+                        } else {
+                            p
+                        };
                         if let Some(pg) = p_ghost
                             && progress_t < 0.99
+                            && style != AnimationStyle::None
                         {
                             let gp =
                                 Pose::interpolate(Pose::opaque(slot_l), Pose::opaque(slot_rf), pg);
                             paint_tile(window, gp.rect, 0.85, true, None, true, 0.38);
                         }
-                        let b = Pose::interpolate(Pose::opaque(slot_rf), Pose::opaque(slot_l), p);
-                        let a = Pose::interpolate(Pose::opaque(slot_l), Pose::opaque(slot_rf), p);
+                        let b = Pose::interpolate(Pose::opaque(slot_rf), Pose::opaque(slot_l), ps);
+                        let a = Pose::interpolate(Pose::opaque(slot_l), Pose::opaque(slot_rf), ps);
                         paint_tile(window, b.rect, u_op, false, None, false, 0.34);
                         paint_tile(window, a.rect, f_op, true, None, false, 0.38);
                     }
                     MotionEvent::Move => {
+                        let ps = if style == AnimationStyle::None {
+                            1.0
+                        } else {
+                            p
+                        };
                         let narrow_l = frect_to_rect(sx, sy, sw * 0.36, sh);
                         let wide_r = frect_to_rect(sx + sw * 0.36 + gap, sy, sw * 0.64 - gap, sh);
                         if let Some(pg) = p_ghost
                             && progress_t < 0.99
+                            && style != AnimationStyle::None
                         {
                             let gp =
                                 Pose::interpolate(Pose::opaque(slot_rf), Pose::opaque(wide_r), pg);
                             paint_tile(window, gp.rect, 0.85, true, None, true, 0.38);
                         }
                         let l_pose =
-                            Pose::interpolate(Pose::opaque(slot_l), Pose::opaque(narrow_l), p);
+                            Pose::interpolate(Pose::opaque(slot_l), Pose::opaque(narrow_l), ps);
                         let r_pose =
-                            Pose::interpolate(Pose::opaque(slot_rf), Pose::opaque(wide_r), p);
+                            Pose::interpolate(Pose::opaque(slot_rf), Pose::opaque(wide_r), ps);
                         paint_tile(window, l_pose.rect, u_op, false, None, false, 0.30);
                         paint_tile(window, r_pose.rect, f_op, true, None, false, 0.38);
                     }
                     MotionEvent::Workspace => {
-                        let fade_only = easing == Easing::Glide || style == AnimationStyle::Fade;
+                        // Match `src/timeline/mod.rs::workspace_style`: legacy `glide` overrides `slide` to `fade`.
+                        let eff_style = if style == AnimationStyle::Slide && easing == Easing::Glide
+                        {
+                            AnimationStyle::Fade
+                        } else {
+                            style
+                        };
+                        let fade_only = eff_style == AnimationStyle::Fade;
+                        let snap = eff_style == AnimationStyle::None;
+                        let pf = if snap { 1.0 } else { p as f32 };
                         let span = sw + 24.0;
-                        let pf = p as f32;
-                        let dx_out = if fade_only { 0.0 } else { -span * pf };
-                        let dx_in = if fade_only { 0.0 } else { span * (1.0 - pf) };
-                        let a_out = if fade_only { 1.0 - pf } else { 0.90 };
-                        let a_in = if fade_only { pf } else { 1.0 };
+                        let dx_out = if eff_style == AnimationStyle::Slide {
+                            -span * pf
+                        } else {
+                            0.0
+                        };
+                        let dx_in = if eff_style == AnimationStyle::Slide {
+                            span * (1.0 - pf)
+                        } else {
+                            0.0
+                        };
+                        let a_out = if snap {
+                            0.0
+                        } else if fade_only
+                            || matches!(eff_style, AnimationStyle::Zoom | AnimationStyle::PopIn)
+                        {
+                            1.0 - pf
+                        } else {
+                            0.90
+                        };
+                        let a_in = if snap {
+                            1.0
+                        } else if fade_only || eff_style == AnimationStyle::PopIn {
+                            pf
+                        } else {
+                            1.0
+                        };
+                        let ws_rect = |base: motionwm::layout::Rect, dx: f32, is_out: bool| {
+                            if matches!(eff_style, AnimationStyle::Zoom | AnimationStyle::PopIn)
+                                && !snap
+                            {
+                                let start_p = if is_out {
+                                    Pose::opaque(base)
+                                } else {
+                                    Pose::scaled_from_center(base, zoom_start_percent, 0)
+                                };
+                                let end_p = if is_out {
+                                    Pose::scaled_from_center(base, zoom_start_percent, 0)
+                                } else {
+                                    Pose::opaque(base)
+                                };
+                                Pose::interpolate(start_p, end_p, pf as f64).rect
+                            } else {
+                                Pose::opaque(base).shifted(dx.round() as i32, 0).rect
+                            }
+                        };
                         if let Some(pg) = p_ghost
                             && progress_t < 0.99
-                            && !fade_only
+                            && eff_style == AnimationStyle::Slide
                         {
                             let g_dx = (span * (1.0 - pg as f32)).round() as i32;
                             paint_tile(
@@ -388,27 +449,29 @@ pub fn motion_hero_canvas(
                                 0.32,
                             );
                         }
+                        if a_out > 0.01 {
+                            paint_tile(
+                                window,
+                                ws_rect(slot_l, dx_out, true),
+                                a_out * u_op,
+                                false,
+                                None,
+                                false,
+                                0.28,
+                            );
+                            paint_tile(
+                                window,
+                                ws_rect(slot_rf, dx_out, true),
+                                a_out * u_op,
+                                false,
+                                None,
+                                false,
+                                0.34,
+                            );
+                        }
                         paint_tile(
                             window,
-                            Pose::opaque(slot_l).shifted(dx_out.round() as i32, 0).rect,
-                            a_out * u_op,
-                            false,
-                            None,
-                            false,
-                            0.28,
-                        );
-                        paint_tile(
-                            window,
-                            Pose::opaque(slot_rf).shifted(dx_out.round() as i32, 0).rect,
-                            a_out * u_op,
-                            false,
-                            None,
-                            false,
-                            0.34,
-                        );
-                        paint_tile(
-                            window,
-                            Pose::opaque(slot_l).shifted(dx_in.round() as i32, 0).rect,
+                            ws_rect(slot_l, dx_in, false),
                             a_in * f_op,
                             true,
                             None,
@@ -417,7 +480,7 @@ pub fn motion_hero_canvas(
                         );
                         paint_tile(
                             window,
-                            Pose::opaque(slot_rt).shifted(dx_in.round() as i32, 0).rect,
+                            ws_rect(slot_rt, dx_in, false),
                             a_in * u_op,
                             false,
                             None,
@@ -426,7 +489,7 @@ pub fn motion_hero_canvas(
                         );
                         paint_tile(
                             window,
-                            Pose::opaque(slot_rb).shifted(dx_in.round() as i32, 0).rect,
+                            ws_rect(slot_rb, dx_in, false),
                             a_in * u_op,
                             false,
                             None,
@@ -466,7 +529,7 @@ pub fn motion_hero_canvas(
                     }
                     MotionEvent::Border => {
                         let pf = if live {
-                            progress_t.clamp(0.0, 1.0) as f32
+                            Easing::Hyprland.sample(progress_t.clamp(0.0, 1.0)) as f32
                         } else {
                             1.0
                         };

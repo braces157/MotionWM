@@ -166,6 +166,7 @@ pub fn active_event_dur(app: &SettingsApp) -> u64 {
 pub(super) fn active_event_easing(app: &SettingsApp) -> Easing {
     match app.motion_event {
         MotionEvent::Workspace => app.store.config.motion.workspace_easing,
+        MotionEvent::Border => Easing::Hyprland,
         _ => app.store.config.motion.window_easing,
     }
 }
@@ -187,9 +188,21 @@ fn feel_matches(app: &SettingsApp, f: &FeelPreset) -> bool {
     }
     m.enabled
         && m.window_easing == f.easing
+        && m.workspace_easing == f.easing
         && m.open_ms == f.open_ms
+        && m.close_ms == f.close_ms
+        && m.reflow_or_swap_ms == f.reflow_ms
+        && m.swap_ms == Some(f.swap_ms)
+        && m.workspace_switch_ms == f.ws_ms
+        && m.move_and_follow_ms == f.move_follow_ms
+        && m.monitor_transfer_ms == f.mon_ms
+        && m.small_adjustment_ms == f.small_ms
+        && m.border_ms == f.border_ms
         && m.open_style == f.open_style
         && m.close_style == f.close_style
+        && m.move_style == f.move_style
+        && m.workspace_style == f.ws_style
+        && m.scratchpad_style == f.sp_style
         && m.zoom_start_percent == f.zoom_pct
 }
 

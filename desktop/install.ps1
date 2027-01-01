@@ -76,7 +76,11 @@ if (Test-Path -LiteralPath $gpuiSettings -PathType Leaf) {
     Copy-Item -LiteralPath $gpuiSettings -Destination (Join-Path $installDir 'motionwm-settings.new.exe') -Force
     Move-Item -LiteralPath (Join-Path $installDir 'motionwm-settings.new.exe') -Destination (Join-Path $installDir 'motionwm-settings.exe') -Force
 } else {
-    Write-Warning "Missing $gpuiSettings; MotionWMTray will fall back to MotionWMSettings.exe until you run: cargo build --release -p motionwm-settings"
+    $installedGpui = Join-Path $installDir 'motionwm-settings.exe'
+    if (Test-Path -LiteralPath $installedGpui -PathType Leaf) {
+        Remove-Item -LiteralPath $installedGpui -Force
+    }
+    Write-Warning "Missing $gpuiSettings; removed any stale installed copy so MotionWMTray falls back to MotionWMSettings.exe."
 }
 Copy-Item -LiteralPath $engine -Destination (Join-Path $installDir 'motionwm.exe') -Force
 Copy-Item -LiteralPath (Join-Path $root 'config.example.toml') -Destination $installDir -Force

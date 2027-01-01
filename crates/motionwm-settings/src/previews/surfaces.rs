@@ -13,9 +13,8 @@ use crate::theme::{parse_hex_color, with_alpha};
 #[allow(clippy::too_many_arguments)]
 pub fn surfaces_hero_canvas(
     backdrop: BackdropStyle,
-    borders_enabled: bool,
-    focused_border_hex: &str,
-    unfocused_border_hex: &str,
+    focused_border_hex: Option<&str>,
+    unfocused_border_hex: Option<&str>,
     border_width: f32,
     radius: f32,
     focused_opacity: f32,
@@ -23,13 +22,14 @@ pub fn surfaces_hero_canvas(
     shadows_enabled: bool,
     shadow_offset_x: i8,
     shadow_offset_y: i8,
-    shadow_opacity: f32,
+    focused_shadow_opacity: f32,
+    unfocused_shadow_opacity: f32,
     stack_tabs: bool,
     hide_title_bars: bool,
     focus_left_blend: f32,
 ) -> Canvas<()> {
-    let f_col = parse_hex_color(focused_border_hex).unwrap_or_else(|| rgb(0xceb8f8).into());
-    let u_col = parse_hex_color(unfocused_border_hex).unwrap_or_else(|| rgb(0x47434f).into());
+    let f_col = focused_border_hex.and_then(parse_hex_color);
+    let u_col = unfocused_border_hex.and_then(parse_hex_color);
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _cx| {
@@ -97,7 +97,8 @@ pub fn surfaces_hero_canvas(
                 };
                 let wx = sx + i as f32 * (ww + gap);
                 let op = lerp_f32(unfocused_opacity, focused_opacity, focus_amt) / 100.0;
-                if shadows_enabled && shadow_opacity > 0.5 {
+                let sh_op = lerp_f32(unfocused_shadow_opacity, focused_shadow_opacity, focus_amt);
+                if shadows_enabled && sh_op > 0.5 {
                     window.paint_quad(quad(
                         Bounds {
                             origin: point(
@@ -107,13 +108,16 @@ pub fn surfaces_hero_canvas(
                             size: size(px(ww), px(wh)),
                         },
                         px(radius),
-                        with_alpha(rgb(0x000000).into(), (shadow_opacity / 100.0) * 0.75),
+                        with_alpha(rgb(0x000000).into(), (sh_op / 100.0) * 0.75),
                         px(0.0),
                         rgba(0x00000000),
                         Default::default(),
                     ));
                 }
-                let bw = if !borders_enabled {
+                let f_eff = f_col.unwrap_or_else(|| rgba(0x00000000).into());
+                let u_eff = u_col.unwrap_or_else(|| rgba(0x00000000).into());
+                let border_col = lerp_hsla(u_eff, f_eff, focus_amt);
+                let bw = if (f_col.is_none() && u_col.is_none()) || border_col.a < 0.01 {
                     0.0
                 } else if border_width < 0.5 {
                     lerp_f32(1.0, 1.5, focus_amt)
@@ -135,7 +139,7 @@ pub fn surfaces_hero_canvas(
                         },
                     ),
                     px(bw),
-                    lerp_hsla(u_col, f_col, focus_amt),
+                    border_col,
                     Default::default(),
                 ));
                 if stack_tabs && i == 1 {

@@ -112,9 +112,8 @@ pub fn render(
         .child(
             surfaces_hero_canvas(
                 a.backdrop,
-                a.borders_enabled,
-                &a.focused_border_hex,
-                &a.unfocused_border_hex,
+                a.effective_border_hex(true, false, false),
+                a.effective_border_hex(false, false, false),
                 app.surface_anim.border_w_tw.sample(now),
                 app.surface_anim.radius_tw.sample(now),
                 app.surface_anim.f_op_tw.sample(now),
@@ -123,6 +122,11 @@ pub fn render(
                 a.shadow_offset_x,
                 a.shadow_offset_y,
                 anim_sh_op,
+                if a.shadows_enabled {
+                    a.unfocused_shadow_opacity as f32
+                } else {
+                    0.0
+                },
                 a.stack_tabs,
                 a.hide_title_bars,
                 app.surface_anim.focus_tw.sample(now),

@@ -180,8 +180,14 @@ pub fn render(
 
     let test_verdict = match RuleEngine::with_builtin_defaults(app.store.config.rules.clone()) {
         Ok(engine) => {
+            let raw_proc = app.rule_test_proc.trim();
+            let norm_proc = raw_proc
+                .strip_suffix(".exe")
+                .or_else(|| raw_proc.strip_suffix(".EXE"))
+                .unwrap_or(raw_proc)
+                .to_ascii_lowercase();
             let id = WindowIdentity {
-                process_name: app.rule_test_proc.trim().to_owned(),
+                process_name: norm_proc,
                 title: app.rule_test_title.trim().to_owned(),
                 is_resizable: true,
                 ..Default::default()
@@ -333,6 +339,11 @@ pub fn render(
                         btn_ghost(("r-up", idx), "↑", true, t, move |_, cx| {
                             e_up.update(cx, |this, cx| {
                                 this.store.config.rules.swap(idx, idx - 1);
+                                this.rule_edit_idx = match this.rule_edit_idx {
+                                    Some(e) if e == idx => Some(idx - 1),
+                                    Some(e) if e == idx - 1 => Some(idx),
+                                    other => other,
+                                };
                                 cx.notify();
                             });
                         })
@@ -344,6 +355,11 @@ pub fn render(
                         btn_ghost(("r-dn", idx), "↓", true, t, move |_, cx| {
                             e_dn.update(cx, |this, cx| {
                                 this.store.config.rules.swap(idx, idx + 1);
+                                this.rule_edit_idx = match this.rule_edit_idx {
+                                    Some(e) if e == idx => Some(idx + 1),
+                                    Some(e) if e == idx + 1 => Some(idx),
+                                    other => other,
+                                };
                                 cx.notify();
                             });
                         })
@@ -375,9 +391,11 @@ pub fn render(
                         move |_, cx| {
                             e_rm.update(cx, |this, cx| {
                                 this.store.config.rules.remove(idx);
-                                if this.rule_edit_idx == Some(idx) {
-                                    this.rule_edit_idx = None;
-                                }
+                                this.rule_edit_idx = match this.rule_edit_idx {
+                                    Some(e) if e == idx => None,
+                                    Some(e) if e > idx => Some(e - 1),
+                                    other => other,
+                                };
                                 cx.notify();
                             });
                         },
@@ -514,23 +532,32 @@ pub fn render(
                                 move |a, _, cx| {
                                     e_act.update(cx, |this, cx| {
                                         if let Some(r) = this.store.config.rules.get_mut(idx) {
-                                            r.action = match a {
-                                                0 => WindowRuleAction::Float {
-                                                    centered: true,
-                                                    topmost: true,
-                                                    pinned: false,
-                                                },
-                                                1 => WindowRuleAction::Tile,
-                                                2 => WindowRuleAction::Ignore,
-                                                3 => WindowRuleAction::Route {
-                                                    workspace: 3,
-                                                    monitor: None,
-                                                },
-                                                _ => WindowRuleAction::RouteTags {
-                                                    tags: TagMask::from_tags(&[1, 2]).unwrap(),
-                                                    monitor: None,
-                                                },
+                                            let cur_idx = match r.action {
+                                                WindowRuleAction::Float { .. } => 0u8,
+                                                WindowRuleAction::Tile => 1,
+                                                WindowRuleAction::Ignore => 2,
+                                                WindowRuleAction::Route { .. } => 3,
+                                                WindowRuleAction::RouteTags { .. } => 4,
                                             };
+                                            if a != cur_idx {
+                                                r.action = match a {
+                                                    0 => WindowRuleAction::Float {
+                                                        centered: true,
+                                                        topmost: true,
+                                                        pinned: false,
+                                                    },
+                                                    1 => WindowRuleAction::Tile,
+                                                    2 => WindowRuleAction::Ignore,
+                                                    3 => WindowRuleAction::Route {
+                                                        workspace: 3,
+                                                        monitor: None,
+                                                    },
+                                                    _ => WindowRuleAction::RouteTags {
+                                                        tags: TagMask::from_tags(&[1, 2]).unwrap(),
+                                                        monitor: None,
+                                                    },
+                                                };
+                                            }
                                         }
                                         cx.notify();
                                     });

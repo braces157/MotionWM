@@ -79,10 +79,15 @@ pub fn layout_hero_canvas(
                 if rw <= 0.02 || rh <= 0.02 {
                     continue;
                 }
-                let tx = ux + rx * uw + half_in;
-                let ty = uy + ry * uh + half_in;
-                let tw = (rw * uw - eff_inner).max(2.0);
-                let th = (rh * uh - eff_inner).max(2.0);
+                // Apply inner gaps only on shared interior edges, never around outer display edges.
+                let pad_l = if rx <= 0.001 { 0.0 } else { half_in };
+                let pad_t = if ry <= 0.001 { 0.0 } else { half_in };
+                let pad_r = if rx + rw >= 0.999 { 0.0 } else { half_in };
+                let pad_b = if ry + rh >= 0.999 { 0.0 } else { half_in };
+                let tx = ux + rx * uw + pad_l;
+                let ty = uy + ry * uh + pad_t;
+                let tw = (rw * uw - pad_l - pad_r).max(2.0);
+                let th = (rh * uh - pad_t - pad_b).max(2.0);
                 let clipped_w = tw.min((mx + mon_w - eff_outer - tx).max(0.0));
                 if clipped_w < 3.0 {
                     continue;

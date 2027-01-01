@@ -238,6 +238,13 @@ pub fn render_palette(
         );
     }
 
+    let rf_bg = app.root_focus.clone();
+    let rf_ed = app.root_focus.clone();
+    let rf_sub = app.root_focus.clone();
+    let match_len = matches_titles.len();
+    let e_nav = ent.clone();
+    let e_esc = ent.clone();
+
     div()
         .id("pal-bg")
         .absolute()
@@ -247,12 +254,44 @@ pub fn render_palette(
         .items_start()
         .justify_center()
         .pt(px(96.0))
-        .on_click(move |_, _, cx| {
+        .on_click(move |_, window, cx| {
+            rf_bg.focus(window, cx);
             e_bg.update(cx, |this, cx| {
                 this.palette_open = false;
                 cx.notify();
             });
         })
+        .on_key_down(
+            move |ev: &gpui::KeyDownEvent, window, cx| match ev.keystroke.key.as_str() {
+                "down" => {
+                    e_nav.update(cx, |this, cx| {
+                        if match_len > 0 {
+                            this.palette_sel = (this.palette_sel + 1) % match_len;
+                            cx.notify();
+                        }
+                    });
+                    cx.stop_propagation();
+                }
+                "up" => {
+                    e_nav.update(cx, |this, cx| {
+                        if match_len > 0 {
+                            this.palette_sel = (this.palette_sel + match_len - 1) % match_len;
+                            cx.notify();
+                        }
+                    });
+                    cx.stop_propagation();
+                }
+                "escape" => {
+                    rf_ed.focus(window, cx);
+                    e_esc.update(cx, |this, cx| {
+                        this.palette_open = false;
+                        cx.notify();
+                    });
+                    cx.stop_propagation();
+                }
+                _ => {}
+            },
+        )
         .child(
             div()
                 .id("pal-box")
@@ -284,11 +323,12 @@ pub fn render_palette(
                                     cx.notify();
                                 });
                             },
-                            move |_, _, cx| {
+                            move |_, window, cx| {
                                 if let Some(title) = matches_titles.get(sel).copied()
                                     && let Some(found) =
                                         PALETTE_INDEX.iter().find(|p| p.title == title)
                                 {
+                                    rf_sub.focus(window, cx);
                                     e_sub.update(cx, |this, cx| {
                                         this.jump_to_palette(found);
                                         cx.notify();

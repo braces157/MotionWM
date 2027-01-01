@@ -220,6 +220,7 @@ pub fn render(
                             move |_, cx| {
                                 e_rst.update(cx, |this, cx| {
                                     this.store.reset_to_defaults();
+                                    this.sync_drafts_from_config();
                                     this.toml_validation = None;
                                     this.toast(
                                         "Loaded MotionWM defaults (not saved yet)",
@@ -450,10 +451,22 @@ pub fn render(
             t,
         ));
     if let Some(err) = &app.store.parse_error {
+        let e_rl = ent.clone();
         page = page.child(helper_bar(
             BannerKind::Err,
-            format!("Existing config.toml failed to parse: {err}. Saving will overwrite with the validated preview below."),
-            None,
+            format!("Existing config.toml failed to parse: {err}. Saving is blocked to preserve your file — fix or move it, then reload."),
+            Some(
+                btn_ghost("t-reload-broken", "Reload from disk", true, t, move |_, cx| {
+                    e_rl.update(cx, |this, cx| {
+                        this.store.reload_from_disk();
+                        this.toml_validation = None;
+                        this.sync_drafts_from_config();
+                        this.toast("Reloaded config.toml from disk", false, cx);
+                        cx.notify();
+                    });
+                })
+                .into_any_element(),
+            ),
             t,
         ));
     }
@@ -461,7 +474,7 @@ pub fn render(
         match res {
             Ok(msg) => page = page.child(helper_bar(BannerKind::Ok, msg.clone(), None, t)),
             Err(msg) => {
-                let action = if msg.contains("changed on disk") {
+                let action = if msg.contains("changed on disk") || msg.contains("created on disk") {
                     let e_rl = ent.clone();
                     Some(
                         btn_ghost(
@@ -472,6 +485,7 @@ pub fn render(
                             move |_, cx| {
                                 e_rl.update(cx, |this, cx| {
                                     this.store.reload_from_disk();
+                                    this.sync_drafts_from_config();
                                     this.toml_validation = None;
                                     this.toast("Reloaded config.toml from disk", false, cx);
                                     cx.notify();

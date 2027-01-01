@@ -82,9 +82,12 @@ fn main() {
                     window_min_size: Some(size(px(860.0), px(620.0))),
                     ..Default::default()
                 },
-                move |_window, cx| {
+                move |window, cx| {
                     let guard = Arc::clone(&guard);
-                    cx.new(|cx| SettingsApp::new(config_path.clone(), guard, cx))
+                    let app = cx.new(|cx| SettingsApp::new(config_path.clone(), guard, cx));
+                    let root_focus = app.read(cx).root_focus.clone();
+                    root_focus.focus(window, cx);
+                    app
                 },
             )
             .detach_and_log_err(cx);

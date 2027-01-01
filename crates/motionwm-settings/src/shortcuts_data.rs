@@ -170,37 +170,142 @@ pub fn table_for_style(cfg: &MotionConfig, style: LayoutStyle) -> &BTreeMap<Stri
     }
 }
 
-/// Resolves the effective shortcut chord currently bound to `entry` in `style`,
-/// returning `None` if explicitly unbound via `"unbind"`.
+/// Normalizes a shortcut chord to runtime identity (sorted modifiers + canonical key name),
+/// matching `desktop/ui/Shortcuts.cs`'s `Same()`.
+pub fn norm_chord(keys: &str) -> String {
+    let parts: Vec<String> = keys
+        .split('+')
+        .map(|p| p.trim().to_ascii_lowercase())
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return String::new();
+    }
+    let last = parts.len() - 1;
+    let mut mods: Vec<String> = parts[..last]
+        .iter()
+        .map(|m| match m.as_str() {
+            "super" | "meta" | "lwin" => "win".to_owned(),
+            "control" => "ctrl".to_owned(),
+            other => other.to_owned(),
+        })
+        .collect();
+    mods.sort();
+    mods.dedup();
+    let mut key = parts[last].clone();
+    if let Some(num) = key.strip_prefix('f')
+        && !num.is_empty()
+        && num.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(n) = num.parse::<u32>()
+    {
+        key = format!("f{n}");
+    }
+    key = match key.as_str() {
+        "=" => "plus".to_owned(),
+        "-" => "minus".to_owned(),
+        "`" => "grave".to_owned(),
+        "," => "comma".to_owned(),
+        "." => "period".to_owned(),
+        other => other.to_owned(),
+    };
+    mods.push(key);
+    mods.join("+")
+}
+
+fn find_by_norm<'a>(map: &'a BTreeMap<String, String>, chord: &str) -> Option<(&'a str, &'a str)> {
+    let target = norm_chord(chord);
+    map.iter()
+        .find(|(k, _)| norm_chord(k) == target)
+        .map(|(k, v)| (k.as_str(), v.trim()))
+}
+
+fn inherited_cmd(
+    cfg: &MotionConfig,
+    defaults: &[ShortcutEntry],
+    style: LayoutStyle,
+    chord: &str,
+) -> Option<String> {
+    if let Some((_, val)) = find_by_norm(&cfg.bindings, chord) {
+        return (val != "unbind").then(|| val.to_owned());
+    }
+    let target = norm_chord(chord);
+    defaults
+        .iter()
+        .find(|e| e.scope.applies_to(style) && norm_chord(&e.default_keys) == target)
+        .map(|e| e.cmd.clone())
+}
+
+fn effective_cmd_for_chord(
+    cfg: &MotionConfig,
+    defaults: &[ShortcutEntry],
+    style: LayoutStyle,
+    chord: &str,
+) -> Option<String> {
+    if let Some((_, val)) = find_by_norm(table_for_style(cfg, style), chord) {
+        return (val != "unbind").then(|| val.to_owned());
+    }
+    inherited_cmd(cfg, defaults, style, chord)
+}
+
+/// Resolves every applicable row's effective chord independently, matching
+/// `desktop/ui/Shortcuts.cs`'s `Read()` so shared commands (e.g. Niri `Win+Left`
+/// and `Win+H`) never clobber one another.
+pub fn resolve_shortcuts(
+    cfg: &MotionConfig,
+    style: LayoutStyle,
+    defaults: &[ShortcutEntry],
+) -> BTreeMap<usize, Option<String>> {
+    let applicable: Vec<&ShortcutEntry> = defaults
+        .iter()
+        .filter(|e| e.scope.applies_to(style))
+        .collect();
+    let mut resolved: BTreeMap<usize, Option<String>> = BTreeMap::new();
+    let mut taken: HashSet<String> = HashSet::new();
+
+    for entry in &applicable {
+        let keeps = effective_cmd_for_chord(cfg, defaults, style, &entry.default_keys).as_deref()
+            == Some(entry.cmd.as_str());
+        if keeps {
+            taken.insert(norm_chord(&entry.default_keys));
+            resolved.insert(entry.id, Some(entry.default_keys.clone()));
+        } else {
+            resolved.insert(entry.id, None);
+        }
+    }
+
+    let style_map = table_for_style(cfg, style);
+    let mut candidates: Vec<&str> = style_map.keys().map(String::as_str).collect();
+    for k in cfg.bindings.keys() {
+        candidates.push(k.as_str());
+    }
+
+    for entry in &applicable {
+        if resolved.get(&entry.id).is_some_and(Option::is_some) {
+            continue;
+        }
+        if let Some(k) = candidates.iter().copied().find(|k| {
+            let norm = norm_chord(k);
+            !taken.contains(&norm)
+                && effective_cmd_for_chord(cfg, defaults, style, k).as_deref()
+                    == Some(entry.cmd.as_str())
+        }) {
+            taken.insert(norm_chord(k));
+            resolved.insert(entry.id, Some(k.to_owned()));
+        }
+    }
+    resolved
+}
+
+/// Resolves the effective shortcut chord currently bound to `entry` in `style`.
 pub fn effective_keys(
     cfg: &MotionConfig,
     style: LayoutStyle,
     entry: &ShortcutEntry,
+    defaults: &[ShortcutEntry],
 ) -> Option<String> {
-    let style_map = table_for_style(cfg, style);
-    // Check if user rebound this exact command in style table or global bindings
-    for (k, v) in style_map {
-        if v.trim() == entry.cmd {
-            return Some(k.clone());
-        }
-    }
-    for (k, v) in &cfg.bindings {
-        if v.trim() == entry.cmd {
-            return Some(k.clone());
-        }
-    }
-    // Check if the default key was explicitly unbound or reassigned
-    if let Some(val) = style_map.get(&entry.default_keys)
-        && val.trim() != entry.cmd
-    {
-        return None;
-    }
-    if let Some(val) = cfg.bindings.get(&entry.default_keys)
-        && val.trim() != entry.cmd
-    {
-        return None;
-    }
-    Some(entry.default_keys.clone())
+    resolve_shortcuts(cfg, style, defaults)
+        .remove(&entry.id)
+        .flatten()
 }
 
 /// Returns custom bindings in `style` or `[bindings]` that don't match one of the default entries.
@@ -214,16 +319,22 @@ pub fn custom_bindings(
         .filter(|e| e.scope.applies_to(style))
         .map(|e| e.cmd.as_str())
         .collect();
-    let default_keys: HashSet<&str> = defaults
+    let default_norms: HashSet<String> = defaults
         .iter()
         .filter(|e| e.scope.applies_to(style))
-        .map(|e| e.default_keys.as_str())
+        .map(|e| norm_chord(&e.default_keys))
         .collect();
+    let style_map = table_for_style(cfg, style);
 
     let mut out = Vec::new();
     for (k, v) in &cfg.bindings {
         let vt = v.trim();
-        if vt == "unbind" && default_keys.contains(k.as_str()) {
+        let norm = norm_chord(k);
+        if vt == "unbind" && default_norms.contains(&norm) {
+            continue;
+        }
+        // Skip global bindings explicitly shadowed by the style table.
+        if find_by_norm(style_map, k).is_some() {
             continue;
         }
         if !default_cmds.contains(vt) {
@@ -235,9 +346,13 @@ pub fn custom_bindings(
         LayoutStyle::Niri => "[niri.bindings]",
         LayoutStyle::Tags => "[tags.bindings]",
     };
-    for (k, v) in table_for_style(cfg, style) {
+    for (k, v) in style_map {
         let vt = v.trim();
-        if vt == "unbind" && default_keys.contains(k.as_str()) {
+        let norm = norm_chord(k);
+        if vt == "unbind" && default_norms.contains(&norm) {
+            continue;
+        }
+        if vt == "unbind" {
             continue;
         }
         if !default_cmds.contains(vt) {
@@ -247,60 +362,69 @@ pub fn custom_bindings(
     out
 }
 
-/// Normalizes a shortcut chord string for case-insensitive conflict detection.
-pub fn norm_chord(keys: &str) -> String {
-    keys.split('+')
-        .map(|p| p.trim().to_ascii_lowercase())
-        .collect::<Vec<_>>()
-        .join("+")
-}
-
-/// Finds a conflicting command description using `new_keys` in `style`, ignoring `ignore_cmd`.
+/// Finds a conflicting command description using `new_keys` in `style`, ignoring `ignore_id`.
 pub fn find_conflict(
     cfg: &MotionConfig,
     style: LayoutStyle,
     defaults: &[ShortcutEntry],
     new_keys: &str,
-    ignore_cmd: &str,
+    ignore_id: usize,
 ) -> Option<(String, String)> {
     let target = norm_chord(new_keys);
+    let resolved = resolve_shortcuts(cfg, style, defaults);
     for entry in defaults {
-        if !entry.scope.applies_to(style) || entry.cmd == ignore_cmd {
+        if !entry.scope.applies_to(style) || entry.id == ignore_id {
             continue;
         }
-        if let Some(cur) = effective_keys(cfg, style, entry)
-            && norm_chord(&cur) == target
+        if resolved
+            .get(&entry.id)
+            .and_then(Option::as_deref)
+            .is_some_and(|cur| norm_chord(cur) == target)
         {
             return Some((entry.cmd.clone(), entry.desc.clone()));
         }
     }
     for (k, v, _) in custom_bindings(cfg, style, defaults) {
-        if v.trim() != ignore_cmd && v.trim() != "unbind" && norm_chord(&k) == target {
+        if v.trim() != "unbind" && norm_chord(&k) == target {
             return Some((v.clone(), format!("Custom bind: {v}")));
         }
     }
     None
 }
 
-/// Rebinds `entry` to `new_keys` inside `style`, preserving clean minimal TOML diffs.
+/// Rebinds only `entry`'s previous chord to `new_keys` inside `style`, writing
+/// `"unbind"` over inherited defaults/global `[bindings]` and leaving other rows intact.
 pub fn rebind_shortcut(
     cfg: &mut MotionConfig,
     style: LayoutStyle,
+    defaults: &[ShortcutEntry],
     entry: &ShortcutEntry,
     new_keys: Option<&str>,
 ) {
-    let style_map = table_for_style_mut(cfg, style);
-    // Remove previous overrides pointing at this command
-    style_map.retain(|_, v| v.trim() != entry.cmd);
+    let prev = effective_keys(cfg, style, entry, defaults);
+    let new_norm = new_keys.map(norm_chord);
+
+    if let Some(prev_k) = prev.as_deref() {
+        let prev_norm = norm_chord(prev_k);
+        if new_norm.as_deref() != Some(prev_norm.as_str()) {
+            let inherited = inherited_cmd(cfg, defaults, style, prev_k);
+            let style_map = table_for_style_mut(cfg, style);
+            style_map.retain(|k, _| norm_chord(k) != prev_norm);
+            if inherited.is_some() {
+                style_map.insert(prev_k.to_owned(), "unbind".to_owned());
+            }
+        }
+    }
+
     if let Some(keys) = new_keys {
-        if norm_chord(keys) == norm_chord(&entry.default_keys) {
-            style_map.remove(&entry.default_keys);
-        } else {
-            style_map.insert(entry.default_keys.clone(), "unbind".to_owned());
+        let target_norm = norm_chord(keys);
+        let inherited = inherited_cmd(cfg, defaults, style, keys);
+        let style_map = table_for_style_mut(cfg, style);
+        // Remove any prior spelling of the target chord so core never rejects duplicates.
+        style_map.retain(|k, _| norm_chord(k) != target_norm);
+        if inherited.as_deref() != Some(entry.cmd.as_str()) {
             style_map.insert(keys.to_owned(), entry.cmd.clone());
         }
-    } else {
-        style_map.insert(entry.default_keys.clone(), "unbind".to_owned());
     }
 }
 
@@ -408,3 +532,76 @@ pub const KB_ROWS: &[&[(&str, f32)]] = &[
         ("CTRL", 1.2),
     ],
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn norm_chord_matches_modifier_order_and_aliases() {
+        assert_eq!(norm_chord("Shift+Win+F01"), norm_chord("win+shift+f1"));
+        assert_eq!(norm_chord("Win+="), norm_chord("Win+Plus"));
+    }
+
+    #[test]
+    fn shared_niri_commands_keep_independent_rebinds() {
+        let defaults = default_shortcuts();
+        let left_rows: Vec<_> = defaults
+            .iter()
+            .filter(|e| e.scope.applies_to(LayoutStyle::Niri) && e.cmd == "focus --direction left")
+            .cloned()
+            .collect();
+        assert!(left_rows.len() >= 2, "expected Win+Left and Win+H");
+        let mut cfg = MotionConfig::default();
+
+        rebind_shortcut(
+            &mut cfg,
+            LayoutStyle::Niri,
+            &defaults,
+            &left_rows[0],
+            Some("Win+Alt+1"),
+        );
+        rebind_shortcut(
+            &mut cfg,
+            LayoutStyle::Niri,
+            &defaults,
+            &left_rows[1],
+            Some("Win+Alt+2"),
+        );
+
+        let res = resolve_shortcuts(&cfg, LayoutStyle::Niri, &defaults);
+        assert_eq!(res[&left_rows[0].id].as_deref(), Some("Win+Alt+1"));
+        assert_eq!(res[&left_rows[1].id].as_deref(), Some("Win+Alt+2"));
+    }
+
+    #[test]
+    fn clearing_global_binding_unbinds_it_in_style_table() {
+        let defaults = default_shortcuts();
+        let target = defaults
+            .iter()
+            .find(|e| {
+                e.scope.applies_to(LayoutStyle::Hyprland) && e.cmd == "focus --direction left"
+            })
+            .unwrap()
+            .clone();
+        let mut cfg = MotionConfig::default();
+        cfg.bindings
+            .insert(target.default_keys.clone(), "unbind".to_owned());
+        cfg.bindings
+            .insert("Alt+F".to_owned(), "focus --direction left".to_owned());
+
+        assert_eq!(
+            effective_keys(&cfg, LayoutStyle::Hyprland, &target, &defaults).as_deref(),
+            Some("Alt+F")
+        );
+        rebind_shortcut(&mut cfg, LayoutStyle::Hyprland, &defaults, &target, None);
+        assert_eq!(
+            effective_keys(&cfg, LayoutStyle::Hyprland, &target, &defaults),
+            None
+        );
+        assert_eq!(
+            cfg.hyprland.bindings.get("Alt+F").map(String::as_str),
+            Some("unbind")
+        );
+    }
+}

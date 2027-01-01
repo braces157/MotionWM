@@ -6,7 +6,7 @@ use gpui::{
 
 use crate::app::SettingsApp;
 use crate::form::toggle_row;
-use crate::startup::{is_startup_enabled, set_startup_enabled};
+use crate::startup::set_startup_enabled;
 use crate::store::{open_config_folder, open_url, trigger_tray_reload};
 use crate::theme::Theme;
 use crate::widgets::{
@@ -103,7 +103,12 @@ pub fn render(
                 })),
         );
 
-    let startup_on = is_startup_enabled();
+    let startup_on = app.startup_enabled.unwrap_or(false);
+    let startup_sub = if app.startup_enabled.is_none() {
+        "Checking Windows startup registration…"
+    } else {
+        "Launches MotionWMTray at sign-in (uses a scheduled task when administrator mode is saved)"
+    };
     let adm_on = cfg.app.always_run_as_admin;
     let upd_on = cfg.updates.check_on_startup;
     let auto_on = cfg.updates.auto_install;
@@ -113,7 +118,7 @@ pub fn render(
                 app,
                 "ab-startup",
                 "Start with Windows",
-                "Launches MotionWMTray at sign-in (uses a scheduled task when administrator mode is saved)",
+                startup_sub,
                 startup_on,
                 t,
                 cx,
@@ -130,7 +135,10 @@ pub fn render(
                     }
                     let want_admin = this.store.config.app.always_run_as_admin;
                     match set_startup_enabled(!startup_on, want_admin) {
-                        Ok(msg) => this.toast(msg, false, cx),
+                        Ok(msg) => {
+                            this.toast(msg, false, cx);
+                            this.refresh_startup_async(cx);
+                        }
                         Err(err) => this.toast(err, true, cx),
                     }
                 },

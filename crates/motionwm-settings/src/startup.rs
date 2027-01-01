@@ -161,13 +161,23 @@ fn clear_startup_link_disabled_mark() {
     }
 }
 
+fn system_schtasks_path() -> PathBuf {
+    if let Some(root) = env::var_os("SystemRoot") {
+        let candidate = PathBuf::from(root).join("System32").join("schtasks.exe");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from(r"C:\Windows\System32\schtasks.exe")
+}
+
 fn query_startup_task_state() -> StartupTaskState {
     let Some(task) = startup_task_name() else {
         return StartupTaskState::Missing;
     };
     let tn = format!(r"\{task}");
-    let Ok(out) = Command::new("schtasks.exe")
-        .args(["/Query", "/TN", &tn, "/FO", "CSV", "/NH"])
+    let Ok(out) = Command::new(system_schtasks_path())
+        .args(["/Query", "/TN", &tn, "/XML"])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
     else {
@@ -176,10 +186,12 @@ fn query_startup_task_state() -> StartupTaskState {
     if !out.status.success() {
         return StartupTaskState::Missing;
     }
-    let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
-    if text.contains("disabled") {
+    // Parse the locale-independent `<Enabled>` element from Task Scheduler XML.
+    let xml = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+    if xml.contains("<enabled>false</enabled>") {
         StartupTaskState::Disabled
-    } else if text.contains("ready") || text.contains("running") {
+    } else if xml.contains("<enabled>true</enabled>") || xml.contains("<settings>") {
+        // Task Scheduler omits `<Enabled>` when it defaults to true.
         StartupTaskState::Enabled
     } else {
         StartupTaskState::Missing
@@ -219,9 +231,10 @@ fn run_elevated_and_wait(exe: &Path, args: &str, working_dir: Option<&Path>) -> 
 
 fn set_startup_task_enabled(enabled: bool) -> Result<(), String> {
     let task = startup_task_name().ok_or("Could not resolve current user SID")?;
+    let schtasks = system_schtasks_path();
     let mode = if enabled { "/ENABLE" } else { "/DISABLE" };
     let args = format!(r#"/Change /TN "\{task}" {mode}"#);
-    let out = Command::new("schtasks.exe")
+    let out = Command::new(&schtasks)
         .args(["/Change", "/TN", &format!(r"\{task}"), mode])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -229,7 +242,7 @@ fn set_startup_task_enabled(enabled: bool) -> Result<(), String> {
     if out.status.success() {
         return Ok(());
     }
-    run_elevated_and_wait(Path::new("schtasks.exe"), &args, None)
+    run_elevated_and_wait(&schtasks, &args, None)
 }
 
 fn create_shortcut_lnk(link_path: &Path, target: &Path, work_dir: &Path) -> Result<(), String> {
@@ -308,19 +321,13 @@ pub fn set_startup_enabled(enable: bool, want_admin: bool) -> Result<String, Str
     }
 
     if want_admin {
-        let mut args = "--install-startup-task".to_owned();
-        if let Some(sid) = current_user_sid() {
-            args.push_str(" --expected-sid ");
-            args.push_str(&sid);
-        }
+        let sid = current_user_sid().ok_or("Could not resolve current user SID")?;
+        let args = format!("--install-startup-task --expected-sid {sid}");
         if is_elevated() {
-            let mut cmd = Command::new(&tray_path);
-            cmd.current_dir(&exe_dir).creation_flags(CREATE_NO_WINDOW);
-            cmd.arg("--install-startup-task");
-            if let Some(sid) = current_user_sid() {
-                cmd.args(["--expected-sid", &sid]);
-            }
-            let status = cmd
+            let status = Command::new(&tray_path)
+                .current_dir(&exe_dir)
+                .creation_flags(CREATE_NO_WINDOW)
+                .args(["--install-startup-task", "--expected-sid", &sid])
                 .status()
                 .map_err(|e| format!("Could not launch MotionWMTray.exe: {e}"))?;
             if !status.success() {

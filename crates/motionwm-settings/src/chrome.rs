@@ -519,6 +519,7 @@ pub fn render_save_bar(
                     .child(btn_ghost("fs-rev", "Revert", true, t, move |_, cx| {
                         e_rev.update(cx, |this, cx| {
                             this.store.revert();
+                            this.sync_drafts_from_config();
                             this.toml_validation = None;
                             this.toast("Reverted unsaved changes", false, cx);
                             cx.notify();

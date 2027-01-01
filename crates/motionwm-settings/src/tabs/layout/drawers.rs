@@ -238,8 +238,40 @@ pub fn workspaces_drawer(
             136.0,
             t,
             cx,
-            |this, v, _| {
+            |this, v, cx| {
                 let n = v.round().clamp(1.0, 10.0) as usize;
+                let max_ref_ws = this
+                    .store
+                    .config
+                    .workspaces
+                    .iter()
+                    .map(|p| usize::from(p.workspace))
+                    .chain(
+                        this.store
+                            .config
+                            .tag_rules
+                            .iter()
+                            .map(|r| usize::from(r.tag)),
+                    )
+                    .chain(
+                        this.store
+                            .config
+                            .auto_layouts
+                            .iter()
+                            .map(|a| usize::from(a.workspace)),
+                    )
+                    .max()
+                    .unwrap_or(0);
+                if n < max_ref_ws {
+                    this.toast(
+                        format!(
+                            "Workspace/tag {max_ref_ws} is still referenced below — remove it first"
+                        ),
+                        true,
+                        cx,
+                    );
+                    return;
+                }
                 let lay = &mut this.store.config.layout;
                 lay.max_workspaces_per_monitor = n;
                 lay.local_workspaces_per_monitor = lay.local_workspaces_per_monitor.min(n);
@@ -491,7 +523,7 @@ pub fn scratchpads_drawer(
                 "sp-w",
                 "Overlay width",
                 "Percent (88%) or logical px (1200px)",
-                &sp.special_width.to_string(),
+                &app.sp_width_draft.clone(),
                 "88%",
                 true,
                 Some(120.0),
@@ -499,6 +531,7 @@ pub fn scratchpads_drawer(
                 window,
                 cx,
                 |this, v| {
+                    this.sp_width_draft = v.clone();
                     if let Ok(amt) = SizeAmount::parse_str(&v) {
                         this.store.config.scratchpad.special_width = amt;
                     }
@@ -509,7 +542,7 @@ pub fn scratchpads_drawer(
                 "sp-h",
                 "Overlay height",
                 "Percent (88%) or logical px (800px)",
-                &sp.special_height.to_string(),
+                &app.sp_height_draft.clone(),
                 "88%",
                 true,
                 Some(120.0),
@@ -517,6 +550,7 @@ pub fn scratchpads_drawer(
                 window,
                 cx,
                 |this, v| {
+                    this.sp_height_draft = v.clone();
                     if let Ok(amt) = SizeAmount::parse_str(&v) {
                         this.store.config.scratchpad.special_height = amt;
                     }
@@ -611,6 +645,22 @@ pub fn scratchpads_drawer(
                         let proc_eq = this.new_sp_proc.trim().to_owned();
                         if name.is_empty() || proc_eq.is_empty() {
                             this.toast("Enter a name and process_equals first", true, cx);
+                        } else if name.eq_ignore_ascii_case("unnamed")
+                            || name.chars().any(char::is_whitespace)
+                        {
+                            this.toast(
+                                "Scratchpad name cannot contain spaces or be 'unnamed'",
+                                true,
+                                cx,
+                            );
+                        } else if this
+                            .store
+                            .config
+                            .scratchpads
+                            .iter()
+                            .any(|s| s.name.eq_ignore_ascii_case(&name))
+                        {
+                            this.toast(format!("Scratchpad '{name}' already exists"), true, cx);
                         } else {
                             let launch = (!this.new_sp_launch.trim().is_empty())
                                 .then(|| this.new_sp_launch.trim().to_owned());
@@ -825,11 +875,16 @@ pub fn advanced_tables_drawer(
                             e_tr.update(cx, |this, cx| {
                                 let max_ws =
                                     this.store.config.layout.max_workspaces_per_monitor as u8;
-                                let next_tag = (1..=max_ws)
-                                    .find(|tag| {
-                                        !this.store.config.tag_rules.iter().any(|r| r.tag == *tag)
-                                    })
-                                    .unwrap_or(1);
+                                let Some(next_tag) = (1..=max_ws).find(|tag| {
+                                    !this.store.config.tag_rules.iter().any(|r| r.tag == *tag)
+                                }) else {
+                                    this.toast(
+                                        "Every tag up to the maximum already has a rule",
+                                        true,
+                                        cx,
+                                    );
+                                    return;
+                                };
                                 this.store.config.tag_rules.push(TagRule {
                                     tag: next_tag,
                                     monitor: None,
@@ -865,18 +920,37 @@ pub fn advanced_tables_drawer(
                             e_ws.update(cx, |this, cx| {
                                 let max_ws =
                                     this.store.config.layout.max_workspaces_per_monitor as u8;
-                                let next_ws = (1..=max_ws)
-                                    .find(|w| {
-                                        !this
-                                            .store
-                                            .config
-                                            .workspaces
-                                            .iter()
-                                            .any(|p| p.workspace == *w)
-                                    })
-                                    .unwrap_or(1);
+                                let Some(next_ws) = (1..=max_ws).find(|w| {
+                                    !this
+                                        .store
+                                        .config
+                                        .workspaces
+                                        .iter()
+                                        .any(|p| p.workspace == *w)
+                                }) else {
+                                    this.toast(
+                                        "Every workspace up to the maximum already exists",
+                                        true,
+                                        cx,
+                                    );
+                                    return;
+                                };
+                                let mut name_idx = usize::from(next_ws);
+                                let name = loop {
+                                    let cand = format!("ws{name_idx}");
+                                    if !this
+                                        .store
+                                        .config
+                                        .workspaces
+                                        .iter()
+                                        .any(|p| p.name.eq_ignore_ascii_case(&cand))
+                                    {
+                                        break cand;
+                                    }
+                                    name_idx += 1;
+                                };
                                 this.store.config.workspaces.push(WorkspaceProfile {
-                                    name: format!("ws{next_ws}"),
+                                    name,
                                     monitor: None,
                                     workspace: next_ws,
                                     mode: Some(LayoutMode::Scrolling),
@@ -908,11 +982,18 @@ pub fn advanced_tables_drawer(
                     Some(
                         btn_ghost("add-al", "+ Add auto-layout", true, t, move |_, cx| {
                             e_al.update(cx, |this, cx| {
-                                let n = (this.store.config.auto_layouts.len() as u8) + 2;
+                                let mut min_tiles: usize = 2;
+                                while this.store.config.auto_layouts.iter().any(|a| {
+                                    a.monitor.is_none()
+                                        && a.workspace == 1
+                                        && a.min_tiles == min_tiles
+                                }) {
+                                    min_tiles += 1;
+                                }
                                 this.store.config.auto_layouts.push(AutoLayout {
                                     monitor: None,
                                     workspace: 1,
-                                    min_tiles: usize::from(n),
+                                    min_tiles,
                                     mode: LayoutMode::VerticalStack,
                                 });
                                 cx.notify();

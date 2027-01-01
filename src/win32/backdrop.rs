@@ -256,9 +256,7 @@ mod win_impl {
     struct TrackedBackdrop {
         applied: BackdropStyle,
         /// Original `DWMWA_SYSTEMBACKDROP_TYPE` captured before MotionWM's first override.
-        original_system_backdrop: Option<u32>,
-        /// True if MotionWM applied `ACCENT_ENABLE_BLURBEHIND` (`legacy_blur`).
-        used_legacy_blur: bool,
+        original_system_backdrop: u32,
     }
 
     impl TrackedBackdrop {
@@ -266,8 +264,8 @@ mod win_impl {
             BackdropRecovery {
                 hwnd: fp.hwnd,
                 pid: fp.pid,
-                original_system_backdrop: self.original_system_backdrop,
-                restore_legacy_blur: self.used_legacy_blur,
+                original_system_backdrop: Some(self.original_system_backdrop),
+                restore_legacy_blur: false,
             }
         }
     }
@@ -306,7 +304,13 @@ mod win_impl {
                 }
                 return;
             }
-            if style == BackdropStyle::None {
+            // Never apply `ACCENT_ENABLE_BLURBEHIND` directly onto managed app HWNDs for
+            // `LegacyBlur`: DWM treats GDI's `alpha = 0` pixels across the entire client area as
+            // transparent glass, turning WinForms/Win32 apps (including MotionWM Settings)
+            // invisible. `LegacyBlur` renders safely behind translucent windows via
+            // `BackdropOverlays` instead; switching to `LegacyBlur` clears any native system
+            // backdrop previously applied by MotionWM.
+            if matches!(style, BackdropStyle::None | BackdropStyle::LegacyBlur) {
                 self.clear_one(fp, true, recovery);
                 return;
             }
@@ -315,34 +319,27 @@ mod win_impl {
             }
             let h = HWND(fp.hwnd as *mut _);
             let prev = self.styled.get(&fp).copied();
-            let mut original_system_backdrop = prev.and_then(|p| p.original_system_backdrop);
-            let mut used_legacy_blur = prev.is_some_and(|p| p.used_legacy_blur);
 
             // Capture original system backdrop before our very first system-backdrop override.
             // If querying the current value fails, skip overriding rather than guessing AUTO so
             // cleanup can never clobber an app's pre-existing backdrop.
-            let target_is_system = matches!(
-                style,
-                BackdropStyle::Mica | BackdropStyle::MicaAlt | BackdropStyle::Acrylic
-            );
-            if target_is_system && original_system_backdrop.is_none() {
+            let original_system_backdrop = if let Some(p) = prev {
+                p.original_system_backdrop
+            } else {
                 if !supports_system_backdrop(windows_build_number()) {
                     return;
                 }
                 let Some(original) = query_system_backdrop(h) else {
                     return;
                 };
-                original_system_backdrop = Some(original);
-            }
-            if style == BackdropStyle::LegacyBlur {
-                used_legacy_blur = true;
-            }
+                original
+            };
 
             let pending_recovery = BackdropRecovery {
                 hwnd: fp.hwnd,
                 pid: fp.pid,
-                original_system_backdrop,
-                restore_legacy_blur: used_legacy_blur,
+                original_system_backdrop: Some(original_system_backdrop),
+                restore_legacy_blur: false,
             };
             // Persist recovery obligation BEFORE mutating the HWND so crashes remain recoverable.
             if let Some(journal) = recovery
@@ -351,31 +348,16 @@ mod win_impl {
                 return;
             }
 
-            if let Some(p) = prev {
-                let switching_mechanism = (p.applied == BackdropStyle::LegacyBlur)
-                    != (style == BackdropStyle::LegacyBlur);
-                if switching_mechanism {
-                    if p.applied == BackdropStyle::LegacyBlur {
-                        if set_legacy_blur(h, false) {
-                            used_legacy_blur = false;
-                        }
-                    } else if let Some(orig) = p.original_system_backdrop {
-                        let _ = set_system_backdrop(h, orig);
-                    }
-                }
-            }
             let ok = match style {
-                BackdropStyle::None => false,
                 BackdropStyle::Mica => set_system_backdrop(h, DWMSBT_MAINWINDOW),
                 BackdropStyle::MicaAlt => set_system_backdrop(h, DWMSBT_TABBEDWINDOW),
                 BackdropStyle::Acrylic => set_system_backdrop(h, DWMSBT_TRANSIENTWINDOW),
-                BackdropStyle::LegacyBlur => set_legacy_blur(h, true),
+                BackdropStyle::None | BackdropStyle::LegacyBlur => false,
             };
             if ok {
                 let tracked = TrackedBackdrop {
                     applied: style,
                     original_system_backdrop,
-                    used_legacy_blur,
                 };
                 self.styled.insert(fp, tracked);
             } else if prev.is_none()
@@ -802,20 +784,42 @@ mod win_impl {
                 assert_eq!(get_system_backdrop(hwnd), Some(DWMSBT_TABBEDWINDOW));
             }
 
+            // LegacyBlur must never apply ACCENT_ENABLE_BLURBEHIND directly onto a managed app
+            // HWND (which makes GDI/WinForms client pixels alpha=0 transparent); it renders only
+            // on the behind-window BackdropOverlays surface and clears any prior native backdrop.
+            tracker.apply(fp, BackdropStyle::LegacyBlur, true, Some(&journal));
+            assert_eq!(tracker.len(), 0);
+            assert_eq!(journal.backdrop_count(), 0);
+
             tracker.apply(fp, BackdropStyle::Mica, true, Some(&journal));
             if pre_override {
+                assert_eq!(tracker.len(), 1);
                 assert_eq!(journal.backdrop_count(), 1);
                 assert_eq!(get_system_backdrop(hwnd), Some(DWMSBT_MAINWINDOW));
             }
+            // Switching from Mica -> LegacyBlur restores the original native system backdrop
+            // instead of mutating the HWND with ACCENT_ENABLE_BLURBEHIND.
             tracker.apply(fp, BackdropStyle::LegacyBlur, true, Some(&journal));
-            // A failed restore on a live window must retain both in-memory tracking and the
-            // recovery journal entry so subsequent cleanup or `motionwm recover` can retry.
-            tracker.clear_one_with(fp, true, Some(&journal), |_, _| false);
-            assert_eq!(tracker.len(), 1);
-            assert_eq!(journal.backdrop_count(), 1);
-            tracker.restore_all_with(|_| true, Some(&journal), |_, _| false);
-            assert_eq!(tracker.len(), 1);
-            assert_eq!(journal.backdrop_count(), 1);
+            assert_eq!(tracker.len(), 0);
+            assert_eq!(journal.backdrop_count(), 0);
+            if pre_override {
+                assert_eq!(get_system_backdrop(hwnd), Some(DWMSBT_TABBEDWINDOW));
+            }
+
+            tracker.apply(fp, BackdropStyle::Acrylic, true, Some(&journal));
+            if pre_override {
+                assert_eq!(tracker.len(), 1);
+                assert_eq!(journal.backdrop_count(), 1);
+                assert_eq!(get_system_backdrop(hwnd), Some(DWMSBT_TRANSIENTWINDOW));
+                // A failed restore on a live window must retain both in-memory tracking and the
+                // recovery journal entry so subsequent cleanup or `motionwm recover` can retry.
+                tracker.clear_one_with(fp, true, Some(&journal), |_, _| false);
+                assert_eq!(tracker.len(), 1);
+                assert_eq!(journal.backdrop_count(), 1);
+                tracker.restore_all_with(|_| true, Some(&journal), |_, _| false);
+                assert_eq!(tracker.len(), 1);
+                assert_eq!(journal.backdrop_count(), 1);
+            }
             tracker.restore_all(|_| true, Some(&journal));
             assert_eq!(tracker.len(), 0);
             assert_eq!(journal.backdrop_count(), 0);
@@ -826,6 +830,17 @@ mod win_impl {
                     "cleanup must restore the app's original system backdrop value"
                 );
             }
+            // Backward-compatible crash recovery still clears `restore_legacy_blur` records
+            // written by older versions.
+            assert!(restore_backdrop_record(
+                fp.hwnd,
+                BackdropRecovery {
+                    hwnd: fp.hwnd,
+                    pid: fp.pid,
+                    original_system_backdrop: pre_override.then_some(DWMSBT_TABBEDWINDOW),
+                    restore_legacy_blur: true,
+                },
+            ));
             let _ = unsafe { DestroyWindow(hwnd) };
         }
 

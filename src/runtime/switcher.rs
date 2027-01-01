@@ -131,7 +131,7 @@ impl LiveSession {
         }
         self.cancel_jump();
         if self.overview.is_open() {
-            self.leave_overview();
+            self.leave_overview_for(OverviewExit::Yield);
         }
 
         if let Some(model) = self.switcher.model.as_mut() {

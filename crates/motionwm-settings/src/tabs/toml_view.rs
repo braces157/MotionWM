@@ -460,7 +460,31 @@ pub fn render(
     if let Some(res) = &app.toml_validation {
         match res {
             Ok(msg) => page = page.child(helper_bar(BannerKind::Ok, msg.clone(), None, t)),
-            Err(msg) => page = page.child(helper_bar(BannerKind::Err, msg.clone(), None, t)),
+            Err(msg) => {
+                let action = if msg.contains("changed on disk") {
+                    let e_rl = ent.clone();
+                    Some(
+                        btn_ghost(
+                            "t-reload-disk",
+                            "Reload from disk",
+                            true,
+                            t,
+                            move |_, cx| {
+                                e_rl.update(cx, |this, cx| {
+                                    this.store.reload_from_disk();
+                                    this.toml_validation = None;
+                                    this.toast("Reloaded config.toml from disk", false, cx);
+                                    cx.notify();
+                                });
+                            },
+                        )
+                        .into_any_element(),
+                    )
+                } else {
+                    None
+                };
+                page = page.child(helper_bar(BannerKind::Err, msg.clone(), action, t));
+            }
         }
     }
     page.child(code_card).child(drawer_imp).into_any_element()

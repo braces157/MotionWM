@@ -1,7 +1,8 @@
 //! Pure-Rust GPUI Settings studio for MotionWM.
 //!
-//! Launches standalone with frameless Windows chrome and accepts an optional
-//! `--config <path>` override so test runs never touch the live user config.
+//! Launches standalone with frameless Windows chrome, takes the shared
+//! `Local\MotionWM_Settings` single-instance lock (pass `--allow-multi` to run
+//! side by side), and accepts `--config <path>` to target a specific TOML file.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -10,9 +11,12 @@ mod app;
 mod assets;
 mod chrome;
 mod form;
+mod instance;
+mod key_capture;
 mod palette;
 mod previews;
 mod shortcuts_data;
+mod startup;
 mod store;
 mod tabs;
 mod theme;
@@ -20,32 +24,53 @@ mod widgets;
 
 use std::env;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
 use gpui_platform::application;
 
 use crate::app::SettingsApp;
 use crate::assets::SettingsAssets;
+use crate::instance::{InstanceLock, acquire};
 use crate::store::default_config_path;
 
-fn parse_config_arg() -> PathBuf {
+struct CliArgs {
+    config_path: PathBuf,
+    allow_multi: bool,
+}
+
+fn parse_args() -> CliArgs {
+    let mut config_path = default_config_path();
+    let mut allow_multi = false;
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--config"
             && let Some(path) = args.next()
         {
-            return PathBuf::from(path);
+            config_path = PathBuf::from(path);
+        } else if arg == "--allow-multi" {
+            allow_multi = true;
         }
     }
-    default_config_path()
+    CliArgs {
+        config_path,
+        allow_multi,
+    }
 }
 
 fn main() {
-    let config_path = parse_config_arg();
+    let cli = parse_args();
+    let guard = match acquire(cli.allow_multi) {
+        InstanceLock::Primary(guard) => Arc::new(guard),
+        InstanceLock::SecondaryNotified => return,
+    };
+
+    let config_path = cli.config_path;
     application()
         .with_assets(SettingsAssets)
         .run(move |cx: &mut App| {
             let bounds = Bounds::centered(None, size(px(1160.0), px(790.0)), cx);
+            let guard = Arc::clone(&guard);
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -57,7 +82,10 @@ fn main() {
                     window_min_size: Some(size(px(860.0), px(620.0))),
                     ..Default::default()
                 },
-                move |_window, cx| cx.new(|cx| SettingsApp::new(config_path.clone(), cx)),
+                move |_window, cx| {
+                    let guard = Arc::clone(&guard);
+                    cx.new(|cx| SettingsApp::new(config_path.clone(), guard, cx))
+                },
             )
             .detach_and_log_err(cx);
             cx.activate(true);

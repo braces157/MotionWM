@@ -688,18 +688,19 @@ pub fn render(
             .on_click(move |_, window, cx| {
                 rf.focus(window, cx);
                 e_click.update(cx, |this, cx| {
-                    this.sc_recording = Some(eid);
-                    this.sc_conflict = None;
+                    this.start_shortcut_capture(eid, cx);
                     cx.notify();
                 });
             })
             .child(if is_rec {
-                "Press keys… (Esc / Backspace)".to_owned()
+                app.sc_hint
+                    .unwrap_or("Press keys… (Esc / Backspace)")
+                    .to_owned()
             } else {
                 eff_str
             });
 
-        if is_rec {
+        if is_rec && app.sc_capture.is_none() {
             key_btn = key_btn
                 .track_focus(&rec_fh)
                 .on_key_down(move |ev: &KeyDownEvent, _, cx| {

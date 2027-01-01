@@ -6,7 +6,8 @@ use gpui::{
 
 use crate::app::SettingsApp;
 use crate::form::toggle_row;
-use crate::store::{is_startup_enabled, open_config_folder, open_url, trigger_tray_reload};
+use crate::startup::{is_startup_enabled, set_startup_enabled};
+use crate::store::{open_config_folder, open_url, trigger_tray_reload};
 use crate::theme::Theme;
 use crate::widgets::{
     btn_ghost, btn_primary, kbd_badge, page_head, quiet_list, quiet_row, sec_head, sec_note,
@@ -112,16 +113,26 @@ pub fn render(
                 app,
                 "ab-startup",
                 "Start with Windows",
-                "Managed by the installed MotionWM tray (read-only indicator in test build)",
+                "Launches MotionWMTray at sign-in (uses a scheduled task when administrator mode is saved)",
                 startup_on,
                 t,
                 cx,
-                |this, cx| {
-                    this.toast(
-                        "Use the main tray/WinForms Settings to toggle Startup in this test build",
-                        false,
-                        cx,
-                    );
+                move |this, cx| {
+                    if this.store.config.app.always_run_as_admin
+                        != this.store.baseline.app.always_run_as_admin
+                    {
+                        this.toast(
+                            "Save your administrator setting first before changing Startup",
+                            true,
+                            cx,
+                        );
+                        return;
+                    }
+                    let want_admin = this.store.config.app.always_run_as_admin;
+                    match set_startup_enabled(!startup_on, want_admin) {
+                        Ok(msg) => this.toast(msg, false, cx),
+                        Err(err) => this.toast(err, true, cx),
+                    }
                 },
             ),
             toggle_row(

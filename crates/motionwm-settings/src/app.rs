@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -14,9 +15,13 @@ use motionwm::model::LayoutMode;
 
 use crate::anim::{LayoutAnimState, SurfaceAnimState, ToggleAnims, Tween, ease_out_cubic};
 use crate::chrome::{render_save_bar, render_sidebar, render_titlebar, render_toast};
+use crate::instance::SingleInstanceGuard;
+use crate::key_capture::{CaptureEvent, KeyCapture};
 use crate::palette::{PaletteEntry, render_palette};
 use crate::previews::{MotionEvent, fallback_displays, layout_preview_rects};
-use crate::shortcuts_data::{ShortcutCat, ShortcutEntry, default_shortcuts};
+use crate::shortcuts_data::{
+    ShortcutCat, ShortcutEntry, default_shortcuts, find_conflict, rebind_shortcut,
+};
 use crate::store::ConfigStore;
 use crate::tabs;
 use crate::theme::Theme;
@@ -141,7 +146,12 @@ pub struct SettingsApp {
     pub sc_query: String,
     pub sc_hovered: Option<usize>,
     pub sc_recording: Option<usize>,
+    pub sc_capture: Option<KeyCapture>,
+    pub sc_hint: Option<&'static str>,
+    sc_capture_seq: u64,
     pub sc_conflict: Option<(usize, String, String)>,
+    instance_guard: Arc<SingleInstanceGuard>,
+    hwnd_registered: bool,
     pub sc_custom_open: bool,
     pub ck_keys: String,
     pub ck_cmd: String,
@@ -161,7 +171,11 @@ pub struct SettingsApp {
 }
 
 impl SettingsApp {
-    pub fn new(config_path: PathBuf, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        config_path: PathBuf,
+        instance_guard: Arc<SingleInstanceGuard>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let store = ConfigStore::load(config_path);
         let sc_style = store.config.layout.style;
         let (displays, displays_live) = match inspect_displays(store.config.gap_config()) {
@@ -262,7 +276,12 @@ impl SettingsApp {
             sc_query: String::new(),
             sc_hovered: None,
             sc_recording: None,
+            sc_capture: None,
+            sc_hint: None,
+            sc_capture_seq: 0,
             sc_conflict: None,
+            instance_guard,
+            hwnd_registered: false,
             sc_custom_open: false,
             ck_keys: String::new(),
             ck_cmd: String::new(),
@@ -299,7 +318,7 @@ impl SettingsApp {
         }
         let now = Instant::now();
         self.active_tab = tab;
-        self.sc_recording = None;
+        self.stop_shortcut_capture();
         self.nav_y_tw.set(Self::nav_row_y(tab), 240.0, true, now);
         self.nav_corner_tw = Tween {
             from: 14.0,
@@ -324,6 +343,114 @@ impl SettingsApp {
             };
             self.anim_running = self.store.config.motion.enabled;
         }
+    }
+
+    pub fn stop_shortcut_capture(&mut self) {
+        self.sc_capture_seq = self.sc_capture_seq.wrapping_add(1);
+        self.sc_capture = None;
+        self.sc_recording = None;
+        self.sc_hint = None;
+    }
+
+    pub fn start_shortcut_capture(&mut self, eid: usize, cx: &mut Context<Self>) {
+        self.stop_shortcut_capture();
+        self.sc_recording = Some(eid);
+        self.sc_conflict = None;
+        self.sc_hint = None;
+        let hwnd =
+            unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as isize };
+        let cap = match KeyCapture::start(hwnd) {
+            Ok(cap) => cap,
+            Err(_) => {
+                self.toast("Global capture unavailable; using window keys", false, cx);
+                return;
+            }
+        };
+        let seq = self.sc_capture_seq;
+        self.sc_capture = Some(cap);
+        cx.spawn(async move |weak, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(25))
+                    .await;
+                let keep_going = weak
+                    .update(cx, |this, cx| this.poll_shortcut_capture(seq, cx))
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn poll_shortcut_capture(&mut self, seq: u64, cx: &mut Context<Self>) -> bool {
+        if self.sc_capture_seq != seq {
+            return false;
+        }
+        let Some(cap) = &self.sc_capture else {
+            return false;
+        };
+        let mut events = Vec::new();
+        while let Some(ev) = cap.poll() {
+            events.push(ev);
+        }
+        if events.is_empty() {
+            return true;
+        }
+        for ev in events {
+            match ev {
+                CaptureEvent::Hint(msg) => {
+                    self.sc_hint = Some(msg);
+                    cx.notify();
+                }
+                CaptureEvent::Cancelled | CaptureEvent::LostFocus => {
+                    self.stop_shortcut_capture();
+                    cx.notify();
+                    return false;
+                }
+                CaptureEvent::Cleared => {
+                    if let Some(eid) = self.sc_recording
+                        && let Some(target) =
+                            self.default_shortcuts.iter().find(|e| e.id == eid).cloned()
+                    {
+                        rebind_shortcut(&mut self.store.config, self.sc_style, &target, None);
+                        self.toast("Shortcut unbound", false, cx);
+                    }
+                    self.stop_shortcut_capture();
+                    cx.notify();
+                    return false;
+                }
+                CaptureEvent::Recorded(chord) => {
+                    if let Some(eid) = self.sc_recording
+                        && let Some(target) =
+                            self.default_shortcuts.iter().find(|e| e.id == eid).cloned()
+                    {
+                        if let Some((_, desc)) = find_conflict(
+                            &self.store.config,
+                            self.sc_style,
+                            &self.default_shortcuts,
+                            &chord,
+                            &target.cmd,
+                        ) {
+                            self.sc_conflict = Some((eid, chord, desc));
+                        } else {
+                            rebind_shortcut(
+                                &mut self.store.config,
+                                self.sc_style,
+                                &target,
+                                Some(&chord),
+                            );
+                            self.toast(format!("Bound to {chord}"), false, cx);
+                        }
+                    }
+                    self.stop_shortcut_capture();
+                    cx.notify();
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     pub fn anim_toggle(&mut self, id: &str, checked: bool, _cx: &mut Context<Self>) -> f32 {
@@ -509,6 +636,22 @@ impl SettingsApp {
 
 impl Render for SettingsApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.hwnd_registered {
+            let fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+            if !fg.is_invalid() {
+                let mut pid = 0u32;
+                unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
+                        fg,
+                        Some(&mut pid),
+                    );
+                }
+                if pid == std::process::id() {
+                    self.instance_guard.set_window_hwnd(fg.0 as isize);
+                    self.hwnd_registered = true;
+                }
+            }
+        }
         let now = Instant::now();
         self.advance_motion();
 
@@ -597,7 +740,7 @@ impl Render for SettingsApp {
                             this.palette_open = false;
                             cx.notify();
                         } else if this.sc_recording.is_some() {
-                            this.sc_recording = None;
+                            this.stop_shortcut_capture();
                             cx.notify();
                         }
                     });

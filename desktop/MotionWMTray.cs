@@ -298,7 +298,9 @@ sealed class MotionWMTray : ApplicationContext
         menu.MenuItems.AddRange(new[] { tiling, pause, taskbar, reload, reloadApp });
         menu.MenuItems.Add("Settings...", delegate {
             try {
-                Process.Start(Path.Combine(Application.StartupPath, "MotionWMSettings.exe"), "--config \"" + Config + "\"");
+                string gpui = Path.Combine(Application.StartupPath, "motionwm-settings.exe");
+                string exe = File.Exists(gpui) ? gpui : Path.Combine(Application.StartupPath, "MotionWMSettings.exe");
+                Process.Start(exe, "--config \"" + Config + "\"");
             } catch (Exception ex) {
                 ShowBalloon(5000, "Could not open settings", ex.Message, ToolTipIcon.Error, false);
             }

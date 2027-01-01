@@ -1,32 +1,40 @@
 # `motionwm-settings`
 
-Pure-Rust [GPUI](https://github.com/zed-industries/gpui) (`0.3.0`) Settings studio for MotionWM on Windows 11. It links directly against the root `motionwm` crate so config types, easing curves, layout modes, backdrop styles, window rules, and IPC reload stay in sync with `motionwm.exe` while leaving the existing C# WinForms Settings app (`desktop/`) untouched.
+Pure-Rust [GPUI](https://github.com/zed-industries/gpui) (`0.3.0`) Settings studio for MotionWM on Windows 11. It links directly against the root `motionwm` crate so config types, easing curves, layout modes, backdrop styles, window rules, and IPC reload stay in sync with `motionwm.exe`.
 
-## Safe Test Launch
+`MotionWMTray.exe` prefers `motionwm-settings.exe` when present alongside it (falling back to `MotionWMSettings.exe`). `MotionWMSettings.exe` remains installed because `motionwm.exe` uses it with `--bars` to host stacked group tab bars.
 
-Pass `--config <path>` to test without modifying your live `%APPDATA%\MotionWM\config.toml`:
+## Launch Options
 
 ```powershell
 cargo build --release -p motionwm-settings
-.\target\release\motionwm-settings.exe --config "$env:TEMP\motionwm-test.toml"
+.\target\release\motionwm-settings.exe --config "$env:TEMP\motionwm-test.toml" --allow-multi
 ```
 
-Omitting `--config` opens `%APPDATA%\MotionWM\config.toml`. This crate does not acquire the WinForms Settings single-instance mutex (`Local\MotionWM_Settings`), so both apps can run side by side while testing.
+- `--config <path>` targets a specific file (defaults to `%APPDATA%\MotionWM\config.toml`).
+- `--allow-multi` bypasses the shared `Local\MotionWM_Settings` single-instance mutex so you can run a test copy beside an open Settings window. Without it, a second launch signals `Local\MotionWM_ShowSettings` to surface the existing window.
 
 ## Persistence & Reload
 
 - Loads the root TOML file directly (does not flatten `imports`) and preserves invalid files instead of overwriting them.
+- Patches only changed keys via `toml_edit` so untouched comments, inline comments, key order, and formatting stay intact.
+- Refuses to overwrite if the file changed on disk outside Settings (shows **Reload from disk**).
 - Validates through `MotionConfig::check_file_with_root` using a sibling temp file so relative `imports` resolve correctly.
-- Backs up existing config files to `config.toml.bak` before saving.
-- Writes atomically via a sibling `.config.toml.gpui-*.tmp` file and Win32 `MoveFileExW` (`MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`).
+- Writes `config.toml.bak` atomically and surfaces backup errors before replacing `config.toml` atomically via Win32 `MoveFileExW` (`MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`).
 - Sends `IpcRequest::ReloadChecked` with the written SHA-256 hash to the running MotionWM pipe, and exposes `signal_tray_reload` from the About tab.
+
+## Desktop Integration
+
+- **Shortcut capture (`key_capture.rs`):** installs a scoped `WH_KEYBOARD_LL` hook on a dedicated thread only while recording, intercepts `Win+*` chords and matching key-ups, ignores Right Win, rejects `Alt+Tab` / `Alt+Shift+Q` and Shift-only chords, unbinds on bare `Backspace`/`Delete`, and auto-unhooks on `Escape`, focus loss, or drop.
+- **Start with Windows (`startup.rs`):** reads `Startup\MotionWM.lnk`, `StartupApproved`, and scheduled task `MotionWM - <SID>`, creates/removes the shortcut via COM (`IShellLinkW` + `IPersistFile`), and delegates elevated task registration to `MotionWMTray.exe --install-startup-task`.
+- **Single-instance (`instance.rs`):** shares `Local\MotionWM_Settings` and `Local\MotionWM_ShowSettings` with `desktop/ui/Program.cs`, `AutoUpdater`, and `setup.iss`.
 
 ## Module Map
 
 ```text
 src/
-├── main.rs            # Entry point, --config arg, transparent frameless WindowOptions
-├── app.rs             # SettingsApp state, actions, animations tick, root Render
+├── main.rs            # Entry point, CLI flags (--config, --allow-multi), WindowOptions
+├── app.rs             # SettingsApp state, actions, capture polling, animations tick, Render
 ├── chrome.rs          # Sidebar (animated corner-bracket nav), titlebar, Save Bar, Toast
 ├── palette.rs         # Ctrl+K command/setting search index and modal view
 ├── form.rs            # Shared toggle/slider/text/hex/chip/hero builders
@@ -34,39 +42,26 @@ src/
 ├── anim.rs            # Tweens, ToggleAnims, LayoutAnimState, SurfaceAnimState
 ├── theme.rs           # Obsidian (dark) and Paper (light) tokens and color helpers
 ├── assets.rs          # Embedded monochrome icons and two-tone MotionWM brand SVGs
-├── store.rs           # Load, validate, diff, atomic write, ReloadChecked IPC, shell actions
+├── store.rs           # toml_edit patching, validation, diff, external-change check, atomic save, IPC
+├── instance.rs        # Shared Local\MotionWM_Settings mutex + wake event watcher
+├── key_capture.rs     # Scoped WH_KEYBOARD_LL thread for live shortcut recording
+├── startup.rs         # Startup\MotionWM.lnk + StartupApproved + scheduled task helper
 ├── shortcuts_data.rs  # Verbatim loader for desktop/ui/shortcuts.txt (102 entries) + conflicts
-├── previews/
-│   ├── mod.rs         # Shared preview enums, labels, layout geometry, scrim, fallback displays
-│   ├── motion.rs      # Real motionwm::timeline::Pose hero, curve scrub plot, Quick Feel cards
-│   ├── layout.rs      # Morphing layout hero with amber calipers + 11 mini wireframes
-│   └── surfaces.rs    # Morphing surfaces hero + 5 backdrop Material cards
-└── tabs/
-    ├── mod.rs
-    ├── motion/        # mod.rs, hero.rs, drawers.rs
-    ├── layout/        # mod.rs, drawers.rs
-    ├── surfaces/      # mod.rs, drawers.rs
-    ├── displays.rs    # Responsive multi-monitor stage + 2s Identify overlay
-    ├── input.rs       # Focus, Win-drag, resize steps/presets, App Switcher, jump labels
-    ├── shortcuts.rs   # Searchable catalog, heatmap, key capture, conflict banner, custom bind
-    ├── rules.rs       # 1-click presets, live RuleEngine tester, reorderable list & editor
-    ├── toml_view.rs   # Live diff / full TOML view, validation, copy/reset, imports
-    └── about.rs       # Version header, read-only Startup indicator, updates, quick start
+├── previews/          # mod.rs, motion.rs, layout.rs, surfaces.rs
+└── tabs/              # motion/, layout/, surfaces/, displays, input, shortcuts, rules, toml_view, about
 ```
 
 ## Checks
 
-Run from the workspace root:
-
 ```powershell
 cargo fmt -p motionwm-settings
-cargo clippy -p motionwm-settings --all-targets
+cargo clippy -p motionwm-settings --all-targets -- -D warnings
 cargo test -p motionwm-settings
 cargo build --release -p motionwm-settings
 ```
 
-## Current Test-Build Limitations
+## Remaining Limitations
 
-- Shortcut capture uses GPUI window key events only (no global `WH_KEYBOARD_LL` hook yet), so system-intercepted chords like `Win+*` or `Alt+Tab` cannot be captured in-app.
-- **Start with Windows** is a read-only indicator in this test build (`is_startup_enabled`); toggle it in the tray/WinForms Settings.
+- `desktop/package.ps1` does not yet bundle `motionwm-settings.exe` into the release ZIP/installer (pending a `+crt-static` packaging check for GPUI).
+- Stacked group tab bars (`--bars`) remain hosted by `MotionWMSettings.exe`.
 - Window Rules reorder with `↑` / `↓` buttons rather than pointer drag-and-drop, and Displays supports click-to-select + `Identify` rather than dragging monitor positions.

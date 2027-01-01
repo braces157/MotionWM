@@ -1,5 +1,6 @@
-//! Config persistence layer: load, validate, diff, atomic backup/replace write,
-//! `ReloadChecked` IPC reload, display inspection, and shell helper actions.
+//! Config persistence layer: comment-preserving `toml_edit` patching, validation,
+//! diffing, external-change detection, atomic backup/replace writes, `ReloadChecked`
+//! IPC reload, display inspection, and shell helper actions.
 
 use std::env;
 use std::fs;
@@ -11,6 +12,7 @@ use motionwm::ipc::{
 };
 use motionwm::rules::{WindowRule, WindowRuleAction};
 use sha2::{Digest, Sha256};
+use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, Value};
 
 #[derive(Clone, Debug)]
 pub enum DiffKind {
@@ -85,23 +87,165 @@ pub fn serialize_config(cfg: &MotionConfig) -> Result<String, String> {
     toml::to_string_pretty(cfg).map_err(|e| format!("failed to serialize config: {e}"))
 }
 
+fn to_edit_doc(cfg: &MotionConfig) -> Result<DocumentMut, String> {
+    // Use `toml::to_string_pretty` rather than `toml_edit::ser::to_document` so
+    // nested structs become standard `[section]` tables instead of inline tables.
+    serialize_config(cfg)?
+        .parse()
+        .map_err(|e| format!("failed to parse serialized config: {e}"))
+}
+
+/// Patches `raw_original` with only the keys that differ between `baseline` and `current`,
+/// keeping untouched comments, inline comments, key order, and formatting intact.
+pub fn patch_toml(
+    raw_original: &str,
+    baseline: &MotionConfig,
+    current: &MotionConfig,
+) -> Result<String, String> {
+    if baseline == current {
+        return Ok(raw_original.to_owned());
+    }
+    let mut orig_doc: DocumentMut = raw_original
+        .parse()
+        .map_err(|e| format!("failed to parse original config for patching: {e}"))?;
+    let base_doc = to_edit_doc(baseline)?;
+    let cur_doc = to_edit_doc(current)?;
+    patch_table(
+        orig_doc.as_table_mut(),
+        base_doc.as_table(),
+        cur_doc.as_table(),
+    );
+    Ok(orig_doc.to_string())
+}
+
+fn values_equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::String(x), Value::String(y)) => x.value() == y.value(),
+        (Value::Integer(x), Value::Integer(y)) => x.value() == y.value(),
+        (Value::Float(x), Value::Float(y)) => x.value().to_bits() == y.value().to_bits(),
+        (Value::Boolean(x), Value::Boolean(y)) => x.value() == y.value(),
+        (Value::Datetime(x), Value::Datetime(y)) => x.value() == y.value(),
+        (Value::Array(x), Value::Array(y)) => arrays_equal(x, y),
+        (Value::InlineTable(x), Value::InlineTable(y)) => inline_tables_equal(x, y),
+        _ => false,
+    }
+}
+
+fn arrays_equal(a: &Array, b: &Array) -> bool {
+    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| values_equal(x, y))
+}
+
+fn inline_tables_equal(a: &InlineTable, b: &InlineTable) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .all(|(k, v)| b.get(k).is_some_and(|bv| values_equal(v, bv)))
+}
+
+fn tables_equal(a: &Table, b: &Table) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .all(|(k, v)| b.get(k).is_some_and(|bv| items_equal(v, bv)))
+}
+
+fn items_equal(a: &Item, b: &Item) -> bool {
+    match (a, b) {
+        (Item::None, Item::None) => true,
+        (Item::Value(x), Item::Value(y)) => values_equal(x, y),
+        (Item::Table(x), Item::Table(y)) => tables_equal(x, y),
+        (Item::ArrayOfTables(x), Item::ArrayOfTables(y)) => {
+            x.len() == y.len() && x.iter().zip(y.iter()).all(|(tx, ty)| tables_equal(tx, ty))
+        }
+        (Item::Value(Value::InlineTable(x)), Item::Table(y)) => {
+            x.len() == y.len()
+                && x.iter().all(|(k, v)| {
+                    y.get(k)
+                        .and_then(Item::as_value)
+                        .is_some_and(|yv| values_equal(v, yv))
+                })
+        }
+        (Item::Table(x), Item::Value(Value::InlineTable(y))) => {
+            x.len() == y.len()
+                && y.iter().all(|(k, v)| {
+                    x.get(k)
+                        .and_then(Item::as_value)
+                        .is_some_and(|xv| values_equal(xv, v))
+                })
+        }
+        _ => false,
+    }
+}
+
+fn patch_value_in_place(orig: &mut Value, next: &Value) {
+    let decor = orig.decor().clone();
+    let mut replacement = next.clone();
+    *replacement.decor_mut() = decor;
+    *orig = replacement;
+}
+
+fn patch_table(orig: &mut Table, base: &Table, cur: &Table) {
+    let to_remove: Vec<String> = base
+        .iter()
+        .filter(|(k, _)| cur.get(k).is_none())
+        .map(|(k, _)| k.to_owned())
+        .collect();
+    for key in to_remove {
+        orig.remove(&key);
+    }
+
+    for (key, cur_item) in cur.iter() {
+        let base_item = base.get(key);
+        if base_item.is_some_and(|bi| items_equal(bi, cur_item)) {
+            continue;
+        }
+
+        if let (Some(orig_tbl), Some(base_tbl), Some(cur_tbl)) = (
+            orig.get_mut(key).and_then(Item::as_table_mut),
+            base_item.and_then(Item::as_table),
+            cur_item.as_table(),
+        ) {
+            patch_table(orig_tbl, base_tbl, cur_tbl);
+            continue;
+        }
+
+        if let (Some(orig_val), Some(cur_val)) = (
+            orig.get_mut(key).and_then(Item::as_value_mut),
+            cur_item.as_value(),
+        ) {
+            patch_value_in_place(orig_val, cur_val);
+            continue;
+        }
+
+        if let (Some(Item::Table(orig_tbl)), Item::Table(cur_tbl)) = (orig.get(key), cur_item) {
+            let mut replacement = cur_tbl.clone();
+            *replacement.decor_mut() = orig_tbl.decor().clone();
+            orig.insert(key, Item::Table(replacement));
+            continue;
+        }
+
+        orig.insert(key, cur_item.clone());
+    }
+}
+
+fn backup_path_for(path: &Path) -> PathBuf {
+    let mut bak = path.as_os_str().to_os_string();
+    bak.push(".bak");
+    PathBuf::from(bak)
+}
+
 impl ConfigStore {
     pub fn load(path: PathBuf) -> Self {
         if path.exists() {
             match fs::read_to_string(&path) {
                 Ok(raw) => match toml::from_str::<MotionConfig>(&raw) {
-                    Ok(cfg) => {
-                        let baseline_toml = serialize_config(&cfg).unwrap_or_else(|_| raw.clone());
-                        Self {
-                            path,
-                            existed_on_disk: true,
-                            parse_error: None,
-                            raw_original: raw,
-                            baseline: cfg.clone(),
-                            config: cfg,
-                            baseline_toml,
-                        }
-                    }
+                    Ok(cfg) => Self {
+                        path,
+                        existed_on_disk: true,
+                        parse_error: None,
+                        baseline_toml: raw.clone(),
+                        raw_original: raw,
+                        baseline: cfg.clone(),
+                        config: cfg,
+                    },
                     Err(err) => {
                         let fallback = starter_config();
                         let baseline_toml = serialize_config(&fallback).unwrap_or_default();
@@ -145,7 +289,15 @@ impl ConfigStore {
         }
     }
 
+    /// Re-reads the active file from disk, replacing in-memory baseline and edits.
+    pub fn reload_from_disk(&mut self) {
+        *self = Self::load(self.path.clone());
+    }
+
     pub fn current_toml(&self) -> Result<String, String> {
+        if self.existed_on_disk && self.parse_error.is_none() {
+            return patch_toml(&self.raw_original, &self.baseline, &self.config);
+        }
         serialize_config(&self.config)
     }
 
@@ -231,7 +383,7 @@ impl ConfigStore {
             let _ = fs::remove_file(&tmp);
             return result.map_err(|e| e.to_string());
         }
-        // In-memory validation when there are no external imports
+        // In-memory validation when there are no external imports.
         let cfg = MotionConfig::from_toml_str(&text).map_err(|e| e.to_string())?;
         Ok(ConfigCheckReport {
             binding_count: cfg.bindings.len()
@@ -245,8 +397,8 @@ impl ConfigStore {
         })
     }
 
-    /// Validates, backs up `config.toml` -> `config.toml.bak`, atomically writes `config.toml`,
-    /// and asks the running MotionWM session to reload with SHA-256 verification.
+    /// Checks external disk changes, validates, atomically backs up `config.toml` ->
+    /// `config.toml.bak`, atomically writes `config.toml`, and sends `ReloadChecked`.
     pub fn save_and_apply(&mut self) -> Result<String, String> {
         let report = self.validate()?;
         let text = self.current_toml()?;
@@ -257,9 +409,24 @@ impl ConfigStore {
             .unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent).map_err(|e| format!("could not create config folder: {e}"))?;
 
-        if self.path.exists() {
-            let bak = self.path.with_extension("toml.bak");
-            let _ = fs::copy(&self.path, &bak);
+        if self.existed_on_disk && self.path.exists() {
+            let disk_now = fs::read_to_string(&self.path).map_err(|e| {
+                format!("could not read {} before saving: {e}", self.path.display())
+            })?;
+            if disk_now != self.raw_original {
+                return Err(
+                    "config.toml changed on disk outside Settings. Reload it before saving."
+                        .to_owned(),
+                );
+            }
+            let bak = backup_path_for(&self.path);
+            let bak_tmp = parent.join(format!(".config.toml.bak-{}.tmp", std::process::id()));
+            fs::write(&bak_tmp, disk_now.as_bytes())
+                .map_err(|e| format!("failed to write backup {}: {e}", bak.display()))?;
+            if let Err(err) = replace_file_atomic(&bak_tmp, &bak) {
+                let _ = fs::remove_file(&bak_tmp);
+                return Err(format!("failed to update backup {}: {err}", bak.display()));
+            }
         }
 
         let tmp = parent.join(format!(".config.toml.gpui-{}.tmp", std::process::id()));
@@ -308,38 +475,25 @@ impl ConfigStore {
         }
         let old_lines: Vec<&str> = old_str.lines().collect();
         let new_lines: Vec<&str> = new_str.lines().collect();
+        let m = old_lines.len();
+        let n = new_lines.len();
 
-        // Simple LCS diff (configs are typically < 400 lines, so O(n*m) is instant).
-        let n = old_lines.len();
-        let m = new_lines.len();
-        if n * m > 250_000 {
-            let mut fallback = Vec::new();
-            for (i, line) in new_lines.iter().enumerate() {
-                fallback.push(DiffLine {
-                    kind: DiffKind::Added,
-                    text: (*line).to_owned(),
-                    old_no: None,
-                    new_no: Some(i + 1),
-                });
-            }
-            return fallback;
-        }
-        let mut dp = vec![0u32; (n + 1) * (m + 1)];
-        let stride = m + 1;
-        for i in (0..n).rev() {
-            for j in (0..m).rev() {
-                dp[i * stride + j] = if old_lines[i] == new_lines[j] {
-                    dp[(i + 1) * stride + j + 1] + 1
+        let mut dp = vec![vec![0u32; n + 1]; m + 1];
+        for i in (0..m).rev() {
+            for j in (0..n).rev() {
+                dp[i][j] = if old_lines[i] == new_lines[j] {
+                    1 + dp[i + 1][j + 1]
                 } else {
-                    dp[(i + 1) * stride + j].max(dp[i * stride + j + 1])
+                    dp[i + 1][j].max(dp[i][j + 1])
                 };
             }
         }
-        let mut raw = Vec::new();
+
+        let mut full = Vec::new();
         let (mut i, mut j) = (0usize, 0usize);
-        while i < n || j < m {
-            if i < n && j < m && old_lines[i] == new_lines[j] {
-                raw.push(DiffLine {
+        while i < m && j < n {
+            if old_lines[i] == new_lines[j] {
+                full.push(DiffLine {
                     kind: DiffKind::Context,
                     text: old_lines[i].to_owned(),
                     old_no: Some(i + 1),
@@ -347,8 +501,8 @@ impl ConfigStore {
                 });
                 i += 1;
                 j += 1;
-            } else if i < n && (j == m || dp[(i + 1) * stride + j] >= dp[i * stride + j + 1]) {
-                raw.push(DiffLine {
+            } else if dp[i + 1][j] >= dp[i][j + 1] {
+                full.push(DiffLine {
                     kind: DiffKind::Removed,
                     text: old_lines[i].to_owned(),
                     old_no: Some(i + 1),
@@ -356,7 +510,7 @@ impl ConfigStore {
                 });
                 i += 1;
             } else {
-                raw.push(DiffLine {
+                full.push(DiffLine {
                     kind: DiffKind::Added,
                     text: new_lines[j].to_owned(),
                     old_no: None,
@@ -365,32 +519,50 @@ impl ConfigStore {
                 j += 1;
             }
         }
-        // Keep only changed lines plus 1 line of context
-        let mut keep = vec![false; raw.len()];
-        for (idx, line) in raw.iter().enumerate() {
+        while i < m {
+            full.push(DiffLine {
+                kind: DiffKind::Removed,
+                text: old_lines[i].to_owned(),
+                old_no: Some(i + 1),
+                new_no: None,
+            });
+            i += 1;
+        }
+        while j < n {
+            full.push(DiffLine {
+                kind: DiffKind::Added,
+                text: new_lines[j].to_owned(),
+                old_no: None,
+                new_no: Some(j + 1),
+            });
+            j += 1;
+        }
+
+        // Keep only changed lines plus 2 lines of surrounding context.
+        let mut keep = vec![false; full.len()];
+        for (idx, line) in full.iter().enumerate() {
             if !matches!(line.kind, DiffKind::Context) {
-                keep[idx] = true;
-                if idx > 0 {
-                    keep[idx - 1] = true;
-                }
-                if idx + 1 < raw.len() {
-                    keep[idx + 1] = true;
+                let lo = idx.saturating_sub(2);
+                let hi = (idx + 2).min(full.len().saturating_sub(1));
+                for k in &mut keep[lo..=hi] {
+                    *k = true;
                 }
             }
         }
-        raw.into_iter()
+        full.into_iter()
             .enumerate()
             .filter_map(|(idx, line)| keep[idx].then_some(line))
             .collect()
     }
 }
 
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(64);
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
     for b in digest {
-        use std::fmt::Write;
-        let _ = write!(out, "{b:02x}");
+        out.push_str(&format!("{b:02x}"));
     }
     out
 }
@@ -403,17 +575,8 @@ fn replace_file_atomic(tmp: &Path, dest: &Path) -> std::io::Result<()> {
             MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
         };
         use windows::core::PCWSTR;
-
-        let src: Vec<u16> = tmp
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let dst: Vec<u16> = dest
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
+        let src: Vec<u16> = tmp.as_os_str().encode_wide().chain(Some(0)).collect();
+        let dst: Vec<u16> = dest.as_os_str().encode_wide().chain(Some(0)).collect();
         unsafe {
             MoveFileExW(
                 PCWSTR(src.as_ptr()),
@@ -440,20 +603,6 @@ pub fn trigger_tray_reload() -> Result<String, String> {
     }
 }
 
-pub fn is_startup_enabled() -> bool {
-    let Some(appdata) = env::var_os("APPDATA") else {
-        return false;
-    };
-    let lnk = PathBuf::from(appdata)
-        .join("Microsoft")
-        .join("Windows")
-        .join("Start Menu")
-        .join("Programs")
-        .join("Startup")
-        .join("MotionWM.lnk");
-    lnk.exists()
-}
-
 pub fn open_config_folder(path: &Path) {
     if let Some(parent) = path.parent() {
         let _ = std::process::Command::new("explorer.exe")
@@ -471,6 +620,20 @@ pub fn open_url(url: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = env::temp_dir().join(format!(
+            "motionwm-settings-test-{name}-{}-{stamp}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     #[test]
     fn shortcuts_txt_loads_all_102_entries() {
@@ -514,5 +677,184 @@ mod tests {
         );
         store.revert();
         assert!(!store.is_dirty());
+    }
+
+    #[test]
+    fn patch_preserves_comments_inline_comments_and_key_order() {
+        let raw = "\
+# My personal MotionWM config
+[gaps]
+outer_logical_px = 16 # keep outer comment
+inner_logical_px = 12 # keep inner comment
+
+[appearance]
+# Lavender accent
+focused_border_hex = \"#ceb8f8\"
+backdrop = \"mica\"
+";
+        let dir = temp_dir("comments");
+        let path = dir.join("config.toml");
+        fs::write(&path, raw).unwrap();
+
+        let mut store = ConfigStore::load(path);
+        assert_eq!(store.parse_error, None);
+        assert_eq!(store.current_toml().unwrap(), raw);
+
+        store.config.gaps.inner_logical_px = 20;
+        store.config.appearance.backdrop = motionwm::config::BackdropStyle::Acrylic;
+        let patched = store.current_toml().unwrap();
+
+        assert!(
+            patched.starts_with("# My personal MotionWM config\n"),
+            "patched was:\n{patched}"
+        );
+        assert!(
+            patched.contains("outer_logical_px = 16 # keep outer comment"),
+            "patched:\n{patched}"
+        );
+        assert!(
+            patched.contains("inner_logical_px = 20 # keep inner comment"),
+            "patched:\n{patched}"
+        );
+        assert!(patched.contains("# Lavender accent"), "patched:\n{patched}");
+        assert!(
+            patched.contains("focused_border_hex = \"#ceb8f8\""),
+            "patched:\n{patched}"
+        );
+        assert!(
+            patched.contains("backdrop = \"acrylic\""),
+            "patched:\n{patched}"
+        );
+        assert!(
+            patched.find("outer_logical_px").unwrap() < patched.find("inner_logical_px").unwrap(),
+            "existing key order must be preserved"
+        );
+        // Only the two edited lines appear as removed/added in diff.
+        let changed: Vec<DiffLine> = store
+            .diff_lines()
+            .into_iter()
+            .filter(|l| !matches!(l.kind, DiffKind::Context))
+            .collect();
+        assert_eq!(changed.len(), 4);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_creates_bak_and_detects_external_change() {
+        let dir = temp_dir("bak-ext");
+        let path = dir.join("config.toml");
+        let original = "# keep me\n[gaps]\ninner_logical_px = 12\n";
+        fs::write(&path, original).unwrap();
+
+        let mut store = ConfigStore::load(path.clone());
+        store.config.gaps.inner_logical_px = 24;
+        let msg = store.save_and_apply().expect("save should succeed");
+        assert!(msg.contains("Saved"), "got: {msg}");
+
+        let bak = fs::read_to_string(dir.join("config.toml.bak")).expect("backup must exist");
+        assert_eq!(bak, original);
+        let written = fs::read_to_string(&path).unwrap();
+        assert!(written.contains("# keep me"), "written:\n{written}");
+        assert!(
+            written.contains("inner_logical_px = 24"),
+            "written:\n{written}"
+        );
+
+        // External edit on disk must prevent silent overwrite.
+        fs::write(&path, "# external edit\n[gaps]\ninner_logical_px = 8\n").unwrap();
+        store.config.gaps.inner_logical_px = 30;
+        let err = store.save_and_apply().expect_err("must detect drift");
+        assert!(err.contains("changed on disk"), "got: {err}");
+
+        // Reload picks up external change cleanly.
+        store.reload_from_disk();
+        assert_eq!(store.config.gaps.inner_logical_px, 8);
+        assert!(store.raw_original.contains("# external edit"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn imports_validate_against_sibling_file() {
+        let dir = temp_dir("imports");
+        let extra = dir.join("extra.toml");
+        fs::write(&extra, "[gaps]\nouter_logical_px = 22\n").unwrap();
+        let main = dir.join("config.toml");
+        fs::write(
+            &main,
+            "imports = [\"extra.toml\"]\n[gaps]\ninner_logical_px = 10\n",
+        )
+        .unwrap();
+
+        let store = ConfigStore::load(main);
+        assert!(store.has_imports());
+        let report = store.validate().expect("imports should resolve");
+        assert_eq!(report.imported_files.len(), 1);
+        assert_eq!(report.config.gaps.outer_logical_px, 22);
+        assert_eq!(report.config.gaps.inner_logical_px, 10);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_error_preserves_raw_original() {
+        let dir = temp_dir("parse-err");
+        let path = dir.join("config.toml");
+        let broken = "# broken\n[gaps\ninner_logical_px = ";
+        fs::write(&path, broken).unwrap();
+
+        let store = ConfigStore::load(path);
+        assert!(store.existed_on_disk);
+        assert!(store.parse_error.is_some());
+        assert_eq!(store.raw_original, broken);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn removing_binding_keeps_other_comments() {
+        let raw = "# top comment\n[bindings]\n\"Win+H\" = \"focus --left\"\n\"Win+L\" = \"focus --right\" # right\n";
+        let dir = temp_dir("bindings");
+        let path = dir.join("config.toml");
+        fs::write(&path, raw).unwrap();
+
+        let mut store = ConfigStore::load(path);
+        store.config.bindings.remove("Win+H");
+        let out = store.current_toml().unwrap();
+        assert!(out.contains("# top comment"), "out:\n{out}");
+        assert!(!out.contains("Win+H"), "out:\n{out}");
+        assert!(
+            out.contains("\"Win+L\" = \"focus --right\" # right"),
+            "out:\n{out}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn patching_real_config_example_keeps_comments_and_validates() {
+        let raw = include_str!("../../../config.example.toml");
+        let base: MotionConfig = toml::from_str(raw).expect("config.example.toml parses");
+        let mut next = base.clone();
+        next.gaps.inner_logical_px = base.gaps.inner_logical_px + 4;
+        next.motion.open_ms = 210;
+
+        let patched = patch_toml(raw, &base, &next).expect("patch config.example.toml");
+        let parsed = MotionConfig::from_toml_str(&patched).expect("patched example validates");
+        assert_eq!(parsed.gaps.inner_logical_px, base.gaps.inner_logical_px + 4);
+        assert_eq!(parsed.motion.open_ms, 210);
+        let orig_comments = raw
+            .lines()
+            .filter(|l| l.trim_start().starts_with('#'))
+            .count();
+        let new_comments = patched
+            .lines()
+            .filter(|l| l.trim_start().starts_with('#'))
+            .count();
+        assert_eq!(
+            orig_comments, new_comments,
+            "all comment lines must survive"
+        );
     }
 }

@@ -86,10 +86,10 @@ begin
     Exec(ExpandConstant('{app}\MotionWMTray.exe'), '--exit', '', SW_HIDE, ewWaitUntilTerminated, Code);
   for I := 1 to 20 do
   begin
-    if not (InUse('MotionWMTray.exe') or InUse('motionwm.exe') or InUse('MotionWMSettings.exe')) then exit;
+    if not (InUse('MotionWMTray.exe') or InUse('motionwm.exe') or InUse('MotionWMSettings.exe') or InUse('motionwm-settings.exe')) then exit;
     Sleep(250);
   end;
-  if InUse('MotionWMSettings.exe') then
+  if InUse('MotionWMSettings.exe') or InUse('motionwm-settings.exe') then
     Result := 'Close the MotionWM settings window, then try again.'
   else
     Result := 'MotionWM is still running. Right-click its tray icon, choose Exit, then try again.';

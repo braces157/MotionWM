@@ -290,6 +290,7 @@ impl WorkspaceModel {
             }
             _ => {}
         }
+        self.sync_window_across_tags(managed.monitor, id);
         self.collapse_trailing_empty(managed.monitor);
         Ok(())
     }
@@ -451,6 +452,7 @@ impl WorkspaceModel {
         if let Some(entry) = self.windows.get_mut(&id) {
             entry.mode = new_mode;
         }
+        self.sync_window_across_tags(managed.monitor, id);
         Ok(())
     }
 
@@ -519,6 +521,7 @@ impl WorkspaceModel {
         if let Some(entry) = self.windows.get_mut(&id) {
             entry.mode = new_mode;
         }
+        self.sync_window_across_tags(managed.monitor, id);
         Ok(())
     }
 
@@ -811,6 +814,7 @@ impl WorkspaceModel {
         if let Some(entry) = self.windows.get_mut(&id) {
             entry.mode = new_mode;
         }
+        self.sync_window_across_tags(managed.monitor, id);
         Ok(())
     }
 

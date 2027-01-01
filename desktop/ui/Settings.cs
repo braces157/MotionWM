@@ -29,7 +29,7 @@ namespace MotionWM.Desktop
         };
         static readonly string[] Layouts = { "equal_columns", "rows", "grid", "vertical_stack", "horizontal_stack",
             "right_main_vertical_stack", "bottom_main_horizontal_stack", "dwindle", "scrolling", "deck", "monocle" };
-        static readonly string[] Styles = { "hyprland", "niri" };
+        static readonly string[] Styles = { "hyprland", "niri", "tags" };
         static readonly string[] Directions = { "auto", "right", "down" };
         static readonly string[] Curves = { "hyprland", "glide", "ease_out", "balanced", "smooth", "linear" };
         static readonly string[] AnimStyles = { "slide", "zoom", "fade", "popin", "none" };
@@ -40,12 +40,12 @@ namespace MotionWM.Desktop
             "Customize window borders, opacity, rounded corners, stack tabs, taskbar visibility, and status bar access.",
             "Adjust animation renderer, easing curves, transition durations, and GPU caching.",
             "Configure pointer focus behavior, Win-drag actions, keyboard resize step, and launcher routing.",
-            "View and customize keyboard shortcuts for Hyprland and Niri styles.",
+            "View and customize keyboard shortcuts for Hyprland, Niri, and Tags styles.",
             "Edit the raw config.toml file directly for window rules, workspace overrides, modes, and advanced options.",
             "View MotionWM version, license, links, and configure autostart, administrator launch, and automatic updates."
         };
         static readonly Dictionary<string, string> Hints = new Dictionary<string, string> {
-            { "layout.style", "Hyprland tiles windows to fill the display on numbered workspaces. Niri arranges each workspace as a scrollable strip of fixed-width columns." },
+            { "layout.style", "Hyprland tiles windows on numbered workspaces. Niri arranges each workspace as a scrollable strip of columns. Tags uses dwm/MangoWM-style bitmask tags so you can view or assign multiple tags at once." },
             { "layout.scrolling_columns", "How many new columns fit across the display at once in scrolling or Niri mode (1\u20138)." },
             { "layout.scrolling_direction", "Direction the scrolling strip expands. Auto scrolls down on portrait displays and right on landscape displays." },
             { "layout.center_focused_column", "Keep the focused column centered on the display as you move along the strip." },
@@ -592,6 +592,13 @@ namespace MotionWM.Desktop
                         Toggle("layout", "center_focused_column", "Keep the focused column in the middle", false);
                         Number("layout", "max_workspaces_per_monitor", "Workspace limit per display", 1, 10, 10);
                     }
+                    else if (IsTags)
+                    {
+                        Choice("layout", "default_mode", "Starting layout", Layouts, "equal_columns");
+                        Number("layout", "scrolling_columns", "Visible columns in scrolling layout", 1, 8, 2);
+                        Choice("layout", "scrolling_direction", "Direction of scrolling columns", Directions, "auto");
+                        Number("layout", "max_workspaces_per_monitor", "Tags per display", 1, 10, 10);
+                    }
                     else
                     {
                         Choice("layout", "default_mode", "Starting layout", Layouts, "equal_columns");
@@ -1109,6 +1116,9 @@ namespace MotionWM.Desktop
         /// Whether every workspace is a strip of columns, like in Niri.
         bool Scrolls { get { return document.Get("layout", "style", Styles[0]) == Styles[1]; } }
 
+        /// Whether workspaces use dwm/MangoWM-style multi-tag bitmask views.
+        bool IsTags { get { return document.Get("layout", "style", Styles[0]) == Styles[2]; } }
+
         void Pick(string section, string key, string label, string[] values)
         {
             Pick(key, label, values, document.Get(section, key, values[0]),
@@ -1119,13 +1129,16 @@ namespace MotionWM.Desktop
         Control Pick(string name, string label, string[] values, string value, Action<string> choose, string tipText = null)
         {
             var field = new BufferedPanel { Name = name, Height = Px(33), BackColor = Canvas };
+            int totalWidth = Px(205);
             for (int i = 0; i < values.Length; i++)
             {
                 string own = values[i];
+                int left = i * totalWidth / values.Length;
+                int right = (i + 1) * totalWidth / values.Length;
                 var option = new RadioButton { Name = own, Appearance = Appearance.Button, FlatStyle = FlatStyle.Flat,
                     Text = Char.ToUpperInvariant(own[0]) + own.Substring(1), Font = bold, Cursor = Cursors.Hand,
-                    TextAlign = ContentAlignment.MiddleCenter, Checked = own == value,
-                    Bounds = new Rectangle(i * Px(205) / values.Length, 0, Px(205) / values.Length, Px(33)) };
+                    Padding = Padding.Empty, TextAlign = ContentAlignment.MiddleCenter, Checked = own == value,
+                    Bounds = new Rectangle(left, 0, right - left, Px(33)) };
                 option.FlatAppearance.BorderSize = 0;
                 option.FlatAppearance.CheckedBackColor = Accent;
                 option.ForeColor = option.Checked ? Color.White : Ink;
@@ -1145,7 +1158,9 @@ namespace MotionWM.Desktop
         /// Each style has shortcuts of its own. The page begins with the style in use.
         void ShowShortcuts()
         {
-            string style = shownStyle ?? (Scrolls ? Styles[1] : Styles[0]);
+            string currentStyle = document.Get("layout", "style", Styles[0]);
+            if (Array.IndexOf(Styles, currentStyle) < 0) currentStyle = Styles[0];
+            string style = shownStyle ?? currentStyle;
             shortcutStylePicker = Pick("shown_style", "Shortcuts for the style", Styles, style, own => shownStyle = own,
                 "Choose which layout style's keyboard shortcuts to view and edit.");
             shortcutStylePicker.Enabled = !busy;

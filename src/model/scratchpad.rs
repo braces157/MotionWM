@@ -293,15 +293,19 @@ impl WorkspaceModel {
     /// Removes `id` from whichever normal workspace or special workspace currently contains it.
     fn detach_from_workspace(&mut self, id: WindowId) {
         if let Some(managed) = self.windows.get(&id).copied() {
-            let ws_idx = (managed.workspace - 1) as usize;
-            if let Some(mon) = self.monitors.get_mut(managed.monitor)
-                && let Some(ws) = mon.workspaces.get_mut(ws_idx)
-            {
-                ws.remove_tiled(id);
-                ws.floating.retain(|&w| w != id);
-                ws.forget_fullscreen(id);
-                ws.recent_focus.retain(|&w| w != id);
-                ws.ensure_focus();
+            if self.is_tag_mode(managed.monitor) {
+                self.remove_window_from_all_tags(managed.monitor, id);
+            } else {
+                let ws_idx = (managed.workspace - 1) as usize;
+                if let Some(mon) = self.monitors.get_mut(managed.monitor)
+                    && let Some(ws) = mon.workspaces.get_mut(ws_idx)
+                {
+                    ws.remove_tiled(id);
+                    ws.floating.retain(|&w| w != id);
+                    ws.forget_fullscreen(id);
+                    ws.recent_focus.retain(|&w| w != id);
+                    ws.ensure_focus();
+                }
             }
         }
         if self.scratchpad.is_in_special(id) {
@@ -407,6 +411,18 @@ impl WorkspaceModel {
                 topmost,
                 pinned: false,
             };
+        }
+        if let Some(ts) = self.monitors[target_mon].tag_state.as_mut()
+            && let Some(mask) = TagMask::single(ws_num)
+        {
+            ts.window_tags.insert(id, mask);
+        }
+        if self.monitors[target_mon]
+            .tag_state
+            .as_ref()
+            .is_some_and(|ts| ts.saved_primary.is_some())
+        {
+            self.reconcile_canonical_tag(target_mon, ws_num, false);
         }
         self.auto_hide_scratchpads_except(Some(id));
     }
@@ -866,6 +882,18 @@ impl WorkspaceModel {
             if let Some(win) = self.windows.get_mut(&id) {
                 win.monitor = target_mon;
                 win.workspace = ws_num;
+            }
+            if let Some(ts) = self.monitors[target_mon].tag_state.as_mut()
+                && let Some(mask) = TagMask::single(ws_num)
+            {
+                ts.window_tags.insert(id, mask);
+            }
+            if self.monitors[target_mon]
+                .tag_state
+                .as_ref()
+                .is_some_and(|ts| ts.saved_primary.is_some())
+            {
+                self.reconcile_canonical_tag(target_mon, ws_num, false);
             }
             self.scratchpad.special.focused = false;
             self.collapse_trailing_empty(target_mon);

@@ -877,6 +877,10 @@ pub(super) fn command_start_ns(command: ManagerCommand, loop_ns: u64, origin: In
     if matches!(
         command,
         ManagerCommand::SwitchWorkspace { .. }
+            | ManagerCommand::ViewTag { .. }
+            | ManagerCommand::ViewAllTags { .. }
+            | ManagerCommand::ToggleViewTag { .. }
+            | ManagerCommand::RecentTagView
             | ManagerCommand::Resize { .. }
             | ManagerCommand::ResizeStep { .. }
             | ManagerCommand::ResizePx { .. }
@@ -1051,8 +1055,12 @@ impl LiveSession {
                     InputAction::Grab(grab) => self.grab(grab, now_ns),
                     InputAction::Command(asked) | InputAction::Repeat(asked) => {
                         // The hook has counted these keys.
-                        let is_workspace_key =
-                            single && matches!(asked, ManagerCommand::SwitchWorkspace { .. });
+                        let is_workspace_key = single
+                            && matches!(
+                                asked,
+                                ManagerCommand::SwitchWorkspace { .. }
+                                    | ManagerCommand::ViewTag { .. }
+                            );
                         let Some(asked) = self.in_overview(asked) else {
                             continue;
                         };
@@ -1098,7 +1106,11 @@ impl LiveSession {
                             break;
                         }
                         if is_workspace_key
-                            && let ManagerCommand::SwitchWorkspace { monitor, workspace } = asked
+                            && let ManagerCommand::SwitchWorkspace { monitor, workspace }
+                            | ManagerCommand::ViewTag {
+                                monitor,
+                                tag: workspace,
+                            } = asked
                             && !self.controller.model().is_paused()
                             && self.controller.model().active_workspace(
                                 monitor
@@ -1234,6 +1246,13 @@ impl LiveSession {
                         .iter()
                         .find(|p| p.name == *name)
                         .map(|p| (p.monitor.unwrap_or(monitor), p.workspace))
+                        .or_else(|| {
+                            self.config
+                                .tag_rules
+                                .iter()
+                                .find(|t| t.name.as_deref() == Some(name.as_str()))
+                                .map(|t| (t.monitor.unwrap_or(monitor), t.tag))
+                        })
                         .or_else(|| snap.resolve_workspace_name(name))
                     else {
                         continue;
@@ -1499,7 +1518,9 @@ pub(super) fn workspaces_affected_before(
 ) -> Vec<(usize, u8)> {
     let mut out = Vec::new();
     let window_id = match command {
-        ManagerCommand::CloseWindow { window } | ManagerCommand::MoveAndFollow { window, .. } => {
+        ManagerCommand::CloseWindow { window }
+        | ManagerCommand::MoveAndFollow { window, .. }
+        | ManagerCommand::ToggleWindowTag { window, .. } => {
             window.or_else(|| model.focused_window())
         }
         ManagerCommand::MinimizeWindow { window }
@@ -1510,15 +1531,24 @@ pub(super) fn workspaces_affected_before(
         ManagerCommand::DropTile { .. } => {
             model.dragging_window().or_else(|| model.focused_window())
         }
-        ManagerCommand::SendToWorkspace { .. } | ManagerCommand::MoveToSlot { .. } => {
-            model.focused_window()
-        }
+        ManagerCommand::SendToWorkspace { .. }
+        | ManagerCommand::SetWindowTag { .. }
+        | ManagerCommand::SetWindowAllTags
+        | ManagerCommand::MoveToSlot { .. } => model.focused_window(),
         _ => None,
     };
     if let Some(id) = window_id
         && let Some(w) = model.window(id)
     {
-        push_unique_ws(&mut out, (w.monitor, w.workspace));
+        if model.is_tag_mode(w.monitor)
+            && let Some(tags) = model.window_tags(id)
+        {
+            for tag in tags.iter() {
+                push_unique_ws(&mut out, (w.monitor, tag));
+            }
+        } else {
+            push_unique_ws(&mut out, (w.monitor, w.workspace));
+        }
     }
     match command {
         ManagerCommand::OpenWindow {
@@ -1535,12 +1565,27 @@ pub(super) fn workspaces_affected_before(
         | ManagerCommand::SetLayoutMode {
             monitor, workspace, ..
         } => push_unique_ws(&mut out, (monitor, workspace)),
+        ManagerCommand::RouteWindowTags { monitor, tags, .. } => {
+            for tag in tags.iter() {
+                push_unique_ws(&mut out, (monitor, tag));
+            }
+        }
         ManagerCommand::SendToWorkspace { monitor, workspace }
+        | ManagerCommand::SetWindowTag {
+            monitor,
+            tag: workspace,
+        }
         | ManagerCommand::MoveAndFollow {
             monitor, workspace, ..
         } => {
             let mon = monitor.unwrap_or_else(|| model.focused_monitor());
             push_unique_ws(&mut out, (mon, workspace));
+        }
+        ManagerCommand::ToggleWindowTag { tag, .. } => {
+            let mon = window_id
+                .and_then(|id| model.window(id).map(|w| w.monitor))
+                .unwrap_or_else(|| model.focused_monitor());
+            push_unique_ws(&mut out, (mon, tag));
         }
         ManagerCommand::DropOnWorkspace {
             monitor, workspace, ..
@@ -1560,21 +1605,34 @@ pub(super) fn affected_workspaces_for(
     let window_id = match command {
         ManagerCommand::OpenWindow { window, .. }
         | ManagerCommand::RouteWindow { window, .. }
+        | ManagerCommand::RouteWindowTags { window, .. }
         | ManagerCommand::MinimizeWindow { window }
         | ManagerCommand::SetNativeFullscreen { window, .. }
         | ManagerCommand::LearnMinimum { window, .. }
         | ManagerCommand::FloatRefusing { window, .. }
         | ManagerCommand::DropOnWorkspace { window, .. } => Some(window),
-        ManagerCommand::MoveAndFollow { window, .. } => window.or_else(|| model.focused_window()),
-        ManagerCommand::DropTile { .. } | ManagerCommand::MoveToSlot { .. } => {
-            model.focused_window()
+        ManagerCommand::MoveAndFollow { window, .. }
+        | ManagerCommand::ToggleWindowTag { window, .. } => {
+            window.or_else(|| model.focused_window())
         }
+        ManagerCommand::DropTile { .. }
+        | ManagerCommand::SetWindowTag { .. }
+        | ManagerCommand::SetWindowAllTags
+        | ManagerCommand::MoveToSlot { .. } => model.focused_window(),
         _ => None,
     };
     if let Some(id) = window_id
         && let Some(w) = model.window(id)
     {
-        push_unique_ws(&mut out, (w.monitor, w.workspace));
+        if model.is_tag_mode(w.monitor)
+            && let Some(tags) = model.window_tags(id)
+        {
+            for tag in tags.iter() {
+                push_unique_ws(&mut out, (w.monitor, tag));
+            }
+        } else {
+            push_unique_ws(&mut out, (w.monitor, w.workspace));
+        }
     }
     out
 }
@@ -1620,12 +1678,19 @@ pub(super) fn bar_events(
         }
         ManagerCommand::SwitchWorkspace { .. }
         | ManagerCommand::RecentWorkspace
+        | ManagerCommand::ViewTag { .. }
+        | ManagerCommand::ViewAllTags { .. }
+        | ManagerCommand::ToggleViewTag { .. }
+        | ManagerCommand::RecentTagView
         | ManagerCommand::TargetMonitor {
             action: crate::commands::MonitorAction::Focus,
             ..
         } => "workspace_activated",
         ManagerCommand::MoveWorkspace { .. }
         | ManagerCommand::SendToWorkspace { .. }
+        | ManagerCommand::SetWindowTag { .. }
+        | ManagerCommand::SetWindowAllTags
+        | ManagerCommand::ToggleWindowTag { .. }
         | ManagerCommand::SendStepWorkspace { .. }
         | ManagerCommand::MoveAndFollow { .. }
         | ManagerCommand::TargetMonitor {

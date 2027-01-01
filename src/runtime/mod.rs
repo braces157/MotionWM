@@ -1248,6 +1248,10 @@ pub mod live {
                 && matches!(
                     command,
                     ManagerCommand::SwitchWorkspace { .. }
+                        | ManagerCommand::ViewTag { .. }
+                        | ManagerCommand::ViewAllTags { .. }
+                        | ManagerCommand::ToggleViewTag { .. }
+                        | ManagerCommand::RecentTagView
                         | ManagerCommand::ToggleFloating
                         | ManagerCommand::TogglePin
                         | ManagerCommand::ToggleScratchpad { .. }
@@ -1276,7 +1280,8 @@ pub mod live {
                 schedule_decorate(after, &mut self.controller);
             }
             if let ManagerCommand::OpenWindow { window, .. }
-            | ManagerCommand::RouteWindow { window, .. } = command
+            | ManagerCommand::RouteWindow { window, .. }
+            | ManagerCommand::RouteWindowTags { window, .. } = command
                 && Some(window) != transition.focused_window_after
             {
                 schedule_decorate(window, &mut self.controller);
@@ -1296,6 +1301,14 @@ pub mod live {
                     | ManagerCommand::CloseAll
                     | ManagerCommand::SendToWorkspace { .. }
                     | ManagerCommand::RouteWindow { .. }
+                    | ManagerCommand::RouteWindowTags { .. }
+                    | ManagerCommand::ViewTag { .. }
+                    | ManagerCommand::ViewAllTags { .. }
+                    | ManagerCommand::ToggleViewTag { .. }
+                    | ManagerCommand::SetWindowTag { .. }
+                    | ManagerCommand::SetWindowAllTags
+                    | ManagerCommand::ToggleWindowTag { .. }
+                    | ManagerCommand::RecentTagView
                     | ManagerCommand::ToggleFloating
                     | ManagerCommand::TogglePin
                     | ManagerCommand::ToggleScratchpad { .. }

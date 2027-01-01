@@ -554,25 +554,43 @@ pub(super) fn discover_windows(
         );
         let already_fullscreen =
             is_managed_window_fullscreen(controller, win.fingerprint.hwnd, mon_idx);
+        let tag_destination = action
+            .tag_destination(mon_idx, controller.model().monitor_count())
+            .filter(|_| !already_fullscreen);
         let destination = action
             .destination(mon_idx, controller.model().monitor_count())
             .filter(|_| !already_fullscreen);
-        let (target, workspace) = destination.unwrap_or((mon_idx, 1));
-        if destination.is_some() {
-            routed.push(win_id);
-        }
         // Build the model first. No intermediate all-on-workspace-one placement.
-        let opened = controller
-            .model_mut()
-            .open_at(
-                win_id,
-                Some(win.fingerprint),
-                Some(target),
-                Some(workspace),
-                floating_rect,
-                destination.is_none(),
-            )
-            .is_ok();
+        let opened = if let Some((target, tags)) = tag_destination {
+            routed.push(win_id);
+            controller
+                .model_mut()
+                .open_with_tags(
+                    win_id,
+                    Some(win.fingerprint),
+                    Some(target),
+                    tags,
+                    floating_rect,
+                    false,
+                )
+                .is_ok()
+        } else {
+            let (target, workspace) = destination.unwrap_or((mon_idx, 1));
+            if destination.is_some() {
+                routed.push(win_id);
+            }
+            controller
+                .model_mut()
+                .open_at(
+                    win_id,
+                    Some(win.fingerprint),
+                    Some(target),
+                    Some(workspace),
+                    floating_rect,
+                    destination.is_none(),
+                )
+                .is_ok()
+        };
         if opened {
             let float_options = decision.float_options();
             let rule_effects = rules.effects(&win.identity);
@@ -1103,8 +1121,12 @@ impl LiveSession {
 
     pub(super) fn execute_and_animate(&mut self, command: ManagerCommand, now_ns: u64) -> bool {
         let command = command.resolved(self.controller.model());
-        let background_route = matches!(command, ManagerCommand::RouteWindow { handle, .. }
-            if self.controller.backend().foreground_hwnd() != Some(handle.hwnd));
+        let background_route = matches!(
+            command,
+            ManagerCommand::RouteWindow { handle, .. }
+                | ManagerCommand::RouteWindowTags { handle, .. }
+                if self.controller.backend().foreground_hwnd() != Some(handle.hwnd)
+        );
         if matches!(command, ManagerCommand::TogglePause) {
             self.end_overview();
             self.cancel_jump();

@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{AnimationStyle, BackdropStyle};
 use crate::lab::LAB_WINDOW_CLASS;
+use crate::model::tags::{TagMask, tag_mask_list};
 
 #[derive(Clone, Eq, PartialEq, Debug, Default)]
 pub struct WindowIdentity {
@@ -33,6 +34,13 @@ pub enum WindowRuleAction {
     Tile,
     Route {
         workspace: u8,
+        #[serde(default)]
+        monitor: Option<usize>,
+    },
+    /// Assign a window to one or more tags in `style = "tags"` (falls back to `tags.first_tag()` in other styles).
+    RouteTags {
+        #[serde(with = "tag_mask_list")]
+        tags: TagMask,
         #[serde(default)]
         monitor: Option<usize>,
     },
@@ -450,7 +458,7 @@ impl RuleEngine {
         }
         for rule in &self.rules {
             if rule.matches(id) {
-                if matches!(rule.action, Route { .. })
+                if matches!(rule.action, Route { .. } | RouteTags { .. })
                     && (!id.is_resizable || id.is_tool_window || id.process_inaccessible)
                 {
                     break;
@@ -484,10 +492,24 @@ impl RuleEngine {
 
 impl WindowRuleAction {
     pub fn destination(self, source: usize, monitor_count: usize) -> Option<(usize, u8)> {
-        if let Self::Route { monitor, workspace } = self {
-            Some((
+        match self {
+            Self::Route { monitor, workspace } => Some((
                 monitor.filter(|&n| n < monitor_count).unwrap_or(source),
                 workspace,
+            )),
+            Self::RouteTags { monitor, tags } => Some((
+                monitor.filter(|&n| n < monitor_count).unwrap_or(source),
+                tags.first_tag(),
+            )),
+            _ => None,
+        }
+    }
+
+    pub fn tag_destination(self, source: usize, monitor_count: usize) -> Option<(usize, TagMask)> {
+        if let Self::RouteTags { monitor, tags } = self {
+            Some((
+                monitor.filter(|&n| n < monitor_count).unwrap_or(source),
+                tags,
             ))
         } else {
             None

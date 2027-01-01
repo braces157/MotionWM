@@ -289,9 +289,9 @@ pub struct HotkeyRouter {
     held_direction: Option<(u16, InputAction, Instant)>,
     /// Whether Win and a mouse button take hold of windows.
     grabs_windows: bool,
-    /// In the style of Niri, Win and an arrow go to the next window, and Shift takes the
-    /// focused one along. Win with Shift and Plus or Minus resizes the height.
-    niri_style: bool,
+    /// Active layout style: Hyprland (numbered workspaces), Niri (scrollable column strip),
+    /// or Tags (dwm/MangoWM multi-tag bitmask views).
+    style: crate::config::LayoutStyle,
     /// What the mouse button that goes down next would take hold of.
     aim: Option<Grab>,
     /// The display that the wheel turns above.
@@ -343,7 +343,7 @@ impl HotkeyRouter {
             resize_step_percent: resize_step_percent.clamp(1, 25),
             held_direction: None,
             grabs_windows: true,
-            niri_style: false,
+            style: crate::config::LayoutStyle::Hyprland,
             aim: None,
             below_wheel: None,
             wheel_stepped: None,
@@ -560,7 +560,7 @@ impl HotkeyRouter {
         let epoch = self.mode_epoch;
         let switcher_epoch = self.switcher_epoch;
         let grabs_windows = self.grabs_windows;
-        let niri_style = self.niri_style;
+        let style = self.style;
         let bare_win_enabled = self.bare_win_enabled;
         let in_overview = self.in_overview;
         let overview_jump_labels = self.overview_jump_labels;
@@ -571,7 +571,7 @@ impl HotkeyRouter {
         self.switcher_epoch = switcher_epoch.wrapping_add(1);
         self.bindings = bindings;
         self.grabs_windows = grabs_windows;
-        self.niri_style = niri_style;
+        self.style = style;
         self.bare_win_enabled = bare_win_enabled;
         self.in_overview = in_overview;
         self.overview_jump_labels = overview_jump_labels;
@@ -767,11 +767,11 @@ impl HotkeyRouter {
         if self.custom_mode.is_some() && no_mods {
             return true;
         }
-        if ctrl {
-            return false;
-        }
         if self.win_down() {
             return self.default_win_binding(key, held) != InputAction::PassThrough;
+        }
+        if ctrl {
+            return false;
         }
         if self.resize_mode && !shift && !alt {
             return true;
@@ -1208,11 +1208,11 @@ impl HotkeyRouter {
             let turn = self.turn(key, held);
             return turn.map_or(InputAction::PassThrough, InputAction::Command);
         }
-        if ctrl {
-            return InputAction::PassThrough;
-        }
         if self.win_down() {
             return self.default_win_binding(key, held);
+        }
+        if ctrl {
+            return InputAction::PassThrough;
         }
 
         // Resize mode (Alt + Shift + E): H/J/K/L or arrows resize; Esc/Enter exits.
@@ -1338,7 +1338,20 @@ impl HotkeyRouter {
 
     fn default_win_binding(&self, key: u16, held: Modifiers) -> InputAction {
         let Modifiers { shift, alt, ctrl } = held;
+        let niri_style = self.style == crate::config::LayoutStyle::Niri;
+        let tags_style = self.style == crate::config::LayoutStyle::Tags;
         if ctrl {
+            if !alt
+                && tags_style
+                && key != vk::KEY_0
+                && let Some(tag) = vk_to_local_workspace(key)
+            {
+                return InputAction::Command(if shift {
+                    ManagerCommand::ToggleWindowTag { window: None, tag }
+                } else {
+                    ManagerCommand::ToggleViewTag { monitor: None, tag }
+                });
+            }
             return InputAction::PassThrough;
         }
         if alt {
@@ -1362,9 +1375,17 @@ impl HotkeyRouter {
             }
             if !shift {
                 if let Some(workspace) = vk_to_local_workspace(key) {
-                    return InputAction::Command(ManagerCommand::SendToWorkspace {
-                        monitor: None,
-                        workspace,
+                    return InputAction::Command(if tags_style {
+                        ManagerCommand::MoveAndFollow {
+                            window: None,
+                            monitor: None,
+                            workspace,
+                        }
+                    } else {
+                        ManagerCommand::SendToWorkspace {
+                            monitor: None,
+                            workspace,
+                        }
                     });
                 }
                 if matches!(key, vk::OEM_4 | vk::OEM_6) {
@@ -1377,12 +1398,12 @@ impl HotkeyRouter {
                         crate::model::LayoutMode::Scrolling,
                     )));
                 }
-                if key == vk::KEY_D && !self.niri_style {
+                if key == vk::KEY_D && !niri_style {
                     return InputAction::Command(ManagerCommand::Layout(Some(
                         crate::model::LayoutMode::Deck,
                     )));
                 }
-                if key == vk::KEY_M && !self.niri_style {
+                if key == vk::KEY_M && !niri_style {
                     return InputAction::Command(ManagerCommand::ToggleMonocle);
                 }
                 if key == vk::KEY_U {
@@ -1409,7 +1430,27 @@ impl HotkeyRouter {
             }
             return InputAction::PassThrough;
         }
+        if tags_style && key == vk::KEY_0 {
+            return InputAction::Command(if shift {
+                ManagerCommand::SetWindowAllTags
+            } else {
+                ManagerCommand::ViewAllTags { monitor: None }
+            });
+        }
         if let Some(ws) = vk_to_local_workspace(key) {
+            if tags_style {
+                return InputAction::Command(if shift {
+                    ManagerCommand::SetWindowTag {
+                        monitor: None,
+                        tag: ws,
+                    }
+                } else {
+                    ManagerCommand::ViewTag {
+                        monitor: None,
+                        tag: ws,
+                    }
+                });
+            }
             return if shift {
                 InputAction::Command(ManagerCommand::MoveAndFollow {
                     window: None,
@@ -1433,7 +1474,7 @@ impl HotkeyRouter {
         }
 
         if let Some(direction) = vk_arrow_direction(key) {
-            return InputAction::Command(match (self.niri_style, shift) {
+            return InputAction::Command(match (niri_style, shift) {
                 (true, false) => ManagerCommand::FocusDirection { direction },
                 (true, true) | (false, false) => ManagerCommand::MoveDirection { direction },
                 (false, true) => ManagerCommand::SwapDirection { direction },
@@ -1445,7 +1486,13 @@ impl HotkeyRouter {
                 return InputAction::Command(ManagerCommand::FocusDirection { direction: dir });
             }
             match key {
-                8 => return InputAction::Command(ManagerCommand::RecentWorkspace),
+                8 => {
+                    return InputAction::Command(if tags_style {
+                        ManagerCommand::RecentTagView
+                    } else {
+                        ManagerCommand::RecentWorkspace
+                    });
+                }
                 vk::OEM_4 | vk::OEM_6 => {
                     return InputAction::Command(ManagerCommand::CycleLayout {
                         reverse: key == vk::OEM_4,
@@ -1461,7 +1508,7 @@ impl HotkeyRouter {
                 _ => {}
             }
         }
-        if shift && self.niri_style {
+        if shift && niri_style {
             match key {
                 vk::OEM_PLUS => {
                     return InputAction::Command(ManagerCommand::ResizeStep {

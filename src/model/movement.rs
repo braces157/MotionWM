@@ -18,7 +18,7 @@ fn is_floating_mode(mode: WindowMode) -> bool {
 impl AuthoritativeWorkspace {
     /// Whether this window can get the focus: it is on this workspace, not minimized and not
     /// hidden behind a fullscreen app.
-    fn can_focus(&self, windows: &Windows, id: WindowId) -> bool {
+    pub(super) fn can_focus(&self, windows: &Windows, id: WindowId) -> bool {
         self.shows(id)
             && windows.get(&id).is_some_and(|w| {
                 !matches!(
@@ -122,6 +122,9 @@ impl WorkspaceModel {
         if target_mon >= self.monitors.len() {
             return Err(LayoutError::InvalidMonitor(target_mon).into());
         }
+        if self.is_tag_mode(target_mon) {
+            return self.view_tag(Some(target_mon), workspace);
+        }
         let ws_idx = self.monitors[target_mon].ensure_workspace(workspace)?;
         self.scratchpad.special.focused = false;
         self.activate_workspace(target_mon, ws_idx);
@@ -160,6 +163,11 @@ impl WorkspaceModel {
         if dst_mon >= self.monitors.len() {
             return Err(LayoutError::InvalidMonitor(dst_mon).into());
         }
+        if self.is_tag_mode(dst_mon) {
+            let mask =
+                TagMask::single(workspace).ok_or(LayoutError::InvalidWorkspace(workspace))?;
+            return self.set_window_tags(Some(id), Some(dst_mon), mask, follow);
+        }
         let was_in_special = self.scratchpad.is_in_special(id);
         let active_pin = !was_in_special && managed.mode.is_active_pin();
         let workspace = if active_pin && !follow {
@@ -192,6 +200,8 @@ impl WorkspaceModel {
             } else if follow || !self.scratchpad.has_visible_special() {
                 self.scratchpad.special.focused = false;
             }
+        } else if self.is_tag_mode(managed.monitor) {
+            self.remove_window_from_all_tags(managed.monitor, id);
         } else {
             let src_ws = &mut self.monitors[managed.monitor].workspaces[src_ws_idx];
             src_ws.remove_tiled(id);
@@ -385,9 +395,27 @@ impl WorkspaceModel {
             return Ok(());
         }
         self.scratchpad.special.focused = false;
-        let ws_idx = (managed.workspace - 1) as usize;
         self.focused_monitor = managed.monitor;
-        self.activate_workspace(managed.monitor, ws_idx);
+        let ws_idx = if self.is_tag_mode(managed.monitor) {
+            let view_mask = self.tag_view_mask(managed.monitor).unwrap();
+            let win_tags = self
+                .window_tags(window)
+                .unwrap_or_else(|| TagMask::single(managed.workspace).unwrap());
+            if !self.is_pinned(window) && !win_tags.intersects(view_mask) {
+                let target_tag = win_tags.first_tag();
+                self.apply_tag_view(
+                    managed.monitor,
+                    TagMask::single(target_tag).unwrap(),
+                    target_tag,
+                    true,
+                )?;
+            }
+            self.monitors[managed.monitor].active_workspace
+        } else {
+            let ws_idx = (managed.workspace - 1) as usize;
+            self.activate_workspace(managed.monitor, ws_idx);
+            ws_idx
+        };
         let returns_floating = matches!(
             managed.mode,
             WindowMode::Minimized {
@@ -1639,6 +1667,25 @@ impl WorkspaceModel {
             }
         }
 
+        if self.is_tag_mode(fallback_idx) {
+            for w in self.windows.values() {
+                if w.monitor == fallback_idx
+                    && !self.is_in_special_workspace(w.id)
+                    && !self.is_stashed_scratchpad(w.id)
+                    && let Some(mask) = TagMask::single(w.workspace)
+                    && let Some(ts) = self.monitors[fallback_idx].tag_state.as_mut()
+                {
+                    ts.window_tags.entry(w.id).or_insert(mask);
+                }
+            }
+            if let Some((vm, pt)) = self.monitors[fallback_idx]
+                .tag_state
+                .as_ref()
+                .map(|ts| (ts.view_mask, ts.primary_tag))
+            {
+                let _ = self.apply_tag_view(fallback_idx, vm, pt, false);
+            }
+        }
         self.migrate_scratchpads_on_monitor_remove(
             removed_idx,
             fallback_idx,

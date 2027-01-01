@@ -138,6 +138,17 @@ impl LiveSession {
         }
         let monitor = monitor_for_rect(model, win.rect);
         let source = monitor.unwrap_or_else(|| model.focused_monitor());
+        if let Some((monitor, tags)) = decision
+            .action
+            .tag_destination(source, model.monitor_count())
+        {
+            return Some(ManagerCommand::RouteWindowTags {
+                window,
+                handle: win.fingerprint,
+                monitor,
+                tags,
+            });
+        }
         let destination = decision.action.destination(source, model.monitor_count());
         Some(match destination {
             Some((monitor, workspace)) => ManagerCommand::RouteWindow {
@@ -387,7 +398,9 @@ impl LiveSession {
         let action = self.rules.evaluate(&win.identity);
         let belongs = matches!(
             action,
-            WindowRuleAction::Tile | WindowRuleAction::Route { .. }
+            WindowRuleAction::Tile
+                | WindowRuleAction::Route { .. }
+                | WindowRuleAction::RouteTags { .. }
         );
         if belongs && !is_paused {
             return None;
@@ -440,6 +453,9 @@ impl LiveSession {
                 window, monitor, ..
             } => (window, monitor),
             ManagerCommand::RouteWindow {
+                window, monitor, ..
+            }
+            | ManagerCommand::RouteWindowTags {
                 window, monitor, ..
             } => (window, Some(monitor)),
             _ => return,

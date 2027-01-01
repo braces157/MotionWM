@@ -46,6 +46,48 @@ In Hyprland style, press **Win + Alt + M** (`toggle-monocle`) to switch the curr
 
 Every tiled window fills the usable work area, respecting bars and outer gaps (`smart_gaps = true` removes outer gaps). Only the active tiled window is visible. Cycle with **Win + H/J/K/L** (wrapping around or crossing to an adjacent monitor at edges) or **Win + Alt + [** / **Win + Alt + ]**. Floating windows stay on top without hiding the active monocle tile. Switching out preserves tile weights, Dwindle splits, and stacks. Unlike **Alt + Shift + F** fullscreen, monocle keeps bars and outer gaps visible.
 
+## dwm/MangoWM tag mode
+
+Set `style = "tags"` under `[layout]` to replace exclusive numbered workspaces with bitmask tags (1 through `max_workspaces_per_monitor`). Every window belongs to a non-empty set of tags, and each monitor views a non-empty set of tags at once.
+
+| Keys | Command | Effect |
+| --- | --- | --- |
+| **Win + 1…9** | `view-tag N` | View tag `N` exclusively (slides when disjoint) |
+| **Win + 0** | `view-all-tags` | View all tags simultaneously (in-place reflow) |
+| **Win + Ctrl + 1…9** | `toggle-view-tag N` | Toggle tag `N` into or out of the active view without leaving the primary tag |
+| **Win + Shift + 1…9** | `set-window-tag N` | Assign the focused window exclusively to tag `N` (stays on current view) |
+| **Win + Shift + 0** | `set-window-all-tags` | Show the focused window on every tag |
+| **Win + Ctrl + Shift + 1…9** | `toggle-window-tag N` | Add or remove tag `N` on the focused window |
+| **Win + Alt + 1…9** | `move --workspace N` | Move the focused window to tag `N` and follow |
+| **Win + Backspace** | `recent-tag-view` | Flip back to the previous tag mask |
+
+Configure per-tag layouts, names, and gaps with `[[tag_rules]]`, and route apps onto multiple tags with `action = "route_tags"`:
+
+```toml
+[layout]
+style = "tags"
+default_mode = "equal_columns"
+
+[[tag_rules]]
+tag = 1
+name = "code"
+mode = "scrolling"
+
+[[tag_rules]]
+tag = 2
+name = "web"
+mode = "dwindle"
+smart_gaps = true
+
+[[rules]]
+name = "term-on-1-and-2"
+process_equals = "WindowsTerminal"
+action = "route_tags"
+tags = [1, 2]
+```
+
+Switching between disjoint tag sets (e.g. `{1}` → `{2}`) plays a workspace slide, while overlapping toggles (`{1}` ↔ `{1, 2}`) reflow visible tiles in place and restore the primary tag's untouched layout when returning to single-tag view. In Overview (**Win + O**), dragging a window onto a tag sets its tag exclusively, and holding **Ctrl** while dropping toggles that tag on the window. Connected GlazeWM v3 bars automatically highlight all active tags via `isDisplayed` and also receive additive `isTagMode`, `tagMask`, `primaryTag`, `tagBit`, and `windowTagMask` JSON fields.
+
 ## Give a workspace a name and a layout
 
 The following example names local workspace 3 on monitor 1. The first display is monitor 0. Leave out `monitor` for a profile shared by all monitors. Set `scrolling_columns` from 1 through 8. With `smart_gaps` enabled a single visible tile fills the work area. Floats do not count as tiles. `scrolling_direction` can be `auto`, `right` or `down`.
@@ -85,7 +127,7 @@ Use the TOML editor for multiline strings, quoted table names and quoted or dott
 - **App routing** uses the first matching rule. Set `action = "route"`, a local `workspace` number, and optionally a zero-based `monitor`. Omit the monitor to use the window’s display. If the selected monitor is missing, the source display is used. A matching saved placement takes priority on restart. Routing runs at discovery. Moving an app afterward is allowed. Fixed-size windows keep floating and native fullscreen stays under Windows control.
 - **Automatic layouts** use `[[auto_layouts]]` entries. Each specifies `workspace`, `min_tiles`, `mode` and optionally `monitor`. The highest matching threshold wins. At equal thresholds, the monitor-specific entry wins. A group counts as one tile. Below all thresholds, the configured workspace layout applies. Picking a layout manually overrides these rules until `layout auto`.
 - **Pointer focus** follows the cursor over managed windows when `focus_follows_cursor = true` in `[layout]`. It is off by default. **Empty workspaces** keep the configured starting count by default. With `persistent_empty_workspaces = false`, trailing unused workspaces collapse down to the active or highest occupied number, with a minimum of one. With the [style of Niri](scrolling.md#workspaces), there is always one empty workspace at the end instead.
-- **Shortcuts** can differ between the two styles. **Settings → Shortcuts** shows those of the style that you choose at the top. Click one and press the new keys. Backspace takes the shortcut away, and Escape leaves it as it was. If the keys already do something else, that loses them. The file has a list for each style, `[hyprland.bindings]` and `[niri.bindings]`. They count more than `[bindings]`, which is for both.
+- **Shortcuts** can differ between the three styles. **Settings → Shortcuts** shows those of the style that you choose at the top. Click one and press the new keys. Backspace takes the shortcut away, and Escape leaves it as it was. If the keys already do something else, that loses them. The file has a list for each style, `[hyprland.bindings]`, `[niri.bindings]`, and `[tags.bindings]`. They count more than `[bindings]`, which is for all styles.
 - **Bindings** use chords such as `"Win+Alt+D" = "mode panes"` under one of these. Use `unbind` to pass a shortcut to Windows. Global bindings require at least one of Win, Ctrl or Alt. Shift is optional. Keys include letters, digits, `Numpad0`–`Numpad9`, arrows, `F1`–`F24`, `Grave` (`` ` `` / `~`), brackets, punctuation (`Comma`, `Period`, `Slash`, `Semicolon`, `Quote`, `Backslash`), `Plus`/`Equal`, `Minus`, `Enter`, `Tab`, `Space`, `Backspace`, `Insert`, `Delete`, `Home`, `End`, `PageUp`, `PageDown`, mouse buttons (`MouseLeft`, `MouseRight`, `MouseMiddle`, `MouseBack`/`XButton1`, `MouseForward`/`XButton2`), and wheel directions (`WheelUp`, `WheelDown`, `WheelLeft`, `WheelRight`).
 - **Modular imports** let you split `config.toml` across files using top-level `imports = ["theme.toml", "rules/*.toml"]` (errors on missing literal files, warns on empty globs) and `optional_imports = ["local.toml"]` (skips missing files silently). Tables deep-merge and scalar keys/arrays in the root `config.toml` override imported values; `[[rules]]`/`[[workspaces]]`/`[[scratchpads]]`/`[[auto_layouts]]` concatenate in import order (imported entries before root entries — because app routing is first-match-wins, a root rule comes after matching imported rules unless you clear them with `rules = []`). `[app]` and `[updates]` must remain in the root `config.toml`. Validate everything with `motionwm check-config [--path <file>]`.
 - **Modes** use tables such as `[modes.panes]`. Single keys are allowed here. Escape and Alt + Tab leave the mode. Unmapped plain keys are consumed while in a mode. Use `mode default` to exit or `mode resize` for built-in resizing. Alt + Tab and the emergency exit **Alt + Shift + Q** are reserved.
@@ -163,6 +205,8 @@ Use the commands below as binding values. On the bar WebSocket, prefix them with
 | `toggle-maximize-edges` (or `maximize-to-edges`) | Maximize the focused window to the monitor work area edges (zero outer gaps, keeping taskbar/bars visible) and back |
 | `close-all` (or `close-workspace`) | Close all active (non-pinned) windows on the active workspace (or focused special workspace) |
 | `toggle-monocle` | Toggle [monocle mode](#monocle-mode) on the active workspace in Hyprland style; in Niri style, exits monocle only if already active |
+| `view-tag 2`, `view-all-tags`, `toggle-view-tag 3`, `recent-tag-view` | View a single tag, view all tags, toggle a tag into/out of the active view, or toggle the previous tag view (`style = "tags"`; accepts optional `--monitor N`) |
+| `set-window-tag 2`, `set-window-all-tags`, `toggle-window-tag 3` | Assign the focused window to one tag, all tags, or toggle an additional tag on it (`style = "tags"`) |
 | `toggle-overview` | [See all workspaces](#see-all-workspaces), or go back |
 
 Directions accept left, right, up and down. Bindings also support `toggle-floating`, `toggle-fullscreen`, `toggle-minimized`, `toggle-tiling-direction`, `close`, `wm-toggle-pause`, `wm-redraw` and `wm-reload-config`. The bar accepts `save-layout`, `load-layout`, `move-workspace --monitor 0` and `focus --window win-7`. Window IDs are session-local.

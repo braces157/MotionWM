@@ -119,6 +119,7 @@ pub struct BarWindow {
     pub stack_bar_height: i32,
     pub is_visible: bool,
     pub is_pinned: bool,
+    pub window_tag_mask: u16,
     pub state_type: &'static str,
     pub process_name: String,
     pub class_name: String,
@@ -132,6 +133,7 @@ pub struct BarWorkspace {
     pub display_name: String,
     pub monitor_index: usize,
     pub local_index: u8,
+    pub tag_bit: u16,
     pub rect: Rect,
     pub is_displayed: bool,
     pub has_focus: bool,
@@ -150,6 +152,9 @@ pub struct BarMonitor {
     pub scale_factor: f64,
     pub has_focus: bool,
     pub max_workspaces: usize,
+    pub is_tag_mode: bool,
+    pub tag_mask: u16,
+    pub primary_tag: u8,
     pub workspaces: Vec<BarWorkspace>,
 }
 
@@ -186,20 +191,36 @@ impl BarStateSnapshot {
             let active_ws = model.active_workspace(m_idx).unwrap_or(1);
             let open_ws = model.open_workspace_count(m_idx);
             let max_ws = model.max_workspaces(m_idx).max(1);
+            let is_tag_mode = model.is_tag_mode(m_idx);
+            let view_mask = model.tag_view_mask(m_idx);
+            let primary_tag = model.primary_tag(m_idx).unwrap_or(active_ws);
+            let tag_mask_bits = view_mask.map_or(1u16 << active_ws.saturating_sub(1), |m| m.bits());
             let mut workspaces = Vec::with_capacity(open_ws);
 
             for ws_num in 1..=(open_ws as u8) {
-                let is_displayed = active_ws == ws_num;
-                let ws_has_focus = m_idx == focused_mon && is_displayed;
+                let is_displayed = view_mask.map_or(active_ws == ws_num, |m| m.contains(ws_num));
+                let ws_has_focus = m_idx == focused_mon
+                    && if is_tag_mode {
+                        primary_tag == ws_num
+                    } else {
+                        is_displayed
+                    };
                 let global_num = m_idx * MAX_LOCAL_WORKSPACES + ws_num as usize;
                 let ws_id = format!("ws-{m_idx}-{ws_num}");
 
                 let mut ws_windows = Vec::new();
                 for managed in model.all_windows() {
-                    if managed.monitor != m_idx
-                        || managed.workspace != ws_num
-                        || model.is_scratchpad_hidden(managed.id)
-                    {
+                    if managed.monitor != m_idx || model.is_scratchpad_hidden(managed.id) {
+                        continue;
+                    }
+                    let win_tags = model.window_tags(managed.id);
+                    let belongs = if is_tag_mode {
+                        win_tags.is_some_and(|m| m.contains(ws_num))
+                            || (model.is_pinned(managed.id) && ws_num == primary_tag)
+                    } else {
+                        managed.workspace == ws_num
+                    };
+                    if !belongs {
                         continue;
                     }
                     let stack = model.tab_members(managed.id);
@@ -215,6 +236,26 @@ impl BarStateSnapshot {
                         }
                         WindowMode::Minimized { .. } => "minimized",
                     };
+                    let win_has_focus = if focused_win == Some(managed.id) && m_idx == focused_mon {
+                        if is_tag_mode {
+                            if win_tags.is_some_and(|m| m.contains(primary_tag))
+                                || model.is_pinned(managed.id)
+                            {
+                                ws_num == primary_tag
+                            } else if let (Some(vm), Some(wt)) = (view_mask, win_tags) {
+                                crate::model::TagMask::from_bits(vm.bits() & wt.bits())
+                                    .is_some_and(|shared| shared.first_tag() == ws_num)
+                            } else {
+                                ws_has_focus
+                            }
+                        } else {
+                            ws_has_focus
+                        }
+                    } else {
+                        false
+                    };
+                    let window_tag_mask =
+                        win_tags.map_or(1u16 << managed.workspace.saturating_sub(1), |m| m.bits());
                     let meta = meta_lookup(managed.id);
                     ws_windows.push(BarWindow {
                         id: format!("win-{}", managed.id.0),
@@ -222,10 +263,11 @@ impl BarStateSnapshot {
                         window_id: managed.id,
                         handle: managed.handle.map_or(0, |h| h.hwnd),
                         rect,
-                        has_focus: focused_win == Some(managed.id) && ws_has_focus,
+                        has_focus: win_has_focus,
                         stack_bar_height: model.stack_bar_height(managed.id),
                         is_visible: visible.iter().any(|p| p.window == managed.id),
                         is_pinned: model.has_pinned_state(managed.id),
+                        window_tag_mask,
                         stack: stack.iter().map(|id| format!("win-{}", id.0)).collect(),
                         state_type,
                         process_name: meta
@@ -250,6 +292,7 @@ impl BarStateSnapshot {
                         .map_or_else(|| ws_num.to_string(), str::to_owned),
                     monitor_index: m_idx,
                     local_index: ws_num,
+                    tag_bit: 1u16 << ws_num.saturating_sub(1),
                     rect: usable,
                     is_displayed,
                     has_focus: ws_has_focus,
@@ -271,6 +314,9 @@ impl BarStateSnapshot {
                 scale_factor: (spec.dpi as f64) / 96.0,
                 has_focus: m_idx == focused_mon,
                 max_workspaces: max_ws,
+                is_tag_mode,
+                tag_mask: tag_mask_bits,
+                primary_tag,
                 workspaces,
             });
         }
@@ -310,12 +356,26 @@ impl BarStateSnapshot {
     }
 
     pub fn windows_json(&self) -> Value {
-        let windows: Vec<Value> = self
-            .monitors
-            .iter()
-            .flat_map(|m| m.workspaces.iter())
-            .flat_map(|w| w.windows.iter())
-            .map(window_to_json)
+        let mut best: Vec<(bool, bool, &BarWindow)> = Vec::new();
+        for m in &self.monitors {
+            for ws in &m.workspaces {
+                for w in &ws.windows {
+                    if let Some(existing) = best
+                        .iter_mut()
+                        .find(|(_, _, cur)| cur.window_id == w.window_id)
+                    {
+                        if (w.has_focus, ws.is_displayed) > (existing.0, existing.1) {
+                            *existing = (w.has_focus, ws.is_displayed, w);
+                        }
+                    } else {
+                        best.push((w.has_focus, ws.is_displayed, w));
+                    }
+                }
+            }
+        }
+        let windows: Vec<Value> = best
+            .into_iter()
+            .map(|(_, _, w)| window_to_json(w))
             .collect();
         json!({ "windows": windows })
     }
@@ -324,17 +384,26 @@ impl BarStateSnapshot {
         self.monitors
             .iter()
             .flat_map(|m| m.workspaces.iter())
-            .flat_map(|ws| ws.windows.iter())
-            .find(|w| w.window_id == window_id)
-            .map(window_to_json)
+            .flat_map(|ws| {
+                ws.windows
+                    .iter()
+                    .filter(|w| w.window_id == window_id)
+                    .map(move |w| (w.has_focus, ws.is_displayed, w))
+            })
+            .max_by_key(|&(has_focus, is_displayed, _)| (has_focus, is_displayed))
+            .map(|(_, _, w)| window_to_json(w))
     }
 
     pub fn workspace_json_for_window(&self, window_id: WindowId) -> Option<Value> {
         self.monitors
             .iter()
             .flat_map(|m| m.workspaces.iter())
-            .find(|ws| ws.windows.iter().any(|w| w.window_id == window_id))
-            .map(workspace_to_json)
+            .filter_map(|ws| {
+                let win = ws.windows.iter().find(|w| w.window_id == window_id)?;
+                Some((win.has_focus, ws.is_displayed, ws))
+            })
+            .max_by_key(|&(has_focus, is_displayed, _)| (has_focus, is_displayed))
+            .map(|(_, _, ws)| workspace_to_json(ws))
     }
 
     pub fn monitor_json(&self, monitor_index: usize) -> Option<Value> {
@@ -526,7 +595,7 @@ fn window_to_json(w: &BarWindow) -> Value {
         "displayState": if w.is_visible { "shown" } else { "hidden" },
         "activeDrag": Value::Null,
         "state": { "type": w.state_type },
-        "stack": w.stack, "isVisible":w.is_visible,"isPinned":w.is_pinned,"stackBarHeight":w.stack_bar_height,
+        "stack": w.stack, "isVisible":w.is_visible,"isPinned":w.is_pinned,"windowTagMask":w.window_tag_mask,"stackBarHeight":w.stack_bar_height,
         "isStackActive": w.stack.first().is_none_or(|id| id==&w.id),
         "processName": w.process_name,
         "className": w.class_name,
@@ -559,6 +628,7 @@ fn workspace_to_json(ws: &BarWorkspace) -> Value {
         "height": ws.rect.height,
         "isDisplayed": ws.is_displayed,
         "hasFocus": ws.has_focus,
+        "tagBit": ws.tag_bit,
         "tilingDirection": ws.tiling_direction,
         "layout": ws.layout,
         "childFocusOrder": child_focus_order,
@@ -599,6 +669,9 @@ fn monitor_to_json(m: &BarMonitor) -> Value {
         "height": m.monitor_rect.height,
         "scaleFactor": m.scale_factor,
         "hasFocus": m.has_focus,
+        "isTagMode": m.is_tag_mode,
+        "tagMask": m.tag_mask,
+        "primaryTag": m.primary_tag,
         "workingRect": {
             "left": m.work_rect.left(),
             "top": m.work_rect.top(),
@@ -1341,6 +1414,10 @@ impl CompatCommand {
                         M::FocusWindow { .. }
                             | M::SwitchWorkspace { .. }
                             | M::RecentWorkspace
+                            | M::ViewTag { .. }
+                            | M::ViewAllTags { .. }
+                            | M::ToggleViewTag { .. }
+                            | M::RecentTagView
                             | M::StepWorkspace {
                                 takes_window: false,
                                 ..
@@ -1412,6 +1489,52 @@ pub fn parse_compat_command(args: &[&str]) -> Option<CompatCommand> {
         ["swap-master"] => Some(Direct(M::SwapMaster)),
         ["save-layout"] => Some(Direct(M::SaveLayout)),
         ["load-layout"] => Some(Direct(M::LoadLayout)),
+        ["view-tag", "all"] | ["view-all-tags"] => Some(Direct(M::ViewAllTags { monitor: None })),
+        ["view-tag", "all", "--monitor", m] | ["view-all-tags", "--monitor", m] => {
+            Some(Direct(M::ViewAllTags {
+                monitor: Some(m.parse().ok()?),
+            }))
+        }
+        ["view-tag", n] | ["view-tag", "--tag", n] => Some(Direct(M::ViewTag {
+            monitor: None,
+            tag: parse_tag_number(n)?,
+        })),
+        ["view-tag", n, "--monitor", m]
+        | ["view-tag", "--tag", n, "--monitor", m]
+        | ["view-tag", "--monitor", m, "--tag", n] => Some(Direct(M::ViewTag {
+            monitor: Some(m.parse().ok()?),
+            tag: parse_tag_number(n)?,
+        })),
+        ["toggle-view-tag", n] | ["toggle-view-tag", "--tag", n] => {
+            Some(Direct(M::ToggleViewTag {
+                monitor: None,
+                tag: parse_tag_number(n)?,
+            }))
+        }
+        ["toggle-view-tag", n, "--monitor", m]
+        | ["toggle-view-tag", "--tag", n, "--monitor", m]
+        | ["toggle-view-tag", "--monitor", m, "--tag", n] => Some(Direct(M::ToggleViewTag {
+            monitor: Some(m.parse().ok()?),
+            tag: parse_tag_number(n)?,
+        })),
+        ["set-window-tag", "all"] | ["set-window-all-tags"] => Some(Direct(M::SetWindowAllTags)),
+        ["set-window-tag", n] | ["set-window-tag", "--tag", n] => Some(Direct(M::SetWindowTag {
+            monitor: None,
+            tag: parse_tag_number(n)?,
+        })),
+        ["set-window-tag", n, "--monitor", m]
+        | ["set-window-tag", "--tag", n, "--monitor", m]
+        | ["set-window-tag", "--monitor", m, "--tag", n] => Some(Direct(M::SetWindowTag {
+            monitor: Some(m.parse().ok()?),
+            tag: parse_tag_number(n)?,
+        })),
+        ["toggle-window-tag", n] | ["toggle-window-tag", "--tag", n] => {
+            Some(Direct(M::ToggleWindowTag {
+                window: None,
+                tag: parse_tag_number(n)?,
+            }))
+        }
+        ["recent-tag-view"] => Some(Direct(M::RecentTagView)),
         [
             verb @ ("send" | "move" | "focus"),
             "--workspace",
@@ -1583,6 +1706,12 @@ pub fn parse_compat_command(args: &[&str]) -> Option<CompatCommand> {
         ["wm-exit"] => Some(CompatCommand::Exit),
         _ => None,
     }
+}
+
+fn parse_tag_number(raw: &str) -> Option<u8> {
+    raw.parse::<u8>()
+        .ok()
+        .filter(|&n| (1..=MAX_LOCAL_WORKSPACES).contains(&usize::from(n)))
 }
 
 fn parse_switcher_scope(raw: &str) -> Option<crate::config::SwitcherScope> {

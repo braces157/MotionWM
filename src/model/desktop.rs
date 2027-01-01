@@ -22,6 +22,8 @@ struct Screen {
     recent: Option<u8>,
     workspaces: Vec<AuthoritativeWorkspace>,
     modes: HashMap<WindowId, WindowMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tag_state: Option<tags::TagMonitorState>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -67,7 +69,7 @@ impl Session {
         identities: HashMap<WindowId, Identity>,
         include_minimized: bool,
     ) -> Self {
-        let screens = model
+        let screens: Vec<Screen> = model
             .monitors
             .iter()
             .enumerate()
@@ -76,12 +78,13 @@ impl Session {
                 area: mon.usable_rect,
                 active: mon.active_workspace,
                 recent: mon.recent,
-                workspaces: mon.workspaces.clone(),
+                workspaces: mon.canonical_workspaces_for_session(),
                 modes: model
                     .all_windows()
                     .filter(|w| w.monitor == index)
                     .map(|w| (w.id, w.mode))
                     .collect(),
+                tag_state: mon.tag_state.as_ref().map(|ts| ts.snapshot_for_session()),
             })
             .collect();
         let scratchpad_modes = model
@@ -123,8 +126,13 @@ impl Session {
             .special
             .open_on
             .and_then(|idx| keys.get(idx).cloned());
+        let version = if screens.iter().any(|s| s.tag_state.is_some()) {
+            2
+        } else {
+            1
+        };
         Self {
-            version: 1,
+            version,
             focused: keys[model.focused_monitor].clone(),
             screens,
             identities,
@@ -167,7 +175,7 @@ impl Session {
             return None;
         }
         let session: Self = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
-        (session.version == 1).then_some(session)
+        matches!(session.version, 1 | 2).then_some(session)
     }
 
     /// Restore workspace metadata even on a fresh login. Only request
@@ -326,6 +334,7 @@ impl Session {
                     .map_or(0, |i| i + 1);
                 mon.max_workspaces = mon.max_workspaces.max(occupied).max(screen.active + 1);
             }
+            let saved_tag_state = screen.tag_state;
             let count = screen.workspaces.len().min(mon.max_workspaces);
             mon.active_workspace = screen.active.min(count - 1);
             mon.recent = screen.recent.filter(|&n| {
@@ -348,6 +357,16 @@ impl Session {
                         continue;
                     };
                     if next.windows.contains_key(&id) {
+                        if mon.is_tag_mode()
+                            && saved_tag_state.as_ref().is_some_and(|ts| {
+                                ts.window_tags
+                                    .get(&old)
+                                    .is_some_and(|m| m.contains((i + 1) as u8))
+                            })
+                            && next.windows.get(&id).is_some_and(|w| w.monitor == index)
+                        {
+                            remap.insert(old, id);
+                        }
                         continue;
                     }
                     let Some(mut mode) = screen.modes.get(&old).copied() else {
@@ -493,6 +512,21 @@ impl Session {
                 } else {
                     mon.workspaces.push(ws);
                 }
+            }
+            if mon.is_tag_mode()
+                && let Some(mut saved_ts) = saved_tag_state
+            {
+                saved_ts.window_tags = saved_ts
+                    .window_tags
+                    .into_iter()
+                    .filter_map(|(old, mask)| Some((*ids.get(&old)?, mask)))
+                    .collect();
+                saved_ts.focused_per_view = saved_ts
+                    .focused_per_view
+                    .into_iter()
+                    .filter_map(|(mask, old)| Some((mask, *ids.get(&old)?)))
+                    .collect();
+                next.apply_restored_tag_state(index, saved_ts);
             }
         }
         if let Some(index) = keys.iter().position(|k| k == &self.focused) {
@@ -904,7 +938,23 @@ impl WorkspaceModel {
         }
         ws.set_focus(target.or(Some(win.id)));
         ws.ensure_focus();
-        self.windows.insert(win.id, win);
+        let added_id = win.id;
+        let added_ws = win.workspace;
+        self.windows.insert(added_id, win);
+        if self.is_tag_mode(monitor) {
+            if let Some(mask) = TagMask::single(added_ws)
+                && let Some(ts) = self.monitors[monitor].tag_state.as_mut()
+            {
+                ts.window_tags.entry(added_id).or_insert(mask);
+            }
+            if self.monitors[monitor]
+                .tag_state
+                .as_ref()
+                .is_some_and(|ts| ts.saved_primary.is_some())
+            {
+                self.reconcile_canonical_tag(monitor, added_ws, false);
+            }
+        }
     }
 }
 
@@ -2049,5 +2099,110 @@ mod tests {
             restarted.window(WindowId(150)).unwrap().mode,
             WindowMode::Tiling
         );
+    }
+
+    #[test]
+    fn tag_mode_session_v2_roundtrip_and_v1_compat() {
+        let cfg = crate::config::MotionConfig::from_toml_str(
+            "[layout]\nstyle = \"tags\"\nmax_workspaces_per_monitor = 5\n",
+        )
+        .unwrap();
+        let mut orig = WorkspaceModel::new(vec![spec("main", 0, 1920, 1080, 96)], 0).unwrap();
+        orig.follow_config(None, &cfg, false);
+        orig.open_with_tags(
+            WindowId(1),
+            Some(HandleFingerprint { hwnd: 101, pid: 11 }),
+            Some(0),
+            TagMask::from_tags(&[1, 3]).unwrap(),
+            None,
+            true,
+        )
+        .unwrap();
+        orig.open_with_tags(
+            WindowId(2),
+            Some(HandleFingerprint { hwnd: 102, pid: 12 }),
+            Some(0),
+            TagMask::single(2).unwrap(),
+            None,
+            false,
+        )
+        .unwrap();
+        orig.view_tag(Some(0), 3).unwrap();
+        orig.view_tag(Some(0), 1).unwrap();
+        orig.toggle_view_tag(Some(0), 2).unwrap();
+
+        let mon_keys = vec!["main".to_owned()];
+        let session = Session::capture(&orig, &mon_keys, ids(&orig));
+        assert_eq!(session.version, 2);
+        let raw = serde_json::to_string(&session).unwrap();
+        let loaded: Session = serde_json::from_str(&raw).unwrap();
+
+        let mut restarted = WorkspaceModel::new(vec![spec("main", 0, 1920, 1080, 96)], 0).unwrap();
+        restarted.follow_config(None, &cfg, false);
+        for (old_id, new_id) in [(1, 10), (2, 20)] {
+            restarted
+                .open_window(
+                    WindowId(new_id),
+                    orig.window(WindowId(old_id)).unwrap().handle,
+                    Some(0),
+                    Some(1),
+                    None,
+                )
+                .unwrap();
+        }
+        let live_ids = ids(&restarted);
+        assert!(loaded.restore(
+            &mut restarted,
+            &mon_keys,
+            live_ids,
+            &[],
+            &mut Disconnected::default()
+        ));
+        assert_eq!(restarted.tag_view_mask(0), TagMask::from_tags(&[1, 2]));
+        assert_eq!(restarted.primary_tag(0), Some(1));
+        assert_eq!(
+            restarted.prev_tag_view(0),
+            Some((TagMask::single(1).unwrap(), 1))
+        );
+        assert_eq!(
+            restarted.window_tags(WindowId(10)),
+            TagMask::from_tags(&[1, 3])
+        );
+        assert_eq!(restarted.window_tags(WindowId(20)), TagMask::single(2));
+        let vis: Vec<WindowId> = visible(&restarted).into_iter().map(|(id, _)| id).collect();
+        assert!(vis.contains(&WindowId(10)));
+        assert!(vis.contains(&WindowId(20)));
+
+        // Legacy v1 JSON (missing `tag_state`) loads cleanly into tag mode without losing windows.
+        let mut v1_val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        v1_val["version"] = serde_json::json!(1);
+        for screen in v1_val["screens"].as_array_mut().unwrap() {
+            screen.as_object_mut().unwrap().remove("tag_state");
+        }
+        let v1_session: Session = serde_json::from_value(v1_val).unwrap();
+        let mut restarted_v1 =
+            WorkspaceModel::new(vec![spec("main", 0, 1920, 1080, 96)], 0).unwrap();
+        restarted_v1.follow_config(None, &cfg, false);
+        for (old_id, new_id) in [(1, 10), (2, 20)] {
+            restarted_v1
+                .open_window(
+                    WindowId(new_id),
+                    orig.window(WindowId(old_id)).unwrap().handle,
+                    Some(0),
+                    Some(1),
+                    None,
+                )
+                .unwrap();
+        }
+        let live_v1 = ids(&restarted_v1);
+        assert!(v1_session.restore(
+            &mut restarted_v1,
+            &mon_keys,
+            live_v1,
+            &[],
+            &mut Disconnected::default()
+        ));
+        assert!(restarted_v1.window_tags(WindowId(10)).is_some());
+        assert!(restarted_v1.window_tags(WindowId(20)).is_some());
     }
 }

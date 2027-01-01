@@ -1,5 +1,5 @@
 use super::*;
-use crate::config::{LayoutSection, LayoutStyle, MotionConfig, WorkspaceProfile};
+use crate::config::{LayoutSection, LayoutStyle, MotionConfig, TagRule, WorkspaceProfile};
 use crate::layout::scale_logical_px;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -13,6 +13,7 @@ pub(super) struct LayoutPreset {
 #[derive(Clone, Debug, Default)]
 pub(super) struct MonitorOptions {
     profiles: Vec<WorkspaceProfile>,
+    tag_rules: Vec<TagRule>,
     layout: LayoutSection,
     tabs: bool,
     stack_bar_height: u8,
@@ -28,8 +29,29 @@ impl MonitorOptions {
             .max_by_key(|p| p.monitor.is_some())
     }
 
+    pub(super) fn tag_rule(&self, i: usize) -> Option<&TagRule> {
+        self.tag_rules
+            .iter()
+            .filter(|t| usize::from(t.tag) == i + 1)
+            .max_by_key(|t| t.monitor.is_some())
+    }
+
+    pub(super) fn mode_override(&self, i: usize) -> Option<LayoutMode> {
+        if self.is_tags() {
+            self.tag_rule(i)
+                .and_then(|t| t.mode)
+                .or_else(|| self.profile(i).and_then(|p| p.mode))
+        } else {
+            self.profile(i).and_then(|p| p.mode)
+        }
+    }
+
     pub(super) fn is_niri(&self) -> bool {
         self.layout.style == LayoutStyle::Niri
+    }
+
+    pub(super) fn is_tags(&self) -> bool {
+        self.layout.style == LayoutStyle::Tags
     }
 
     pub(super) fn deck_tabs(&self) -> bool {
@@ -43,10 +65,15 @@ impl MonitorOptions {
 
     /// How the strip of a workspace behaves on a display like this.
     pub(super) fn strip(&self, i: usize, spec: &MonitorSpec) -> StripOptions {
+        let tag_rule = self.is_tags().then(|| self.tag_rule(i)).flatten();
         let profile = self.profile(i);
-        let columns = profile.and_then(|p| p.scrolling_columns);
+        let columns = tag_rule
+            .and_then(|t| t.scrolling_columns)
+            .or_else(|| profile.and_then(|p| p.scrolling_columns));
         let columns = columns.unwrap_or(self.layout.scrolling_columns).clamp(1, 8);
-        let direction = profile.and_then(|p| p.scrolling_direction);
+        let direction = tag_rule
+            .and_then(|t| t.scrolling_direction)
+            .or_else(|| profile.and_then(|p| p.scrolling_direction));
         StripOptions {
             axis: direction.map_or_else(|| self.axis(spec), |d| d.axis(spec.monitor_rect)),
             share: strip::WHOLE / columns as u16,
@@ -149,21 +176,31 @@ impl AuthoritativeMonitor {
     /// The area of all tiles on a workspace, and the gap between them.
     pub(super) fn slot_area(&self, i: usize) -> (Rect, i32) {
         let ws = &self.workspaces[i];
+        let tag_rule = self
+            .options
+            .is_tags()
+            .then(|| self.options.tag_rule(i))
+            .flatten();
         let profile = self.options.profile(i);
         let scale = |n| scale_logical_px(n, self.spec.dpi);
-        let smart = profile
-            .and_then(|p| p.smart_gaps)
+        let smart = tag_rule
+            .and_then(|t| t.smart_gaps)
+            .or_else(|| profile.and_then(|p| p.smart_gaps))
             .unwrap_or(self.options.layout.smart_gaps);
+        let outer_override = tag_rule
+            .and_then(|t| t.outer_logical_px)
+            .or_else(|| profile.and_then(|p| p.outer_logical_px));
+        let inner_override = tag_rule
+            .and_then(|t| t.inner_logical_px)
+            .or_else(|| profile.and_then(|p| p.inner_logical_px));
         let area = if smart && ws.fills_display() {
             self.spec.work_rect
-        } else if let Some(n) = profile.and_then(|p| p.outer_logical_px) {
+        } else if let Some(n) = outer_override {
             self.spec.work_rect.inset(scale(n))
         } else {
             self.usable_rect
         };
-        let gap = profile
-            .and_then(|p| p.inner_logical_px)
-            .map_or(self.inner_gap_px, scale);
+        let gap = inner_override.map_or(self.inner_gap_px, scale);
         (area, gap)
     }
 }
@@ -229,6 +266,12 @@ impl WorkspaceModel {
                     .filter(|p| p.monitor.is_none_or(|m| m == index))
                     .cloned()
                     .collect(),
+                tag_rules: cfg
+                    .tag_rules
+                    .iter()
+                    .filter(|t| t.monitor.is_none_or(|m| m == index))
+                    .cloned()
+                    .collect(),
                 layout: cfg.layout.clone(),
                 tabs,
                 stack_bar_height: cfg.appearance.stack_bar_height,
@@ -251,14 +294,30 @@ impl WorkspaceModel {
             for i in 0..mon.workspaces.len() {
                 let mode = mon.default_mode_for(i);
                 let ws = &mut mon.workspaces[i];
-                if mon.options.profile(i).and_then(|p| p.mode).is_some()
-                    || old_options.profile(i).and_then(|p| p.mode).is_some()
+                if mon.options.mode_override(i).is_some() || old_options.mode_override(i).is_some()
                 {
                     ws.apply_default(mode);
                 }
             }
+            if let Some(ref mut ts) = mon.tag_state
+                && let Some((saved_idx, ref mut saved_ws)) = ts.saved_primary
+                && (mon.options.mode_override(saved_idx).is_some()
+                    || old_options.mode_override(saved_idx).is_some())
+            {
+                let mode = mon
+                    .options
+                    .mode_override(saved_idx)
+                    .unwrap_or(mon.default_mode);
+                saved_ws.apply_default(mode);
+            }
         }
+        let want_tags = cfg.layout.style == LayoutStyle::Tags;
         for index in 0..self.monitors.len() {
+            if want_tags {
+                self.enter_tag_mode(index);
+            } else {
+                self.leave_tag_mode(index);
+            }
             self.collapse_trailing_empty(index);
         }
         self.configure_auto_layouts(&cfg.auto_layouts);
@@ -266,14 +325,14 @@ impl WorkspaceModel {
     }
 
     pub fn workspace_name(&self, monitor: usize, workspace: u8) -> Option<&str> {
-        Some(
-            self.monitors
-                .get(monitor)?
-                .options
-                .profile(usize::from(workspace.checked_sub(1)?))?
-                .name
-                .as_str(),
-        )
+        let idx = usize::from(workspace.checked_sub(1)?);
+        let mon = self.monitors.get(monitor)?;
+        if mon.options.is_tags()
+            && let Some(name) = mon.options.tag_rule(idx).and_then(|t| t.name.as_deref())
+        {
+            return Some(name);
+        }
+        Some(mon.options.profile(idx)?.name.as_str())
     }
 
     pub fn stack_bar_height(&self, id: WindowId) -> i32 {
@@ -462,6 +521,42 @@ impl WorkspaceModel {
             monitor.workspaces[slot].apply_default(mode);
         }
         self.focused_monitor = dest;
+        if self.is_tag_mode(src) || self.is_tag_mode(dest) {
+            let src_tag = (a + 1) as u8;
+            let dst_tag = (b + 1) as u8;
+            for (m_idx, tag_num) in [(src, src_tag), (dest, dst_tag)] {
+                if let Some(ts) = self.monitors[m_idx].tag_state.as_mut() {
+                    ts.saved_primary = None;
+                    ts.view_mask = TagMask::single(tag_num).unwrap();
+                    ts.primary_tag = tag_num;
+                }
+                let ids: Vec<WindowId> = self
+                    .windows
+                    .values()
+                    .filter(|w| {
+                        w.monitor == m_idx
+                            && w.workspace == tag_num
+                            && !self.is_in_special_workspace(w.id)
+                            && !self.is_stashed_scratchpad(w.id)
+                    })
+                    .map(|w| w.id)
+                    .collect();
+                if let Some(ts) = self.monitors[m_idx].tag_state.as_mut() {
+                    ts.window_tags
+                        .retain(|id, _| self.windows.get(id).is_some_and(|w| w.monitor == m_idx));
+                    for id in ids {
+                        ts.window_tags.insert(id, TagMask::single(tag_num).unwrap());
+                    }
+                }
+                let ws_count = self.monitors[m_idx].workspaces.len();
+                for ws_i in 0..ws_count {
+                    let t = (ws_i + 1) as u8;
+                    if t != tag_num {
+                        self.reconcile_canonical_tag(m_idx, t, false);
+                    }
+                }
+            }
+        }
         Ok(())
     }
 }

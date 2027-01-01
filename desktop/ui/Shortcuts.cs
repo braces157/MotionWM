@@ -33,7 +33,7 @@ namespace MotionWM.Desktop
                 {
                     if (line.Length == 0 || line[0] == '#') continue;
                     string[] part = line.Split(new[] { " | " }, StringSplitOptions.None);
-                    if (part[0] == style || part[0] == "both")
+                    if (part[0] == "both" || part[0].Split(',').Contains(style))
                         Entries.Add(new Entry { Usual = part[1], Command = part[2], Text = part[3] });
                 }
             Read();

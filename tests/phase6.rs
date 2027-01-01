@@ -2498,3 +2498,289 @@ mode = "deck"
         "tag-3-only window copied from combined {{1, 3}} view must not linger on fallback tag 1"
     );
 }
+
+#[test]
+fn phase6_round3_review_regressions() {
+    let toml = "[layout]\nstyle = \"tags\"\nmax_workspaces_per_monitor = 5\n";
+
+    // 1. Exchanging active workspaces between monitors must keep retained pin's original tag mask!
+    let mut swap_ctl = tag_controller(
+        toml,
+        vec![
+            monitor("M0", 0, 1920, 1080),
+            monitor("M1", 1920, 1920, 1080),
+        ],
+    );
+    exec(
+        &mut swap_ctl,
+        ManagerCommand::OpenWindow {
+            window: WindowId(1),
+            handle: Some(fp(1)),
+            monitor: Some(0),
+            workspace: Some(1),
+            floating: Some(Rect::new(100, 100, 400, 300)),
+        },
+    );
+    exec(&mut swap_ctl, ManagerCommand::TogglePin);
+    exec(
+        &mut swap_ctl,
+        ManagerCommand::ViewTag {
+            monitor: Some(0),
+            tag: 3,
+        },
+    );
+    exec(
+        &mut swap_ctl,
+        ManagerCommand::OpenWindow {
+            window: WindowId(2),
+            handle: Some(fp(2)),
+            monitor: Some(0),
+            workspace: Some(3),
+            floating: None,
+        },
+    );
+    exec(
+        &mut swap_ctl,
+        ManagerCommand::OpenWindow {
+            window: WindowId(3),
+            handle: Some(fp(3)),
+            monitor: Some(1),
+            workspace: Some(1),
+            floating: None,
+        },
+    );
+    exec(
+        &mut swap_ctl,
+        ManagerCommand::FocusWindow {
+            window: WindowId(2),
+        },
+    );
+    exec(&mut swap_ctl, ManagerCommand::MoveWorkspace { monitor: 1 });
+    assert_eq!(
+        swap_ctl.model().window(WindowId(1)).map(|w| w.monitor),
+        Some(0)
+    );
+    assert!(swap_ctl.model().is_pinned(WindowId(1)));
+    assert_eq!(
+        swap_ctl.model().window_tags(WindowId(1)),
+        TagMask::single(1),
+        "retained pin on monitor 0 must keep its original tag {{1}} assignment after MoveWorkspace"
+    );
+    assert_eq!(
+        swap_ctl.model().window(WindowId(2)).map(|w| w.monitor),
+        Some(1)
+    );
+    assert_eq!(
+        swap_ctl.model().window_tags(WindowId(2)),
+        TagMask::single(1)
+    );
+    assert_eq!(
+        swap_ctl.model().window(WindowId(3)).map(|w| w.monitor),
+        Some(0)
+    );
+    assert_eq!(
+        swap_ctl.model().window_tags(WindowId(3)),
+        TagMask::single(3)
+    );
+
+    // 2. MoveAndFollow of an unpinned floating window onto a tag with a fullscreen window must
+    // preserve fullscreen AND reveal the floating window above fullscreen!
+    let mut float_ctl = tag_controller(toml, vec![monitor("M0", 0, 1920, 1080)]);
+    exec(
+        &mut float_ctl,
+        ManagerCommand::OpenWindow {
+            window: WindowId(10),
+            handle: Some(fp(10)),
+            monitor: Some(0),
+            workspace: Some(1),
+            floating: Some(Rect::new(150, 150, 420, 320)),
+        },
+    );
+    exec(
+        &mut float_ctl,
+        ManagerCommand::ViewTag {
+            monitor: Some(0),
+            tag: 2,
+        },
+    );
+    exec(
+        &mut float_ctl,
+        ManagerCommand::OpenWindow {
+            window: WindowId(11),
+            handle: Some(fp(11)),
+            monitor: Some(0),
+            workspace: Some(2),
+            floating: None,
+        },
+    );
+    exec(&mut float_ctl, ManagerCommand::ToggleFullscreen);
+    exec(
+        &mut float_ctl,
+        ManagerCommand::ViewTag {
+            monitor: Some(0),
+            tag: 1,
+        },
+    );
+    exec(
+        &mut float_ctl,
+        ManagerCommand::MoveAndFollow {
+            window: Some(WindowId(10)),
+            monitor: None,
+            workspace: 2,
+        },
+    );
+    assert!(
+        matches!(
+            float_ctl.model().window(WindowId(11)).map(|w| w.mode),
+            Some(WindowMode::Fullscreen { .. })
+        ),
+        "destination fullscreen window must stay fullscreen when following a floating window"
+    );
+    let vis = visible_ids(float_ctl.model());
+    assert!(
+        vis.contains(&WindowId(10)),
+        "followed floating window must be revealed above fullscreen, got {vis:?}"
+    );
+    assert_eq!(float_ctl.model().focused_window(), Some(WindowId(10)));
+
+    // 3. MoveAndFollow of a fullscreen window A onto tag 2 already occupied by fullscreen window B
+    // (tagged {2, 3}) must demote B across its tags and give A the fullscreen slot!
+    let mut fs_ctl = tag_controller(toml, vec![monitor("M0", 0, 1920, 1080)]);
+    exec(
+        &mut fs_ctl,
+        ManagerCommand::OpenWindow {
+            window: WindowId(20),
+            handle: Some(fp(20)),
+            monitor: Some(0),
+            workspace: Some(1),
+            floating: None,
+        },
+    );
+    exec(&mut fs_ctl, ManagerCommand::ToggleFullscreen);
+    exec(
+        &mut fs_ctl,
+        ManagerCommand::ViewTag {
+            monitor: Some(0),
+            tag: 3,
+        },
+    );
+    exec(
+        &mut fs_ctl,
+        ManagerCommand::OpenWindow {
+            window: WindowId(22),
+            handle: Some(fp(22)),
+            monitor: Some(0),
+            workspace: Some(3),
+            floating: None,
+        },
+    );
+    exec(
+        &mut fs_ctl,
+        ManagerCommand::ViewTag {
+            monitor: Some(0),
+            tag: 2,
+        },
+    );
+    exec(
+        &mut fs_ctl,
+        ManagerCommand::OpenWindow {
+            window: WindowId(21),
+            handle: Some(fp(21)),
+            monitor: Some(0),
+            workspace: Some(2),
+            floating: None,
+        },
+    );
+    exec(
+        &mut fs_ctl,
+        ManagerCommand::ToggleWindowTag {
+            window: Some(WindowId(21)),
+            tag: 3,
+        },
+    );
+    exec(&mut fs_ctl, ManagerCommand::ToggleFullscreen);
+    exec(
+        &mut fs_ctl,
+        ManagerCommand::ViewTag {
+            monitor: Some(0),
+            tag: 1,
+        },
+    );
+    exec(
+        &mut fs_ctl,
+        ManagerCommand::MoveAndFollow {
+            window: Some(WindowId(20)),
+            monitor: None,
+            workspace: 2,
+        },
+    );
+    assert!(
+        matches!(
+            fs_ctl.model().window(WindowId(20)).map(|w| w.mode),
+            Some(WindowMode::Fullscreen { .. })
+        ),
+        "moved fullscreen window A must remain fullscreen"
+    );
+    assert_eq!(
+        fs_ctl.model().window(WindowId(21)).map(|w| w.mode),
+        Some(WindowMode::Tiling),
+        "competing fullscreen window B must be demoted to tiling"
+    );
+    assert_eq!(fs_ctl.model().focused_window(), Some(WindowId(20)));
+    let fs_vis = visible_ids(fs_ctl.model());
+    assert_eq!(
+        fs_vis,
+        vec![WindowId(20)],
+        "moved fullscreen window A must own tag 2's fullscreen slot: {fs_vis:?}"
+    );
+    // Verify B's demotion also synced to tag 3 (so both B and sibling 22 are visible tiled!).
+    exec(
+        &mut fs_ctl,
+        ManagerCommand::ViewTag {
+            monitor: Some(0),
+            tag: 3,
+        },
+    );
+    assert_eq!(
+        fs_ctl.model().window(WindowId(21)).map(|w| w.mode),
+        Some(WindowMode::Tiling)
+    );
+    assert_eq!(
+        visible_ids(fs_ctl.model()),
+        vec![WindowId(21), WindowId(22)],
+        "demoted window B must no longer occupy tag 3's fullscreen slot"
+    );
+
+    // 4. Guard: MoveAndFollow of fullscreen window A onto tag 2 when A ALREADY owns tag 2's
+    // fullscreen slot (e.g. A was on {1, 2} and narrows to {2}) must NOT demote A!
+    exec(
+        &mut fs_ctl,
+        ManagerCommand::ViewTag {
+            monitor: Some(0),
+            tag: 2,
+        },
+    );
+    exec(
+        &mut fs_ctl,
+        ManagerCommand::ToggleWindowTag {
+            window: Some(WindowId(20)),
+            tag: 1,
+        },
+    );
+    exec(
+        &mut fs_ctl,
+        ManagerCommand::MoveAndFollow {
+            window: Some(WindowId(20)),
+            monitor: None,
+            workspace: 2,
+        },
+    );
+    assert!(
+        matches!(
+            fs_ctl.model().window(WindowId(20)).map(|w| w.mode),
+            Some(WindowMode::Fullscreen { .. })
+        ),
+        "fullscreen window A already owning tag 2 must not be demoted"
+    );
+    assert_eq!(visible_ids(fs_ctl.model()), vec![WindowId(20)]);
+}

@@ -568,6 +568,7 @@ impl WorkspaceModel {
                     .filter(|w| {
                         w.monitor == m_idx
                             && w.workspace == tag_num
+                            && !self.is_pinned(w.id)
                             && !self.is_in_special_workspace(w.id)
                             && !self.is_stashed_scratchpad(w.id)
                     })

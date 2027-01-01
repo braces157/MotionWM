@@ -272,8 +272,9 @@ impl Session {
         for mut w in extra {
             let mut index = w.monitor;
             let mut src_area = model.monitors[index].usable_rect;
-            let mut above = false;
-            if !matches!(w.mode, WindowMode::NativeFullscreen { .. })
+            let mut above = w.mode.is_active_pin();
+            let is_native_fs = matches!(w.mode, WindowMode::NativeFullscreen { .. });
+            if !is_native_fs
                 && let Some(&(saved_mode, saved_area, saved_mon)) = saved_pins.get(&w.id)
             {
                 if let Some(m) = saved_mon {
@@ -286,19 +287,19 @@ impl Session {
                 }
                 above = true;
             }
-            let saved_tags = if !w.mode.is_active_pin()
-                && let Some(&(mask, saved_mon)) = saved_tag_masks.get(&w.id)
-            {
-                if let Some(m) = saved_mon {
-                    index = m;
-                }
-                next.is_tag_mode(index)
-                    .then(|| mask.clamp_to_count(next.monitors[index].max_workspaces))
-            } else {
-                None
-            };
+            let saved_tags =
+                if !is_native_fs && let Some(&(mask, saved_mon)) = saved_tag_masks.get(&w.id) {
+                    if let Some(m) = saved_mon {
+                        index = m;
+                    }
+                    next.is_tag_mode(index)
+                        .then(|| mask.clamp_to_count(next.monitors[index].max_workspaces))
+                } else {
+                    None
+                };
             let live_tags = saved_tags.or_else(|| {
-                (routed.contains(&w.id) && !w.mode.is_active_pin())
+                routed
+                    .contains(&w.id)
                     .then(|| model.window_tags(w.id))
                     .flatten()
             });
@@ -877,11 +878,7 @@ impl Disconnected {
             } else {
                 w.workspace
             };
-            let live_tags = if active_pin {
-                None
-            } else {
-                old.window_tags(w.id)
-            };
+            let live_tags = old.window_tags(w.id);
             let ws = home.workspaces.get(usize::from(w.workspace - 1));
             let above = active_pin || ws.is_some_and(|ws| ws.above_fullscreen.contains(&w.id));
             next.append_unmatched(w, index, fallback_ws, home.usable_rect, above, live_tags);
@@ -2615,5 +2612,212 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![WindowId(10)]
         );
+    }
+
+    #[test]
+    fn tag_mode_round3_restore_and_hotplug_regressions() {
+        let cfg = crate::config::MotionConfig::from_toml_str(
+            "[layout]\nstyle = \"tags\"\nmax_workspaces_per_monitor = 5\n",
+        )
+        .unwrap();
+        let mon_keys = vec!["main".to_owned()];
+
+        // 1. NativeFullscreen app saved on tag 2 while tag 1 is active must NOT be moved back
+        // to tag 2 and hidden on startup when discovered as NativeFullscreen.
+        let mut live = WorkspaceModel::new(vec![spec("main", 0, 1920, 1080, 96)], 0).unwrap();
+        live.follow_config(None, &cfg, false);
+        live.open_with_tags(
+            WindowId(1),
+            Some(HandleFingerprint { hwnd: 501, pid: 51 }),
+            Some(0),
+            TagMask::single(1).unwrap(),
+            None,
+            true,
+        )
+        .unwrap();
+        live.open_with_tags(
+            WindowId(2),
+            Some(HandleFingerprint { hwnd: 502, pid: 52 }),
+            Some(0),
+            TagMask::single(2).unwrap(),
+            None,
+            false,
+        )
+        .unwrap();
+        let saved_nf = Session::capture(&live, &mon_keys, ids(&live));
+
+        let mut restarted_nf =
+            WorkspaceModel::new(vec![spec("main", 0, 1920, 1080, 96)], 0).unwrap();
+        restarted_nf.follow_config(None, &cfg, false);
+        restarted_nf
+            .open_window(
+                WindowId(11),
+                Some(HandleFingerprint { hwnd: 501, pid: 51 }),
+                Some(0),
+                Some(1),
+                None,
+            )
+            .unwrap();
+        restarted_nf
+            .open_window(
+                WindowId(12),
+                Some(HandleFingerprint { hwnd: 502, pid: 52 }),
+                Some(0),
+                Some(1),
+                None,
+            )
+            .unwrap();
+        restarted_nf
+            .set_native_fullscreen(WindowId(12), true)
+            .unwrap();
+        let live_nf = ids(&restarted_nf);
+        assert!(saved_nf.restore(
+            &mut restarted_nf,
+            &mon_keys,
+            live_nf,
+            &[],
+            &mut Disconnected::default()
+        ));
+        assert_eq!(restarted_nf.primary_tag(0), Some(1));
+        assert_eq!(
+            restarted_nf.window_tags(WindowId(12)),
+            TagMask::single(1),
+            "NativeFullscreen window must stay on active tag 1 instead of being hidden on saved tag 2"
+        );
+        let nf_vis: Vec<WindowId> = visible(&restarted_nf)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert!(
+            nf_vis.contains(&WindowId(12)),
+            "NativeFullscreen window must remain visible at startup: {nf_vis:?}"
+        );
+
+        // 2. Active pin assigned to tag 3 while capturing combined view {1, 2} must stay placed
+        // on the active view AND preserve its stored {3} tag assignment on both Session::restore
+        // and Disconnected::reconcile.
+        let mut pinned_comb =
+            WorkspaceModel::new(vec![spec("main", 0, 1920, 1080, 96)], 0).unwrap();
+        pinned_comb.follow_config(None, &cfg, false);
+        pinned_comb
+            .open_with_tags(
+                WindowId(21),
+                Some(HandleFingerprint { hwnd: 601, pid: 61 }),
+                Some(0),
+                TagMask::single(1).unwrap(),
+                None,
+                true,
+            )
+            .unwrap();
+        pinned_comb
+            .open_with_tags(
+                WindowId(22),
+                Some(HandleFingerprint { hwnd: 602, pid: 62 }),
+                Some(0),
+                TagMask::single(3).unwrap(),
+                Some(Rect::new(100, 100, 400, 300)),
+                true,
+            )
+            .unwrap();
+        pinned_comb.toggle_pin().unwrap();
+        pinned_comb.view_tag(Some(0), 1).unwrap();
+        pinned_comb.toggle_view_tag(Some(0), 2).unwrap();
+        assert_eq!(pinned_comb.window_tags(WindowId(22)), TagMask::single(3));
+
+        let saved_pin_comb = Session::capture(&pinned_comb, &mon_keys, ids(&pinned_comb));
+        let mut restarted_pin =
+            WorkspaceModel::new(vec![spec("main", 0, 1920, 1080, 96)], 0).unwrap();
+        restarted_pin.follow_config(None, &cfg, false);
+        restarted_pin
+            .open_window(
+                WindowId(31),
+                Some(HandleFingerprint { hwnd: 601, pid: 61 }),
+                Some(0),
+                Some(1),
+                None,
+            )
+            .unwrap();
+        restarted_pin
+            .open_window(
+                WindowId(32),
+                Some(HandleFingerprint { hwnd: 602, pid: 62 }),
+                Some(0),
+                Some(1),
+                Some(Rect::new(100, 100, 400, 300)),
+            )
+            .unwrap();
+        let live_pin = ids(&restarted_pin);
+        assert!(saved_pin_comb.restore(
+            &mut restarted_pin,
+            &mon_keys,
+            live_pin,
+            &[],
+            &mut Disconnected::default()
+        ));
+        assert!(restarted_pin.is_pinned(WindowId(32)));
+        assert_eq!(
+            restarted_pin.window_tags(WindowId(32)),
+            TagMask::single(3),
+            "Session::restore must preserve pinned window's stored tag 3 assignment in combined view {{1, 2}}"
+        );
+        let pin_vis: Vec<WindowId> = visible(&restarted_pin)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert!(pin_vis.contains(&WindowId(32)));
+
+        // Hotplug fallback on surviving monitor viewing {1, 2} with pinned window assigned to tag 3.
+        let mut dual_pin = WorkspaceModel::new(
+            vec![
+                spec("main", 0, 1920, 1080, 96),
+                spec("side", 1920, 1920, 1080, 96),
+            ],
+            0,
+        )
+        .unwrap();
+        dual_pin.follow_config(None, &cfg, false);
+        dual_pin
+            .open_with_tags(
+                WindowId(41),
+                Some(HandleFingerprint { hwnd: 701, pid: 71 }),
+                Some(0),
+                TagMask::single(1).unwrap(),
+                None,
+                true,
+            )
+            .unwrap();
+        dual_pin
+            .open_with_tags(
+                WindowId(42),
+                Some(HandleFingerprint { hwnd: 702, pid: 72 }),
+                Some(0),
+                TagMask::single(3).unwrap(),
+                Some(Rect::new(120, 120, 400, 300)),
+                true,
+            )
+            .unwrap();
+        dual_pin.toggle_pin().unwrap();
+        dual_pin.view_tag(Some(0), 1).unwrap();
+        dual_pin.toggle_view_tag(Some(0), 2).unwrap();
+        let mut hotplug_target =
+            WorkspaceModel::new(vec![spec("main", 0, 1920, 1080, 96)], 0).unwrap();
+        hotplug_target.follow_config(None, &cfg, false);
+        let mut disc_cache = Disconnected::default();
+        let rec_pin = disc_cache
+            .reconcile(
+                &dual_pin,
+                &["main".to_owned(), "side".to_owned()],
+                hotplug_target,
+                &["main".to_owned()],
+            )
+            .unwrap();
+        assert!(rec_pin.is_pinned(WindowId(42)));
+        assert_eq!(
+            rec_pin.window_tags(WindowId(42)),
+            TagMask::single(3),
+            "Disconnected::reconcile must preserve pinned window's stored tag 3 assignment"
+        );
+        let rec_pin_vis: Vec<WindowId> = visible(&rec_pin).into_iter().map(|(id, _)| id).collect();
+        assert!(rec_pin_vis.contains(&WindowId(42)));
     }
 }

@@ -1226,13 +1226,30 @@ impl WorkspaceModel {
                 self.apply_tag_view(dst_mon, view_mask, primary_tag, false)?;
             }
             let active_ws = self.monitors[dst_mon].active_workspace;
-            if !self.windows.get(&id).is_some_and(|w| {
-                matches!(
-                    w.mode,
-                    WindowMode::Floating { .. } | WindowMode::Fullscreen { .. }
-                )
-            }) {
-                self.leave_fullscreen(dst_mon, active_ws)?;
+            match self.windows.get(&id).map(|w| w.mode) {
+                Some(WindowMode::Floating { .. })
+                | Some(WindowMode::NativeFullscreen {
+                    previous: NativeFullscreenPrevious::Floating { .. },
+                }) => {
+                    let ws = &mut self.monitors[dst_mon].workspaces[active_ws];
+                    if !ws.floating.contains(&id) {
+                        ws.push_float(id, true);
+                    } else if ws.fullscreen.is_some() && !ws.above_fullscreen.contains(&id) {
+                        ws.above_fullscreen.push(id);
+                    }
+                }
+                Some(WindowMode::Fullscreen { .. }) => {
+                    if let Some(other_fs) = self.monitors[dst_mon].workspaces[active_ws].fullscreen
+                        && other_fs != id
+                    {
+                        self.leave_fullscreen(dst_mon, active_ws)?;
+                        self.monitors[dst_mon].workspaces[active_ws].fullscreen = Some(id);
+                        self.reconcile_canonical_tag(dst_mon, target_tag, true);
+                    }
+                }
+                _ => {
+                    self.leave_fullscreen(dst_mon, active_ws)?;
+                }
             }
             let ws = &mut self.monitors[dst_mon].workspaces[active_ws];
             ws.select_member(id);

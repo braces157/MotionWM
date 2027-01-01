@@ -28,6 +28,7 @@ if ($RunAsAdmin -and -not $isAdmin) {
 
 $root = Split-Path -Parent $PSScriptRoot
 $engine = Join-Path $root 'target\release\motionwm.exe'
+$gpuiSettings = Join-Path $root 'target\release\motionwm-settings.exe'
 $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $installDir = Join-Path $env:LOCALAPPDATA 'Programs\MotionWM'
 $tray = Join-Path $installDir 'MotionWMTray.exe'
@@ -46,7 +47,7 @@ if (Get-Process -Name motionwm -ErrorAction SilentlyContinue) {
 if ($EngineOnly -and !(Test-Path -LiteralPath $tray -PathType Leaf)) {
     throw 'Install the MotionWM tray app before using -EngineOnly.'
 }
-if (!$EngineOnly -and (Get-Process -Name MotionWMSettings -ErrorAction SilentlyContinue)) {
+if (!$EngineOnly -and (Get-Process -Name MotionWMSettings, motionwm-settings -ErrorAction SilentlyContinue)) {
     throw 'Close Settings and allow the stack bar helper to exit before updating.'
 }
 if (!$EngineOnly -and (Get-Process -Name MotionWMTray -ErrorAction SilentlyContinue)) {
@@ -71,6 +72,16 @@ if ($EngineOnly) {
 & (Join-Path $PSScriptRoot 'build-tray.ps1') -Destination (Join-Path $installDir 'MotionWMTray.new.exe')
 & (Join-Path $PSScriptRoot 'build-settings.ps1') -Destination (Join-Path $installDir 'MotionWMSettings.new.exe')
 Move-Item -LiteralPath (Join-Path $installDir 'MotionWMSettings.new.exe') -Destination (Join-Path $installDir 'MotionWMSettings.exe') -Force
+if (Test-Path -LiteralPath $gpuiSettings -PathType Leaf) {
+    Copy-Item -LiteralPath $gpuiSettings -Destination (Join-Path $installDir 'motionwm-settings.new.exe') -Force
+    Move-Item -LiteralPath (Join-Path $installDir 'motionwm-settings.new.exe') -Destination (Join-Path $installDir 'motionwm-settings.exe') -Force
+} else {
+    $installedGpui = Join-Path $installDir 'motionwm-settings.exe'
+    if (Test-Path -LiteralPath $installedGpui -PathType Leaf) {
+        Remove-Item -LiteralPath $installedGpui -Force
+    }
+    Write-Warning "Missing $gpuiSettings; removed any stale installed copy so MotionWMTray falls back to MotionWMSettings.exe."
+}
 Copy-Item -LiteralPath $engine -Destination (Join-Path $installDir 'motionwm.exe') -Force
 Copy-Item -LiteralPath (Join-Path $root 'config.example.toml') -Destination $installDir -Force
 Move-Item -LiteralPath (Join-Path $installDir 'MotionWMTray.new.exe') -Destination $tray -Force

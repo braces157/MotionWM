@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "crates/motionwm-settings"]
+default-members = ["."]
+
 [package]
 name = "motionwm"
 version = "0.2.8"

@@ -91,7 +91,7 @@ namespace MotionWM.Desktop
         // Quoted shortcuts under [bindings] and [modes.*] are unrelated.
         static readonly Regex FormSection = new Regex(@"^\[\s*(layout|gaps|appearance|input|switcher|motion|updates|app|scratchpad)\s*\]");
         // A style has a table of shortcuts, [niri.bindings]. Written in another way, they stay hidden from the forms.
-        static readonly Regex StyleSection = new Regex(@"^\[\s*(hyprland|niri)\s*\]");
+        static readonly Regex StyleSection = new Regex(@"^\[\s*(hyprland|niri|tags)\s*\]");
         static readonly Regex SimpleKey = new Regex(@"^[\w-]+\s*=");
         static int UpdateBracketDepth(string line, int depth)
         {
@@ -143,7 +143,7 @@ namespace MotionWM.Desktop
                         style = StyleSection.IsMatch(header);
                     }
                     else if (style || checkKeys && !SimpleKey.IsMatch(s)) return false;
-                    else if (root && Regex.IsMatch(s, @"^(imports|optional_imports|layout|gaps|appearance|input|switcher|motion|updates|app|scratchpad|bar_compat|bindings|hyprland|niri)\s*=")) return false;
+                    else if (root && Regex.IsMatch(s, @"^(imports|optional_imports|layout|gaps|appearance|input|switcher|motion|updates|app|scratchpad|bar_compat|bindings|hyprland|niri|tags|tag_rules)\s*=")) return false;
                     else bracketDepth = UpdateBracketDepth(s, 0);
                 }
                 return bracketDepth == 0;

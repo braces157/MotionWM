@@ -290,8 +290,29 @@ impl WorkspaceModel {
             }
             _ => {}
         }
+        if managed.mode.is_active_pin() && !self.is_pinned(id) {
+            self.reassign_unpinned_tag(managed.monitor, id, (ws_idx + 1) as u8);
+        }
+        self.sync_window_across_tags(managed.monitor, id);
         self.collapse_trailing_empty(managed.monitor);
         Ok(())
+    }
+
+    fn reassign_unpinned_tag(&mut self, monitor: usize, id: WindowId, current_tag: u8) {
+        if !self.is_tag_mode(monitor) {
+            return;
+        }
+        let old_mask = self.window_tags(id);
+        if let Some(new_mask) = TagMask::single(current_tag)
+            && let Some(ts) = self.monitors[monitor].tag_state.as_mut()
+        {
+            ts.window_tags.insert(id, new_mask);
+        }
+        if let Some(old) = old_mask {
+            for tag in old.iter().filter(|&t| t != current_tag) {
+                self.reconcile_canonical_tag(monitor, tag, false);
+            }
+        }
     }
 
     /// Whether this window floats above all normal tiles (topmost floats or open special workspace).
@@ -451,6 +472,10 @@ impl WorkspaceModel {
         if let Some(entry) = self.windows.get_mut(&id) {
             entry.mode = new_mode;
         }
+        if managed.mode.is_active_pin() && !self.is_pinned(id) {
+            self.reassign_unpinned_tag(managed.monitor, id, (ws_idx + 1) as u8);
+        }
+        self.sync_window_across_tags(managed.monitor, id);
         Ok(())
     }
 
@@ -519,6 +544,7 @@ impl WorkspaceModel {
         if let Some(entry) = self.windows.get_mut(&id) {
             entry.mode = new_mode;
         }
+        self.sync_window_across_tags(managed.monitor, id);
         Ok(())
     }
 
@@ -674,6 +700,7 @@ impl WorkspaceModel {
         if let Some(entry) = self.windows.get_mut(&full) {
             entry.mode = new_mode;
         }
+        self.sync_window_across_tags(monitor, full);
         Ok(())
     }
 
@@ -811,6 +838,7 @@ impl WorkspaceModel {
         if let Some(entry) = self.windows.get_mut(&id) {
             entry.mode = new_mode;
         }
+        self.sync_window_across_tags(managed.monitor, id);
         Ok(())
     }
 
@@ -910,8 +938,9 @@ impl WorkspaceModel {
     }
 
     pub fn toggle_split_axis(&mut self) {
-        let mon = &mut self.monitors[self.focused_monitor];
-        let ws = &mut mon.workspaces[mon.active_workspace];
-        ws.set_manual(ws.mode.toggled());
+        let mon_idx = self.focused_monitor;
+        let ws_idx = self.monitors[mon_idx].active_workspace;
+        let next = self.monitors[mon_idx].workspaces[ws_idx].mode.toggled();
+        let _ = self.set_workspace_layout_mode(mon_idx, (ws_idx + 1) as u8, next);
     }
 }

@@ -1051,6 +1051,9 @@ pub enum LayoutStyle {
     /// Every workspace is a strip of columns that keep their width. Workspaces lie below each
     /// other, and there is always one more that is empty.
     Niri,
+    /// dwm / MangoWM-style bitmask tags: view one or multiple tags at once and assign windows
+    /// to multiple tags simultaneously, with per-tag layouts and gap overrides.
+    Tags,
 }
 
 /// Where the next column of a strip goes.
@@ -1166,6 +1169,28 @@ pub struct WorkspaceProfile {
     pub outer_logical_px: Option<u32>,
 }
 
+#[derive(Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TagRule {
+    pub tag: u8,
+    #[serde(default)]
+    pub monitor: Option<usize>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub mode: Option<LayoutMode>,
+    #[serde(default)]
+    pub smart_gaps: Option<bool>,
+    #[serde(default)]
+    pub scrolling_columns: Option<usize>,
+    #[serde(default)]
+    pub scrolling_direction: Option<ScrollingDirection>,
+    #[serde(default)]
+    pub inner_logical_px: Option<u32>,
+    #[serde(default)]
+    pub outer_logical_px: Option<u32>,
+}
+
 const fn default_workspaces() -> usize {
     LOCAL_WORKSPACES
 }
@@ -1178,7 +1203,7 @@ impl LayoutSection {
     /// The layout of a workspace for which the file has none of its own.
     pub fn common_mode(&self) -> LayoutMode {
         match self.style {
-            LayoutStyle::Hyprland => self.default_mode,
+            LayoutStyle::Hyprland | LayoutStyle::Tags => self.default_mode,
             LayoutStyle::Niri => LayoutMode::Scrolling,
         }
     }
@@ -1393,11 +1418,15 @@ pub struct MotionConfig {
     #[serde(default)]
     pub workspaces: Vec<WorkspaceProfile>,
     #[serde(default)]
+    pub tag_rules: Vec<TagRule>,
+    #[serde(default)]
     pub bindings: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub hyprland: StyleSection,
     #[serde(default)]
     pub niri: StyleSection,
+    #[serde(default)]
+    pub tags: StyleSection,
     #[serde(default)]
     pub modes: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
     #[serde(default)]
@@ -1711,6 +1740,21 @@ impl MotionConfig {
                 )));
             }
         }
+        let mut tag_locations = std::collections::HashSet::new();
+        for tr in &self.tag_rules {
+            if !tag_locations.insert((tr.monitor, tr.tag))
+                || !(1..=self.layout.max_workspaces_per_monitor).contains(&usize::from(tr.tag))
+                || tr.scrolling_columns.is_some_and(|n| !(1..=8).contains(&n))
+                || tr.inner_logical_px.unwrap_or(0) > 128
+                || tr.outer_logical_px.unwrap_or(0) > 128
+                || tr.name.as_deref().is_some_and(|n| n.trim().is_empty())
+            {
+                return Err(ConfigError::Validation(format!(
+                    "invalid or duplicate tag_rule for tag {}",
+                    tr.tag
+                )));
+            }
+        }
         if !(1..=25).contains(&self.input.resize_step_percent) {
             return Err(ConfigError::Validation(
                 "input.resize_step_percent must be in 1..=25".to_owned(),
@@ -2011,13 +2055,25 @@ impl MotionConfig {
             }
         }
         for rule in &self.rules {
-            if let crate::rules::WindowRuleAction::Route { workspace, .. } = rule.action
-                && !(1..=self.layout.max_workspaces_per_monitor).contains(&usize::from(workspace))
-            {
-                return Err(ConfigError::Validation(format!(
-                    "invalid route workspace in {}",
-                    rule.name
-                )));
+            match rule.action {
+                crate::rules::WindowRuleAction::Route { workspace, .. }
+                    if !(1..=self.layout.max_workspaces_per_monitor)
+                        .contains(&usize::from(workspace)) =>
+                {
+                    return Err(ConfigError::Validation(format!(
+                        "invalid route workspace in {}",
+                        rule.name
+                    )));
+                }
+                crate::rules::WindowRuleAction::RouteTags { tags, .. }
+                    if usize::from(tags.highest_tag()) > self.layout.max_workspaces_per_monitor =>
+                {
+                    return Err(ConfigError::Validation(format!(
+                        "invalid route_tags tag in {} (exceeds max_workspaces_per_monitor={})",
+                        rule.name, self.layout.max_workspaces_per_monitor
+                    )));
+                }
+                _ => {}
             }
         }
         // Validate every user rule cleanly before accepting config swap.
@@ -2027,14 +2083,19 @@ impl MotionConfig {
     /// So many workspaces of a display have a number that something in the file refers to.
     pub fn fixed_workspaces(&self, display: usize) -> usize {
         let profiles = self.workspaces.iter().map(|p| (p.monitor, p.workspace));
+        let tag_rules = self.tag_rules.iter().map(|t| (t.monitor, t.tag));
         let layouts = self.auto_layouts.iter().map(|r| (r.monitor, r.workspace));
         let routes = self.rules.iter().filter_map(|rule| match rule.action {
             crate::rules::WindowRuleAction::Route { workspace, monitor } => {
                 Some((monitor, workspace))
             }
+            crate::rules::WindowRuleAction::RouteTags { tags, monitor } => {
+                Some((monitor, tags.highest_tag()))
+            }
             _ => None,
         });
         profiles
+            .chain(tag_rules)
             .chain(layouts)
             .chain(routes)
             .filter(|(monitor, _)| monitor.is_none_or(|m| m == display))

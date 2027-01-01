@@ -362,13 +362,31 @@ impl LiveSession {
             && let Some(workspace) = hit.workspace
             && let Some(monitor) = self.display_at(hit)
         {
-            let command = ManagerCommand::DropOnWorkspace {
-                window: held.pane.window,
-                monitor,
-                workspace: workspace as u8 + 1,
-                at: hit.at,
-                corner: (hit.at.0 - held.grip.0, hit.at.1 - held.grip.1),
+            let ctrl_down = unsafe {
+                windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(i32::from(
+                    crate::input::vk::CTRL,
+                )) < 0
             };
+            let same_monitor = self
+                .controller
+                .model()
+                .window(held.pane.window)
+                .is_some_and(|w| w.monitor == monitor);
+            let command =
+                if ctrl_down && same_monitor && self.controller.model().is_tag_mode(monitor) {
+                    ManagerCommand::ToggleWindowTag {
+                        window: Some(held.pane.window),
+                        tag: workspace as u8 + 1,
+                    }
+                } else {
+                    ManagerCommand::DropOnWorkspace {
+                        window: held.pane.window,
+                        monitor,
+                        workspace: workspace as u8 + 1,
+                        at: hit.at,
+                        corner: (hit.at.0 - held.grip.0, hit.at.1 - held.grip.1),
+                    }
+                };
             self.execute_and_animate(command, now_ns);
         }
         // Where the others are, or back to its old place.

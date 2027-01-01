@@ -147,6 +147,9 @@ static class SettingsSmoke
             !new Document("['layout']\nsmart_gaps = true").CanEdit &&
             !new Document("[niri]\nbindings = { \"Win+O\" = \"close\" }").CanEdit &&
             !new Document("[hyprland]\nbindings.\"Win+O\" = \"close\"").CanEdit &&
+            !new Document("[tags]\nbindings = { \"Win+0\" = \"view-all-tags\" }").CanEdit &&
+            !new Document("tags = { bindings = {} }").CanEdit &&
+            !new Document("tag_rules = [{ tag = 1 }]").CanEdit &&
             !new Document("bindings = { \"Win+O\" = \"close\" }").CanEdit &&
             !new Document("[updates]\n\"check_on_startup\" = false").CanEdit &&
             !new Document("updates.check_on_startup = false").CanEdit &&
@@ -163,6 +166,7 @@ static class SettingsSmoke
             new Document("[appearance]\nupdates = false").CanEdit &&
             new Document("[updates]\ncheck_on_startup = false").CanEdit &&
             new Document("[niri]\n[niri.bindings]\n\"Win+O\" = \"close\"").CanEdit &&
+            new Document("[tags]\n[tags.bindings]\n\"Win+0\" = \"view-all-tags\"\n[[tag_rules]]\ntag = 2\nmode = \"dwindle\"").CanEdit &&
             new Document("[bindings]\n'Alt+T' = 'launch wt'").CanEdit, "guard unsupported TOML keys");
         var escaped = new Document("[input]\nbare_win_message = \"a\\\\b\\\"c\\u0021\"");
         Check(escaped.Get("input", "bare_win_message", "") == "a\\b\"c!", "decode escaped TOML strings");
@@ -571,6 +575,41 @@ static class SettingsSmoke
                 Find<KeyField>(f, "Win+O").Shown == "Win+O", "the other style keeps its shortcuts");
             Press(Find<KeyField>(f, "Win+Shift+Left"), Win, Alt, 'X');
             Check(doc.Get("hyprland.bindings","Win+Alt+X","") == "swap --direction left", "and has a list of its own");
+            Find<RadioButton>(f, "tags").Checked = true;
+            f.Navigate(4);
+            Check(doc.Get("layout","style","") == "niri" &&
+                Find<KeyField>(f, "Win+0").Shown == "Win+0" &&
+                Find<KeyField>(f, "Win+Shift+0").Shown == "Win+Shift+0" &&
+                Find<KeyField>(f, "Win+Backspace").Shown == "Win+Backspace",
+                "tags style displays its dedicated shortcuts");
+            Press(Find<KeyField>(f, "Win+0"), Win, Alt, 'Y');
+            Check(doc.Get("tags.bindings","Win+Alt+Y","") == "view-all-tags" &&
+                doc.Get("tags.bindings","Win+0","") == "unbind",
+                "tags shortcuts write into [tags.bindings]");
+            Check(Find<KeyField>(f, "Win+Ctrl+1").Shown == "Win+Ctrl+1" &&
+                Find<KeyField>(f, "Win+Ctrl+Shift+1").Shown == "Win+Ctrl+Shift+1",
+                "tags shortcuts expose Win+Ctrl+1..9 and Win+Ctrl+Shift+1..9");
+
+            // Selecting Tags and lowering Tags per display below 4 keeps local_workspaces_per_monitor valid!
+            string tagsLimitPath = Path.Combine(Path.GetDirectoryName(path), "tags-limit.toml");
+            File.WriteAllText(tagsLimitPath, "[layout]\nstyle = \"tags\"\nlocal_workspaces_per_monitor = 4\nmax_workspaces_per_monitor = 10\n");
+            try
+            {
+                string updatedTags;
+                using (var tf = new Settings(tagsLimitPath))
+                {
+                    tf.Navigate(0);
+                    Find<NumericUpDown>(tf, "max_workspaces_per_monitor").Value = 2;
+                    var tDoc = (Document)field.GetValue(tf);
+                    Check(tDoc.Get("layout", "max_workspaces_per_monitor", "") == "2" &&
+                        tDoc.Get("layout", "local_workspaces_per_monitor", "") == "2",
+                        "lowering Tags per display clamps retained local_workspaces_per_monitor");
+                    updatedTags = tDoc.Text;
+                }
+                System.Threading.SynchronizationContext.SetSynchronizationContext(null);
+                ConfigStore.Validate(tagsLimitPath, File.ReadAllText(tagsLimitPath), updatedTags, false).GetAwaiter().GetResult();
+            }
+            finally { if (File.Exists(tagsLimitPath)) File.Delete(tagsLimitPath); }
             f.Navigate(1);
             Find<NumericUpDown>(f, "border_width").Value = 3;
             Find<CheckBox>(f, "custom_border_radius").Checked = true;

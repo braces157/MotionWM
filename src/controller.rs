@@ -523,7 +523,8 @@ impl<B: PlatformBackend> Controller<B> {
     #[cfg(any(windows, test))]
     pub(crate) fn tile_for_new(&self, command: ManagerCommand) -> Option<Rect> {
         let (ManagerCommand::OpenWindow { window, .. }
-        | ManagerCommand::RouteWindow { window, .. }) = command
+        | ManagerCommand::RouteWindow { window, .. }
+        | ManagerCommand::RouteWindowTags { window, .. }) = command
         else {
             return None;
         };
@@ -695,7 +696,8 @@ impl<B: PlatformBackend> Controller<B> {
         };
         let mut transition = CommandDispatcher::dispatch(&mut self.model, command, now_ns)?;
         if let ManagerCommand::OpenWindow { window, .. }
-        | ManagerCommand::RouteWindow { window, .. } = command
+        | ManagerCommand::RouteWindow { window, .. }
+        | ManagerCommand::RouteWindowTags { window, .. } = command
             && let Some(w) = self.model.window(window)
             && w.mode == WindowMode::Tiling
             && let Some(fp) = w.handle

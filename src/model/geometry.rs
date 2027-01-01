@@ -738,44 +738,80 @@ impl WorkspaceModel {
         if let Some(mon) = self.monitors.get(monitor)
             && ws_idx < mon.workspaces.len()
         {
-            self.append_workspace_placements(monitor, ws_idx, out);
+            self.append_workspace_placements_from(monitor, ws_idx, false, out);
         }
     }
 
     /// All windows of a workspace at their places. Those of a strip can lie beside the display.
+    /// In `style = "tags"`, renders each tag's own canonical layout (even while a multi-tag view
+    /// is active on `primary_tag`).
     pub fn collect_all_places(&self, monitor: usize, workspace: u8, out: &mut Vec<TilePlacement>) {
-        self.collect_workspace_placements(monitor, workspace, out);
+        out.clear();
+        let Ok(ws_idx) = ws_index(workspace) else {
+            return;
+        };
         let Some(mon) = self.monitors.get(monitor) else {
             return;
         };
-        let i = usize::from(workspace.saturating_sub(1));
-        let is_strip = |ws: &&AuthoritativeWorkspace| ws.scrolls() && ws.fullscreen.is_none();
-        if mon.workspaces.get(i).filter(is_strip).is_none() {
+        let Some(ws) = mon.canonical_workspace(ws_idx) else {
+            return;
+        };
+        let use_canonical = mon.is_tag_mode();
+        self.append_workspace_placements_from(monitor, ws_idx, use_canonical, out);
+        if !ws.scrolls() || ws.fullscreen.is_some() {
             return;
         }
-        let tiles = self.fitted_tiles(monitor, i);
+        let tiles = self.fitted_tiles_for_ws(monitor, ws_idx, ws);
         let missing = |t: &&TilePlacement| !out.iter().any(|p| p.window == t.window);
         let missing: Vec<_> = tiles.iter().filter(missing).copied().collect();
         out.splice(0..0, missing);
     }
 
+    fn fitted_tiles_for_ws(
+        &self,
+        index: usize,
+        i: usize,
+        ws: &AuthoritativeWorkspace,
+    ) -> Vec<TilePlacement> {
+        let mon = &self.monitors[index];
+        let (area, gap) = mon.slot_area_for(i, ws);
+        let mut tiles = Vec::with_capacity(ws.equal_tiles.len());
+        ws.emit_tiles(&self.windows, (index, i), area, gap, &mut tiles);
+        if mon.has_tab_bars(ws) {
+            for tile in &mut tiles {
+                let h = mon.reserved_tab_height(ws, tile);
+                tile.rect.y += h;
+                tile.rect.height -= h;
+            }
+        }
+        self.fit_native_minima(&mut tiles, ws);
+        tiles
+    }
+
     pub fn collect_visible_placements(&self, out: &mut Vec<TilePlacement>) {
         out.clear();
         for (m_idx, mon) in self.monitors.iter().enumerate() {
-            self.append_workspace_placements(m_idx, mon.active_workspace, out);
+            self.append_workspace_placements_from(m_idx, mon.active_workspace, false, out);
             self.append_special_placements(m_idx, out);
         }
     }
 
-    fn append_workspace_placements(
+    fn append_workspace_placements_from(
         &self,
         m_idx: usize,
         ws_idx: usize,
+        canonical: bool,
         out: &mut Vec<TilePlacement>,
     ) {
         let mon = &self.monitors[m_idx];
         let ws_num = (ws_idx + 1) as u8;
-        let ws = &mon.workspaces[ws_idx];
+        let Some(ws) = (if canonical {
+            mon.canonical_workspace(ws_idx)
+        } else {
+            mon.workspaces.get(ws_idx)
+        }) else {
+            return;
+        };
 
         if let Some(fs_id) = ws.fullscreen {
             let rect = if matches!(
@@ -792,6 +828,19 @@ impl WorkspaceModel {
                 workspace: ws_num,
                 rect,
             });
+        } else if canonical
+            && mon.tag_state.as_ref().is_some_and(|ts| {
+                ts.saved_primary
+                    .as_ref()
+                    .is_some_and(|(idx, _)| *idx == ws_idx)
+            })
+        {
+            for mut tile in self.fitted_tiles_for_ws(m_idx, ws_idx, ws) {
+                if self.fills_screen(tile.window) {
+                    tile.rect = mon.spec.monitor_rect;
+                }
+                out.push(tile);
+            }
         } else {
             self.append_tiles(m_idx, ws_idx, out);
         }

@@ -16,6 +16,9 @@
 # - "niri": every workspace is a strip of columns that keep their width, and the
 #   display scrolls along it. Workspaces lie below each other, always with one
 #   more that is empty. default_mode does not count then.
+# - "tags": dwm/MangoWM-style bitmask tags. View multiple tags simultaneously
+#   (Win+Ctrl+1..9), assign a window to multiple tags (Win+Ctrl+Shift+1..9),
+#   view all tags (Win+0), or configure per-tag layouts with [[tag_rules]].
 style = "hyprland"
 # Left Win + [ or ] cycles profiles for the current workspace.
 # Choose equal_columns, rows, grid, vertical_stack, horizontal_stack,
@@ -294,6 +297,38 @@ action = "ignore"
 # action = "route"
 # workspace = 3
 
+# [[rules]]
+# name = "terminal-multi-tag"
+# process_equals = "WindowsTerminal"
+# action = "route_tags"
+# tags = [1, 2]
+
+# Per-tag layout and gap overrides used when style = "tags" (tag 1..=max_workspaces_per_monitor).
+# Optional fields fall back to [layout] / [gaps] defaults when omitted:
+#   monitor (omit to apply on all displays), name, mode, smart_gaps,
+#   scrolling_columns (1..=8), scrolling_direction ("auto", "right", "down"),
+#   inner_logical_px (0..=128), outer_logical_px (0..=128).
+# [[tag_rules]]
+# tag = 1
+# monitor = 0
+# name = "code"
+# mode = "scrolling"
+# scrolling_columns = 2
+# scrolling_direction = "auto"
+
+# [[tag_rules]]
+# tag = 2
+# name = "web"
+# mode = "dwindle"
+# smart_gaps = true
+# inner_logical_px = 6
+# outer_logical_px = 4
+
+# [[tag_rules]]
+# tag = 3
+# name = "chat"
+# mode = "deck"
+
 # [[workspaces]]
 # name = "dev"
 # monitor = 1
@@ -351,6 +386,14 @@ action = "ignore"
 # [hyprland.bindings]
 # "Win+Left" = "focus --direction left"
 # "Win+Shift+Left" = "move --direction left"
+
+# Only with the style of Tags (style = "tags").
+# Defaults: Win+1..9 view-tag, Win+Shift+1..9 set-window-tag,
+# Win+Ctrl+1..9 toggle-view-tag, Win+Ctrl+Shift+1..9 toggle-window-tag,
+# Win+Alt+1..9 move & follow, Win+0 view-all-tags, Win+Shift+0 set-window-all-tags,
+# Win+Backspace recent-tag-view.
+# [tags.bindings]
+# "Win+Grave" = "recent-tag-view"
 
 # [modes.panes]
 # h = "stack --direction left"

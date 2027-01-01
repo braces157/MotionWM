@@ -181,6 +181,7 @@ impl Bindings {
         let styles = [
             (LayoutStyle::Hyprland, &cfg.hyprland),
             (LayoutStyle::Niri, &cfg.niri),
+            (LayoutStyle::Tags, &cfg.tags),
         ];
         for (style, section) in styles {
             let own = result.read(None, &section.bindings, cfg)?;
@@ -252,9 +253,14 @@ impl Bindings {
             ["focus" | "send" | "move", "--workspace", n] => {
                 let (monitor, workspace) = if let Ok(number) = n.parse::<u8>() {
                     (None, number)
-                } else {
-                    let profile = cfg.workspaces.iter().find(|p| p.name == *n)?;
+                } else if let Some(profile) = cfg.workspaces.iter().find(|p| p.name == *n) {
                     (profile.monitor, profile.workspace)
+                } else {
+                    let tag_rule = cfg
+                        .tag_rules
+                        .iter()
+                        .find(|t| t.name.as_deref() == Some(*n))?;
+                    (tag_rule.monitor, tag_rule.tag)
                 };
                 if !(1..=max).contains(&usize::from(workspace)) {
                     return None;
@@ -274,7 +280,11 @@ impl Bindings {
                 C::Direct(
                     M::SendToWorkspace { workspace, .. }
                     | M::MoveAndFollow { workspace, .. }
-                    | M::SwitchWorkspace { workspace, .. },
+                    | M::SwitchWorkspace { workspace, .. }
+                    | M::ViewTag { tag: workspace, .. }
+                    | M::ToggleViewTag { tag: workspace, .. }
+                    | M::SetWindowTag { tag: workspace, .. }
+                    | M::ToggleWindowTag { tag: workspace, .. },
                 ) if usize::from(workspace) > max => return None,
                 C::Direct(m) => m,
                 C::ToggleTilingDirection => M::ToggleSplitAxis,
@@ -353,7 +363,7 @@ impl HotkeyRouter {
         self.set_bare_win_enabled(cfg.input.effective_bare_win_message().is_some());
         self.set_overview_jump_labels(cfg.input.overview_jump_labels);
         self.set_replace_alt_tab(cfg.switcher.replace_alt_tab);
-        self.niri_style = cfg.layout.style == LayoutStyle::Niri;
+        self.style = cfg.layout.style;
         self.change_mode(Mode::Custom(None));
         self.jump_mode = false;
         self.overview_jump_active = false;
@@ -547,8 +557,8 @@ mod tests {
             let [style, keys, command, _] = part[..] else {
                 panic!("{line:?}");
             };
-            for name in ["hyprland", "niri"] {
-                if style != "both" && style != name {
+            for name in ["hyprland", "niri", "tags"] {
+                if style != "both" && !style.split(',').any(|s| s == name) {
                     continue;
                 }
                 for step in [2, 5] {

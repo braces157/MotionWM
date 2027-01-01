@@ -12,12 +12,14 @@ mod movement;
 mod profiles;
 mod scratchpad;
 mod strip;
+pub mod tags;
 mod workspace;
 pub(crate) use geometry::float_destination;
 use movement::neighbor;
 use profiles::{LayoutPreset, MonitorOptions};
 pub use strip::{ColumnChange, Strips};
 use strip::{ColumnWidth, StripOptions, View};
+pub use tags::TagMask;
 pub use workspace::AutoLayout;
 use workspace::LayoutSource;
 
@@ -458,13 +460,13 @@ struct AuthoritativeMonitor {
     recent: Option<u8>,
     active_workspace: usize,
     workspaces: Vec<AuthoritativeWorkspace>,
+    tag_state: Option<tags::TagMonitorState>,
 }
 
 impl AuthoritativeMonitor {
     fn default_mode_for(&self, ws_idx: usize) -> LayoutMode {
         self.options
-            .profile(ws_idx)
-            .and_then(|p| p.mode)
+            .mode_override(ws_idx)
             .or_else(|| self.workspace_modes.get(ws_idx).copied())
             .unwrap_or(self.default_mode)
     }
@@ -613,6 +615,7 @@ impl WorkspaceModel {
                 workspaces: (0..ws_count)
                     .map(|_| AuthoritativeWorkspace::default())
                     .collect(),
+                tag_state: None,
             });
         }
 
@@ -800,6 +803,16 @@ impl WorkspaceModel {
         let Some(mon) = self.monitors.get(monitor) else {
             return;
         };
+        if mon.is_tag_mode() {
+            let count = mon.max_workspaces.max(1);
+            let mon = &mut self.monitors[monitor];
+            if mon.workspaces.len() < count {
+                let _ = mon.ensure_workspace(count as u8);
+            } else if mon.workspaces.len() > count {
+                mon.workspaces.truncate(count);
+            }
+            return;
+        }
         let used = (0..mon.workspaces.len())
             .rfind(|&i| self.is_used(monitor, i))
             .map_or(0, |i| i + 1);
@@ -886,7 +899,7 @@ impl WorkspaceModel {
         let ws_idx = ws_index(workspace).ok()?;
         self.monitors
             .get(monitor)
-            .and_then(|m| m.workspaces.get(ws_idx))
+            .and_then(|m| m.canonical_workspace(ws_idx))
             .map(|ws| ws.mode)
     }
 
@@ -902,6 +915,12 @@ impl WorkspaceModel {
             .ok_or(LayoutError::InvalidMonitor(monitor))?;
         let ws_idx = mon.ensure_workspace(workspace)?;
         mon.workspaces[ws_idx].set_manual(mode);
+        if let Some(ref mut ts) = mon.tag_state
+            && let Some((saved_idx, ref mut saved_ws)) = ts.saved_primary
+            && saved_idx == ws_idx
+        {
+            saved_ws.set_manual(mode);
+        }
         Ok(())
     }
 
@@ -975,7 +994,15 @@ impl WorkspaceModel {
         let usable = mon.usable_rect;
         let gap = mon.inner_gap_px;
         if follow {
-            self.activate_workspace(target_mon, ws_idx);
+            if self.is_tag_mode(target_mon)
+                && let Some(target_tag) = workspace
+                && let Some(target_mask) = TagMask::single(target_tag)
+                && self.tag_view_mask(target_mon) != Some(target_mask)
+            {
+                self.apply_tag_view(target_mon, target_mask, target_tag, true)?;
+            } else {
+                self.activate_workspace(target_mon, ws_idx);
+            }
             if floating.is_none() {
                 self.leave_fullscreen(target_mon, ws_idx)?;
             }
@@ -1017,6 +1044,38 @@ impl WorkspaceModel {
                 min_size: None,
             },
         );
+        if self.is_tag_mode(target_mon) {
+            let tag_num = (ws_idx + 1) as u8;
+            if let Some(mask) = TagMask::single(tag_num)
+                && let Some(ts) = self.monitors[target_mon].tag_state.as_mut()
+            {
+                ts.window_tags.entry(window).or_insert(mask);
+            }
+            let view_info = self.monitors[target_mon]
+                .tag_state
+                .as_ref()
+                .map(|ts| (ts.view_mask, ts.primary_tag, ts.saved_primary.is_some()));
+            if let Some((view_mask, primary_tag, is_multi)) = view_info {
+                if is_multi {
+                    self.reconcile_canonical_tag(target_mon, tag_num, false);
+                    if view_mask.contains(tag_num)
+                        && ws_idx != self.monitors[target_mon].active_workspace
+                    {
+                        let _ = self.apply_tag_view(target_mon, view_mask, primary_tag, false);
+                        if follow {
+                            let active_ws = self.monitors[target_mon].active_workspace;
+                            let ws = &mut self.monitors[target_mon].workspaces[active_ws];
+                            ws.select_member(window);
+                            ws.set_focus(Some(window));
+                            if ws.mode == LayoutMode::Dwindle {
+                                let _ = ws.dwindle.set_focus(window);
+                            }
+                        }
+                    }
+                }
+                self.sync_managed_workspaces(target_mon);
+            }
+        }
         self.collapse_trailing_empty(target_mon);
         self.sync_focus_mru();
         Ok(())
@@ -1038,16 +1097,21 @@ impl WorkspaceModel {
         self.focus_mru.retain(|&w| w != id);
         let was_in_special = self.scratchpad.is_in_special(id);
         self.scratchpad.forget(id);
-        let ws_idx = (managed.workspace - 1) as usize;
-        if !was_in_special
-            && let Some(mon) = self.monitors.get_mut(managed.monitor)
-            && let Some(ws) = mon.workspaces.get_mut(ws_idx)
-        {
-            ws.remove_tiled(id);
-            ws.floating.retain(|&w| w != id);
-            ws.forget_fullscreen(id);
-            ws.recent_focus.retain(|&w| w != id);
-            ws.ensure_focus();
+        if !was_in_special {
+            if self.is_tag_mode(managed.monitor) {
+                self.remove_window_from_all_tags(managed.monitor, id);
+            } else {
+                let ws_idx = (managed.workspace - 1) as usize;
+                if let Some(mon) = self.monitors.get_mut(managed.monitor)
+                    && let Some(ws) = mon.workspaces.get_mut(ws_idx)
+                {
+                    ws.remove_tiled(id);
+                    ws.floating.retain(|&w| w != id);
+                    ws.forget_fullscreen(id);
+                    ws.recent_focus.retain(|&w| w != id);
+                    ws.ensure_focus();
+                }
+            }
         }
         self.collapse_trailing_empty(managed.monitor);
         self.sync_focus_mru();

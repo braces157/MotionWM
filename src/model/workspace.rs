@@ -411,6 +411,15 @@ impl WorkspaceModel {
         ws.preselect = None;
         ws.pre_monocle = None;
         ws.mode = mode;
+        if let Some(ref mut ts) = m.tag_state
+            && let Some((saved_idx, ref mut saved_ws)) = ts.saved_primary
+            && saved_idx == i
+        {
+            saved_ws.layout_source = LayoutSource::Default;
+            saved_ws.preselect = None;
+            saved_ws.pre_monocle = None;
+            saved_ws.mode = mode;
+        }
     }
 
     /// Every workspace gets the layout that the rules want for it, and strips scroll to where

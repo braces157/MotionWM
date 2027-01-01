@@ -232,6 +232,9 @@ fn a_rule_that_needs_the_number_of_a_workspace_changes_the_layout() {
     assert!(!changes_layout(&floats, &routed, 1), "no such display");
     let gaps = config("[gaps]\ninner_logical_px = 3");
     assert!(changes_layout(&none, &gaps, 2));
+    let tag_a = config("[layout]\nstyle = \"tags\"\n[[tag_rules]]\ntag = 1\nmode = \"scrolling\"");
+    let tag_b = config("[layout]\nstyle = \"tags\"\n[[tag_rules]]\ntag = 1\nmode = \"deck\"");
+    assert!(changes_layout(&tag_a, &tag_b, 2));
 }
 
 #[test]

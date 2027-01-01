@@ -1,7 +1,7 @@
 use crate::layout::{Direction, Rect, ResizeAxis, WindowId};
 use crate::model::{
-    ColumnChange, HandleFingerprint, LayoutMode, ModelError, ModelTransition, WorkspaceModel,
-    diff_visibility,
+    ColumnChange, HandleFingerprint, LayoutMode, ModelError, ModelTransition, TagMask,
+    WorkspaceModel, diff_visibility,
 };
 
 /// Which monitor a direct monitor command targets.
@@ -41,6 +41,13 @@ pub enum ManagerCommand {
         handle: HandleFingerprint,
         monitor: usize,
         workspace: u8,
+    },
+    /// Route a newly discovered window to one or more tags in `style = "tags"`.
+    RouteWindowTags {
+        window: WindowId,
+        handle: HandleFingerprint,
+        monitor: usize,
+        tags: TagMask,
     },
     Stack(Direction),
     CycleStack {
@@ -134,6 +141,34 @@ pub enum ManagerCommand {
         monitor: Option<usize>,
         forward: bool,
     },
+    /// View exclusively `tag` (`1..=10`) on the target monitor (`style = "tags"`).
+    ViewTag {
+        monitor: Option<usize>,
+        tag: u8,
+    },
+    /// View all tags simultaneously on the target monitor (`style = "tags"`).
+    ViewAllTags {
+        monitor: Option<usize>,
+    },
+    /// Toggle `tag` in/out of the viewed tag bitmask without leaving zero tags viewed.
+    ToggleViewTag {
+        monitor: Option<usize>,
+        tag: u8,
+    },
+    /// Assign the focused window exclusively to `tag` without following (`style = "tags"`).
+    SetWindowTag {
+        monitor: Option<usize>,
+        tag: u8,
+    },
+    /// Assign the focused window to all tags on its monitor (`style = "tags"`).
+    SetWindowAllTags,
+    /// Toggle `tag` on `window` (or focused window) without leaving zero tags assigned.
+    ToggleWindowTag {
+        window: Option<WindowId>,
+        tag: u8,
+    },
+    /// Toggle back to the previously viewed tag bitmask on the focused monitor.
+    RecentTagView,
     /// Atomic move-and-follow: moves window and follows focus in one generation.
     MoveAndFollow {
         window: Option<WindowId>,
@@ -312,19 +347,63 @@ impl ManagerCommand {
     }
 
     /// A native foreground change can select an exact window on an inactive workspace.
+    /// In `style = "tags"`, returns `Some` only for *disjoint* tag switches (triggering a
+    /// workspace slide); overlapping tag toggles (`{1} <-> {1, 2}`) return `None` so they
+    /// animate as smooth in-place reflows.
     pub fn workspace_switch(self, model: &WorkspaceModel) -> Option<(usize, u8)> {
+        let tag_disjoint = |monitor: usize, target_mask: TagMask, target_primary: u8| {
+            let cur = model.tag_view_mask(monitor)?;
+            (!cur.intersects(target_mask)).then_some((monitor, target_primary))
+        };
         match self {
-            Self::RecentWorkspace => model
-                .recent_workspace()
-                .map(|n| (model.focused_monitor(), n)),
-            Self::SwitchWorkspace { monitor, workspace } => Some((
-                monitor.unwrap_or_else(|| model.focused_monitor()),
-                workspace,
-            )),
+            Self::RecentWorkspace => {
+                let mon = model.focused_monitor();
+                if model.is_tag_mode(mon) {
+                    let (prev_mask, prev_primary) = model.prev_tag_view(mon)?;
+                    tag_disjoint(mon, prev_mask, prev_primary)
+                } else {
+                    model.recent_workspace().map(|n| (mon, n))
+                }
+            }
+            Self::RecentTagView => {
+                let mon = model.focused_monitor();
+                if model.is_tag_mode(mon) {
+                    let (prev_mask, prev_primary) = model.prev_tag_view(mon)?;
+                    tag_disjoint(mon, prev_mask, prev_primary)
+                } else {
+                    model.recent_workspace().map(|n| (mon, n))
+                }
+            }
+            Self::SwitchWorkspace { monitor, workspace } => {
+                let mon = monitor.unwrap_or_else(|| model.focused_monitor());
+                if model.is_tag_mode(mon) {
+                    tag_disjoint(mon, TagMask::single(workspace)?, workspace)
+                } else {
+                    Some((mon, workspace))
+                }
+            }
+            Self::ViewTag { monitor, tag } => {
+                let mon = monitor.unwrap_or_else(|| model.focused_monitor());
+                if model.is_tag_mode(mon) {
+                    tag_disjoint(mon, TagMask::single(tag)?, tag)
+                } else {
+                    Some((mon, tag))
+                }
+            }
+            Self::ViewAllTags { .. } | Self::ToggleViewTag { .. } => None,
             Self::FocusWindow { window } => {
                 let win = model.window(window)?;
-                (model.active_workspace(win.monitor)? != win.workspace)
-                    .then_some((win.monitor, win.workspace))
+                if model.is_tag_mode(win.monitor) {
+                    if model.is_pinned(window) {
+                        return None;
+                    }
+                    let tags = model.window_tags(window)?;
+                    let target = tags.first_tag();
+                    tag_disjoint(win.monitor, tags, target)
+                } else {
+                    (model.active_workspace(win.monitor)? != win.workspace)
+                        .then_some((win.monitor, win.workspace))
+                }
             }
             _ => None,
         }
@@ -385,9 +464,32 @@ impl CommandDispatcher {
                 model.float_refusing_window(window, actual);
             }
             ManagerCommand::RecentWorkspace => {
-                if let Some(n) = model.recent_workspace() {
+                if model.is_tag_mode(model.focused_monitor()) {
+                    model.recent_tag_view()?;
+                } else if let Some(n) = model.recent_workspace() {
                     model.switch_workspace(None, n)?;
                 }
+            }
+            ManagerCommand::ViewTag { monitor, tag } => {
+                model.view_tag(monitor, tag)?;
+            }
+            ManagerCommand::ViewAllTags { monitor } => {
+                model.view_all_tags(monitor)?;
+            }
+            ManagerCommand::ToggleViewTag { monitor, tag } => {
+                model.toggle_view_tag(monitor, tag)?;
+            }
+            ManagerCommand::SetWindowTag { monitor, tag } => {
+                model.set_window_tag(monitor, tag)?;
+            }
+            ManagerCommand::SetWindowAllTags => {
+                model.set_window_all_tags()?;
+            }
+            ManagerCommand::ToggleWindowTag { window, tag } => {
+                model.toggle_window_tag(window, tag)?;
+            }
+            ManagerCommand::RecentTagView => {
+                model.recent_tag_view()?;
             }
             ManagerCommand::SendToWorkspace { monitor, workspace } => {
                 model.move_to(None, monitor, workspace, false)?
@@ -405,6 +507,12 @@ impl CommandDispatcher {
                 None,
                 false,
             )?,
+            ManagerCommand::RouteWindowTags {
+                window,
+                handle,
+                monitor,
+                tags,
+            } => model.open_with_tags(window, Some(handle), Some(monitor), tags, None, false)?,
             ManagerCommand::Stack(_)
             | ManagerCommand::Unstack
             | ManagerCommand::Column(_)
@@ -662,7 +770,8 @@ impl CommandDispatcher {
         let mut after = Vec::new();
         model.collect_visible_placements(&mut after);
         let mut visibility_changes = diff_visibility(&before, &after);
-        if let ManagerCommand::RouteWindow { window, .. } = command
+        if let ManagerCommand::RouteWindow { window, .. }
+        | ManagerCommand::RouteWindowTags { window, .. } = command
             && !after.iter().any(|p| p.window == window)
         {
             use crate::layout::{Visibility, VisibilityChange};

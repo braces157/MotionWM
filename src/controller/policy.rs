@@ -65,13 +65,20 @@ impl FocusPolicy {
             | MoveWorkspace { .. }
             | RecentWorkspace
             | SendToWorkspace { .. }
+            | ViewTag { .. }
+            | ViewAllTags { .. }
+            | ToggleViewTag { .. }
+            | SetWindowTag { .. }
+            | SetWindowAllTags
+            | ToggleWindowTag { .. }
+            | RecentTagView
             | ToggleScratchpad { .. }
             | MoveToScratchpad
             | CycleScratchpad { .. }
             | BindScratchpad { .. }
             | ToggleSpecialWorkspace
             | MoveToSpecialWorkspace => Self::Workspace,
-            RouteWindow { handle, .. } => Self::Route(handle.hwnd),
+            RouteWindow { handle, .. } | RouteWindowTags { handle, .. } => Self::Route(handle.hwnd),
             CycleStack { .. } | MoveAndFollow { .. } | DropOnWorkspace { .. } => Self::Follow,
             Stack(_) | Unstack | FocusWindow { .. } => Self::Explicit,
             FocusDirection { .. }

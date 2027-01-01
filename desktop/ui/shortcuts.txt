@@ -10,26 +10,26 @@ niri | Win+Shift+Up | move --direction up | Move the window up
 niri | Win+Shift+Down | move --direction down | Move the window down
 niri | Win+Alt+Left | stack --direction left | Into the column on the left, or out of this one
 niri | Win+Alt+Right | stack --direction right | Into the column on the right, or out of this one
-hyprland | Win+Left | move --direction left | Move the window left
-hyprland | Win+Right | move --direction right | Move the window right
-hyprland | Win+Up | move --direction up | Move the window up
-hyprland | Win+Down | move --direction down | Move the window down
-hyprland | Win+Shift+Left | swap --direction left | Swap with the window on the left
-hyprland | Win+Shift+Right | swap --direction right | Swap with the window on the right
-hyprland | Win+Shift+Up | swap --direction up | Swap with the window above
-hyprland | Win+Shift+Down | swap --direction down | Swap with the window below
-hyprland | Win+H | focus --direction left | Go to the window on the left
-hyprland | Win+L | focus --direction right | Go to the window on the right
-hyprland | Win+K | focus --direction up | Go to the window above
-hyprland | Win+J | focus --direction down | Go to the window below
-hyprland | Win+] | layout next | Next layout
-hyprland | Win+[ | layout previous | Previous layout
-hyprland | Alt+X | toggle-tiling-direction | Columns or rows
-hyprland | Win+Alt+S | layout scrolling | Scrolling columns
-hyprland | Win+Alt+D | layout deck | Deck layout (master and card stack)
-hyprland | Win+Alt+M | toggle-monocle | Monocle mode, and back
-hyprland | Win+Alt+Left | stack --direction left | Group with the window on the left
-hyprland | Win+Alt+Right | stack --direction right | Group with the window on the right
+hyprland,tags | Win+Left | move --direction left | Move the window left
+hyprland,tags | Win+Right | move --direction right | Move the window right
+hyprland,tags | Win+Up | move --direction up | Move the window up
+hyprland,tags | Win+Down | move --direction down | Move the window down
+hyprland,tags | Win+Shift+Left | swap --direction left | Swap with the window on the left
+hyprland,tags | Win+Shift+Right | swap --direction right | Swap with the window on the right
+hyprland,tags | Win+Shift+Up | swap --direction up | Swap with the window above
+hyprland,tags | Win+Shift+Down | swap --direction down | Swap with the window below
+hyprland,tags | Win+H | focus --direction left | Go to the window on the left
+hyprland,tags | Win+L | focus --direction right | Go to the window on the right
+hyprland,tags | Win+K | focus --direction up | Go to the window above
+hyprland,tags | Win+J | focus --direction down | Go to the window below
+hyprland,tags | Win+] | layout next | Next layout
+hyprland,tags | Win+[ | layout previous | Previous layout
+hyprland,tags | Alt+X | toggle-tiling-direction | Columns or rows
+hyprland,tags | Win+Alt+S | layout scrolling | Scrolling columns
+hyprland,tags | Win+Alt+D | layout deck | Deck layout (master and card stack)
+hyprland,tags | Win+Alt+M | toggle-monocle | Monocle mode, and back
+hyprland,tags | Win+Alt+Left | stack --direction left | Group with the window on the left
+hyprland,tags | Win+Alt+Right | stack --direction right | Group with the window on the right
 both | Win+Alt+Up | stack --direction up | Group with the window above
 both | Win+Alt+Down | stack --direction down | Group with the window below
 both | Win+Alt+] | cycle-stack next | Next window of the group
@@ -51,7 +51,28 @@ both | Win+Shift+PageDown | move --next-workspace | Take the window to the next 
 both | Win+Shift+PageUp | move --prev-workspace | Take the window to the previous workspace
 both | Win+Alt+PageDown | send --next-workspace | Send the window to the next workspace
 both | Win+Alt+PageUp | send --prev-workspace | Send the window to the previous workspace
-both | Win+Backspace | focus --recent-workspace | Back to the last workspace
+hyprland,niri | Win+Backspace | focus --recent-workspace | Back to the last workspace
+tags | Win+Backspace | recent-tag-view | Toggle between the last two tag views
+tags | Win+0 | view-all-tags | View all tags at once
+tags | Win+Shift+0 | set-window-all-tags | Show the focused window on all tags
+tags | Win+Ctrl+1 | toggle-view-tag 1 | Toggle tag 1 in the current view
+tags | Win+Ctrl+2 | toggle-view-tag 2 | Toggle tag 2 in the current view
+tags | Win+Ctrl+3 | toggle-view-tag 3 | Toggle tag 3 in the current view
+tags | Win+Ctrl+4 | toggle-view-tag 4 | Toggle tag 4 in the current view
+tags | Win+Ctrl+5 | toggle-view-tag 5 | Toggle tag 5 in the current view
+tags | Win+Ctrl+6 | toggle-view-tag 6 | Toggle tag 6 in the current view
+tags | Win+Ctrl+7 | toggle-view-tag 7 | Toggle tag 7 in the current view
+tags | Win+Ctrl+8 | toggle-view-tag 8 | Toggle tag 8 in the current view
+tags | Win+Ctrl+9 | toggle-view-tag 9 | Toggle tag 9 in the current view
+tags | Win+Ctrl+Shift+1 | toggle-window-tag 1 | Toggle tag 1 on the focused window
+tags | Win+Ctrl+Shift+2 | toggle-window-tag 2 | Toggle tag 2 on the focused window
+tags | Win+Ctrl+Shift+3 | toggle-window-tag 3 | Toggle tag 3 on the focused window
+tags | Win+Ctrl+Shift+4 | toggle-window-tag 4 | Toggle tag 4 on the focused window
+tags | Win+Ctrl+Shift+5 | toggle-window-tag 5 | Toggle tag 5 on the focused window
+tags | Win+Ctrl+Shift+6 | toggle-window-tag 6 | Toggle tag 6 on the focused window
+tags | Win+Ctrl+Shift+7 | toggle-window-tag 7 | Toggle tag 7 on the focused window
+tags | Win+Ctrl+Shift+8 | toggle-window-tag 8 | Toggle tag 8 on the focused window
+tags | Win+Ctrl+Shift+9 | toggle-window-tag 9 | Toggle tag 9 on the focused window
 both | Win+O | toggle-overview | Show all workspaces
 both | Alt+J | jump-window | Jump directly to any visible window with labels
 both | Alt+W | switcher --next | Open or step forward in the live App Switcher

@@ -240,13 +240,18 @@ impl LiveSession {
     /// their places, and an edge would jump to where it was before.
     pub(super) fn take_along(&mut self, command: ManagerCommand, now_ns: u64) -> ManagerCommand {
         match (self.end_drags(now_ns), command) {
-            (Some(window), ManagerCommand::SwitchWorkspace { monitor, workspace }) => {
-                ManagerCommand::MoveAndFollow {
-                    window: Some(window),
+            (Some(window), ManagerCommand::SwitchWorkspace { monitor, workspace })
+            | (
+                Some(window),
+                ManagerCommand::ViewTag {
                     monitor,
-                    workspace,
-                }
-            }
+                    tag: workspace,
+                },
+            ) => ManagerCommand::MoveAndFollow {
+                window: Some(window),
+                monitor,
+                workspace,
+            },
             _ => command,
         }
     }

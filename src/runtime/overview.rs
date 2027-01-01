@@ -19,6 +19,50 @@ const LOOK: Duration = Duration::from_millis(100);
 /// Windows does not tell when a picture of it has got a new frame.
 const FRAME_MS: u32 = 8;
 
+/// How long to ignore transient OS foreground handoffs after a window closes in overview.
+const CLOSE_GRACE: Duration = Duration::from_millis(600);
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub(super) enum OverviewExit {
+    /// User explicitly activated a window or workspace from overview (click or jump label).
+    Activate,
+    /// User dismissed overview via Enter, Esc, ToggleOverview, or clicking empty background.
+    Dismiss,
+    /// Overview stepped aside for an external app, newly opened window, or app switcher.
+    Yield,
+}
+
+/// Where the pointer goes when leaving workspace overview with `mouse_follows_focus` enabled.
+/// Explicit activation (click / jump) always recenters onto the focused window's full-size rect;
+/// dismissal (Enter / Esc / ToggleOverview) recenters only if focus or placement changed while
+/// in overview; yielding to an external app or switcher never steals the pointer.
+pub(super) fn overview_exit_cursor_target(
+    follow: CursorFollow,
+    exit: OverviewExit,
+    entered_focus: Option<WindowId>,
+    entered_place: Option<Rect>,
+    current_focus: Option<WindowId>,
+    current_place: Option<Rect>,
+) -> Option<(i32, i32)> {
+    if !follow.mouse_follows_focus || follow.mouse_pressed || follow.paused {
+        return None;
+    }
+    let should_recenter = match exit {
+        OverviewExit::Activate => true,
+        OverviewExit::Dismiss => current_focus != entered_focus || current_place != entered_place,
+        OverviewExit::Yield => false,
+    };
+    if !should_recenter {
+        return None;
+    }
+    let _ = current_focus?;
+    let rect = current_place?;
+    Some((
+        (rect.center_x_2x() / 2) as i32,
+        (rect.center_y_2x() / 2) as i32,
+    ))
+}
+
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
 enum Phase {
     #[default]
@@ -38,11 +82,32 @@ pub(super) struct Overview {
     /// The window that the mouse takes along.
     held: Option<Held>,
     looked_at: Option<Instant>,
+    /// Focused window and placement when overview opened.
+    entered_focus: Option<WindowId>,
+    entered_place: Option<Rect>,
+    /// Suppresses accidental overview exits from Windows' foreground handoff while a window
+    /// closes inside overview.
+    closing_grace_until: Option<Instant>,
 }
 
 impl Overview {
     pub(super) fn is_open(&self) -> bool {
         self.phase == Phase::Open
+    }
+
+    pub(super) fn note_closing(&mut self) {
+        self.closing_grace_until = Some(Instant::now() + CLOSE_GRACE);
+    }
+
+    pub(super) fn is_closing_grace_active(&self) -> bool {
+        self.closing_grace_until
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    pub(super) fn forget_held(&mut self, window: WindowId) {
+        if self.held.is_some_and(|held| held.pane.window == window) {
+            self.held = None;
+        }
     }
 
     /// Whether it still covers the displays.
@@ -123,7 +188,7 @@ impl LiveSession {
 
     pub(super) fn toggle_overview(&mut self, now_ns: u64) {
         if self.overview.is_open() {
-            self.leave_overview();
+            self.leave_overview_for(OverviewExit::Dismiss);
         } else {
             self.enter_overview(now_ns);
         }
@@ -153,6 +218,10 @@ impl LiveSession {
             return;
         }
         self.overview.phase = Phase::Open;
+        self.overview.entered_focus = self.controller.model().focused_window();
+        self.overview.entered_place =
+            focused_place(self.controller.model(), self.overview.entered_focus);
+        self.overview.closing_grace_until = None;
         self.lower_floats();
         let _ = take_touches();
         self.controller.set_motion(MotionSection {
@@ -163,17 +232,67 @@ impl LiveSession {
         self.sync_overview_jump(false);
     }
 
-    pub(super) fn leave_overview(&mut self) {
+    pub(super) fn leave_overview_for(&mut self, exit: OverviewExit) {
         if !self.overview.is_open() {
             return;
         }
+        let entered_focus = self.overview.entered_focus;
+        let entered_place = self.overview.entered_place;
         self.cancel_jump();
         self.overview.pressed = None;
         self.overview.held = None;
+        self.overview.closing_grace_until = None;
         self.follow_overview();
         self.renderer.close_overview(ns(ZOOM));
         self.overview.phase = Phase::Closing;
         KeyboardHookGuard::set_in_overview(false);
+
+        let current_focus = self.controller.model().focused_window();
+        let current_place = focused_place(self.controller.model(), current_focus);
+        if let Some((x, y)) = overview_exit_cursor_target(
+            CursorFollow {
+                mouse_follows_focus: self.config.layout.mouse_follows_focus,
+                mouse_pressed: mouse_pressed(),
+                paused: self.controller.model().is_paused(),
+                overview_shown: false,
+            },
+            exit,
+            entered_focus,
+            entered_place,
+            current_focus,
+            current_place,
+        ) {
+            let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::SetCursorPos(x, y) };
+            let _ = take_mouse_moved();
+            self.focus.hover.clear();
+            self.focus.hover_dirty = false;
+        }
+    }
+
+    /// Returns a focused/last-foreground managed HWND that is already destroyed or hidden by its
+    /// app so `sync_foreground` can unmanage it cleanly without mistaking Windows' teardown
+    /// foreground handoff for an external app activation.
+    pub(super) fn overview_closed_focused_hwnd(&self) -> Option<isize> {
+        let mut candidates = [None; 2];
+        let mut len = 0;
+        if let Some(id) = self.controller.model().focused_window()
+            && let Some(&hwnd) = self.windows.hwnd_by_win.get(&id)
+        {
+            candidates[len] = Some(hwnd);
+            len += 1;
+        }
+        if let Some(hwnd) = self.focus.last_foreground
+            && candidates[..len] != [Some(hwnd)]
+        {
+            candidates[len] = Some(hwnd);
+            len += 1;
+        }
+        candidates[..len].iter().flatten().copied().find(|&hwnd| {
+            self.windows.by_hwnd.get(&hwnd).is_some_and(|meta| {
+                !self.controller.backend().is_window_valid(meta.fingerprint)
+                    || self.controller.should_unmanage_hidden(meta.fingerprint)
+            })
+        })
     }
 
     /// Another window has come to the front, and that was no command. Its user cannot see it
@@ -187,8 +306,12 @@ impl LiveSession {
         let app = app.and_then(|hwnd| self.windows.by_hwnd.get(&hwnd));
         let focused = self.controller.model().focused_window();
         if app.is_none_or(|app| focused != Some(app.window_id)) {
-            if self.overview.is_open() {
-                self.leave_overview();
+            if self.overview.is_open()
+                && !(self.overview.is_closing_grace_active()
+                    && (app.is_some()
+                        || foreground.is_some_and(crate::win32::taskbar::is_taskbar_window)))
+            {
+                self.leave_overview_for(OverviewExit::Yield);
             }
             if self.jump.is_desktop_active() {
                 self.cancel_jump();
@@ -273,7 +396,7 @@ impl LiveSession {
             return;
         }
         if KeyboardHookGuard::has_left_overview() {
-            self.leave_overview();
+            self.leave_overview_for(OverviewExit::Dismiss);
         }
         for touch in take_touches() {
             self.touch_overview(touch, now_ns);
@@ -413,10 +536,14 @@ impl LiveSession {
             }),
             (None, None) => None,
         };
-        if let Some(command) = command {
-            self.execute_and_animate(command, now_ns);
-        }
-        self.leave_overview();
+        let exit = if let Some(command) = command
+            && self.execute_and_animate(command, now_ns)
+        {
+            OverviewExit::Activate
+        } else {
+            OverviewExit::Dismiss
+        };
+        self.leave_overview_for(exit);
     }
 }
 
@@ -520,5 +647,188 @@ mod tests {
         session.execute_and_animate(ManagerCommand::TogglePause, now);
         session.toggle_overview(now);
         assert!(!session.overview.is_shown());
+    }
+
+    #[test]
+    fn overview_exit_recenters_cursor_when_activated_or_changed() {
+        let follow = CursorFollow {
+            mouse_follows_focus: true,
+            mouse_pressed: false,
+            paused: false,
+            overview_shown: false,
+        };
+        let r1 = Rect::new(0, 0, 800, 600);
+        let r2 = Rect::new(800, 0, 800, 600);
+        let center = |r: Rect| ((r.center_x_2x() / 2) as i32, (r.center_y_2x() / 2) as i32);
+
+        // Explicit click/jump activation recenters even if the same window stayed focused
+        // (because the mouse clicked a scaled overview thumbnail).
+        assert_eq!(
+            overview_exit_cursor_target(
+                follow,
+                OverviewExit::Activate,
+                Some(WindowId(1)),
+                Some(r1),
+                Some(WindowId(1)),
+                Some(r1),
+            ),
+            Some(center(r1))
+        );
+        assert_eq!(
+            overview_exit_cursor_target(
+                follow,
+                OverviewExit::Activate,
+                Some(WindowId(1)),
+                Some(r1),
+                Some(WindowId(2)),
+                Some(r2),
+            ),
+            Some(center(r2))
+        );
+        // Empty workspace has no window to recenter onto.
+        assert_eq!(
+            overview_exit_cursor_target(
+                follow,
+                OverviewExit::Activate,
+                Some(WindowId(1)),
+                Some(r1),
+                None,
+                None,
+            ),
+            None
+        );
+
+        // Dismissing (Enter / Esc / Win+O) recenters when focus or placement changed in overview,
+        // and leaves the pointer alone on an unchanged cancel.
+        assert_eq!(
+            overview_exit_cursor_target(
+                follow,
+                OverviewExit::Dismiss,
+                Some(WindowId(1)),
+                Some(r1),
+                Some(WindowId(1)),
+                Some(r1),
+            ),
+            None
+        );
+        assert_eq!(
+            overview_exit_cursor_target(
+                follow,
+                OverviewExit::Dismiss,
+                Some(WindowId(1)),
+                Some(r1),
+                Some(WindowId(2)),
+                Some(r2),
+            ),
+            Some(center(r2))
+        );
+        assert_eq!(
+            overview_exit_cursor_target(
+                follow,
+                OverviewExit::Dismiss,
+                Some(WindowId(1)),
+                Some(r1),
+                Some(WindowId(1)),
+                Some(r2),
+            ),
+            Some(center(r2))
+        );
+
+        // Yielding to an external app / switcher never steals the pointer.
+        assert_eq!(
+            overview_exit_cursor_target(
+                follow,
+                OverviewExit::Yield,
+                Some(WindowId(1)),
+                Some(r1),
+                Some(WindowId(2)),
+                Some(r2),
+            ),
+            None
+        );
+
+        // Respects mouse_follows_focus = false, mouse_pressed, and paused.
+        for blocked in [
+            CursorFollow {
+                mouse_follows_focus: false,
+                ..follow
+            },
+            CursorFollow {
+                mouse_pressed: true,
+                ..follow
+            },
+            CursorFollow {
+                paused: true,
+                ..follow
+            },
+        ] {
+            assert_eq!(
+                overview_exit_cursor_target(
+                    blocked,
+                    OverviewExit::Activate,
+                    Some(WindowId(1)),
+                    Some(r1),
+                    Some(WindowId(2)),
+                    Some(r2),
+                ),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn closing_windows_in_overview_keeps_overview_open() {
+        let (mut session, mut apps) = desk(16, 3);
+        let stranger = App::normal(apps[0].rect());
+        session.overview.phase = Phase::Open;
+        let first_id = session.windows.by_hwnd[&apps[0].id()].window_id;
+        let second_id = session.windows.by_hwnd[&apps[1].id()].window_id;
+        let third_id = session.windows.by_hwnd[&apps[2].id()].window_id;
+        assert_eq!(session.controller.model().focused_window(), Some(third_id));
+
+        // 1. Destroy the focused window BEFORE system_events runs (simulating OS foreground
+        // handoff to a surviving window before WindowDestroyed is processed).
+        let closed_hwnd = apps[2].id();
+        drop(apps.pop().unwrap());
+        let now = session.now();
+        let _ = session.sync_foreground(now);
+        assert!(
+            session.overview.is_open(),
+            "closing a window in overview must keep overview open"
+        );
+        assert!(!session.windows.by_hwnd.contains_key(&closed_hwnd));
+        assert_eq!(session.controller.model().focused_window(), Some(second_id));
+        assert!(session.overview.is_closing_grace_active());
+
+        // 2. While close grace is active, an OS handoff to a DIFFERENT managed window keeps
+        // overview open, while an unmanaged stranger app still makes overview step aside.
+        assert_ne!(session.controller.model().focused_window(), Some(first_id));
+        session.make_way_for(Some(apps[0].id()));
+        assert!(
+            session.overview.is_open(),
+            "managed-window foreground handoff during close grace must keep overview open"
+        );
+        session.make_way_for(Some(stranger.id()));
+        let is_lost = session.controller.backend().is_keyboard_lost();
+        assert_eq!(session.overview.is_open(), is_lost);
+
+        // 3. Re-open overview and close the remaining windows until the workspace is empty ->
+        // overview must stay open even on an empty workspace.
+        session.overview.phase = Phase::Open;
+        drop(apps.pop().unwrap());
+        let now = session.now();
+        let _ = session.sync_foreground(now);
+        assert!(session.overview.is_open());
+        assert_eq!(session.controller.model().focused_window(), Some(first_id));
+
+        drop(apps.pop().unwrap());
+        let now = session.now();
+        let _ = session.sync_foreground(now);
+        assert!(
+            session.overview.is_open(),
+            "closing the last window on a workspace in overview must keep overview open"
+        );
+        assert_eq!(session.controller.model().focused_window(), None);
+        session.overview.phase = Phase::Closed;
     }
 }

@@ -133,6 +133,7 @@ pub mod live {
     mod switcher;
 
     use events::*;
+    use overview::OverviewExit;
     use reload::*;
     pub use session::run_live_session;
     use session::*;
@@ -599,7 +600,17 @@ pub mod live {
             let now_ms = now_ns / 1_000_000;
             // Alt+Tab can reveal a shell-cloaked HWND before the workspace changes.
             // Ignore stale foreground handles during our own focus transition grace window.
-            let foreground = self.controller.backend().foreground_hwnd();
+            let mut foreground = self.controller.backend().foreground_hwnd();
+            if self.overview.is_open() {
+                let mut closed_any = false;
+                while let Some(closing_hwnd) = self.overview_closed_focused_hwnd() {
+                    self.unmanage_window(closing_hwnd, false, now_ns);
+                    closed_any = true;
+                }
+                if closed_any {
+                    foreground = self.controller.backend().foreground_hwnd();
+                }
+            }
             if foreground != self.focus.last_foreground {
                 self.note_foreground_uipi(foreground);
                 self.check_floats(now_ms);
@@ -688,12 +699,19 @@ pub mod live {
                         || self.controller.recovery().contains(meta.fingerprint))
                     && self.controller.backend().is_revealed(meta.fingerprint)
                 {
-                    let window = meta.window_id;
-                    if mouse_pressed() {
-                        self.hold_strip_of(window);
+                    if self.overview.is_open() && self.overview.is_closing_grace_active() {
+                        // A window in overview just closed or is mid-teardown; Windows'
+                        // automatic Z-order handoff to another managed window must not
+                        // hijack focus or exit overview.
+                        self.set_last_foreground(foreground);
+                    } else {
+                        let window = meta.window_id;
+                        if mouse_pressed() {
+                            self.hold_strip_of(window);
+                        }
+                        self.execute_and_animate(ManagerCommand::FocusWindow { window }, now_ns);
+                        self.leave_overview_for(OverviewExit::Yield);
                     }
-                    self.execute_and_animate(ManagerCommand::FocusWindow { window }, now_ns);
-                    self.leave_overview();
                 } else {
                     if foreground != self.focus.last_foreground {
                         self.make_way_for(foreground);

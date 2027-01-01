@@ -1150,14 +1150,26 @@ impl LiveSession {
         if matches!(command, ManagerCommand::CloseWindow { window: None }) {
             self.clear_hover_highlight(now_ns / 1_000_000);
             // A close request can be declined, e.g. by an unsaved document.
-            if !self.controller.model().is_paused()
-                && let Some(hwnd) = self.controller.backend().foreground_hwnd()
-                && let Some(meta) = self.windows.by_hwnd.get(&hwnd)
-                && self.controller.backend().is_window_valid(meta.fingerprint)
-            {
-                let _ = unsafe {
-                    PostMessageW(Some(HWND(hwnd as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0))
+            if !self.controller.model().is_paused() {
+                let target_hwnd = if self.overview.is_open() {
+                    self.controller
+                        .model()
+                        .focused_window()
+                        .and_then(|id| self.windows.hwnd_by_win.get(&id).copied())
+                } else {
+                    self.controller.backend().foreground_hwnd()
                 };
+                if let Some(hwnd) = target_hwnd
+                    && let Some(meta) = self.windows.by_hwnd.get(&hwnd)
+                    && self.controller.backend().is_window_valid(meta.fingerprint)
+                {
+                    if self.overview.is_open() {
+                        self.overview.note_closing();
+                    }
+                    let _ = unsafe {
+                        PostMessageW(Some(HWND(hwnd as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0))
+                    };
+                }
             }
             return true;
         }
@@ -1169,6 +1181,9 @@ impl LiveSession {
                     if let Some(meta) = self.windows.get(id)
                         && self.controller.backend().is_window_valid(meta.fingerprint)
                     {
+                        if self.overview.is_open() {
+                            self.overview.note_closing();
+                        }
                         let _ = unsafe {
                             PostMessageW(
                                 Some(HWND(meta.fingerprint.hwnd as *mut _)),
@@ -1286,6 +1301,13 @@ impl LiveSession {
                 target_win,
                 now_ns / 1_000_000,
             ));
+        }
+        if self.overview.is_open()
+            && matches!(command, ManagerCommand::CloseWindow { .. })
+            && transition.focused_window_before.is_some()
+            && transition.focused_window_after.is_none()
+        {
+            self.controller.backend_mut().focus_desktop();
         }
         let current_fg = self.controller.backend().foreground_hwnd();
         self.set_last_foreground(current_fg);

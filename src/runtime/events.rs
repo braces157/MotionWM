@@ -211,9 +211,15 @@ impl LiveSession {
                 .unwrap_or(self.config.motion.close_style)
         };
         let use_close_anim = !restore_decorations
+            && !self.overview.is_shown()
             && self.config.motion.is_on()
             && self.config.motion.close_ms > 0
             && close_style != crate::config::AnimationStyle::None;
+
+        if self.overview.is_open() {
+            self.overview.note_closing();
+        }
+        self.overview.forget_held(id);
 
         self.focus.decorations.remove(id);
         self.controller.backend_mut().remove_border_overlay(fp);
@@ -718,7 +724,7 @@ impl LiveSession {
             }
             if self.controller.model().focused_window() == Some(win_id) {
                 // The user goes on with this app.
-                self.leave_overview();
+                self.leave_overview_for(OverviewExit::Yield);
             }
         } else {
             self.opening_has_owner(hwnd);
@@ -1154,7 +1160,7 @@ impl LiveSession {
                         );
                     }
                     InputAction::ToggleOverview => self.toggle_overview(now_ns),
-                    InputAction::LeaveOverview => self.leave_overview(),
+                    InputAction::LeaveOverview => self.leave_overview_for(OverviewExit::Dismiss),
                     InputAction::JumpWindow => self.start_jump_window(),
                     InputAction::JumpKey(ch) => self.handle_jump_key(ch, now_ns),
                     InputAction::JumpBackspace => self.handle_jump_backspace(),

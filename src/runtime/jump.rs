@@ -196,9 +196,14 @@ impl LiveSession {
                     .as_ref()
                     .is_some_and(JumpSession::from_overview);
                 self.cancel_jump();
-                self.execute_and_animate(ManagerCommand::FocusWindow { window: target }, now_ns);
+                let ok = self
+                    .execute_and_animate(ManagerCommand::FocusWindow { window: target }, now_ns);
                 if was_overview {
-                    self.leave_overview();
+                    self.leave_overview_for(if ok {
+                        OverviewExit::Activate
+                    } else {
+                        OverviewExit::Dismiss
+                    });
                 }
             }
             JumpStep::Narrowed => {

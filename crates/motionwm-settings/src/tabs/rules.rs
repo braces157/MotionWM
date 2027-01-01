@@ -1,0 +1,702 @@
+//! Window Rules tab: rule presets, live `RuleEngine` tester, reorderable rule list, and inline editor.
+
+use gpui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, div, px};
+use motionwm::config::{AnimationStyle, BackdropStyle};
+use motionwm::model::TagMask;
+use motionwm::rules::{RuleEngine, WindowIdentity, WindowRule, WindowRuleAction};
+
+use crate::app::SettingsApp;
+use crate::theme::Theme;
+use crate::widgets::{
+    BannerKind, btn_danger, btn_ghost, btn_primary, helper_bar, page_head, quiet_list, sec_head,
+    sec_note, segmented_bar, tag_pill, text_input_box, toggle_switch_animated,
+};
+
+fn action_badge(a: WindowRuleAction) -> String {
+    match a {
+        WindowRuleAction::Ignore => "ignore".to_owned(),
+        WindowRuleAction::Float { .. } => "float".to_owned(),
+        WindowRuleAction::Tile => "tile".to_owned(),
+        WindowRuleAction::Route { workspace, .. } => format!("WS {workspace}"),
+        WindowRuleAction::RouteTags { tags, .. } => {
+            let nums: Vec<String> = (1..=10)
+                .filter(|n| tags.contains(*n))
+                .map(|n| n.to_string())
+                .collect();
+            format!("tags {}", nums.join(","))
+        }
+    }
+}
+
+fn rule_summary(r: &WindowRule) -> String {
+    let mut parts = Vec::new();
+    if let Some(v) = &r.process_equals {
+        parts.push(format!("process={v}"));
+    }
+    if let Some(v) = &r.process_prefix {
+        parts.push(format!("process_prefix={v}"));
+    }
+    if let Some(v) = &r.process_contains {
+        parts.push(format!("process_contains={v}"));
+    }
+    if let Some(v) = &r.class_equals {
+        parts.push(format!("class={v}"));
+    }
+    if let Some(v) = &r.title_contains {
+        parts.push(format!("title~{v}"));
+    }
+    if parts.is_empty() {
+        "custom matcher".to_owned()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+fn blank_rule(name: &str) -> WindowRule {
+    WindowRule {
+        patterns: Default::default(),
+        name: name.to_owned(),
+        process_equals: Some("AppName".to_owned()),
+        process_prefix: None,
+        process_contains: None,
+        class_equals: None,
+        class_prefix: None,
+        title_equals: None,
+        title_contains: None,
+        effects: Default::default(),
+        action: WindowRuleAction::Float {
+            centered: true,
+            topmost: true,
+            pinned: false,
+        },
+    }
+}
+
+pub fn render(
+    app: &mut SettingsApp,
+    t: &Theme,
+    window: &mut Window,
+    cx: &mut Context<SettingsApp>,
+) -> AnyElement {
+    let ent = cx.entity();
+    let e_add = ent.clone();
+    let add_btn = btn_primary("r-add", "+ Add rule", false, t, move |_, cx| {
+        e_add.update(cx, |this, cx| {
+            let idx = this.store.config.rules.len();
+            this.store
+                .config
+                .rules
+                .push(blank_rule(&format!("rule-{}", idx + 1)));
+            this.rule_edit_idx = Some(idx);
+            cx.notify();
+        });
+    });
+
+    // ── 6 Beginner 1-Click Presets ──
+    let presets = [
+        ("Discord → WS 3", "discord"),
+        ("Chrome PiP on top", "pip"),
+        ("Spotify WS 4 · no shadow", "spotify"),
+        ("VS Code · Mica glass", "code"),
+        ("Terminal on Tags 1 & 2", "termtags"),
+        ("Ignore Valorant", "valorant"),
+    ];
+    let mut preset_row = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0))
+        .child(sec_note("One-click presets:", t));
+    for (idx, (label, id)) in presets.into_iter().enumerate() {
+        let e_p = ent.clone();
+        preset_row = preset_row.child(btn_ghost(("r-pre", idx), label, true, t, move |_, cx| {
+            e_p.update(cx, |this, cx| {
+                let mut r = blank_rule(id);
+                match id {
+                    "discord" => {
+                        r.name = "discord-ws3".to_owned();
+                        r.process_equals = Some("Discord".to_owned());
+                        r.action = WindowRuleAction::Route {
+                            workspace: 3,
+                            monitor: None,
+                        };
+                    }
+                    "pip" => {
+                        r.name = "chrome-pip".to_owned();
+                        r.process_equals = Some("chrome".to_owned());
+                        r.title_contains = Some("Picture-in-picture".to_owned());
+                        r.action = WindowRuleAction::Float {
+                            centered: false,
+                            topmost: true,
+                            pinned: true,
+                        };
+                    }
+                    "spotify" => {
+                        r.name = "spotify-ws4".to_owned();
+                        r.process_equals = Some("Spotify".to_owned());
+                        r.effects.no_shadow = true;
+                        r.action = WindowRuleAction::Route {
+                            workspace: 4,
+                            monitor: None,
+                        };
+                    }
+                    "code" => {
+                        r.name = "vscode-mica".to_owned();
+                        r.process_equals = Some("Code".to_owned());
+                        r.effects.backdrop = Some(BackdropStyle::Mica);
+                        r.action = WindowRuleAction::Tile;
+                    }
+                    "termtags" => {
+                        r.name = "terminal-tags".to_owned();
+                        r.process_equals = Some("WindowsTerminal".to_owned());
+                        r.action = WindowRuleAction::RouteTags {
+                            tags: TagMask::from_tags(&[1, 2]).unwrap(),
+                            monitor: None,
+                        };
+                    }
+                    _ => {
+                        r.name = "ignore-valorant".to_owned();
+                        r.process_equals = None;
+                        r.process_prefix = Some("VALORANT-Win64".to_owned());
+                        r.action = WindowRuleAction::Ignore;
+                    }
+                }
+                this.store.config.rules.push(r);
+                this.toast(format!("Added preset: {label}"), false, cx);
+                cx.notify();
+            });
+        }));
+    }
+
+    // ── Live Rule Tester (powered by real `motionwm::rules::RuleEngine`!) ──
+    let tp_fh = app.focus_for("r_test_proc", cx);
+    let tt_fh = app.focus_for("r_test_title", cx);
+    let e_tp = ent.clone();
+    let e_tt = ent.clone();
+    let e_tpf = tp_fh.clone();
+    let e_ttf = tt_fh.clone();
+    let e_samp = ent.clone();
+
+    let test_verdict = match RuleEngine::with_builtin_defaults(app.store.config.rules.clone()) {
+        Ok(engine) => {
+            let id = WindowIdentity {
+                process_name: app.rule_test_proc.trim().to_owned(),
+                title: app.rule_test_title.trim().to_owned(),
+                is_resizable: true,
+                ..Default::default()
+            };
+            let (act, reason) = engine.explain(&id);
+            format!("→ {} ({reason})", action_badge(act))
+        }
+        Err(e) => format!("Invalid rule: {e}"),
+    };
+
+    let tester = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .gap(px(8.0))
+        .px(px(14.0))
+        .py(px(10.0))
+        .rounded(px(12.0))
+        .bg(t.bg_card)
+        .border_1()
+        .border_color(t.line_hi)
+        .child(
+            div()
+                .text_size(px(12.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(t.ink_2)
+                .child("Test a window"),
+        )
+        .child(text_input_box(
+            "r-tp",
+            &tp_fh,
+            tp_fh.is_focused(window),
+            &app.rule_test_proc,
+            "Process (e.g. Taskmgr)",
+            true,
+            Some(160.0),
+            t,
+            move |v, _, cx| {
+                e_tp.update(cx, |this, cx| {
+                    this.rule_test_proc = v;
+                    cx.notify();
+                });
+            },
+            |_, _, _| {},
+            move |w, cx| {
+                e_tpf.focus(w, cx);
+            },
+        ))
+        .child(text_input_box(
+            "r-tt",
+            &tt_fh,
+            tt_fh.is_focused(window),
+            &app.rule_test_title,
+            "Title (optional)",
+            false,
+            Some(160.0),
+            t,
+            move |v, _, cx| {
+                e_tt.update(cx, |this, cx| {
+                    this.rule_test_title = v;
+                    cx.notify();
+                });
+            },
+            |_, _, _| {},
+            move |w, cx| {
+                e_ttf.focus(w, cx);
+            },
+        ))
+        .child(btn_ghost("r-samp", "Sample", true, t, move |_, cx| {
+            e_samp.update(cx, |this, cx| {
+                let next = match this.rule_test_proc.as_str() {
+                    "Taskmgr" => ("Discord", ""),
+                    "Discord" => ("chrome", "Picture-in-picture"),
+                    "chrome" => ("Wincast", ""),
+                    _ => ("Taskmgr", ""),
+                };
+                this.rule_test_proc = next.0.to_owned();
+                this.rule_test_title = next.1.to_owned();
+                cx.notify();
+            });
+        }))
+        .child(tag_pill(test_verdict, true, t));
+
+    // ── Rule List with Up/Down Reorder + Inline Editor ──
+    let rule_count = app.store.config.rules.len();
+    let rules_snapshot = app.store.config.rules.clone();
+    let edit_idx = app.rule_edit_idx;
+    let mut rows: Vec<AnyElement> = Vec::new();
+    for (idx, rule) in rules_snapshot.iter().enumerate() {
+        let is_editing = edit_idx == Some(idx);
+        let e_tog = ent.clone();
+        let e_up = ent.clone();
+        let e_dn = ent.clone();
+        let e_rm = ent.clone();
+
+        let header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .px(px(16.0))
+            .py(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .min_w_0()
+                    .flex_1()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .font_family(t.mono_family)
+                                    .text_size(px(11.0))
+                                    .text_color(t.ink_3)
+                                    .child(format!("#{}", idx + 1)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.ink)
+                                    .child(rule.name.clone()),
+                            )
+                            .child(tag_pill(action_badge(rule.action), true, t)),
+                    )
+                    .child(
+                        div()
+                            .font_family(t.mono_family)
+                            .text_size(px(11.0))
+                            .text_color(t.ink_3)
+                            .child(rule_summary(rule)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(if idx > 0 {
+                        btn_ghost(("r-up", idx), "↑", true, t, move |_, cx| {
+                            e_up.update(cx, |this, cx| {
+                                this.store.config.rules.swap(idx, idx - 1);
+                                cx.notify();
+                            });
+                        })
+                        .into_any_element()
+                    } else {
+                        div().into_any_element()
+                    })
+                    .child(if idx + 1 < rule_count {
+                        btn_ghost(("r-dn", idx), "↓", true, t, move |_, cx| {
+                            e_dn.update(cx, |this, cx| {
+                                this.store.config.rules.swap(idx, idx + 1);
+                                cx.notify();
+                            });
+                        })
+                        .into_any_element()
+                    } else {
+                        div().into_any_element()
+                    })
+                    .child(btn_ghost(
+                        ("r-ed", idx),
+                        if is_editing { "Done" } else { "Edit" },
+                        true,
+                        t,
+                        move |_, cx| {
+                            e_tog.update(cx, |this, cx| {
+                                this.rule_edit_idx = if this.rule_edit_idx == Some(idx) {
+                                    None
+                                } else {
+                                    Some(idx)
+                                };
+                                cx.notify();
+                            });
+                        },
+                    ))
+                    .child(btn_danger(
+                        ("r-rm", idx),
+                        "Delete",
+                        true,
+                        t,
+                        move |_, cx| {
+                            e_rm.update(cx, |this, cx| {
+                                this.store.config.rules.remove(idx);
+                                if this.rule_edit_idx == Some(idx) {
+                                    this.rule_edit_idx = None;
+                                }
+                                cx.notify();
+                            });
+                        },
+                    )),
+            );
+
+        let mut card = div().flex().flex_col().child(header);
+        if is_editing {
+            let p_na = app.anim_toggle(&format!("re-na-{idx}"), rule.effects.no_anim, cx);
+            let p_ns = app.anim_toggle(&format!("re-ns-{idx}"), rule.effects.no_shadow, cx);
+            let n_fh = app.focus_for(&format!("re_name_{idx}"), cx);
+            let p_fh = app.focus_for(&format!("re_proc_{idx}"), cx);
+            let ti_fh = app.focus_for(&format!("re_title_{idx}"), cx);
+            let e_n = ent.clone();
+            let e_p = ent.clone();
+            let e_ti = ent.clone();
+            let e_nf = n_fh.clone();
+            let e_pf = p_fh.clone();
+            let e_tif = ti_fh.clone();
+            let e_act = ent.clone();
+            let e_na = ent.clone();
+            let e_ns = ent.clone();
+            let e_bd = ent.clone();
+            let e_an = ent.clone();
+            let act_idx = match rule.action {
+                WindowRuleAction::Float { .. } => 0u8,
+                WindowRuleAction::Tile => 1,
+                WindowRuleAction::Ignore => 2,
+                WindowRuleAction::Route { .. } => 3,
+                WindowRuleAction::RouteTags { .. } => 4,
+            };
+
+            card = card.child(
+                div()
+                    .px(px(16.0))
+                    .py(px(12.0))
+                    .border_t_1()
+                    .border_color(t.line)
+                    .bg(t.bg_pill)
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(8.0))
+                            .child(text_input_box(
+                                ("re-n", idx),
+                                &n_fh,
+                                n_fh.is_focused(window),
+                                &rule.name,
+                                "rule-name",
+                                true,
+                                Some(180.0),
+                                t,
+                                move |v, _, cx| {
+                                    e_n.update(cx, |this, cx| {
+                                        if let Some(r) = this.store.config.rules.get_mut(idx) {
+                                            r.name = v;
+                                        }
+                                        cx.notify();
+                                    });
+                                },
+                                |_, _, _| {},
+                                move |w, cx| {
+                                    e_nf.focus(w, cx);
+                                },
+                            ))
+                            .child(text_input_box(
+                                ("re-p", idx),
+                                &p_fh,
+                                p_fh.is_focused(window),
+                                rule.process_equals.as_deref().unwrap_or(""),
+                                "process_equals",
+                                true,
+                                Some(180.0),
+                                t,
+                                move |v, _, cx| {
+                                    e_p.update(cx, |this, cx| {
+                                        if let Some(r) = this.store.config.rules.get_mut(idx) {
+                                            r.process_equals = (!v.trim().is_empty()).then_some(v);
+                                        }
+                                        cx.notify();
+                                    });
+                                },
+                                |_, _, _| {},
+                                move |w, cx| {
+                                    e_pf.focus(w, cx);
+                                },
+                            ))
+                            .child(text_input_box(
+                                ("re-t", idx),
+                                &ti_fh,
+                                ti_fh.is_focused(window),
+                                rule.title_contains.as_deref().unwrap_or(""),
+                                "title_contains (optional)",
+                                false,
+                                None,
+                                t,
+                                move |v, _, cx| {
+                                    e_ti.update(cx, |this, cx| {
+                                        if let Some(r) = this.store.config.rules.get_mut(idx) {
+                                            r.title_contains = (!v.trim().is_empty()).then_some(v);
+                                        }
+                                        cx.notify();
+                                    });
+                                },
+                                |_, _, _| {},
+                                move |w, cx| {
+                                    e_tif.focus(w, cx);
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .flex_wrap()
+                            .gap(px(10.0))
+                            .child(segmented_bar(
+                                "re-act",
+                                &[
+                                    (0u8, "Float"),
+                                    (1, "Tile"),
+                                    (2, "Ignore"),
+                                    (3, "Route WS 3"),
+                                    (4, "Tags 1+2"),
+                                ],
+                                act_idx,
+                                t,
+                                move |a, _, cx| {
+                                    e_act.update(cx, |this, cx| {
+                                        if let Some(r) = this.store.config.rules.get_mut(idx) {
+                                            r.action = match a {
+                                                0 => WindowRuleAction::Float {
+                                                    centered: true,
+                                                    topmost: true,
+                                                    pinned: false,
+                                                },
+                                                1 => WindowRuleAction::Tile,
+                                                2 => WindowRuleAction::Ignore,
+                                                3 => WindowRuleAction::Route {
+                                                    workspace: 3,
+                                                    monitor: None,
+                                                },
+                                                _ => WindowRuleAction::RouteTags {
+                                                    tags: TagMask::from_tags(&[1, 2]).unwrap(),
+                                                    monitor: None,
+                                                },
+                                            };
+                                        }
+                                        cx.notify();
+                                    });
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(12.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .text_size(px(11.5))
+                                            .text_color(t.ink_2)
+                                            .child("No anim")
+                                            .child(toggle_switch_animated(
+                                                ("re-na", idx),
+                                                p_na,
+                                                t,
+                                                move |_, cx| {
+                                                    e_na.update(cx, |this, cx| {
+                                                        if let Some(r) =
+                                                            this.store.config.rules.get_mut(idx)
+                                                        {
+                                                            r.effects.no_anim = !r.effects.no_anim;
+                                                        }
+                                                        cx.notify();
+                                                    });
+                                                },
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .text_size(px(11.5))
+                                            .text_color(t.ink_2)
+                                            .child("No shadow")
+                                            .child(toggle_switch_animated(
+                                                ("re-ns", idx),
+                                                p_ns,
+                                                t,
+                                                move |_, cx| {
+                                                    e_ns.update(cx, |this, cx| {
+                                                        if let Some(r) =
+                                                            this.store.config.rules.get_mut(idx)
+                                                        {
+                                                            r.effects.no_shadow =
+                                                                !r.effects.no_shadow;
+                                                        }
+                                                        cx.notify();
+                                                    });
+                                                },
+                                            )),
+                                    )
+                                    .child(btn_ghost(
+                                        ("re-bd", idx),
+                                        format!(
+                                            "Backdrop: {}",
+                                            rule.effects
+                                                .backdrop
+                                                .map_or("default", BackdropStyle::as_str)
+                                        ),
+                                        true,
+                                        t,
+                                        move |_, cx| {
+                                            e_bd.update(cx, |this, cx| {
+                                                if let Some(r) =
+                                                    this.store.config.rules.get_mut(idx)
+                                                {
+                                                    r.effects.backdrop = match r.effects.backdrop {
+                                                        None => Some(BackdropStyle::Mica),
+                                                        Some(BackdropStyle::Mica) => {
+                                                            Some(BackdropStyle::MicaAlt)
+                                                        }
+                                                        Some(BackdropStyle::MicaAlt) => {
+                                                            Some(BackdropStyle::Acrylic)
+                                                        }
+                                                        Some(BackdropStyle::Acrylic) => {
+                                                            Some(BackdropStyle::LegacyBlur)
+                                                        }
+                                                        Some(BackdropStyle::LegacyBlur) => {
+                                                            Some(BackdropStyle::None)
+                                                        }
+                                                        Some(BackdropStyle::None) => None,
+                                                    };
+                                                }
+                                                cx.notify();
+                                            });
+                                        },
+                                    ))
+                                    .child(btn_ghost(
+                                        ("re-an", idx),
+                                        format!(
+                                            "Style: {}",
+                                            rule.effects
+                                                .animation_style
+                                                .map_or("default", AnimationStyle::as_str)
+                                        ),
+                                        true,
+                                        t,
+                                        move |_, cx| {
+                                            e_an.update(cx, |this, cx| {
+                                                if let Some(r) =
+                                                    this.store.config.rules.get_mut(idx)
+                                                {
+                                                    r.effects.animation_style =
+                                                        match r.effects.animation_style {
+                                                            None => Some(AnimationStyle::PopIn),
+                                                            Some(AnimationStyle::PopIn) => {
+                                                                Some(AnimationStyle::Zoom)
+                                                            }
+                                                            Some(AnimationStyle::Zoom) => {
+                                                                Some(AnimationStyle::Slide)
+                                                            }
+                                                            Some(AnimationStyle::Slide) => {
+                                                                Some(AnimationStyle::Fade)
+                                                            }
+                                                            Some(AnimationStyle::Fade) => {
+                                                                Some(AnimationStyle::None)
+                                                            }
+                                                            Some(AnimationStyle::None) => None,
+                                                        };
+                                                }
+                                                cx.notify();
+                                            });
+                                        },
+                                    )),
+                            ),
+                    ),
+            );
+        }
+        rows.push(card.into_any_element());
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(18.0))
+        .child(page_head(
+            "Window Rules",
+            "Rules run top to bottom. Use ↑ / ↓ to reorder — the first match wins.",
+            Some(add_btn.into_any_element()),
+            t,
+        ))
+        .child(preset_row)
+        .child(tester)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .child(sec_head(format!("Active rules ({rule_count})"), None, t))
+                .child(quiet_list(rows, t)),
+        )
+        .child(helper_bar(
+            BannerKind::Info,
+            "Built-in safety rules automatically ignore Caelestia, Wincast, League of Legends / Riot, YASB, Zebar, and MotionWM overlays before your rules run. Trailing .exe is stripped automatically.",
+            None,
+            t,
+        ))
+        .into_any_element()
+}

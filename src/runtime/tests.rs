@@ -1875,4 +1875,43 @@ mod live {
             "finish_placement must not cancel the closing/reflow preview for a closed window"
         );
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn taskbar_created_and_power_resume_schedule_refresh_and_preserve_resume_cleanup() {
+        let mut config = MotionConfig::default();
+        config.motion.renderer = Some(crate::config::RendererMode::Hybrid);
+        config.motion.follow_windows = false;
+        let mut session = test_session::far_session_with(10, config, 1);
+        let area = session.area();
+        let app1 = test_session::App::normal(Rect::new(area.x, area.y, 420, 260));
+        let app2 = test_session::App::normal(Rect::new(area.x + 20, area.y + 20, 420, 260));
+        assert_eq!(session.opens(&app1), WindowMode::Tiling);
+        assert_eq!(session.opens(&app2), WindowMode::Tiling);
+        assert!(
+            session.controller.has_active_previews(),
+            "test setup must start an active preview before sending system events"
+        );
+        let (tx, rx) = mpsc::channel();
+
+        // TaskbarCreated schedules the 150 ms desktop refresh without running suspend/resume teardown.
+        tx.send(SystemEvent::TaskbarCreated).unwrap();
+        session.system_events(&rx, 1_000 * 1_000_000);
+        assert_eq!(session.desktop.noticed_ms, 1_000);
+        assert_eq!(session.desktop.refresh_at, Some(1_150));
+        assert!(
+            session.controller.has_active_previews(),
+            "TaskbarCreated must preserve active previews"
+        );
+
+        // PowerResume schedules the 150 ms desktop refresh and runs resume cleanup.
+        tx.send(SystemEvent::PowerResume).unwrap();
+        session.system_events(&rx, 2_000 * 1_000_000);
+        assert_eq!(session.desktop.noticed_ms, 2_000);
+        assert_eq!(session.desktop.refresh_at, Some(2_150));
+        assert!(
+            !session.controller.has_active_previews(),
+            "PowerResume must cancel active previews"
+        );
+    }
 }

@@ -185,8 +185,21 @@ pub(crate) fn hold_window() {
 
 #[cfg(windows)]
 const MASK_KEY: u16 = 0xE8; // Unassigned VK. Suppress the Start menu without invoking a command.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 const MASK_TAG: usize = 0x4D574D4B;
+/// Wincast tags its `SendInput` `Win+*` chord replays with ASCII `"WINC"`.
+const WINCAST_REPLAY_TAG: usize = 0x5749_4E43;
+const STALE_LL_HOOK_THRESHOLD_MS: u64 = 500;
+const REINSTALL_COOLDOWN_MS: u64 = 2_000;
+#[cfg(windows)]
+const WM_REINSTALL_KEYBOARD_HOOK: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
+
+static LAST_LL_HOOK_TICK_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_REINSTALL_TICK_MS: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+#[cfg(windows)]
+static REINSTALL_PENDING: AtomicBool = AtomicBool::new(false);
 #[cfg(target_pointer_width = "64")]
 const RELEASE_TAG_PREFIX: usize = 0x4D57_5755_0000_0000;
 #[cfg(target_pointer_width = "64")]
@@ -209,6 +222,94 @@ fn release_tag(generation: u32) -> usize {
 
 fn decode_release_tag(tag: usize) -> Option<u32> {
     ((tag & RELEASE_TAG_MASK) == RELEASE_TAG_PREFIX).then_some((tag & RELEASE_GEN_MASK) as u32)
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum InjectedAction {
+    /// Route through the normal key path (physical key, Wincast chord replay key-down, or test key).
+    Route,
+    /// MotionWM's own synthetic Win-up tagged with `release_tag(gen)`.
+    SyntheticWinUp(u32),
+    /// Ignore and pass through to the next hook.
+    Ignore,
+}
+
+fn classify_injected(ev: KeyEvent, injected: bool, tag: usize) -> InjectedAction {
+    #[cfg(all(windows, test))]
+    if injected && tag == TEST_TAG {
+        return InjectedAction::Route;
+    }
+    if !injected || (ev.is_key_down && tag == WINCAST_REPLAY_TAG) {
+        InjectedAction::Route
+    } else if let Some(injected_gen) = decode_release_tag(tag) {
+        InjectedAction::SyntheticWinUp(injected_gen)
+    } else {
+        InjectedAction::Ignore
+    }
+}
+
+fn encode_tick_ms(ms: u64) -> u64 {
+    ms.max(1)
+}
+
+fn decode_tick_ms(raw: u64) -> Option<u64> {
+    (raw != 0).then_some(raw)
+}
+
+#[cfg(windows)]
+fn record_ll_hook_tick() -> u64 {
+    use windows::Win32::System::SystemInformation::GetTickCount64;
+    let now_ms = encode_tick_ms(unsafe { GetTickCount64() });
+    LAST_LL_HOOK_TICK_MS.store(now_ms, Ordering::Release);
+    now_ms
+}
+
+/// Returns `true` when a physical non-Win key-down arrives via Raw Input (`WM_INPUT`)
+/// more than `STALE_LL_HOOK_THRESHOLD_MS` after the last `WH_KEYBOARD_LL` callback
+/// and outside the `REINSTALL_COOLDOWN_MS` rate-limit window.
+fn should_reinstall_stale_hook(
+    vkey: u16,
+    is_key_down: bool,
+    now_ms: u64,
+    last_ll_tick_ms: Option<u64>,
+    last_reinstall_tick_ms: Option<u64>,
+) -> bool {
+    if !is_key_down || !vk::is_trackable(vkey) || matches!(vkey, vk::LWIN | vk::RWIN) {
+        return false;
+    }
+    let Some(last_ll) = last_ll_tick_ms else {
+        return false;
+    };
+    if now_ms.saturating_sub(last_ll) <= STALE_LL_HOOK_THRESHOLD_MS {
+        return false;
+    }
+    last_reinstall_tick_ms.is_none_or(|prev| now_ms.saturating_sub(prev) >= REINSTALL_COOLDOWN_MS)
+}
+
+/// Called from `WM_INPUT` (`RIM_TYPEKEYBOARD`) on physical non-Win key-downs.
+/// Requests a rate-limited zero-gap hook reinstall when Windows silently evicted `WH_KEYBOARD_LL`.
+#[cfg(windows)]
+pub(super) fn note_raw_key_down(vkey: u16) {
+    use windows::Win32::System::SystemInformation::GetTickCount64;
+    let now_ms = unsafe { GetTickCount64() };
+    let last_ll = decode_tick_ms(LAST_LL_HOOK_TICK_MS.load(Ordering::Acquire));
+    let last_reinstall_raw = LAST_REINSTALL_TICK_MS.load(Ordering::Acquire);
+    let last_reinstall = decode_tick_ms(last_reinstall_raw);
+    if !should_reinstall_stale_hook(vkey, true, now_ms, last_ll, last_reinstall) {
+        return;
+    }
+    let encoded_now = encode_tick_ms(now_ms);
+    if LAST_REINSTALL_TICK_MS
+        .compare_exchange(
+            last_reinstall_raw,
+            encoded_now,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_ok()
+    {
+        KeyboardHookGuard::reinstall_keyboard_hook();
+    }
 }
 
 /// A lone Left Win tap belongs to the launcher. Without one, it opens Start as usual.
@@ -304,6 +405,21 @@ impl LeftWin {
             self.last_hook = Some((t, false));
         }
     }
+
+    fn clear_held_at(&mut self, now: u32) {
+        self.clear_held();
+        // Preserve (or advance to `now`) the stale-packet timestamp guard so
+        // pre-reset WM_INPUT Left Win key-downs still queued on the hook thread
+        // cannot revive a released Win press after reinstall.
+        let guard_time = match self.last_hook {
+            Some((t, _)) => {
+                let ahead = t.wrapping_sub(now) as i32;
+                if ahead > 0 && ahead <= 1_000 { t } else { now }
+            }
+            None => now,
+        };
+        self.last_hook = Some((guard_time, false));
+    }
 }
 
 #[cfg(windows)]
@@ -338,6 +454,81 @@ impl HookState {
             || self.router.win_down()
             || self.router.is_held(vk::RWIN)
             || self.win.raw_down_at.is_some()
+    }
+
+    fn clear_stale_state_at(&mut self, now: u32, is_down: impl Fn(u16) -> bool) -> bool {
+        let old_mode = self.router.custom_mode_id();
+        let had_jump = self.router.in_jump_mode();
+        let had_switcher_epoch = self
+            .router
+            .switcher_hold()
+            .map(|_| self.router.switcher_epoch());
+        if !is_down(vk::LWIN) {
+            self.win.clear_held_at(now);
+        }
+        if self.inferred_alt && !is_down(vk::LALT) && !is_down(vk::RALT) {
+            self.inferred_alt = false;
+        }
+        let inferred_alt = self.inferred_alt;
+        self.router.reconcile_for_reinstall(|key| match key {
+            vk::LALT => is_down(vk::LALT) || (inferred_alt && is_down(vk::RALT)),
+            _ => is_down(key),
+        });
+        self.modifiers.prune(|key| self.router.is_held(key));
+        self.pending_synthetic_win_up = 0;
+        self.wheel = Wheel::default();
+        let mut wake_ui = old_mode != self.router.custom_mode_id();
+        if had_jump {
+            let _ = self.tx.send(KeyboardInput::single(InputAction::CancelJump));
+            wake_ui = true;
+        }
+        if let Some(epoch) = had_switcher_epoch {
+            let _ = self.tx.send(
+                KeyboardInput::single(InputAction::SwitcherCancel).with_switcher_epoch(Some(epoch)),
+            );
+            wake_ui = true;
+        }
+        wake_ui
+    }
+
+    #[cfg(test)]
+    fn clear_stale_state(&mut self) -> bool {
+        self.clear_stale_state_at(0, |_| false)
+    }
+
+    #[cfg(test)]
+    fn route_injected_key(
+        &mut self,
+        ev: KeyEvent,
+        time: u32,
+        injected: bool,
+        alt_down: bool,
+        tag: usize,
+        is_down: impl Fn(u16) -> bool,
+    ) -> Option<(KeyDecision, Option<KeyboardInput>)> {
+        if !vk::is_trackable(ev.vk) {
+            return None;
+        }
+        match classify_injected(ev, injected, tag) {
+            InjectedAction::Ignore => None,
+            InjectedAction::SyntheticWinUp(injected_gen) => {
+                let action = if self.handle_synthetic_win_up(ev, injected_gen) {
+                    InputAction::Consume
+                } else {
+                    InputAction::PassThrough
+                };
+                Some((
+                    KeyDecision {
+                        action,
+                        mask: StartMask::None,
+                    },
+                    None,
+                ))
+            }
+            InjectedAction::Route => {
+                Some(self.route_physical_with_flags(ev, time, alt_down, is_down))
+            }
+        }
     }
 
     fn reconcile_uipi_at(&mut self, time: u32, is_down: impl Fn(u16) -> bool) {
@@ -615,19 +806,18 @@ fn route_key(ev: KeyEvent, time: u32, injected: bool, alt_down: bool, tag: usize
     if !vk::is_trackable(ev.vk) {
         return false;
     }
-    #[cfg(test)]
-    let injected = injected && tag != TEST_TAG;
-    if injected {
-        let Some(injected_gen) = decode_release_tag(tag) else {
-            return false;
-        };
-        let Ok(mut guard) = KEYBOARD_STATE.lock() else {
-            return false;
-        };
-        let Some(state) = guard.as_mut() else {
-            return false;
-        };
-        return state.handle_synthetic_win_up(ev, injected_gen);
+    match classify_injected(ev, injected, tag) {
+        InjectedAction::Ignore => return false,
+        InjectedAction::SyntheticWinUp(injected_gen) => {
+            let Ok(mut guard) = KEYBOARD_STATE.lock() else {
+                return false;
+            };
+            let Some(state) = guard.as_mut() else {
+                return false;
+            };
+            return state.handle_synthetic_win_up(ev, injected_gen);
+        }
+        InjectedAction::Route => {}
     }
     let Ok(mut guard) = KEYBOARD_STATE.lock() else {
         return false;
@@ -723,6 +913,26 @@ fn pass_on(
 }
 
 #[cfg(windows)]
+fn clear_stale_state_on_reinstall() {
+    let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount() };
+    let wake_ui = {
+        let mut guard = KEYBOARD_STATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(state) = guard.as_mut() else {
+            HOLDS_WINDOW.store(false, Ordering::Release);
+            return;
+        };
+        let wake_ui = state.clear_stale_state_at(now, is_key_physically_down);
+        HOLDS_WINDOW.store(state.router.holds_window(), Ordering::Release);
+        wake_ui.then_some(state.ui_thread)
+    };
+    if let Some(ui_thread) = wake_ui {
+        wake(ui_thread);
+    }
+}
+
+#[cfg(windows)]
 struct KeyboardStop(OwnedHandle);
 
 #[cfg(windows)]
@@ -739,7 +949,12 @@ impl KeyboardStop {
         unsafe { SetEvent(HANDLE(self.0.as_raw_handle())) }
     }
 
+    #[cfg(test)]
     fn pump(&self) -> Result<(), String> {
+        self.pump_with(|| {})
+    }
+
+    fn pump_with(&self, mut on_reinstall: impl FnMut()) -> Result<(), String> {
         use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
         use windows::Win32::System::Threading::INFINITE;
         use windows::Win32::UI::WindowsAndMessaging::{
@@ -772,7 +987,11 @@ impl KeyboardStop {
                 if msg.message == WM_QUIT {
                     return Err("keyboard worker received an unexpected quit message".into());
                 }
-                unsafe { DispatchMessageW(&msg) };
+                if msg.hwnd.0.is_null() && msg.message == WM_REINSTALL_KEYBOARD_HOOK {
+                    on_reinstall();
+                } else {
+                    unsafe { DispatchMessageW(&msg) };
+                }
             }
             // The hook for the keys runs while this thread looks for messages.
             super::mouse::listen(wants_mouse());
@@ -844,6 +1063,9 @@ impl KeyboardHookGuard {
         stop: &KeyboardStop,
     ) -> Result<(), String> {
         use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+        };
         use windows::Win32::UI::WindowsAndMessaging::{
             CallNextHookEx, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, LLKHF_INJECTED, SetWindowsHookExW,
             UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
@@ -854,6 +1076,7 @@ impl KeyboardHookGuard {
             wparam: WPARAM,
             lparam: LPARAM,
         ) -> LRESULT {
+            record_ll_hook_tick();
             if code >= 0 && lparam.0 != 0 {
                 let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
                 let down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
@@ -879,17 +1102,46 @@ impl KeyboardHookGuard {
             unsafe { CallNextHookEx(None, code, wparam, lparam) }
         }
 
+        // Prioritize the keyboard hook thread so Windows does not silently
+        // evict WH_KEYBOARD_LL on LowLevelHooksTimeout under transient CPU load.
+        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+
         // The worker owns both the hook and the raw input message queue.
         let _sink = super::events::SystemEventWindow::keyboard_sink()?;
-        let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0) }
-            .map_err(|e| format!("SetWindowsHookExW(WH_KEYBOARD_LL) failed: {e}"))?;
-
+        let hook_thread = state.hook_thread;
+        let mut hook =
+            unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0) }
+                .map_err(|e| format!("SetWindowsHookExW(WH_KEYBOARD_LL) failed: {e}"))?;
+        record_ll_hook_tick();
+        LAST_REINSTALL_TICK_MS.store(0, Ordering::Release);
+        REINSTALL_PENDING.store(false, Ordering::Release);
         *KEYBOARD_STATE.lock().expect("keyboard state lock") = Some(state);
+        HOOK_THREAD_ID.store(hook_thread, Ordering::Release);
         let outcome = if ready.send(Ok(())).is_ok() {
-            stop.pump()
+            stop.pump_with(|| {
+                REINSTALL_PENDING.store(false, Ordering::Release);
+                // Zero-gap reinstall: install the replacement hook before unhooking the old one.
+                match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0) }
+                {
+                    Ok(new_hook) => {
+                        let old_hook = std::mem::replace(&mut hook, new_hook);
+                        let _ = unsafe { UnhookWindowsHookEx(old_hook) };
+                        let now_ms = record_ll_hook_tick();
+                        LAST_REINSTALL_TICK_MS.store(now_ms, Ordering::Release);
+                        clear_stale_state_on_reinstall();
+                    }
+                    Err(err) => {
+                        eprintln!("SetWindowsHookExW(WH_KEYBOARD_LL) reinstall failed: {err}");
+                    }
+                }
+            })
         } else {
             Ok(())
         };
+        HOOK_THREAD_ID.store(0, Ordering::Release);
+        REINSTALL_PENDING.store(false, Ordering::Release);
+        LAST_LL_HOOK_TICK_MS.store(0, Ordering::Release);
+        LAST_REINSTALL_TICK_MS.store(0, Ordering::Release);
         if let Ok(mut guard) = KEYBOARD_STATE.lock() {
             *guard = None;
         }
@@ -900,6 +1152,24 @@ impl KeyboardHookGuard {
             eprintln!("{err}");
         }
         Ok(())
+    }
+
+    /// Posts a coalesced zero-gap `WH_KEYBOARD_LL` reinstall request to the hook thread.
+    pub(crate) fn reinstall_keyboard_hook() {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW;
+        let thread = HOOK_THREAD_ID.load(Ordering::Acquire);
+        if thread == 0 {
+            return;
+        }
+        if REINSTALL_PENDING.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if unsafe { PostThreadMessageW(thread, WM_REINSTALL_KEYBOARD_HOOK, WPARAM(0), LPARAM(0)) }
+            .is_err()
+        {
+            REINSTALL_PENDING.store(false, Ordering::Release);
+        }
     }
 
     /// Reconciles stale Win and held-key state across a UIPI focus transition
@@ -2170,5 +2440,645 @@ mod tests {
             sp_move.action,
             InputAction::Command(ManagerCommand::MoveToSpecialWorkspace)
         );
+    }
+
+    #[test]
+    fn classify_injected_routes_wincast_key_down_and_rejects_key_up_zero_and_mask_tags() {
+        for tag in [0, MASK_TAG, WINCAST_REPLAY_TAG] {
+            assert_eq!(
+                classify_injected(down(vk::LWIN), false, tag),
+                InjectedAction::Route
+            );
+            assert_eq!(
+                classify_injected(up(vk::LWIN), false, tag),
+                InjectedAction::Route
+            );
+        }
+
+        for key in [vk::LWIN, vk::KEY_O, vk::KEY_1, vk::KEY_Q, vk::KEY_W] {
+            assert_eq!(
+                classify_injected(down(key), true, WINCAST_REPLAY_TAG),
+                InjectedAction::Route
+            );
+            assert_eq!(
+                classify_injected(up(key), true, WINCAST_REPLAY_TAG),
+                InjectedAction::Ignore
+            );
+        }
+
+        for tag in [0, MASK_TAG] {
+            assert_eq!(
+                classify_injected(down(vk::LWIN), true, tag),
+                InjectedAction::Ignore
+            );
+            assert_eq!(
+                classify_injected(up(vk::LWIN), true, tag),
+                InjectedAction::Ignore
+            );
+            assert_eq!(
+                classify_injected(down(vk::KEY_Q), true, tag),
+                InjectedAction::Ignore
+            );
+            assert_eq!(
+                classify_injected(up(vk::KEY_Q), true, tag),
+                InjectedAction::Ignore
+            );
+        }
+
+        for generation in [0, 42, 0x0ABC] {
+            assert_eq!(
+                classify_injected(up(vk::LWIN), true, release_tag(generation)),
+                InjectedAction::SyntheticWinUp(generation)
+            );
+        }
+    }
+
+    #[test]
+    fn wincast_replay_routes_first_win_chords_without_snapshot_and_cleans_up_on_physical_release() {
+        use crate::model::ColumnChange;
+
+        for (chord_injected, chord_tag) in [(false, 0), (true, WINCAST_REPLAY_TAG)] {
+            // Win+O -> ToggleOverview.
+            let mut state = hook();
+            let (win_dec, win_in) = state
+                .route_injected_key(down(vk::LWIN), 100, true, false, WINCAST_REPLAY_TAG, |_| {
+                    false
+                })
+                .expect("Wincast LWIN down must route");
+            assert_eq!(win_dec.action, InputAction::PassThrough);
+            assert_eq!(win_dec.mask, StartMask::None);
+            assert!(win_in.is_none());
+
+            let (dec, input) = state
+                .route_injected_key(
+                    down(vk::KEY_O),
+                    115,
+                    chord_injected,
+                    false,
+                    chord_tag,
+                    |_| false,
+                )
+                .expect("Win+O chord key must route");
+            assert_eq!(dec.action, InputAction::ToggleOverview);
+            assert_eq!(dec.mask, StartMask::Chord);
+            assert!(dec.consume(true));
+            assert_eq!(
+                input.unwrap().into_actions().collect::<Vec<_>>(),
+                vec![InputAction::ToggleOverview]
+            );
+            state.router.mask_delivered();
+            let (up_o, _) = state
+                .route_injected_key(up(vk::KEY_O), 125, false, false, 0, |_| false)
+                .unwrap();
+            assert_eq!(up_o.action, InputAction::Consume);
+            let (up_win, up_win_in) = state
+                .route_injected_key(up(vk::LWIN), 135, false, false, 0, |_| false)
+                .unwrap();
+            assert_eq!(up_win.action, InputAction::PassThrough);
+            assert_eq!(up_win.mask, StartMask::None);
+            assert!(up_win_in.is_none());
+            assert!(!state.router.win_down());
+            assert!(state.win.confirmed_at.is_none());
+            assert_eq!(state.win.last_hook, Some((135, false)));
+            assert_eq!(
+                state
+                    .route_physical(down(vk::KEY_O), 145, |_| false)
+                    .0
+                    .action,
+                InputAction::PassThrough
+            );
+
+            // Win+1 -> SwitchWorkspace { workspace: 1 }, Win+Q -> CloseWindow.
+            for (key, expected) in [
+                (
+                    vk::KEY_1,
+                    ManagerCommand::SwitchWorkspace {
+                        monitor: None,
+                        workspace: 1,
+                    },
+                ),
+                (vk::KEY_Q, ManagerCommand::CloseWindow { window: None }),
+            ] {
+                let mut state = hook();
+                state
+                    .route_injected_key(
+                        down(vk::LWIN),
+                        100,
+                        true,
+                        false,
+                        WINCAST_REPLAY_TAG,
+                        |_| false,
+                    )
+                    .expect("Wincast LWIN down must route");
+                let (dec, input) = state
+                    .route_injected_key(down(key), 115, chord_injected, false, chord_tag, |_| false)
+                    .expect("Win chord key must route");
+                assert_eq!(dec.action, InputAction::Command(expected));
+                assert_eq!(dec.mask, StartMask::Chord);
+                assert!(dec.consume(true));
+                assert_eq!(input.unwrap().single_command(), Some(expected));
+                state.router.mask_delivered();
+                let (up_key, _) = state
+                    .route_injected_key(up(key), 125, false, false, 0, |_| false)
+                    .unwrap();
+                assert_eq!(up_key.action, InputAction::Consume);
+                let (up_win, up_win_in) = state
+                    .route_injected_key(up(vk::LWIN), 135, false, false, 0, |_| false)
+                    .unwrap();
+                assert_eq!(up_win.action, InputAction::PassThrough);
+                assert_eq!(up_win.mask, StartMask::None);
+                assert!(up_win_in.is_none());
+                assert!(!state.router.win_down());
+                assert!(state.win.confirmed_at.is_none());
+                assert_eq!(state.win.last_hook, Some((135, false)));
+                assert_eq!(
+                    state.route_physical(down(key), 145, |_| false).0.action,
+                    InputAction::PassThrough
+                );
+            }
+
+            // Win+Alt+W -> Column(NextWidth).
+            let mut state = hook();
+            state
+                .route_injected_key(down(vk::LWIN), 100, true, false, WINCAST_REPLAY_TAG, |_| {
+                    false
+                })
+                .expect("Wincast LWIN down must route");
+            let (alt_dec, _) = state
+                .route_injected_key(down(vk::LALT), 110, chord_injected, true, chord_tag, |_| {
+                    false
+                })
+                .expect("Win+Alt chord LALT must route");
+            assert_eq!(alt_dec.action, InputAction::PassThrough);
+            let expected = ManagerCommand::Column(ColumnChange::NextWidth);
+            let (w_dec, w_in) = state
+                .route_injected_key(
+                    down(vk::KEY_W),
+                    120,
+                    chord_injected,
+                    true,
+                    chord_tag,
+                    |_| false,
+                )
+                .expect("Win+Alt+W chord key must route");
+            assert_eq!(w_dec.action, InputAction::Command(expected));
+            assert_eq!(w_dec.mask, StartMask::Chord);
+            assert!(w_dec.consume(true));
+            assert_eq!(w_in.unwrap().single_command(), Some(expected));
+            state.router.mask_delivered();
+            let (up_w, _) = state
+                .route_injected_key(up(vk::KEY_W), 130, false, true, 0, |_| false)
+                .unwrap();
+            assert_eq!(up_w.action, InputAction::Consume);
+            let (up_alt, _) = state
+                .route_injected_key(up(vk::LALT), 140, false, false, 0, |_| false)
+                .unwrap();
+            assert_eq!(up_alt.action, InputAction::PassThrough);
+            let (up_win, up_win_in) = state
+                .route_injected_key(up(vk::LWIN), 150, false, false, 0, |_| false)
+                .unwrap();
+            assert_eq!(up_win.action, InputAction::PassThrough);
+            assert_eq!(up_win.mask, StartMask::None);
+            assert!(up_win_in.is_none());
+            assert!(!state.router.win_down());
+            assert!(!state.router.is_alt_held());
+            assert!(state.win.confirmed_at.is_none());
+            assert_eq!(state.win.last_hook, Some((150, false)));
+            assert_eq!(
+                state
+                    .route_physical(down(vk::KEY_W), 160, |_| false)
+                    .0
+                    .action,
+                InputAction::PassThrough
+            );
+        }
+    }
+
+    #[test]
+    fn wincast_replay_rejects_injected_key_up_and_untrusted_injected_key_downs() {
+        // Injected key-up with WINCAST_REPLAY_TAG is ignored and preserves held Win without ToggleWincast.
+        let mut state = hook();
+        state
+            .route_injected_key(down(vk::LWIN), 100, true, false, WINCAST_REPLAY_TAG, |_| {
+                false
+            })
+            .expect("Wincast LWIN down must route");
+        assert!(
+            state
+                .route_injected_key(up(vk::LWIN), 110, true, false, WINCAST_REPLAY_TAG, |_| {
+                    false
+                })
+                .is_none()
+        );
+        assert!(state.router.win_down());
+        assert_eq!(state.win.last_hook, Some((100, true)));
+        assert_eq!(state.win.confirmed_at, Some(100));
+        assert!(
+            state
+                .route_injected_key(up(vk::KEY_1), 115, true, false, WINCAST_REPLAY_TAG, |_| {
+                    false
+                })
+                .is_none()
+        );
+        let (ws1, ws1_in) = state
+            .route_injected_key(down(vk::KEY_1), 120, false, false, 0, |_| false)
+            .unwrap();
+        assert_eq!(
+            ws1.action,
+            InputAction::Command(ManagerCommand::SwitchWorkspace {
+                monitor: None,
+                workspace: 1,
+            })
+        );
+        assert_eq!(
+            ws1_in.unwrap().single_command(),
+            Some(ManagerCommand::SwitchWorkspace {
+                monitor: None,
+                workspace: 1,
+            })
+        );
+
+        // Injected key-down with tag == 0 or tag == MASK_TAG is rejected without mutating state.
+        for tag in [0, MASK_TAG] {
+            let mut state = hook();
+            assert!(
+                state
+                    .route_injected_key(down(vk::LWIN), 100, true, false, tag, |_| false)
+                    .is_none()
+            );
+            assert!(!state.router.win_down());
+            assert!(state.win.last_hook.is_none());
+            assert!(state.win.confirmed_at.is_none());
+            assert_eq!(state.win_press_gen, 0);
+            assert_eq!(
+                state
+                    .route_physical(down(vk::KEY_1), 110, |_| false)
+                    .0
+                    .action,
+                InputAction::PassThrough
+            );
+
+            let mut state = hook();
+            state.route_physical(down(vk::LWIN), 100, |_| false);
+            assert!(
+                state
+                    .route_injected_key(down(vk::KEY_Q), 110, true, false, tag, |_| true)
+                    .is_none()
+            );
+            assert!(state.win.first);
+            assert_eq!(state.win.confirmed_at, Some(100));
+        }
+    }
+
+    #[test]
+    fn should_reinstall_stale_hook_respects_threshold_keys_and_cooldown() {
+        // Stale physical non-Win key-downs (> 500 ms), including low uptime.
+        assert!(should_reinstall_stale_hook(
+            vk::KEY_Q,
+            true,
+            1_501,
+            Some(1_000),
+            None
+        ));
+        assert!(should_reinstall_stale_hook(
+            vk::KEY_Q,
+            true,
+            600,
+            Some(50),
+            None
+        ));
+
+        // Exact threshold boundary (500 ms), below threshold, and clock skew.
+        assert!(!should_reinstall_stale_hook(
+            vk::KEY_Q,
+            true,
+            1_500,
+            Some(1_000),
+            None
+        ));
+        assert!(!should_reinstall_stale_hook(
+            vk::KEY_Q,
+            true,
+            1_499,
+            Some(1_000),
+            None
+        ));
+        assert!(!should_reinstall_stale_hook(
+            vk::KEY_Q,
+            true,
+            1_000,
+            Some(1_000),
+            None
+        ));
+        assert!(!should_reinstall_stale_hook(
+            vk::KEY_Q,
+            true,
+            900,
+            Some(1_000),
+            None
+        ));
+
+        // Win keys, key-ups, non-trackable VKs, and missing last LL tick never trigger reinstall.
+        assert!(!should_reinstall_stale_hook(
+            vk::LWIN,
+            true,
+            5_000,
+            Some(1_000),
+            None
+        ));
+        assert!(!should_reinstall_stale_hook(
+            vk::RWIN,
+            true,
+            5_000,
+            Some(1_000),
+            None
+        ));
+        assert!(!should_reinstall_stale_hook(
+            vk::KEY_Q,
+            false,
+            5_000,
+            Some(1_000),
+            None
+        ));
+        for bad_vk in [0u16, vk::PACKET, 0xFF, 0x100] {
+            assert!(!should_reinstall_stale_hook(
+                bad_vk,
+                true,
+                5_000,
+                Some(1_000),
+                None
+            ));
+        }
+        assert!(!should_reinstall_stale_hook(
+            vk::KEY_Q,
+            true,
+            5_000,
+            None,
+            None
+        ));
+
+        // Cooldown rate-limit (2_000 ms).
+        assert!(!should_reinstall_stale_hook(
+            vk::KEY_Q,
+            true,
+            3_999,
+            Some(1_000),
+            Some(2_000)
+        ));
+        assert!(should_reinstall_stale_hook(
+            vk::KEY_Q,
+            true,
+            4_000,
+            Some(1_000),
+            Some(2_000)
+        ));
+        assert!(!should_reinstall_stale_hook(
+            vk::KEY_Q,
+            true,
+            1_900,
+            Some(1_000),
+            Some(2_000)
+        ));
+    }
+
+    #[test]
+    fn clear_stale_state_resets_transient_state_keeps_bindings_and_reports_mode_exit() {
+        let cfg = crate::config::MotionConfig::from_toml_str(
+            r#"
+            [bindings]
+            "Win+2" = "close"
+            "Ctrl+Alt+T" = "mode tabs"
+            [modes.tabs]
+            "j" = "cycle-stack next"
+            "#,
+        )
+        .unwrap();
+        let mut state = hook();
+        state.router.configure(&cfg).unwrap();
+
+        // Normal mode: dirty Win, modifier, inferred_alt, and pending_synthetic_win_up.
+        state.route_physical(down(vk::LWIN), 100, |_| false);
+        state.win.raw(true, 100);
+        state.route_physical(down(vk::LSHIFT), 110, |k| k == vk::LWIN);
+        state.inferred_alt = true;
+        state.pending_synthetic_win_up = 2;
+        let gen_before = state.win_press_gen;
+        assert!(state.router.win_down());
+        assert!(state.win.raw_down_at.is_some());
+        assert!(state.modifiers.down_at.iter().any(Option::is_some));
+
+        assert!(!state.clear_stale_state_at(115, |_| false));
+        assert!(!state.router.win_down());
+        assert!(!state.router.is_held(vk::LSHIFT));
+        assert_eq!(state.win.last_hook, Some((115, false)));
+        assert!(state.win.raw_down_at.is_none());
+        assert!(state.win.confirmed_at.is_none());
+        assert!(!state.win.first);
+        assert!(state.modifiers.down_at.iter().all(Option::is_none));
+        assert!(!state.inferred_alt);
+        assert_eq!(state.pending_synthetic_win_up, 0);
+        // Preserving win_press_gen allows an in-flight synthetic Win-up from before
+        // reinstall to reach win32k instead of leaving LWIN logically stuck down.
+        assert_eq!(state.win_press_gen, gen_before);
+        assert!(!state.handle_synthetic_win_up(up(vk::LWIN), gen_before));
+
+        // Stale plain Q passes through; configured Win+2 binding still works on a fresh press.
+        let (plain_q, input_q) = state.route_physical(down(vk::KEY_Q), 120, |_| false);
+        assert_eq!(plain_q.action, InputAction::PassThrough);
+        assert!(input_q.is_none());
+
+        state.route_physical(down(vk::LWIN), 200, |_| false);
+        let (win2, win2_in) = state.route_physical(down(vk::KEY_2), 210, |k| k == vk::LWIN);
+        assert_eq!(
+            win2.action,
+            InputAction::Command(ManagerCommand::CloseWindow { window: None })
+        );
+        assert_eq!(
+            win2_in.unwrap().single_command(),
+            Some(ManagerCommand::CloseWindow { window: None })
+        );
+        state.router.mask_delivered();
+        state.route_physical(up(vk::KEY_2), 220, |k| k == vk::LWIN);
+        state.route_physical(up(vk::LWIN), 230, |_| false);
+
+        // Active resize mode -> returns true and clears mode.
+        state.route_physical_with_flags(down(vk::LALT), 300, true, |_| false);
+        state.route_physical_with_flags(down(vk::LSHIFT), 310, true, |k| k == vk::LALT);
+        state.route_physical_with_flags(down(vk::KEY_E), 320, true, |k| {
+            matches!(k, vk::LALT | vk::LSHIFT)
+        });
+        assert!(state.router.in_resize_mode());
+        assert!(state.clear_stale_state());
+        assert!(!state.router.in_resize_mode());
+        assert_eq!(state.router.custom_mode_id(), (false, None));
+
+        // Active custom mode -> returns true, clears mode, and preserves configured bindings.
+        state.route_physical_with_flags(down(vk::LCTRL), 400, false, |_| false);
+        state.route_physical_with_flags(down(vk::LALT), 410, true, |k| k == vk::LCTRL);
+        state.route_physical_with_flags(down(vk::KEY_T), 420, true, |k| {
+            matches!(k, vk::LCTRL | vk::LALT)
+        });
+        assert_eq!(state.router.mode_name(), Some("tabs"));
+        assert!(state.clear_stale_state());
+        assert_eq!(state.router.mode_name(), None);
+        assert_eq!(state.router.custom_mode_id(), (false, None));
+
+        state.route_physical(down(vk::LWIN), 500, |_| false);
+        let (win2_after_mode, _) = state.route_physical(down(vk::KEY_2), 510, |k| k == vk::LWIN);
+        assert_eq!(
+            win2_after_mode.action,
+            InputAction::Command(ManagerCommand::CloseWindow { window: None })
+        );
+    }
+
+    #[test]
+    fn clear_stale_state_notifies_ui_to_dismiss_active_jump_and_switcher_overlays() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut state = HookState { tx, ..hook() };
+
+        // Active Jump Mode -> emits CancelJump and wakes UI.
+        state.router.set_jump_mode(true);
+        assert!(state.clear_stale_state());
+        assert!(!state.router.in_jump_mode());
+        let jump_msg = rx.try_recv().expect("CancelJump must be queued");
+        assert_eq!(
+            jump_msg.into_actions().collect::<Vec<_>>(),
+            vec![InputAction::CancelJump]
+        );
+        assert!(rx.try_recv().is_err());
+
+        // Active App Switcher -> emits SwitcherCancel tagged with the active session epoch and wakes UI.
+        let epoch = state
+            .router
+            .set_switcher_active(Some(crate::input::SwitcherHold::Alt));
+        assert!(state.clear_stale_state());
+        assert_eq!(state.router.switcher_hold(), None);
+        assert_ne!(state.router.switcher_epoch(), epoch);
+        let switcher_msg = rx.try_recv().expect("SwitcherCancel must be queued");
+        assert_eq!(switcher_msg.switcher_epoch(), Some(epoch));
+        assert_eq!(
+            switcher_msg.into_actions().collect::<Vec<_>>(),
+            vec![InputAction::SwitcherCancel]
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn reinstall_preserves_held_close_repeat_suppression_and_rejects_delayed_raw_win_down() {
+        // 1. Holding Win+Q across a hook reinstall must not fire a second CloseWindow on repeat.
+        let mut state = hook();
+        state.route_physical(down(vk::LWIN), 100, |_| false);
+        let (first, first_in) = state.route_physical(down(vk::KEY_Q), 110, |k| k == vk::LWIN);
+        assert_eq!(
+            first.action,
+            InputAction::Command(ManagerCommand::CloseWindow { window: None })
+        );
+        assert!(first_in.is_some());
+        state.router.mask_delivered();
+
+        // Reinstall runs while LWIN and swallowed Q are still physically held.
+        assert!(!state.clear_stale_state_at(150, |k| k == vk::LWIN));
+        assert!(state.router.win_down());
+
+        // OS key-repeat of Q must be suppressed (no second CloseWindow).
+        let (repeat, repeat_in) = state.route_physical(down(vk::KEY_Q), 180, |k| k == vk::LWIN);
+        assert_eq!(repeat.action, InputAction::Consume);
+        assert!(repeat_in.is_none());
+
+        // Releasing Q and LWIN returns to normal pass-through.
+        assert_eq!(
+            state
+                .route_physical(up(vk::KEY_Q), 200, |k| k == vk::LWIN)
+                .0
+                .action,
+            InputAction::Consume
+        );
+        assert_eq!(
+            state.route_physical(up(vk::LWIN), 210, |_| false).0.action,
+            InputAction::PassThrough
+        );
+        assert_eq!(
+            state
+                .route_physical(down(vk::KEY_Q), 220, |_| false)
+                .0
+                .action,
+            InputAction::PassThrough
+        );
+
+        // 2. A queued pre-reset WM_INPUT LWIN key-down cannot revive Win after reinstall.
+        let mut state = hook();
+        state.route_physical(down(vk::LWIN), 100, |_| false);
+        state.route_physical(up(vk::LWIN), 110, |_| false);
+        assert!(!state.clear_stale_state_at(115, |_| false));
+        // Delayed raw LWIN down stamped 100 arrives after reinstall -> must be rejected.
+        state.win.raw(true, 100);
+        assert!(state.win.raw_down_at.is_none());
+        let (plain_q, plain_q_in) = state.route_physical(down(vk::KEY_Q), 120, |_| false);
+        assert_eq!(plain_q.action, InputAction::PassThrough);
+        assert!(plain_q_in.is_none());
+
+        // 3. Holding RALT+W (inferred_alt via LLKHF_ALTDOWN) across reinstall cancels
+        // the switcher and keeps W repeat suppressed instead of reopening it.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut state = HookState { tx, ..hook() };
+        let (first_w, _) =
+            state.route_physical_with_flags(down(vk::KEY_W), 100, true, |k| k == vk::RALT);
+        assert!(matches!(first_w.action, InputAction::SwitcherStep { .. }));
+        assert!(state.inferred_alt);
+        assert!(state.clear_stale_state_at(150, |k| k == vk::RALT));
+        assert!(state.inferred_alt);
+        assert_eq!(state.router.switcher_hold(), None);
+        assert_eq!(
+            rx.try_recv()
+                .expect("SwitcherCancel must be queued")
+                .into_actions()
+                .collect::<Vec<_>>(),
+            vec![InputAction::SwitcherCancel]
+        );
+        let (repeat_w, repeat_w_in) =
+            state.route_physical_with_flags(down(vk::KEY_W), 260, true, |k| k == vk::RALT);
+        assert_eq!(repeat_w.action, InputAction::Consume);
+        assert!(repeat_w_in.is_none());
+        assert_eq!(state.router.switcher_hold(), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn keyboard_stop_pump_with_invokes_reinstall_callback() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
+        };
+
+        let stop = Arc::new(KeyboardStop::new().unwrap());
+        let worker_stop = Arc::clone(&stop);
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (reinstall_tx, reinstall_rx) = mpsc::channel();
+        let count = Arc::new(AtomicU32::new(0));
+        let worker_count = Arc::clone(&count);
+        let worker = std::thread::spawn(move || {
+            let _ = unsafe { PeekMessageW(&mut MSG::default(), None, 0, 0, PM_NOREMOVE) };
+            let tid = unsafe { GetCurrentThreadId() };
+            ready_tx.send(tid).unwrap();
+            worker_stop
+                .pump_with(|| {
+                    let n = worker_count.fetch_add(1, Ordering::SeqCst) + 1;
+                    reinstall_tx.send(n).unwrap();
+                })
+                .unwrap();
+        });
+
+        let timeout = Duration::from_secs(3);
+        let tid = ready_rx.recv_timeout(timeout).unwrap();
+        unsafe {
+            PostThreadMessageW(tid, WM_REINSTALL_KEYBOARD_HOOK, WPARAM(0), LPARAM(0)).unwrap();
+        }
+        assert_eq!(reinstall_rx.recv_timeout(timeout).unwrap(), 1);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        stop.signal().unwrap();
+        worker.join().unwrap();
     }
 }

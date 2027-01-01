@@ -620,6 +620,53 @@ impl HotkeyRouter {
         }
     }
 
+    /// Clears transient modal state and reconciles held/Win keys against physical OS
+    /// state during a `WH_KEYBOARD_LL` reinstall, preserving repeat suppression for
+    /// swallowed chords that remain physically held.
+    pub fn reconcile_for_reinstall(&mut self, is_physically_down: impl Fn(u16) -> bool) {
+        self.pending_binding = None;
+        self.aim = None;
+        self.below_wheel = None;
+        self.wheel_stepped = None;
+        self.held_direction = None;
+        self.resize_mode = false;
+        self.custom_mode = None;
+        self.mode_epoch = self.mode_epoch.wrapping_add(1);
+        self.jump_mode = false;
+        if self.switcher_hold.take().is_some() {
+            self.switcher_epoch = self.switcher_epoch.wrapping_add(1);
+        }
+        if self.win_down() && !is_physically_down(vk::LWIN) {
+            self.win = WinGesture::Up;
+        }
+        for (vk_idx, state) in self.keys.iter_mut().enumerate() {
+            let key = vk_idx as u16;
+            match *state {
+                KeyState::Grab if !is_physically_down(key) => *state = KeyState::Up,
+                KeyState::Passed if !vk::is_trackable(key) || !is_physically_down(key) => {
+                    *state = KeyState::Up;
+                }
+                _ => {}
+            }
+        }
+        for vk_idx in 0..self.keys.len() {
+            let key = vk_idx as u16;
+            match self.keys[vk_idx] {
+                KeyState::Consumed | KeyState::Resize => {
+                    if !is_physically_down(key) && !self.would_consume(key) {
+                        self.keys[vk_idx] = KeyState::Up;
+                    }
+                }
+                KeyState::WorkspaceDigit | KeyState::PreviousGesture => {
+                    if !self.win_down() && !is_physically_down(key) {
+                        self.keys[vk_idx] = KeyState::Up;
+                    }
+                }
+                KeyState::Up | KeyState::Passed | KeyState::Grab => {}
+            }
+        }
+    }
+
     /// Pure read-only check of whether pressing `key` with the current modifiers/mode
     /// would match a consuming binding rather than passing through to applications.
     fn would_consume(&self, key: u16) -> bool {
@@ -1853,5 +1900,68 @@ mod tests {
             InputAction::PassThrough
         );
         router.route(up(vk::KEY_X));
+    }
+
+    #[test]
+    fn reconcile_for_reinstall_clears_switcher_repeat_state_while_preserving_release_suppression() {
+        let mut router = HotkeyRouter::default();
+        let start = Instant::now();
+        let send = |router: &mut HotkeyRouter, vk, is_key_down, ms| {
+            router.route_at(
+                KeyEvent { vk, is_key_down },
+                start + Duration::from_millis(ms),
+            )
+        };
+
+        // Open App Switcher with Alt+W (sets switcher_hold = Some(Alt) and held_direction).
+        send(&mut router, vk::LALT, true, 0);
+        assert_eq!(
+            send(&mut router, vk::KEY_W, true, 10).action,
+            InputAction::SwitcherStep {
+                reverse: false,
+                scope: None,
+            }
+        );
+        assert_eq!(router.switcher_hold(), Some(SwitcherHold::Alt));
+        let epoch_before = router.switcher_epoch();
+
+        // Hook reinstall runs while Alt+W is still physically held.
+        router.reconcile_for_reinstall(|k| k == vk::LALT);
+        assert_eq!(router.switcher_hold(), None);
+        assert_ne!(router.switcher_epoch(), epoch_before);
+
+        // OS repeat of W past the 90 ms repeat gate must stay consumed and NEVER emit
+        // SwitcherStep (which would reopen the switcher without switcher_hold).
+        let repeat = send(&mut router, vk::KEY_W, true, 200);
+        assert_eq!(repeat.action, InputAction::Consume);
+        assert_eq!(router.switcher_hold(), None);
+
+        // Releasing W clears the consumed key; a fresh Alt+W press cleanly reopens
+        // the switcher with Alt release-to-commit intact.
+        assert_eq!(
+            send(&mut router, vk::KEY_W, false, 210).action,
+            InputAction::Consume
+        );
+        assert_eq!(
+            send(&mut router, vk::KEY_W, true, 220).action,
+            InputAction::SwitcherStep {
+                reverse: false,
+                scope: None,
+            }
+        );
+        assert_eq!(router.switcher_hold(), Some(SwitcherHold::Alt));
+        send(&mut router, vk::KEY_W, false, 230);
+        let alt_up = send(&mut router, vk::LALT, false, 240);
+        assert_eq!(alt_up.action, InputAction::PassThrough);
+        assert_eq!(router.switcher_hold(), None);
+        assert_eq!(
+            router
+                .pending_binding
+                .take()
+                .expect("releasing Alt must commit reopened switcher")
+                .into_actions()
+                .collect::<Vec<_>>(),
+            vec![InputAction::SwitcherCommit]
+        );
     }
 }

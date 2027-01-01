@@ -81,13 +81,24 @@ impl LiveSession {
             .pending_hides
             .next_event(sys_rx, &self.windows.by_hwnd, now_ms)
         {
-            if matches!(ev, SystemEvent::DisplayChanged | SystemEvent::PowerResume) {
+            if matches!(
+                ev,
+                SystemEvent::DisplayChanged
+                    | SystemEvent::TaskbarCreated
+                    | SystemEvent::PowerResume
+            ) {
                 if self.taskbar.is_hidden() {
                     self.taskbar.rehide_all();
                 }
                 self.desktop.noticed_ms = now_ms;
                 self.desktop.refresh_at = Some(now_ms.saturating_add(150));
-                if matches!(ev, SystemEvent::DisplayChanged) {
+                if matches!(ev, SystemEvent::PowerResume | SystemEvent::TaskbarCreated) {
+                    KeyboardHookGuard::reinstall_keyboard_hook();
+                }
+                if matches!(
+                    ev,
+                    SystemEvent::DisplayChanged | SystemEvent::TaskbarCreated
+                ) {
                     continue;
                 }
             }
@@ -418,7 +429,7 @@ impl LiveSession {
                     }
                 }
             }
-            SystemEvent::DisplayChanged => {}
+            SystemEvent::DisplayChanged | SystemEvent::TaskbarCreated => {}
             SystemEvent::ThemeChanged => {
                 self.follow_theme(Win32Backend::is_light_theme());
             }

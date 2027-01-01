@@ -11,8 +11,9 @@ use motionwm::config::LayoutStyle;
 
 use crate::app::SettingsApp;
 use crate::shortcuts_data::{
-    KB_ROWS, ShortcutCat, chord_tokens, custom_bindings_with_resolved, find_conflict_with_resolved,
-    rebind_shortcut_from, resolve_shortcuts_with_state, table_for_style_mut,
+    KB_ROWS, ShortcutCat, add_custom_binding, chord_tokens, custom_bindings_with_resolved,
+    find_conflict_with_resolved, rebind_shortcut_from, resolve_shortcuts_with_state,
+    table_for_style_mut,
 };
 use crate::theme::{Theme, with_alpha};
 use crate::widgets::{
@@ -537,47 +538,44 @@ pub fn render(
                                     t,
                                     move |_, cx| {
                                         e_ck_add.update(cx, |this, cx| {
-                                            let k = this.ck_keys.trim().to_owned();
-                                            let c = this.ck_cmd.trim().to_owned();
-                                            if k.is_empty() || c.is_empty() {
-                                                this.toast(
-                                                    "Enter both shortcut and command",
-                                                    true,
-                                                    cx,
-                                                );
-                                            } else {
-                                                let target_map = match this.ck_scope {
-                                                    0 => &mut this.store.config.bindings,
-                                                    1 => table_for_style_mut(
-                                                        &mut this.store.config,
-                                                        LayoutStyle::Hyprland,
-                                                    ),
-                                                    2 => table_for_style_mut(
-                                                        &mut this.store.config,
-                                                        LayoutStyle::Niri,
-                                                    ),
-                                                    _ => table_for_style_mut(
-                                                        &mut this.store.config,
-                                                        LayoutStyle::Tags,
-                                                    ),
-                                                };
-                                                let norm_k = crate::shortcuts_data::norm_chord(&k);
-                                                if target_map.keys().any(|ex| {
-                                                    crate::shortcuts_data::norm_chord(ex) == norm_k
-                                                }) {
-                                                    this.toast(
-                                                        format!(
-                                                            "'{k}' is already bound in this table — remove it first"
-                                                        ),
-                                                        true,
-                                                        cx,
-                                                    );
-                                                } else {
-                                                    target_map.insert(k, c);
+                                            let scope = match this.ck_scope {
+                                                0 => None,
+                                                1 => Some(LayoutStyle::Hyprland),
+                                                2 => Some(LayoutStyle::Niri),
+                                                _ => Some(LayoutStyle::Tags),
+                                            };
+                                            match add_custom_binding(
+                                                &mut this.store.config,
+                                                scope,
+                                                &this.ck_keys,
+                                                &this.ck_cmd,
+                                            ) {
+                                                Ok(()) => {
+                                                    if scope.is_none() || scope == Some(this.sc_style) {
+                                                        let norm_k =
+                                                            crate::shortcuts_data::norm_chord(
+                                                                &this.ck_keys,
+                                                            );
+                                                        let cmd_trim = this.ck_cmd.trim().to_owned();
+                                                        let style = this.sc_style;
+                                                        this.sc_cleared_rows.retain(|id| {
+                                                            !this.default_shortcuts.iter().any(|e| {
+                                                                e.id == *id
+                                                                    && e.scope.applies_to(style)
+                                                                    && crate::shortcuts_data::norm_chord(
+                                                                        &e.default_keys,
+                                                                    ) == norm_k
+                                                                    && e.cmd == cmd_trim
+                                                            })
+                                                        });
+                                                    }
                                                     this.ck_keys.clear();
                                                     this.ck_cmd.clear();
                                                     this.sc_custom_open = false;
                                                     this.toast("Custom shortcut added", false, cx);
+                                                }
+                                                Err(err) => {
+                                                    this.toast(err, true, cx);
                                                 }
                                             }
                                             cx.notify();
@@ -660,6 +658,17 @@ pub fn render(
                                         table_for_style_mut(&mut this.store.config, this.sc_style)
                                             .remove(&k_rm);
                                     }
+                                    let norm_rm = crate::shortcuts_data::norm_chord(&k_rm);
+                                    let style = this.sc_style;
+                                    this.sc_cleared_rows.retain(|id| {
+                                        !this.default_shortcuts.iter().any(|e| {
+                                            e.id == *id
+                                                && e.scope.applies_to(style)
+                                                && crate::shortcuts_data::norm_chord(
+                                                    &e.default_keys,
+                                                ) == norm_rm
+                                        })
+                                    });
                                     cx.notify();
                                 });
                             },

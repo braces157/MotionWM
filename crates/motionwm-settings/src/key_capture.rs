@@ -7,7 +7,8 @@
 
 use std::cell::RefCell;
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
@@ -15,14 +16,25 @@ use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, KBDLLHOOKSTRUCT, KillTimer,
-    MSG, PostQuitMessage, PostThreadMessageW, SetTimer, SetWindowsHookExW, TranslateMessage,
-    UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN,
-    WM_SYSKEYUP, WM_TIMER,
+    MSG, PM_NOREMOVE, PeekMessageW, PostQuitMessage, PostThreadMessageW, SetTimer,
+    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN,
+    WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
 };
 
 const WM_STOP_RECORDING: u32 = WM_APP + 1;
+
+struct ActiveCapture {
+    generation: u64,
+    thread_id: u32,
+}
+
+static ACTIVE_CAPTURE: Mutex<ActiveCapture> = Mutex::new(ActiveCapture {
+    generation: 0,
+    thread_id: 0,
+});
+/// Lock-free mirror of `ACTIVE_CAPTURE.generation` read synchronously inside `ll_keyboard_proc`.
 static ACTIVE_CAPTURE_GEN: AtomicU64 = AtomicU64::new(0);
-static ACTIVE_CAPTURE_TID: AtomicU32 = AtomicU32::new(0);
+static ACTIVE_HOOK_THREADS: AtomicUsize = AtomicUsize::new(0);
 
 const VK_BACK: u32 = 0x08;
 const VK_TAB: u32 = 0x09;
@@ -61,10 +73,16 @@ pub struct KeyCapture {
 
 impl KeyCapture {
     pub fn start(target_hwnd: isize) -> Result<Self, String> {
-        let my_gen = ACTIVE_CAPTURE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        let (my_gen, prev_tid) = {
+            let mut active = ACTIVE_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
+            active.generation = active.generation.wrapping_add(1);
+            let next_gen = active.generation;
+            ACTIVE_CAPTURE_GEN.store(next_gen, Ordering::Release);
+            let prev = std::mem::replace(&mut active.thread_id, 0);
+            (next_gen, prev)
+        };
         // Retire any previous draining capture so overlapping hooks never leave a
         // stale key-down swallowing ordinary typing after the newer hook takes its key-up.
-        let prev_tid = ACTIVE_CAPTURE_TID.swap(0, Ordering::AcqRel);
         if prev_tid != 0 {
             unsafe {
                 let _ = PostThreadMessageW(prev_tid, WM_QUIT, WPARAM(0), LPARAM(0));
@@ -79,7 +97,6 @@ impl KeyCapture {
                 return;
             }
             let tid = unsafe { GetCurrentThreadId() };
-            ACTIVE_CAPTURE_TID.store(tid, Ordering::Release);
             HOOK_STATE.with(|slot| {
                 *slot.borrow_mut() = Some(HookState {
                     tx,
@@ -95,18 +112,42 @@ impl KeyCapture {
                 {
                     Ok(h) => h,
                     Err(e) => {
-                        let _ = ACTIVE_CAPTURE_TID.compare_exchange(
-                            tid,
-                            0,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        );
                         HOOK_STATE.with(|slot| *slot.borrow_mut() = None);
                         let _ = ready_tx.send(Err(format!("SetWindowsHookExW failed: {e}")));
                         return;
                     }
                 };
+            ACTIVE_HOOK_THREADS.fetch_add(1, Ordering::AcqRel);
+            // Force-create the thread's Win32 message queue before publishing `tid` so
+            // `PostThreadMessageW` can never fail with ERROR_INVALID_THREAD_ID.
+            let mut init_msg = MSG::default();
+            unsafe {
+                let _ = PeekMessageW(&mut init_msg, None, 0, 0, PM_NOREMOVE);
+            }
             let timer_id = unsafe { SetTimer(None, 0, 100, None) };
+            let still_current = {
+                let mut active = ACTIVE_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
+                if active.generation == my_gen {
+                    active.thread_id = tid;
+                    true
+                } else {
+                    false
+                }
+            };
+            if !still_current {
+                if timer_id != 0 {
+                    unsafe {
+                        let _ = KillTimer(None, timer_id);
+                    }
+                }
+                unsafe {
+                    let _ = UnhookWindowsHookEx(hook);
+                }
+                ACTIVE_HOOK_THREADS.fetch_sub(1, Ordering::AcqRel);
+                HOOK_STATE.with(|slot| *slot.borrow_mut() = None);
+                let _ = ready_tx.send(Err("Shortcut capture superseded".to_owned()));
+                return;
+            }
             let _ = ready_tx.send(Ok(tid));
 
             let mut msg = MSG::default();
@@ -122,6 +163,10 @@ impl KeyCapture {
                             return true;
                         };
                         st.done = true;
+                        if ACTIVE_CAPTURE_GEN.load(Ordering::Acquire) != st.generation {
+                            st.held.clear();
+                            return true;
+                        }
                         st.held.is_empty()
                     });
                     if quit_now {
@@ -135,11 +180,13 @@ impl KeyCapture {
                         let Some(st) = guard.as_mut() else {
                             return true;
                         };
+                        // Exit immediately if superseded by a newer capture, even before `st.done`.
+                        if ACTIVE_CAPTURE_GEN.load(Ordering::Acquire) != st.generation {
+                            st.done = true;
+                            st.held.clear();
+                            return true;
+                        }
                         if st.done {
-                            // Exit if superseded by a newer capture, else keep waiting for key-up.
-                            if ACTIVE_CAPTURE_GEN.load(Ordering::Acquire) != st.generation {
-                                return true;
-                            }
                             return st.held.is_empty();
                         }
                         if st.target_hwnd != 0 {
@@ -171,8 +218,13 @@ impl KeyCapture {
             unsafe {
                 let _ = UnhookWindowsHookEx(hook);
             }
-            let _ =
-                ACTIVE_CAPTURE_TID.compare_exchange(tid, 0, Ordering::AcqRel, Ordering::Acquire);
+            ACTIVE_HOOK_THREADS.fetch_sub(1, Ordering::AcqRel);
+            {
+                let mut active = ACTIVE_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
+                if active.thread_id == tid {
+                    active.thread_id = 0;
+                }
+            }
             HOOK_STATE.with(|slot| *slot.borrow_mut() = None);
         });
 
@@ -433,5 +485,37 @@ mod tests {
         assert!(!handle_hook_event(&mut st, b'H' as u32, true, 2));
         assert!(st.done);
         assert!(st.held.is_empty());
+    }
+
+    #[test]
+    fn overlapping_windows_captures_retire_previous_hook_thread() {
+        use std::time::{Duration, Instant};
+
+        static CAPTURE_TEST_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = CAPTURE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        fn wait_for_threads(expected: usize) {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while ACTIVE_HOOK_THREADS.load(Ordering::Acquire) != expected
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(ACTIVE_HOOK_THREADS.load(Ordering::Acquire), expected);
+        }
+
+        let cap1 = KeyCapture::start(0).expect("first WH_KEYBOARD_LL hook must install");
+        wait_for_threads(1);
+
+        // Starting a second capture while the first is still alive must synchronously
+        // advance generation and retire the older Win32 hook thread.
+        let cap2 = KeyCapture::start(0).expect("second WH_KEYBOARD_LL hook must install");
+        wait_for_threads(1);
+
+        drop(cap1);
+        wait_for_threads(1);
+
+        drop(cap2);
+        wait_for_threads(0);
     }
 }

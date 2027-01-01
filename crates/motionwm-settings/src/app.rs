@@ -758,8 +758,13 @@ impl SettingsApp {
             self.toast(err, true, cx);
             return;
         }
+        let imports_changed = self.store.baseline.imports != self.store.config.imports
+            || self.store.baseline.optional_imports != self.store.config.optional_imports;
         match self.store.write_validated() {
             Ok((path, sha256, warn_suffix)) => {
+                if imports_changed {
+                    self.sync_drafts_from_config();
+                }
                 self.cached_diff_for = Some(self.store.config.clone());
                 self.cached_diff_baseline = self.store.baseline_toml.clone();
                 self.cached_diff_count = 0;

@@ -509,6 +509,39 @@ pub fn rebind_shortcut_from(
     }
 }
 
+/// Adds a custom binding to either global `[bindings]` (`None`) or a style table (`Some(style)`).
+/// Rejects chords already assigned to a real command, while allowing reuse of keys that only
+/// have `"unbind"` entries (removing any prior `"unbind"` spelling first).
+pub fn add_custom_binding(
+    cfg: &mut MotionConfig,
+    scope: Option<LayoutStyle>,
+    keys: &str,
+    cmd: &str,
+) -> Result<(), String> {
+    let k = keys.trim();
+    let c = cmd.trim();
+    if k.is_empty() || c.is_empty() {
+        return Err("Enter both shortcut and command".to_owned());
+    }
+    let target_map = match scope {
+        None => &mut cfg.bindings,
+        Some(style) => table_for_style_mut(cfg, style),
+    };
+    let norm_k = norm_chord(k);
+    if target_map
+        .iter()
+        .any(|(ex, val)| norm_chord(ex) == norm_k && val.trim() != "unbind")
+    {
+        return Err(format!(
+            "'{k}' is already bound in this table — remove it first"
+        ));
+    }
+    // Clear any prior `"unbind"` spelling so core never sees a duplicate chord.
+    target_map.retain(|ex, _| norm_chord(ex) != norm_k);
+    target_map.insert(k.to_owned(), c.to_owned());
+    Ok(())
+}
+
 /// Extracts uppercase keycap tokens highlighted on the keyboard heat-map for a chord.
 pub fn chord_tokens(keys: &str) -> Vec<String> {
     keys.split('+')
@@ -787,6 +820,51 @@ mod tests {
             resolve_shortcuts_with_state(&cfg, LayoutStyle::Niri, &defaults, &pinned, &cleared);
         assert_eq!(after[&left_rows[0].id].as_deref(), Some("Win+Alt+2"));
         assert_eq!(after[&left_rows[1].id], None);
+    }
+
+    #[test]
+    fn custom_binding_replaces_unbind_but_rejects_active_command() {
+        let defaults = default_shortcuts();
+        let close = defaults
+            .iter()
+            .find(|e| e.scope.applies_to(LayoutStyle::Hyprland) && e.cmd == "close")
+            .unwrap()
+            .clone();
+        let mut cfg = MotionConfig::default();
+
+        // Clearing default `Win+Q` writes `"Win+Q" = "unbind"` in `[hyprland.bindings]`.
+        rebind_shortcut(&mut cfg, LayoutStyle::Hyprland, &defaults, &close, None);
+        assert_eq!(
+            cfg.hyprland
+                .bindings
+                .get(&close.default_keys)
+                .map(String::as_str),
+            Some("unbind")
+        );
+
+        // Reusing the freed key (even with an alias spelling) must succeed and replace `unbind`.
+        let alias = close.default_keys.replace("Win+", "Super+");
+        add_custom_binding(&mut cfg, Some(LayoutStyle::Hyprland), &alias, "mode panes")
+            .expect("freed unbind key must be reusable");
+        assert_eq!(cfg.hyprland.bindings.len(), 1);
+        assert_eq!(
+            cfg.hyprland.bindings.get(&alias).map(String::as_str),
+            Some("mode panes")
+        );
+
+        // Re-adding a chord already bound to a real command must still be rejected.
+        let err = add_custom_binding(
+            &mut cfg,
+            Some(LayoutStyle::Hyprland),
+            &close.default_keys,
+            "toggle-overview",
+        )
+        .expect_err("active command chord must be rejected");
+        assert!(err.contains("already bound"), "got: {err}");
+        assert_eq!(
+            cfg.hyprland.bindings.get(&alias).map(String::as_str),
+            Some("mode panes")
+        );
     }
 
     #[test]

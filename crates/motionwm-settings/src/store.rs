@@ -30,6 +30,13 @@ pub struct DiffLine {
 }
 
 #[derive(Clone, Debug)]
+struct CachedImportEntry {
+    pattern: String,
+    optional: bool,
+    raw_table: toml::Table,
+}
+
+#[derive(Clone, Debug)]
 pub struct ConfigStore {
     pub path: PathBuf,
     pub existed_on_disk: bool,
@@ -38,6 +45,8 @@ pub struct ConfigStore {
     pub baseline: MotionConfig,
     pub config: MotionConfig,
     pub baseline_toml: String,
+    cached_imports: Vec<CachedImportEntry>,
+    reset_pending: bool,
 }
 
 pub fn default_config_path() -> PathBuf {
@@ -95,12 +104,81 @@ fn to_edit_doc(cfg: &MotionConfig) -> Result<DocumentMut, String> {
         .map_err(|e| format!("failed to parse serialized config: {e}"))
 }
 
+#[derive(Copy, Clone)]
+enum ImportGuard<'a> {
+    /// Exact merged TOML table of all still-active imports (cached at load/save time).
+    Known(&'a toml::Table),
+    /// Inside a concatenated record (`[[rules]]`, etc.) where keys are never merged across imports.
+    None,
+}
+
+impl<'a> ImportGuard<'a> {
+    fn subtable(self, key: &str) -> Self {
+        match self {
+            Self::Known(tbl) => tbl
+                .get(key)
+                .and_then(toml::Value::as_table)
+                .map(Self::Known)
+                .unwrap_or(Self::None),
+            Self::None => Self::None,
+        }
+    }
+
+    fn key_is_imported(self, key: &str) -> bool {
+        match self {
+            Self::Known(tbl) => tbl.contains_key(key),
+            Self::None => false,
+        }
+    }
+
+    fn imported_aot(self, key: &str) -> Option<ArrayOfTables> {
+        match self {
+            Self::Known(tbl) => normalized_aot_from_raw(tbl, key),
+            Self::None => None,
+        }
+    }
+}
+
+fn normalized_aot_from_raw(raw_table: &toml::Table, key: &str) -> Option<ArrayOfTables> {
+    let val = raw_table.get(key)?;
+    let mut single = toml::Table::new();
+    single.insert(key.to_owned(), val.clone());
+    if let Ok(cfg) = toml::Value::Table(single).try_into::<MotionConfig>()
+        && let Ok(doc) = to_edit_doc(&cfg)
+        && let Some(aot) = doc.get(key).and_then(Item::as_array_of_tables)
+    {
+        return Some(aot.clone());
+    }
+    let mut wrapper = toml::Table::new();
+    wrapper.insert(key.to_owned(), val.clone());
+    let doc: DocumentMut = toml::to_string(&wrapper).ok()?.parse().ok()?;
+    doc.get(key).and_then(item_as_aot_owned)
+}
+
 /// Patches `raw_original` with only the keys that differ between `baseline` and `current`,
 /// keeping untouched comments, inline comments, key order, and formatting intact.
+#[cfg(test)]
 pub fn patch_toml(
     raw_original: &str,
     baseline: &MotionConfig,
     current: &MotionConfig,
+) -> Result<String, String> {
+    let empty = toml::Table::new();
+    patch_toml_with_guard(
+        raw_original,
+        baseline,
+        current,
+        ImportGuard::Known(&empty),
+        true,
+    )
+}
+
+fn patch_toml_with_guard(
+    raw_original: &str,
+    baseline: &MotionConfig,
+    current: &MotionConfig,
+    guard: ImportGuard<'_>,
+    skip_removed_imports: bool,
 ) -> Result<String, String> {
     if baseline == current {
         return Ok(raw_original.to_owned());
@@ -115,17 +193,6 @@ pub fn patch_toml(
         .and_then(|c| to_edit_doc(&c).ok());
     let base_doc = to_edit_doc(baseline)?;
     let cur_doc = to_edit_doc(current)?;
-    let imports_removed = baseline
-        .imports
-        .iter()
-        .any(|s| !current.imports.contains(s))
-        || baseline
-            .optional_imports
-            .iter()
-            .any(|s| !current.optional_imports.contains(s));
-    let imports_present = !current.imports.is_empty() || !current.optional_imports.is_empty();
-    let check_missing_imported = imports_present && !imports_removed;
-    let check_inherited_removals = imports_present && !imports_removed;
     let empty_norm = Table::new();
     let norm_tbl = orig_norm_doc
         .as_ref()
@@ -136,9 +203,8 @@ pub fn patch_toml(
         norm_tbl,
         base_doc.as_table(),
         cur_doc.as_table(),
-        imports_present,
-        check_missing_imported,
-        check_inherited_removals,
+        guard,
+        skip_removed_imports,
     )?;
     Ok(orig_doc.to_string())
 }
@@ -253,8 +319,8 @@ fn patch_array_of_tables(
     orig_norm_arr: Option<&ArrayOfTables>,
     base_arr: &ArrayOfTables,
     cur_arr: &ArrayOfTables,
-    imports_present: bool,
-    check_missing_imported: bool,
+    guard: ImportGuard<'_>,
+    skip_removed_imports: bool,
 ) -> Result<(), String> {
     let entry_name = |t: &Table| -> Option<String> {
         t.get("name")
@@ -277,11 +343,16 @@ fn patch_array_of_tables(
 
     // Match provenance using normalized root tables when available so serde aliases
     // (like `mode = "columns"` vs `"equal_columns"`) are recognized as root-owned.
+    // Scan `base_arr` from the back for unnamed entries because MotionWM appends root
+    // entries after imported entries.
     let prov_arr = orig_norm_arr.unwrap_or(orig_arr);
     let orig_by_name = build_unique_map(prov_arr);
     let base_by_name = build_unique_map(base_arr);
     let mut base_is_root = vec![false; base_arr.len()];
-    for orig_tbl in prov_arr.iter() {
+    for i in (0..prov_arr.len()).rev() {
+        let Some(orig_tbl) = prov_arr.get(i) else {
+            continue;
+        };
         if let Some(name) = entry_name(orig_tbl)
             && orig_by_name.contains_key(&name)
             && let Some(&bi) = base_by_name.get(&name)
@@ -289,14 +360,37 @@ fn patch_array_of_tables(
             base_is_root[bi] = true;
             continue;
         }
-        if let Some(bi) = base_arr
-            .iter()
-            .enumerate()
-            .find_map(|(j, bt)| (!base_is_root[j] && tables_equal(orig_tbl, bt)).then_some(j))
-        {
+        if let Some(bi) = (0..base_arr.len()).rev().find(|&j| {
+            !base_is_root[j] && base_arr.get(j).is_some_and(|bt| tables_equal(orig_tbl, bt))
+        }) {
             base_is_root[bi] = true;
         }
     }
+
+    // Partition non-root baseline entries into still-active imports vs removed imports.
+    let mut base_still_imported = vec![false; base_arr.len()];
+    if let Some(still_arr) = guard.imported_aot(key) {
+        let still_by_name = build_unique_map(&still_arr);
+        for still_tbl in still_arr.iter() {
+            if let Some(name) = entry_name(still_tbl)
+                && still_by_name.contains_key(&name)
+                && let Some(&bi) = base_by_name.get(&name)
+                && !base_is_root[bi]
+                && !base_still_imported[bi]
+            {
+                base_still_imported[bi] = true;
+                continue;
+            }
+            if let Some(bi) = base_arr.iter().enumerate().find_map(|(j, bt)| {
+                (!base_is_root[j] && !base_still_imported[j] && tables_equal(still_tbl, bt))
+                    .then_some(j)
+            }) {
+                base_still_imported[bi] = true;
+            }
+        }
+    }
+
+    let allow_skip_removed = matches!(guard, ImportGuard::Known(_)) && skip_removed_imports;
 
     let mut orig_used = vec![false; orig_arr.len()];
     let mut base_used = vec![false; base_arr.len()];
@@ -323,15 +417,14 @@ fn patch_array_of_tables(
                         norm_sub.unwrap_or(orig_tbl),
                         base_tbl,
                         cur_tbl,
-                        imports_present,
-                        check_missing_imported,
+                        ImportGuard::None,
                         false,
                     )?;
                     next.push(patched);
                 }
-            } else if imports_present
-                && let Some(&bi) = base_by_name.get(&name)
-                && !base_is_root[bi]
+                continue;
+            } else if let Some(&bi) = base_by_name.get(&name)
+                && base_still_imported[bi]
             {
                 base_used[bi] = true;
                 if saw_root_record {
@@ -345,14 +438,23 @@ fn patch_array_of_tables(
                 return Err(format!(
                     "'{name}' in [[{key}]] is defined in an imported config file. Edit it in that file instead."
                 ));
-            } else {
+            } else if allow_skip_removed
+                && let Some(&bi) = base_by_name.get(&name)
+                && !base_is_root[bi]
+                && !base_still_imported[bi]
+                && base_arr.get(bi).is_some_and(|bt| tables_equal(bt, cur_tbl))
+            {
+                base_used[bi] = true;
+                continue;
+            } else if base_by_name.contains_key(&name) {
                 saw_root_record = true;
                 next.push(cur_tbl.clone());
+                continue;
             }
-            continue;
+            // Fall through to value-based matching if duplicate names existed.
         }
 
-        // Unnamed tables (e.g. `[[tag_rules]]`, `[[auto_layouts]]`).
+        // Unnamed tables (e.g. `[[tag_rules]]`, `[[auto_layouts]]`) and duplicate-named fallback.
         if orig_arr.len() == base_arr.len()
             && idx < orig_arr.len()
             && let (Some(orig_tbl), Some(base_tbl)) = (orig_arr.get(idx), base_arr.get(idx))
@@ -370,8 +472,7 @@ fn patch_array_of_tables(
                     norm_sub.unwrap_or(orig_tbl),
                     base_tbl,
                     cur_tbl,
-                    imports_present,
-                    check_missing_imported,
+                    ImportGuard::None,
                     false,
                 )?;
                 next.push(patched);
@@ -386,18 +487,21 @@ fn patch_array_of_tables(
             if let Some(bi) = base_arr
                 .iter()
                 .enumerate()
-                .find_map(|(j, bt)| (!base_used[j] && tables_equal(bt, cur_tbl)).then_some(j))
+                .find_map(|(j, bt)| {
+                    (base_is_root[j] && !base_used[j] && tables_equal(bt, cur_tbl)).then_some(j)
+                })
+                .or_else(|| {
+                    base_arr.iter().enumerate().find_map(|(j, bt)| {
+                        (!base_used[j] && tables_equal(bt, cur_tbl)).then_some(j)
+                    })
+                })
             {
                 base_used[bi] = true;
             }
             next.push(orig_arr.get(oi).unwrap().clone());
-        } else if imports_present
-            && let Some(bi) = base_arr
-                .iter()
-                .enumerate()
-                .find_map(|(j, bt)| (!base_used[j] && tables_equal(bt, cur_tbl)).then_some(j))
-            && !base_is_root[bi]
-        {
+        } else if let Some(bi) = base_arr.iter().enumerate().find_map(|(j, bt)| {
+            (base_still_imported[j] && !base_used[j] && tables_equal(bt, cur_tbl)).then_some(j)
+        }) {
             base_used[bi] = true;
             if saw_root_record {
                 return Err(format!(
@@ -405,25 +509,34 @@ fn patch_array_of_tables(
                 ));
             }
             continue;
+        } else if allow_skip_removed
+            && let Some(bi) = base_arr.iter().enumerate().find_map(|(j, bt)| {
+                (!base_is_root[j]
+                    && !base_still_imported[j]
+                    && !base_used[j]
+                    && tables_equal(bt, cur_tbl))
+                .then_some(j)
+            })
+        {
+            base_used[bi] = true;
+            continue;
         } else {
             saw_root_record = true;
             next.push(cur_tbl.clone());
         }
     }
 
-    if check_missing_imported {
-        // Refuse silently dropping or overwriting imported records from the root file.
-        for (j, base_tbl) in base_arr.iter().enumerate() {
-            if !base_is_root[j] && !base_used[j] {
-                if let Some(name) = entry_name(base_tbl) {
-                    return Err(format!(
-                        "'{name}' in [[{key}]] is defined in an imported config file. Remove or edit it in that file instead."
-                    ));
-                }
+    // Refuse silently dropping or overwriting records supplied by still-active imports.
+    for (j, base_tbl) in base_arr.iter().enumerate() {
+        if base_still_imported[j] && !base_used[j] {
+            if let Some(name) = entry_name(base_tbl) {
                 return Err(format!(
-                    "An entry in [[{key}]] is defined in an imported config file. Edit or remove it in that file instead."
+                    "'{name}' in [[{key}]] is defined in an imported config file. Remove or edit it in that file instead."
                 ));
             }
+            return Err(format!(
+                "An entry in [[{key}]] is defined in an imported config file. Edit or remove it in that file instead."
+            ));
         }
     }
 
@@ -446,7 +559,7 @@ fn patch_inline_table(
     orig: &mut InlineTable,
     base: &Table,
     cur: &Table,
-    imports_active: bool,
+    guard: ImportGuard<'_>,
 ) -> Result<(), String> {
     let to_remove: Vec<String> = base
         .iter()
@@ -454,7 +567,7 @@ fn patch_inline_table(
         .map(|(k, _)| k.to_owned())
         .collect();
     for key in to_remove {
-        if imports_active && orig.get(&key).is_none() {
+        if guard.key_is_imported(&key) {
             return Err(format!(
                 "'{key}' is set in an imported config file. Remove or clear it in that file instead."
             ));
@@ -471,7 +584,7 @@ fn patch_inline_table(
             base_item.and_then(Item::as_table),
             cur_item.as_table(),
         ) {
-            patch_inline_table(orig_sub, base_sub, cur_sub, imports_active)?;
+            patch_inline_table(orig_sub, base_sub, cur_sub, guard.subtable(key))?;
             continue;
         }
         if orig.get(key).is_none()
@@ -483,7 +596,7 @@ fn patch_inline_table(
                 &mut sub,
                 base_item.and_then(Item::as_table).unwrap_or(&empty_base),
                 cur_sub,
-                imports_active,
+                guard.subtable(key),
             )?;
             if !sub.is_empty() {
                 orig.insert(key, Value::InlineTable(sub));
@@ -506,9 +619,8 @@ fn patch_table(
     orig_norm: &Table,
     base: &Table,
     cur: &Table,
-    imports_present: bool,
-    check_missing_imported: bool,
-    check_inherited_removals: bool,
+    guard: ImportGuard<'_>,
+    skip_removed_imports: bool,
 ) -> Result<(), String> {
     let to_remove: Vec<String> = base
         .iter()
@@ -516,7 +628,7 @@ fn patch_table(
         .map(|(k, _)| k.to_owned())
         .collect();
     for key in to_remove {
-        if check_inherited_removals && orig.get(&key).is_none() {
+        if guard.key_is_imported(&key) {
             return Err(format!(
                 "'{key}' is set in an imported config file. Remove or clear it in that file instead."
             ));
@@ -541,9 +653,8 @@ fn patch_table(
                 norm_sub.unwrap_or(&Table::new()),
                 base_tbl,
                 cur_tbl,
-                imports_present,
-                check_missing_imported,
-                check_inherited_removals,
+                guard.subtable(key),
+                skip_removed_imports,
             )?;
             continue;
         }
@@ -555,7 +666,7 @@ fn patch_table(
             base_item.and_then(Item::as_table),
             cur_item.as_table(),
         ) {
-            patch_inline_table(orig_itbl, base_tbl, cur_tbl, check_inherited_removals)?;
+            patch_inline_table(orig_itbl, base_tbl, cur_tbl, guard.subtable(key))?;
             continue;
         }
 
@@ -578,8 +689,8 @@ fn patch_table(
                         norm_arr,
                         base_arr,
                         &cur_aot,
-                        imports_present,
-                        check_missing_imported,
+                        guard,
+                        skip_removed_imports,
                     )?;
                 } else if let Some(mut orig_aot) = orig.get(key).and_then(item_as_aot_owned) {
                     patch_array_of_tables(
@@ -588,8 +699,8 @@ fn patch_table(
                         norm_arr,
                         base_arr,
                         &cur_aot,
-                        imports_present,
-                        check_missing_imported,
+                        guard,
+                        skip_removed_imports,
                     )?;
                     if orig_aot.is_empty() {
                         orig.remove(key);
@@ -604,8 +715,8 @@ fn patch_table(
                         norm_arr,
                         base_arr,
                         &cur_aot,
-                        imports_present,
-                        check_missing_imported,
+                        guard,
+                        skip_removed_imports,
                     )?;
                     if !empty.is_empty() {
                         orig.insert(key, Item::ArrayOfTables(empty));
@@ -629,9 +740,8 @@ fn patch_table(
                 &empty_norm,
                 base_tbl,
                 cur_tbl,
-                imports_present,
-                check_missing_imported,
-                check_inherited_removals,
+                guard.subtable(key),
+                skip_removed_imports,
             )?;
             if !empty.is_empty() {
                 orig.insert(key, Item::Table(empty));
@@ -659,6 +769,282 @@ fn patch_table(
     Ok(())
 }
 
+const MAX_IMPORT_DEPTH: usize = 8;
+
+fn canonical_or_absolute(path: &Path) -> Option<PathBuf> {
+    fs::canonicalize(path)
+        .ok()
+        .or_else(|| std::path::absolute(path).ok())
+}
+
+fn is_glob_pattern(pattern: &str) -> bool {
+    pattern.contains('*') || pattern.contains('?')
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = if cfg!(windows) {
+        pattern.chars().map(|c| c.to_ascii_lowercase()).collect()
+    } else {
+        pattern.chars().collect()
+    };
+    let t: Vec<char> = if cfg!(windows) {
+        text.chars().map(|c| c.to_ascii_lowercase()).collect()
+    } else {
+        text.chars().collect()
+    };
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn expand_import_glob(base_dir: &Path, pattern: &str) -> Vec<PathBuf> {
+    use std::path::Component;
+    if pattern.contains("**") {
+        return Vec::new();
+    }
+    let pat_path = Path::new(pattern);
+    let mut candidates = vec![if pat_path.is_absolute() {
+        PathBuf::new()
+    } else {
+        base_dir.to_path_buf()
+    }];
+
+    for comp in pat_path.components() {
+        match comp {
+            Component::Prefix(p) => {
+                for c in &mut candidates {
+                    c.push(p.as_os_str());
+                }
+            }
+            Component::RootDir => {
+                for c in &mut candidates {
+                    c.push(comp.as_os_str());
+                }
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                for c in &mut candidates {
+                    c.push("..");
+                }
+            }
+            Component::Normal(seg) => {
+                let seg_str = seg.to_string_lossy();
+                if is_glob_pattern(&seg_str) {
+                    let mut next = Vec::new();
+                    for dir in candidates {
+                        let Ok(entries) = fs::read_dir(&dir) else {
+                            continue;
+                        };
+                        for entry in entries.flatten() {
+                            let name = entry.file_name();
+                            if glob_match(&seg_str, &name.to_string_lossy()) {
+                                next.push(entry.path());
+                            }
+                        }
+                    }
+                    candidates = next;
+                } else {
+                    for c in &mut candidates {
+                        c.push(seg);
+                    }
+                }
+            }
+        }
+    }
+
+    candidates.retain(|p| p.is_file());
+    candidates.sort_by(|a, b| {
+        let a_str = a.to_string_lossy();
+        let b_str = b.to_string_lossy();
+        a_str
+            .to_ascii_lowercase()
+            .cmp(&b_str.to_ascii_lowercase())
+            .then_with(|| a_str.cmp(&b_str))
+    });
+    candidates
+}
+
+fn is_toml_table_array(arr: &[toml::Value]) -> bool {
+    !arr.is_empty() && arr.iter().all(toml::Value::is_table)
+}
+
+fn merge_toml_tables(base: &mut toml::Table, overlay: toml::Table) {
+    for (key, value) in overlay {
+        match (base.get_mut(&key), value) {
+            (Some(toml::Value::Table(base_tbl)), toml::Value::Table(overlay_tbl)) => {
+                merge_toml_tables(base_tbl, overlay_tbl);
+            }
+            (Some(toml::Value::Array(base_arr)), toml::Value::Array(overlay_arr))
+                if is_toml_table_array(base_arr) && is_toml_table_array(&overlay_arr) =>
+            {
+                base_arr.extend(overlay_arr);
+            }
+            (_, other) => {
+                base.insert(key, other);
+            }
+        }
+    }
+}
+
+fn extract_import_list(table: &toml::Table, key: &str) -> Vec<String> {
+    table
+        .get(key)
+        .and_then(toml::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(toml::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn resolve_import_pattern(
+    base_dir: &Path,
+    owner_canonical: &Path,
+    pattern: &str,
+    depth: usize,
+    active_stack: &mut Vec<PathBuf>,
+) -> toml::Table {
+    let mut merged = toml::Table::new();
+    if depth > MAX_IMPORT_DEPTH {
+        return merged;
+    }
+    let files: Vec<PathBuf> = if is_glob_pattern(pattern) {
+        expand_import_glob(base_dir, pattern)
+            .into_iter()
+            .filter(|child| {
+                canonical_or_absolute(child).is_none_or(|canon| canon != owner_canonical)
+            })
+            .collect()
+    } else {
+        let pat_path = Path::new(pattern);
+        let child = if pat_path.is_absolute() {
+            pat_path.to_path_buf()
+        } else {
+            base_dir.join(pat_path)
+        };
+        if child.is_file() {
+            vec![child]
+        } else {
+            Vec::new()
+        }
+    };
+
+    for child in files {
+        let Some(child_table) = resolve_import_file(&child, depth, active_stack) else {
+            continue;
+        };
+        merge_toml_tables(&mut merged, child_table);
+    }
+    merged
+}
+
+fn resolve_import_file(
+    path: &Path,
+    depth: usize,
+    active_stack: &mut Vec<PathBuf>,
+) -> Option<toml::Table> {
+    if depth > MAX_IMPORT_DEPTH {
+        return None;
+    }
+    let canonical = canonical_or_absolute(path)?;
+    if active_stack.iter().any(|p| p == &canonical) {
+        return None;
+    }
+    let raw = fs::read_to_string(path).ok()?;
+    let mut own_table: toml::Table = toml::from_str(&raw).ok()?;
+    let imports = extract_import_list(&own_table, "imports");
+    let optional_imports = extract_import_list(&own_table, "optional_imports");
+    own_table.remove("imports");
+    own_table.remove("optional_imports");
+
+    active_stack.push(canonical.clone());
+    let base_dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut merged = toml::Table::new();
+    for pattern in imports.iter().chain(optional_imports.iter()) {
+        let sub = resolve_import_pattern(base_dir, &canonical, pattern, depth + 1, active_stack);
+        merge_toml_tables(&mut merged, sub);
+    }
+    active_stack.pop();
+    merge_toml_tables(&mut merged, own_table);
+    Some(merged)
+}
+
+fn normalize_import_pattern(pattern: &str) -> String {
+    let mut s = pattern.trim().replace('\\', "/");
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest.to_owned();
+    }
+    if cfg!(windows) {
+        s.to_ascii_lowercase()
+    } else {
+        s
+    }
+}
+
+fn load_cached_imports(
+    root_path: &Path,
+    imports: &[String],
+    optional_imports: &[String],
+) -> Vec<CachedImportEntry> {
+    if imports.is_empty() && optional_imports.is_empty() {
+        return Vec::new();
+    }
+    let resolved_root = if root_path.parent().is_none_or(|p| p.as_os_str().is_empty()) {
+        Path::new(".").join(root_path)
+    } else {
+        root_path.to_path_buf()
+    };
+    let owner_canonical = canonical_or_absolute(&resolved_root).unwrap_or(resolved_root.clone());
+    let base_dir = resolved_root
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut entries = Vec::with_capacity(imports.len() + optional_imports.len());
+    for (pattern, optional) in imports
+        .iter()
+        .map(|p| (p, false))
+        .chain(optional_imports.iter().map(|p| (p, true)))
+    {
+        let mut stack = vec![owner_canonical.clone()];
+        let raw_table = resolve_import_pattern(base_dir, &owner_canonical, pattern, 1, &mut stack);
+        entries.push(CachedImportEntry {
+            pattern: pattern.clone(),
+            optional,
+            raw_table,
+        });
+    }
+    entries
+}
+
 fn backup_path_for(path: &Path) -> PathBuf {
     let mut bak = path.as_os_str().to_os_string();
     bak.push(".bak");
@@ -672,8 +1058,8 @@ impl ConfigStore {
                 Ok(raw) => match toml::from_str::<MotionConfig>(&raw) {
                     Ok(root_cfg) => {
                         // Resolve imports when present so the UI displays real active values
-                        // and can explicitly override an imported key back to a default.
-                        let cfg = if !root_cfg.imports.is_empty()
+                        // and caches per-import ownership once at load time (zero render-time I/O).
+                        let (cfg, cached_imports) = if !root_cfg.imports.is_empty()
                             || !root_cfg.optional_imports.is_empty()
                         {
                             let root_path =
@@ -682,11 +1068,19 @@ impl ConfigStore {
                                 } else {
                                     path.clone()
                                 };
-                            MotionConfig::check_file_with_root(&path, &root_path)
-                                .map(|r| (*r.config).clone())
-                                .unwrap_or(root_cfg)
+                            match MotionConfig::check_file_with_root(&path, &root_path) {
+                                Ok(r) => {
+                                    let entries = load_cached_imports(
+                                        &root_path,
+                                        &root_cfg.imports,
+                                        &root_cfg.optional_imports,
+                                    );
+                                    ((*r.config).clone(), entries)
+                                }
+                                Err(_) => (root_cfg, Vec::new()),
+                            }
                         } else {
-                            root_cfg
+                            (root_cfg, Vec::new())
                         };
                         Self {
                             path,
@@ -696,6 +1090,8 @@ impl ConfigStore {
                             raw_original: raw,
                             baseline: cfg.clone(),
                             config: cfg,
+                            cached_imports,
+                            reset_pending: false,
                         }
                     }
                     Err(err) => {
@@ -709,6 +1105,8 @@ impl ConfigStore {
                             baseline: fallback.clone(),
                             config: fallback,
                             baseline_toml,
+                            cached_imports: Vec::new(),
+                            reset_pending: false,
                         }
                     }
                 },
@@ -723,6 +1121,8 @@ impl ConfigStore {
                         baseline: fallback.clone(),
                         config: fallback,
                         baseline_toml,
+                        cached_imports: Vec::new(),
+                        reset_pending: false,
                     }
                 }
             }
@@ -737,6 +1137,8 @@ impl ConfigStore {
                 baseline: cfg.clone(),
                 config: cfg,
                 baseline_toml,
+                cached_imports: Vec::new(),
+                reset_pending: false,
             }
         }
     }
@@ -746,10 +1148,54 @@ impl ConfigStore {
         *self = Self::load(self.path.clone());
     }
 
+    fn active_imported_table(&self) -> toml::Table {
+        let mut active_req: Vec<String> = self
+            .config
+            .imports
+            .iter()
+            .map(|s| normalize_import_pattern(s))
+            .collect();
+        let mut active_opt: Vec<String> = self
+            .config
+            .optional_imports
+            .iter()
+            .map(|s| normalize_import_pattern(s))
+            .collect();
+        let mut merged = toml::Table::new();
+        for entry in &self.cached_imports {
+            let key = normalize_import_pattern(&entry.pattern);
+            let (primary, secondary) = if entry.optional {
+                (&mut active_opt, &mut active_req)
+            } else {
+                (&mut active_req, &mut active_opt)
+            };
+            let keep = if let Some(pos) = primary.iter().position(|p| p == &key) {
+                primary.remove(pos);
+                true
+            } else if let Some(pos) = secondary.iter().position(|p| p == &key) {
+                secondary.remove(pos);
+                true
+            } else {
+                false
+            };
+            if keep {
+                merge_toml_tables(&mut merged, entry.raw_table.clone());
+            }
+        }
+        merged
+    }
+
     pub fn current_toml(&self) -> Result<String, String> {
         if self.existed_on_disk && self.parse_error.is_none() {
-            // Pure in-memory patch: never read imports from disk during render/diff.
-            return patch_toml(&self.raw_original, &self.baseline, &self.config);
+            // Pure in-memory patch using cached per-import ownership (zero render-time disk I/O).
+            let still_imported = self.active_imported_table();
+            return patch_toml_with_guard(
+                &self.raw_original,
+                &self.baseline,
+                &self.config,
+                ImportGuard::Known(&still_imported),
+                !self.reset_pending,
+            );
         }
         serialize_config(&self.config)
     }
@@ -815,10 +1261,12 @@ impl ConfigStore {
 
     pub fn revert(&mut self) {
         self.config = self.baseline.clone();
+        self.reset_pending = false;
     }
 
     pub fn reset_to_defaults(&mut self) {
         self.config = starter_config();
+        self.reset_pending = true;
     }
 
     /// Validates the current configuration (expanding sibling `imports` when present).
@@ -941,11 +1389,24 @@ impl ConfigStore {
         }
 
         let sha256 = sha256_hex(text.as_bytes());
-        self.baseline = self.config.clone();
+        let imports_changed = self.baseline.imports != self.config.imports
+            || self.baseline.optional_imports != self.config.optional_imports;
+        if imports_changed {
+            self.baseline = (*report.config).clone();
+            self.config = (*report.config).clone();
+            self.cached_imports = load_cached_imports(
+                &self.path,
+                &self.config.imports,
+                &self.config.optional_imports,
+            );
+        } else {
+            self.baseline = self.config.clone();
+        }
         self.baseline_toml = text.clone();
         self.raw_original = text;
         self.existed_on_disk = true;
         self.parse_error = None;
+        self.reset_pending = false;
 
         let warn_suffix = if report.warnings.is_empty() {
             String::new()
@@ -1291,6 +1752,8 @@ mod tests {
             baseline: starter_config(),
             config: starter_config(),
             baseline_toml: serialize_config(&starter_config()).unwrap(),
+            cached_imports: Vec::new(),
+            reset_pending: false,
         };
         assert!(!store.is_dirty());
         assert_eq!(store.dirty_diff_count(), 0);
@@ -2061,22 +2524,23 @@ mode = \"columns\"
         let dir = temp_dir("partial-import-rm");
         fs::write(
             dir.join("a.toml"),
-            "[[rules]]\nname = \"rule-a\"\nprocess_equals = \"A\"\naction = \"tile\"\n",
+            "[[rules]]\nname = \"rule-a\"\nprocess_equals = \"A\"\naction = \"tile\"\n\n[input]\nfloating_move_step = \"10px\"\n",
         )
         .unwrap();
         fs::write(
             dir.join("b.toml"),
-            "[[rules]]\nname = \"rule-b\"\nprocess_equals = \"B\"\naction = \"tile\"\n",
+            "[[rules]]\nname = \"rule-b\"\nprocess_equals = \"B\"\naction = \"tile\"\n\n[input]\ntiled_resize_step = \"40px\"\n",
         )
         .unwrap();
         let main = dir.join("config.toml");
         fs::write(&main, "imports = [\"a.toml\", \"b.toml\"]\n").unwrap();
 
-        let mut store = ConfigStore::load(main);
+        let mut store = ConfigStore::load(main.clone());
         assert_eq!(store.config.rules.len(), 2);
-        // Removing a.toml AND rule-a while keeping b.toml succeeds with no render-time I/O.
+        // Removing a.toml AND rule-a + floating_move_step while keeping b.toml succeeds.
         store.config.imports.retain(|s| s != "a.toml");
         store.config.rules.retain(|r| r.name != "rule-a");
+        store.config.input.floating_move_step = None;
         let patched = store
             .current_toml()
             .expect("removing a.toml and its rule must succeed");
@@ -2084,6 +2548,85 @@ mode = \"columns\"
         assert!(patched.contains("b.toml"), "patched:\n{patched}");
         assert!(!patched.contains("rule-a"), "patched:\n{patched}");
         assert!(!patched.contains("rule-b"), "patched:\n{patched}");
+
+        // Deleting rule-b from the still-active b.toml must STILL be rejected!
+        let mut store_bad_rule = ConfigStore::load(main.clone());
+        store_bad_rule.config.imports.retain(|s| s != "a.toml");
+        store_bad_rule.config.rules.retain(|r| r.name != "rule-b");
+        let err = store_bad_rule
+            .current_toml()
+            .expect_err("deleting rule from remaining import b.toml must error");
+        assert!(err.contains("rule-b"), "got: {err}");
+
+        // Clearing tiled_resize_step from the still-active b.toml must STILL be rejected!
+        let mut store_bad_key = ConfigStore::load(main);
+        store_bad_key.config.imports.retain(|s| s != "a.toml");
+        store_bad_key.config.input.tiled_resize_step = None;
+        let err = store_bad_key
+            .current_toml()
+            .expect_err("clearing key from remaining import b.toml must error");
+        assert!(err.contains("tiled_resize_step"), "got: {err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn removing_unused_optional_import_keeps_remaining_imported_rules_guarded() {
+        let dir = temp_dir("unused-opt-rm-guard");
+        fs::write(
+            dir.join("rules.toml"),
+            "[[rules]]\nname = \"imp-rule\"\nprocess_equals = \"Discord\"\naction = \"tile\"\n\n[[auto_layouts]]\nworkspace = 1\nmin_tiles = 2\nmode = \"columns\"\n",
+        )
+        .unwrap();
+        let main = dir.join("config.toml");
+        fs::write(
+            &main,
+            "imports = [\"rules.toml\"]\noptional_imports = [\"unused.toml\"]\n",
+        )
+        .unwrap();
+
+        let mut store = ConfigStore::load(main.clone());
+        store.config.optional_imports.clear();
+        store.config.rules.clear();
+        let err = store
+            .current_toml()
+            .expect_err("deleting rule supplied by still-imported rules.toml must error");
+        assert!(err.contains("imp-rule"), "got: {err}");
+
+        let mut store2 = ConfigStore::load(main);
+        store2.config.optional_imports.clear();
+        store2.config.auto_layouts.clear();
+        let err = store2
+            .current_toml()
+            .expect_err("deleting auto_layout supplied by still-imported rules.toml must error");
+        assert!(err.contains("auto_layouts"), "got: {err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saving_import_changes_refreshes_loaded_config_and_guards() {
+        let dir = temp_dir("save-refresh-imports");
+        fs::write(
+            dir.join("extra.toml"),
+            "[gaps]\nouter_logical_px = 26\n\n[[rules]]\nname = \"imp-r\"\nprocess_equals = \"X\"\naction = \"tile\"\n",
+        )
+        .unwrap();
+        let main = dir.join("config.toml");
+        fs::write(&main, "[gaps]\ninner_logical_px = 12\n").unwrap();
+
+        let mut store = ConfigStore::load(main);
+        store.config.imports.push("extra.toml".to_owned());
+        store
+            .write_validated()
+            .expect("saving added import must succeed");
+        assert_eq!(store.config.gaps.outer_logical_px, 26);
+        assert_eq!(store.config.rules.len(), 1);
+
+        // Newly imported rule must now be guarded on subsequent edits.
+        store.config.rules.clear();
+        let err = store
+            .current_toml()
+            .expect_err("deleting newly imported rule after save must error");
+        assert!(err.contains("imp-r"), "got: {err}");
         let _ = fs::remove_dir_all(&dir);
     }
 

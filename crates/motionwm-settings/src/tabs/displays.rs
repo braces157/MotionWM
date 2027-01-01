@@ -157,6 +157,7 @@ pub fn render(
             move |_, cx| {
                 ent_id.update(cx, |this, cx| {
                     this.identify_until = Some(Instant::now() + Duration::from_secs(2));
+                    crate::identify::show_identify_overlays(&this.displays, 2000);
                     cx.spawn(async move |weak, cx| {
                         cx.background_executor().timer(Duration::from_secs(2)).await;
                         let _ = weak.update(cx, |this, cx| {

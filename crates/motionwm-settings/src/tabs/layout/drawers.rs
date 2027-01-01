@@ -260,6 +260,18 @@ pub fn workspaces_drawer(
                             .iter()
                             .map(|a| usize::from(a.workspace)),
                     )
+                    .chain(
+                        this.store
+                            .config
+                            .rules
+                            .iter()
+                            .filter_map(|r| match r.action {
+                                motionwm::rules::WindowRuleAction::Route { workspace, .. } => {
+                                    Some(usize::from(workspace))
+                                }
+                                _ => None,
+                            }),
+                    )
                     .max()
                     .unwrap_or(0);
                 if n < max_ref_ws {
@@ -876,7 +888,12 @@ pub fn advanced_tables_drawer(
                                 let max_ws =
                                     this.store.config.layout.max_workspaces_per_monitor as u8;
                                 let Some(next_tag) = (1..=max_ws).find(|tag| {
-                                    !this.store.config.tag_rules.iter().any(|r| r.tag == *tag)
+                                    !this
+                                        .store
+                                        .config
+                                        .tag_rules
+                                        .iter()
+                                        .any(|r| r.monitor.is_none() && r.tag == *tag)
                                 }) else {
                                     this.toast(
                                         "Every tag up to the maximum already has a rule",
@@ -926,7 +943,7 @@ pub fn advanced_tables_drawer(
                                         .config
                                         .workspaces
                                         .iter()
-                                        .any(|p| p.workspace == *w)
+                                        .any(|p| p.monitor.is_none() && p.workspace == *w)
                                 }) else {
                                     this.toast(
                                         "Every workspace up to the maximum already exists",

@@ -123,6 +123,14 @@ pub fn render(
                 t,
                 cx,
                 move |this, cx| {
+                    let Some(cur_state) = this.startup_enabled else {
+                        this.toast(
+                            "Still checking Windows startup status — try again in a moment",
+                            false,
+                            cx,
+                        );
+                        return;
+                    };
                     if this.store.config.app.always_run_as_admin
                         != this.store.baseline.app.always_run_as_admin
                     {
@@ -134,7 +142,7 @@ pub fn render(
                         return;
                     }
                     let want_admin = this.store.config.app.always_run_as_admin;
-                    match set_startup_enabled(!startup_on, want_admin) {
+                    match set_startup_enabled(!cur_state, want_admin) {
                         Ok(msg) => {
                             this.toast(msg, false, cx);
                             this.refresh_startup_async(cx);

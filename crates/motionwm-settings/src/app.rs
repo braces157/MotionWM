@@ -169,6 +169,9 @@ pub struct SettingsApp {
     pub new_import: String,
     pub new_opt_import: String,
     pub startup_enabled: Option<bool>,
+    startup_loading: bool,
+    startup_dirty: bool,
+    save_seq: u64,
     cached_diff_for: Option<motionwm::config::MotionConfig>,
     cached_diff_baseline: String,
     cached_diff_count: usize,
@@ -241,6 +244,9 @@ impl SettingsApp {
                 .map(|s| s.to_string())
                 .unwrap_or_default(),
             startup_enabled: None,
+            startup_loading: false,
+            startup_dirty: false,
+            save_seq: 0,
             cached_diff_for: Some(store.config.clone()),
             cached_diff_baseline: store.baseline_toml.clone(),
             cached_diff_count: 0,
@@ -359,12 +365,18 @@ impl SettingsApp {
     }
 
     pub fn refresh_startup_async(&mut self, cx: &mut Context<Self>) {
+        if self.startup_loading {
+            return;
+        }
+        self.startup_loading = true;
+        self.startup_dirty = false;
         cx.spawn(async move |weak, cx| {
             let enabled = cx
                 .background_executor()
                 .spawn(async { crate::startup::is_startup_enabled() })
                 .await;
             let _ = weak.update(cx, |this, cx| {
+                this.startup_loading = false;
                 this.startup_enabled = Some(enabled);
                 cx.notify();
             });
@@ -417,6 +429,9 @@ impl SettingsApp {
                 1.0
             };
             self.anim_running = self.store.config.motion.enabled;
+        }
+        if tab == Tab::About {
+            self.startup_dirty = true;
         }
         // Refresh cached startup state off-thread when opening About.
         // Note: callers pass `cx` via `switch_tab_cx` when available; render triggers it if None.
@@ -627,7 +642,41 @@ impl SettingsApp {
         }
     }
 
+    fn validate_size_drafts(&self) -> Result<(), String> {
+        use motionwm::config::SizeAmount;
+        let required = [
+            ("Overlay width", self.sp_width_draft.trim()),
+            ("Overlay height", self.sp_height_draft.trim()),
+        ];
+        for (label, raw) in required {
+            if raw.is_empty() || SizeAmount::parse_str(raw).is_err() {
+                return Err(format!(
+                    "Invalid {label} '{raw}' — enter a size like 88% or 1200px before saving."
+                ));
+            }
+        }
+        let optional = [
+            ("Custom tiled resize step", self.step_tiled_draft.trim()),
+            ("Custom floating resize step", self.step_float_draft.trim()),
+            ("Custom floating move step", self.step_move_draft.trim()),
+        ];
+        for (label, raw) in optional {
+            if !raw.is_empty() && SizeAmount::parse_str(raw).is_err() {
+                return Err(format!(
+                    "Invalid {label} '{raw}' — leave blank or enter a size like 40px or 10%."
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn run_validate(&mut self, cx: &mut Context<Self>) {
+        self.save_seq = self.save_seq.wrapping_add(1);
+        if let Err(err) = self.validate_size_drafts() {
+            self.toml_validation = Some(Err(err.clone()));
+            self.toast(err, true, cx);
+            return;
+        }
         match self.store.validate() {
             Ok(report) => {
                 let msg = format!(
@@ -647,6 +696,13 @@ impl SettingsApp {
     }
 
     pub fn save_now(&mut self, cx: &mut Context<Self>) {
+        self.save_seq = self.save_seq.wrapping_add(1);
+        let seq = self.save_seq;
+        if let Err(err) = self.validate_size_drafts() {
+            self.toml_validation = Some(Err(err.clone()));
+            self.toast(err, true, cx);
+            return;
+        }
         match self.store.write_validated() {
             Ok((path, sha256, warn_suffix)) => {
                 self.cached_diff_for = Some(self.store.config.clone());
@@ -663,9 +719,12 @@ impl SettingsApp {
                             })
                             .await;
                     let _ = weak.update(cx, |this, cx| {
-                        this.toml_validation = Some(Ok(msg.clone()));
-                        this.toast(msg, false, cx);
-                        cx.notify();
+                        // Drop stale reload results after a newer save or validation.
+                        if this.save_seq == seq {
+                            this.toml_validation = Some(Ok(msg.clone()));
+                            this.toast(msg, false, cx);
+                            cx.notify();
+                        }
                     });
                 })
                 .detach();
@@ -757,7 +816,10 @@ impl Render for SettingsApp {
         let now = Instant::now();
         self.advance_motion();
 
-        if self.active_tab == Tab::About && self.startup_enabled.is_none() {
+        if self.active_tab == Tab::About
+            && (self.startup_enabled.is_none() || self.startup_dirty)
+            && !self.startup_loading
+        {
             self.refresh_startup_async(cx);
         }
 

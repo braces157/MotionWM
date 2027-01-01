@@ -314,15 +314,15 @@ pub fn custom_bindings(
     style: LayoutStyle,
     defaults: &[ShortcutEntry],
 ) -> Vec<(String, String, &'static str)> {
-    let default_cmds: HashSet<&str> = defaults
-        .iter()
-        .filter(|e| e.scope.applies_to(style))
-        .map(|e| e.cmd.as_str())
-        .collect();
     let default_norms: HashSet<String> = defaults
         .iter()
         .filter(|e| e.scope.applies_to(style))
         .map(|e| norm_chord(&e.default_keys))
+        .collect();
+    let claimed_norms: HashSet<String> = resolve_shortcuts(cfg, style, defaults)
+        .into_values()
+        .flatten()
+        .map(|k| norm_chord(&k))
         .collect();
     let style_map = table_for_style(cfg, style);
 
@@ -337,7 +337,7 @@ pub fn custom_bindings(
         if find_by_norm(style_map, k).is_some() {
             continue;
         }
-        if !default_cmds.contains(vt) {
+        if !claimed_norms.contains(&norm) {
             out.push((k.clone(), v.clone(), "[bindings]"));
         }
     }
@@ -349,13 +349,10 @@ pub fn custom_bindings(
     for (k, v) in style_map {
         let vt = v.trim();
         let norm = norm_chord(k);
-        if vt == "unbind" && default_norms.contains(&norm) {
-            continue;
-        }
         if vt == "unbind" {
             continue;
         }
-        if !default_cmds.contains(vt) {
+        if !claimed_norms.contains(&norm) {
             out.push((k.clone(), v.clone(), table_name));
         }
     }
@@ -602,6 +599,22 @@ mod tests {
         assert_eq!(
             cfg.hyprland.bindings.get("Alt+F").map(String::as_str),
             Some("unbind")
+        );
+    }
+
+    #[test]
+    fn custom_binding_for_catalog_command_stays_visible() {
+        let defaults = default_shortcuts();
+        let mut cfg = MotionConfig::default();
+        cfg.hyprland
+            .bindings
+            .insert("Win+F12".to_owned(), "close".to_owned());
+        let customs = custom_bindings(&cfg, LayoutStyle::Hyprland, &defaults);
+        assert!(
+            customs
+                .iter()
+                .any(|(k, v, _)| k == "Win+F12" && v == "close"),
+            "expected extra binding to remain visible: {customs:?}"
         );
     }
 }

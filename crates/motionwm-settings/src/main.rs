@@ -11,6 +11,7 @@ mod app;
 mod assets;
 mod chrome;
 mod form;
+mod identify;
 mod instance;
 mod key_capture;
 mod palette;

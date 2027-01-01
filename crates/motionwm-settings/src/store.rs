@@ -12,7 +12,7 @@ use motionwm::ipc::{
 };
 use motionwm::rules::{WindowRule, WindowRuleAction};
 use sha2::{Digest, Sha256};
-use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, Value};
+use toml_edit::{Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, Value};
 
 #[derive(Clone, Debug)]
 pub enum DiffKind {
@@ -182,6 +182,96 @@ fn patch_value_in_place(orig: &mut Value, next: &Value) {
     *orig = replacement;
 }
 
+fn patch_array_of_tables(
+    orig_arr: &mut ArrayOfTables,
+    base_arr: &ArrayOfTables,
+    cur_arr: &ArrayOfTables,
+) {
+    let entry_name = |t: &Table| -> Option<String> {
+        t.get("name")
+            .and_then(Item::as_value)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    let build_unique_map = |arr: &ArrayOfTables| -> std::collections::HashMap<String, usize> {
+        let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let mut idx_map = std::collections::HashMap::new();
+        for (i, t) in arr.iter().enumerate() {
+            if let Some(n) = entry_name(t) {
+                *counts.entry(n.clone()).or_insert(0) += 1;
+                idx_map.insert(n, i);
+            }
+        }
+        idx_map.retain(|k, _| counts.get(k).copied() == Some(1));
+        idx_map
+    };
+
+    let orig_by_name = build_unique_map(orig_arr);
+    let base_by_name = build_unique_map(base_arr);
+    let mut next = ArrayOfTables::new();
+
+    for (idx, cur_tbl) in cur_arr.iter().enumerate() {
+        let matched = if let Some(name) = entry_name(cur_tbl) {
+            match (orig_by_name.get(&name), base_by_name.get(&name)) {
+                (Some(&oi), Some(&bi)) => Some((oi, bi)),
+                _ => None,
+            }
+        } else if orig_arr.len() == base_arr.len() && idx < orig_arr.len() {
+            Some((idx, idx))
+        } else {
+            None
+        };
+
+        if let Some((oi, bi)) = matched
+            && let (Some(orig_tbl), Some(base_tbl)) = (orig_arr.get(oi), base_arr.get(bi))
+        {
+            if tables_equal(base_tbl, cur_tbl) {
+                next.push(orig_tbl.clone());
+            } else {
+                let mut patched = orig_tbl.clone();
+                patch_table(&mut patched, base_tbl, cur_tbl);
+                next.push(patched);
+            }
+        } else {
+            next.push(cur_tbl.clone());
+        }
+    }
+
+    *orig_arr = next;
+}
+
+fn patch_inline_table(orig: &mut InlineTable, base: &Table, cur: &Table) {
+    let to_remove: Vec<String> = base
+        .iter()
+        .filter(|(k, _)| cur.get(k).is_none())
+        .map(|(k, _)| k.to_owned())
+        .collect();
+    for key in to_remove {
+        orig.remove(&key);
+    }
+    for (key, cur_item) in cur.iter() {
+        let base_item = base.get(key);
+        if base_item.is_some_and(|bi| items_equal(bi, cur_item)) {
+            continue;
+        }
+        if let (Some(orig_sub), Some(base_sub), Some(cur_sub)) = (
+            orig.get_mut(key).and_then(Value::as_inline_table_mut),
+            base_item.and_then(Item::as_table),
+            cur_item.as_table(),
+        ) {
+            patch_inline_table(orig_sub, base_sub, cur_sub);
+            continue;
+        }
+        if let Some(cur_val) = cur_item.as_value() {
+            if let Some(orig_val) = orig.get_mut(key) {
+                patch_value_in_place(orig_val, cur_val);
+            } else {
+                orig.insert(key, cur_val.clone());
+            }
+        }
+    }
+}
+
 fn patch_table(orig: &mut Table, base: &Table, cur: &Table) {
     let to_remove: Vec<String> = base
         .iter()
@@ -204,6 +294,26 @@ fn patch_table(orig: &mut Table, base: &Table, cur: &Table) {
             cur_item.as_table(),
         ) {
             patch_table(orig_tbl, base_tbl, cur_tbl);
+            continue;
+        }
+
+        if let (Some(orig_itbl), Some(base_tbl), Some(cur_tbl)) = (
+            orig.get_mut(key)
+                .and_then(Item::as_value_mut)
+                .and_then(Value::as_inline_table_mut),
+            base_item.and_then(Item::as_table),
+            cur_item.as_table(),
+        ) {
+            patch_inline_table(orig_itbl, base_tbl, cur_tbl);
+            continue;
+        }
+
+        if let (Some(orig_arr), Some(base_arr), Some(cur_arr)) = (
+            orig.get_mut(key).and_then(Item::as_array_of_tables_mut),
+            base_item.and_then(Item::as_array_of_tables),
+            cur_item.as_array_of_tables(),
+        ) {
+            patch_array_of_tables(orig_arr, base_arr, cur_arr);
             continue;
         }
 
@@ -252,15 +362,34 @@ impl ConfigStore {
         if path.exists() {
             match fs::read_to_string(&path) {
                 Ok(raw) => match toml::from_str::<MotionConfig>(&raw) {
-                    Ok(cfg) => Self {
-                        path,
-                        existed_on_disk: true,
-                        parse_error: None,
-                        baseline_toml: raw.clone(),
-                        raw_original: raw,
-                        baseline: cfg.clone(),
-                        config: cfg,
-                    },
+                    Ok(root_cfg) => {
+                        // Resolve imports when present so the UI displays real active values
+                        // and can explicitly override an imported key back to a default.
+                        let cfg = if !root_cfg.imports.is_empty()
+                            || !root_cfg.optional_imports.is_empty()
+                        {
+                            let root_path =
+                                if path.parent().is_none_or(|p| p.as_os_str().is_empty()) {
+                                    Path::new(".").join(&path)
+                                } else {
+                                    path.clone()
+                                };
+                            MotionConfig::check_file_with_root(&path, &root_path)
+                                .map(|r| (*r.config).clone())
+                                .unwrap_or(root_cfg)
+                        } else {
+                            root_cfg
+                        };
+                        Self {
+                            path,
+                            existed_on_disk: true,
+                            parse_error: None,
+                            baseline_toml: raw.clone(),
+                            raw_original: raw,
+                            baseline: cfg.clone(),
+                            config: cfg,
+                        }
+                    }
                     Err(err) => {
                         let fallback = starter_config();
                         let baseline_toml = serialize_config(&fallback).unwrap_or_default();
@@ -440,29 +569,37 @@ impl ConfigStore {
             );
         }
 
+        let tmp = parent.join(format!(".config.toml.gpui-{}.tmp", std::process::id()));
+        fs::write(&tmp, &text).map_err(|e| format!("failed to write temp config: {e}"))?;
+
         if self.existed_on_disk && self.path.exists() {
             let disk_now = fs::read_to_string(&self.path).map_err(|e| {
+                let _ = fs::remove_file(&tmp);
                 format!("could not read {} before saving: {e}", self.path.display())
             })?;
             if disk_now != self.raw_original {
+                let _ = fs::remove_file(&tmp);
                 return Err(
                     "config.toml changed on disk outside Settings. Reload it before saving."
                         .to_owned(),
                 );
             }
             let bak = backup_path_for(&self.path);
-            let bak_tmp = parent.join(format!(".config.toml.bak-{}.tmp", std::process::id()));
-            fs::write(&bak_tmp, disk_now.as_bytes())
-                .map_err(|e| format!("failed to write backup {}: {e}", bak.display()))?;
-            if let Err(err) = replace_file_atomic(&bak_tmp, &bak) {
-                let _ = fs::remove_file(&bak_tmp);
-                return Err(format!("failed to update backup {}: {err}", bak.display()));
+            // `ReplaceFileW` atomically swaps the actual replaced file into `.bak`,
+            // so even a racing external edit stays recoverable in `config.toml.bak`.
+            if let Err(err) = replace_file_with_backup(&tmp, &self.path, &bak) {
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("failed to replace {}: {err}", self.path.display()));
             }
-        }
-
-        let tmp = parent.join(format!(".config.toml.gpui-{}.tmp", std::process::id()));
-        fs::write(&tmp, &text).map_err(|e| format!("failed to write temp config: {e}"))?;
-        if let Err(err) = replace_file_atomic(&tmp, &self.path) {
+            if let Ok(actual_bak) = fs::read_to_string(&bak)
+                && actual_bak != disk_now
+            {
+                return Err(
+                    "config.toml changed on disk during save — the concurrent edit was preserved in config.toml.bak. Reload and merge it."
+                        .to_owned(),
+                );
+            }
+        } else if let Err(err) = replace_file_atomic(&tmp, &self.path) {
             let _ = fs::remove_file(&tmp);
             return Err(format!("failed to replace {}: {err}", self.path.display()));
         }
@@ -608,6 +745,34 @@ fn sha256_hex(bytes: &[u8]) -> String {
         out.push_str(&format!("{b:02x}"));
     }
     out
+}
+
+fn replace_file_with_backup(tmp: &Path, dest: &Path, bak: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Storage::FileSystem::{REPLACE_FILE_FLAGS, ReplaceFileW};
+        use windows::core::PCWSTR;
+        let dst: Vec<u16> = dest.as_os_str().encode_wide().chain(Some(0)).collect();
+        let src: Vec<u16> = tmp.as_os_str().encode_wide().chain(Some(0)).collect();
+        let bkp: Vec<u16> = bak.as_os_str().encode_wide().chain(Some(0)).collect();
+        unsafe {
+            ReplaceFileW(
+                PCWSTR(dst.as_ptr()),
+                PCWSTR(src.as_ptr()),
+                PCWSTR(bkp.as_ptr()),
+                REPLACE_FILE_FLAGS(0),
+                None,
+                None,
+            )
+        }
+        .map_err(|e| std::io::Error::other(e.to_string()))
+    }
+    #[cfg(not(windows))]
+    {
+        fs::copy(dest, bak)?;
+        fs::rename(tmp, dest)
+    }
 }
 
 fn replace_file_atomic(tmp: &Path, dest: &Path) -> std::io::Result<()> {
@@ -945,6 +1110,86 @@ backdrop = \"mica\"
         assert_eq!(
             fs::read_to_string(&new_path).unwrap(),
             "# created externally\n"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn editing_one_rule_preserves_comments_on_other_rules() {
+        let raw = "\
+# rules file
+[[rules]]
+# Keep Discord comment!
+name = \"discord\"
+process_equals = \"Discord\"
+action = \"tile\"
+
+[[rules]]
+# Keep Spotify comment!
+name = \"spotify\"
+process_equals = \"Spotify\"
+action = \"ignore\"
+";
+        let dir = temp_dir("aot-comments");
+        let path = dir.join("config.toml");
+        fs::write(&path, raw).unwrap();
+
+        let mut store = ConfigStore::load(path);
+        store.config.rules[0].effects.no_shadow = true;
+        let out = store.current_toml().unwrap();
+        assert!(out.contains("# Keep Discord comment!"), "out:\n{out}");
+        assert!(out.contains("# Keep Spotify comment!"), "out:\n{out}");
+        assert!(out.contains("no_shadow = true"), "out:\n{out}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn imported_value_displays_active_and_can_override_to_default() {
+        let dir = temp_dir("inherit-override");
+        fs::write(dir.join("extra.toml"), "[gaps]\nouter_logical_px = 22\n").unwrap();
+        let main = dir.join("config.toml");
+        fs::write(
+            &main,
+            "imports = [\"extra.toml\"]\n[gaps]\ninner_logical_px = 12\n",
+        )
+        .unwrap();
+
+        let mut store = ConfigStore::load(main);
+        assert_eq!(store.config.gaps.outer_logical_px, 22);
+        // Changing inner alone leaves outer inherited.
+        store.config.gaps.inner_logical_px = 20;
+        let p1 = store.current_toml().unwrap();
+        assert!(p1.contains("inner_logical_px = 20"), "p1:\n{p1}");
+        assert!(!p1.contains("outer_logical_px"), "p1:\n{p1}");
+
+        // Explicitly overriding outer back to Rust default `8` must write it into root.
+        store.config.gaps.outer_logical_px = 8;
+        let p2 = store.current_toml().unwrap();
+        assert!(p2.contains("outer_logical_px = 8"), "p2:\n{p2}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inline_table_patch_omits_unchanged_defaults_and_preserves_imports() {
+        let dir = temp_dir("inline-inherit");
+        fs::write(dir.join("extra.toml"), "[gaps]\nouter_logical_px = 22\n").unwrap();
+        let main = dir.join("config.toml");
+        fs::write(
+            &main,
+            "imports = [\"extra.toml\"]\ngaps = { inner_logical_px = 12 }\n",
+        )
+        .unwrap();
+
+        let mut store = ConfigStore::load(main);
+        store.config.gaps.inner_logical_px = 20;
+        let patched = store.current_toml().unwrap();
+        assert!(
+            patched.contains("inner_logical_px = 20"),
+            "patched:\n{patched}"
+        );
+        assert!(
+            !patched.contains("outer_logical_px"),
+            "must not write unchanged default into inline table:\n{patched}"
         );
         let _ = fs::remove_dir_all(&dir);
     }

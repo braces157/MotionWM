@@ -171,6 +171,38 @@ fn system_schtasks_path() -> PathBuf {
     PathBuf::from(r"C:\Windows\System32\schtasks.exe")
 }
 
+fn decode_windows_text(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xFF, 0xFE]) && bytes.len() >= 2 {
+        let u16s: Vec<u16> = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        return String::from_utf16_lossy(&u16s);
+    }
+    if bytes.len() >= 4
+        && bytes.len().is_multiple_of(2)
+        && bytes
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .take(16)
+            .filter(|&&b| b == 0)
+            .count()
+            >= 4
+    {
+        let u16s: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        return String::from_utf16_lossy(&u16s);
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
 fn query_startup_task_state() -> StartupTaskState {
     let Some(task) = startup_task_name() else {
         return StartupTaskState::Missing;
@@ -187,7 +219,7 @@ fn query_startup_task_state() -> StartupTaskState {
         return StartupTaskState::Missing;
     }
     // Parse the locale-independent `<Enabled>` element from Task Scheduler XML.
-    let xml = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+    let xml = decode_windows_text(&out.stdout).to_ascii_lowercase();
     if xml.contains("<enabled>false</enabled>") {
         StartupTaskState::Disabled
     } else if xml.contains("<enabled>true</enabled>") || xml.contains("<settings>") {
@@ -357,5 +389,24 @@ pub fn set_startup_enabled(enable: bool, want_admin: bool) -> Result<String, Str
         }
         clear_startup_link_disabled_mark();
         Ok("Enabled Start with Windows".to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_windows_text_handles_utf16le_with_and_without_bom() {
+        let sample = "<Task><Settings><Enabled>true</Enabled></Settings></Task>";
+        let mut with_bom = vec![0xFFu8, 0xFE];
+        let mut without_bom = Vec::new();
+        for u in sample.encode_utf16() {
+            with_bom.extend_from_slice(&u.to_le_bytes());
+            without_bom.extend_from_slice(&u.to_le_bytes());
+        }
+        assert_eq!(decode_windows_text(&with_bom), sample);
+        assert_eq!(decode_windows_text(&without_bom), sample);
+        assert_eq!(decode_windows_text(sample.as_bytes()), sample);
     }
 }

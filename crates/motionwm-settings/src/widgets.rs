@@ -771,11 +771,29 @@ pub fn text_input_box(
     on_submit: impl Fn(String, &mut Window, &mut App) + Clone + 'static,
     on_focus_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> gpui::Stateful<Div> {
-    let cur = value.to_owned();
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    thread_local! {
+        static INPUT_CURSORS: RefCell<HashMap<String, usize>> = RefCell::new(HashMap::new());
+    }
+    let char_to_byte = |s: &str, char_idx: usize| -> usize {
+        s.char_indices().nth(char_idx).map_or(s.len(), |(b, _)| b)
+    };
+    let eid = id.into();
+    let cursor_key = format!("{eid:?}");
+    let total_chars = value.chars().count();
+    let cursor_pos = INPUT_CURSORS.with(|m| {
+        let mut map = m.borrow_mut();
+        let entry = map.entry(cursor_key.clone()).or_insert(total_chars);
+        *entry = (*entry).min(total_chars);
+        *entry
+    });
+
     let cur_key = value.to_owned();
+    let ck_key = cursor_key.clone();
     let has_val = !value.is_empty();
     let mut bx = div()
-        .id(id.into())
+        .id(eid)
         .track_focus(focus)
         .h(px(30.0))
         .px(px(10.0))
@@ -793,12 +811,27 @@ pub fn text_input_box(
             let ks = &ev.keystroke;
             let key = ks.key.as_str();
             let mut next = cur_key.clone();
+            let len_chars = next.chars().count();
+            let pos = INPUT_CURSORS.with(|m| {
+                m.borrow()
+                    .get(&ck_key)
+                    .copied()
+                    .unwrap_or(len_chars)
+                    .min(len_chars)
+            });
+            let set_pos = |p: usize| {
+                INPUT_CURSORS.with(|m| {
+                    m.borrow_mut().insert(ck_key.clone(), p);
+                });
+            };
             if ks.modifiers.control && key.eq_ignore_ascii_case("v") {
                 if let Some(item) = cx.read_from_clipboard()
                     && let Some(text) = item.text()
                 {
                     let cleaned = text.replace(['\r', '\n'], " ");
-                    next.push_str(&cleaned);
+                    let byte = char_to_byte(&next, pos);
+                    next.insert_str(byte, &cleaned);
+                    set_pos(pos + cleaned.chars().count());
                     on_edit(next, window, cx);
                     cx.stop_propagation();
                 }
@@ -806,14 +839,53 @@ pub fn text_input_box(
             }
             if ks.modifiers.control && key.eq_ignore_ascii_case("u") {
                 next.clear();
+                set_pos(0);
                 on_edit(next, window, cx);
                 cx.stop_propagation();
                 return;
             }
             match key {
+                "left" => {
+                    if pos > 0 {
+                        set_pos(pos - 1);
+                        window.request_animation_frame();
+                    }
+                    cx.stop_propagation();
+                }
+                "right" => {
+                    if pos < len_chars {
+                        set_pos(pos + 1);
+                        window.request_animation_frame();
+                    }
+                    cx.stop_propagation();
+                }
+                "home" => {
+                    set_pos(0);
+                    window.request_animation_frame();
+                    cx.stop_propagation();
+                }
+                "end" => {
+                    set_pos(len_chars);
+                    window.request_animation_frame();
+                    cx.stop_propagation();
+                }
                 "backspace" => {
-                    next.pop();
-                    on_edit(next, window, cx);
+                    if pos > 0 {
+                        let start = char_to_byte(&next, pos - 1);
+                        let end = char_to_byte(&next, pos);
+                        next.replace_range(start..end, "");
+                        set_pos(pos - 1);
+                        on_edit(next, window, cx);
+                    }
+                    cx.stop_propagation();
+                }
+                "delete" => {
+                    if pos < len_chars {
+                        let start = char_to_byte(&next, pos);
+                        let end = char_to_byte(&next, pos + 1);
+                        next.replace_range(start..end, "");
+                        on_edit(next, window, cx);
+                    }
                     cx.stop_propagation();
                 }
                 "enter" => {
@@ -821,14 +893,18 @@ pub fn text_input_box(
                     cx.stop_propagation();
                 }
                 "space" => {
-                    next.push(' ');
+                    let byte = char_to_byte(&next, pos);
+                    next.insert(byte, ' ');
+                    set_pos(pos + 1);
                     on_edit(next, window, cx);
                     cx.stop_propagation();
                 }
                 _ if !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform => {
                     if let Some(ch) = ks.key_char.as_deref() {
                         if !ch.is_empty() && ch.chars().all(|c| !c.is_control()) {
-                            next.push_str(ch);
+                            let byte = char_to_byte(&next, pos);
+                            next.insert_str(byte, ch);
+                            set_pos(pos + ch.chars().count());
                             on_edit(next, window, cx);
                             cx.stop_propagation();
                         }
@@ -838,7 +914,9 @@ pub fn text_input_box(
                         } else {
                             key.to_owned()
                         };
-                        next.push_str(&ch);
+                        let byte = char_to_byte(&next, pos);
+                        next.insert_str(byte, &ch);
+                        set_pos(pos + ch.chars().count());
                         on_edit(next, window, cx);
                         cx.stop_propagation();
                     }
@@ -863,9 +941,37 @@ pub fn text_input_box(
     if mono {
         content = content.font_family(t.mono_family);
     }
-    content = content.child(if has_val { cur } else { placeholder.to_owned() });
-    if focused {
-        content = content.child(div().ml(px(1.5)).w(px(1.5)).h(px(14.0)).bg(t.accent));
+
+    if !has_val {
+        if focused {
+            content = content.child(div().mr(px(1.5)).w(px(1.5)).h(px(14.0)).bg(t.accent));
+        }
+        content = content.child(placeholder.to_owned());
+    } else {
+        // Keep the insertion point inside the visible viewport when text exceeds box width.
+        let ch_w = if mono { 7.3 } else { 6.6 };
+        let max_vis = ((width_px.unwrap_or(280.0) - 22.0) / ch_w).max(6.0) as usize;
+        let win_start = if total_chars <= max_vis {
+            0
+        } else if cursor_pos >= max_vis {
+            (cursor_pos + 1).saturating_sub(max_vis)
+        } else {
+            0
+        };
+        let chars: Vec<char> = value.chars().collect();
+        let vis_end = (win_start + max_vis).min(chars.len());
+        let caret = cursor_pos.clamp(win_start, vis_end);
+        let before: String = chars[win_start..caret].iter().collect();
+        let after: String = chars[caret..vis_end].iter().collect();
+        if !before.is_empty() {
+            content = content.child(before);
+        }
+        if focused {
+            content = content.child(div().w(px(1.5)).h(px(14.0)).bg(t.accent));
+        }
+        if !after.is_empty() {
+            content = content.child(after);
+        }
     }
     bx.child(content)
 }

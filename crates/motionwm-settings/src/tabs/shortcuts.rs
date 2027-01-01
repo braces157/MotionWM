@@ -12,7 +12,7 @@ use motionwm::config::LayoutStyle;
 use crate::app::SettingsApp;
 use crate::shortcuts_data::{
     KB_ROWS, ShortcutCat, chord_tokens, custom_bindings, find_conflict, rebind_shortcut,
-    resolve_shortcuts, table_for_style_mut,
+    resolve_shortcuts_with_state, table_for_style_mut,
 };
 use crate::theme::{Theme, with_alpha};
 use crate::widgets::{
@@ -105,6 +105,8 @@ pub fn render(
                 this.sc_style = val;
                 this.stop_shortcut_capture();
                 this.sc_conflict = None;
+                this.sc_row_chords.clear();
+                this.sc_cleared_rows.clear();
                 cx.notify();
             });
         },
@@ -117,7 +119,13 @@ pub fn render(
         .filter(|e| e.scope.applies_to(sc_style))
         .cloned()
         .collect();
-    let resolved = resolve_shortcuts(&app.store.config, sc_style, &app.default_shortcuts);
+    let resolved = resolve_shortcuts_with_state(
+        &app.store.config,
+        sc_style,
+        &app.default_shortcuts,
+        &app.sc_row_chords,
+        &app.sc_cleared_rows,
+    );
     let mut used_tokens: HashSet<String> = HashSet::new();
     let mut hot_tokens: HashSet<String> = HashSet::new();
     for entry in &applicable {
@@ -311,6 +319,8 @@ pub fn render(
                                                 &c,
                                                 None,
                                             );
+                                            this.sc_row_chords.remove(&c.id);
+                                            this.sc_cleared_rows.insert(c.id);
                                         }
                                         rebind_shortcut(
                                             &mut this.store.config,
@@ -319,6 +329,8 @@ pub fn render(
                                             &target,
                                             Some(&new_keys),
                                         );
+                                        this.sc_cleared_rows.remove(&target.id);
+                                        this.sc_row_chords.insert(target.id, new_keys.clone());
                                         this.toast(format!("Rebound to {new_keys}"), false, cx);
                                     }
                                     this.sc_conflict = None;
@@ -738,6 +750,8 @@ pub fn render(
                                     &target,
                                     None,
                                 );
+                                this.sc_row_chords.remove(&target.id);
+                                this.sc_cleared_rows.insert(target.id);
                                 this.toast("Shortcut unbound", false, cx);
                             }
                             this.stop_shortcut_capture();
@@ -767,6 +781,8 @@ pub fn render(
                                         &target,
                                         Some(&chord),
                                     );
+                                    this.sc_cleared_rows.remove(&target.id);
+                                    this.sc_row_chords.insert(target.id, chord.clone());
                                     this.toast(format!("Bound to {chord}"), false, cx);
                                 }
                             }
@@ -808,6 +824,8 @@ pub fn render(
                                 &target,
                                 Some(&def),
                             );
+                            this.sc_cleared_rows.remove(&target.id);
+                            this.sc_row_chords.remove(&target.id);
                         }
                         cx.notify();
                     });

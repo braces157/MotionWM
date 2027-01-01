@@ -5,7 +5,7 @@ use gpui::{
 };
 
 use crate::app::SettingsApp;
-use crate::form::toggle_row;
+use crate::form::toggle_row_state;
 use crate::startup::set_startup_enabled;
 use crate::store::{open_config_folder, open_url, trigger_tray_reload};
 use crate::theme::Theme;
@@ -104,6 +104,7 @@ pub fn render(
         );
 
     let startup_on = app.startup_enabled.unwrap_or(false);
+    let startup_busy = app.startup_enabled.is_none() && app.startup_error.is_none();
     let startup_sub = if let Some(err) = app.startup_error.clone() {
         err
     } else if app.startup_enabled.is_none() {
@@ -117,12 +118,13 @@ pub fn render(
     let auto_on = cfg.updates.auto_install;
     let core = quiet_list(
         vec![
-            toggle_row(
+            toggle_row_state(
                 app,
                 "ab-startup",
                 "Start with Windows",
                 startup_sub.as_str(),
                 startup_on,
+                startup_busy,
                 t,
                 cx,
                 move |this, cx| {
@@ -159,12 +161,13 @@ pub fn render(
                     }
                 },
             ),
-            toggle_row(
+            toggle_row_state(
                 app,
                 "ab-adm",
                 "Always open as administrator",
                 "Required to manage & capture shortcuts inside elevated apps like Task Manager",
                 adm_on,
+                false,
                 t,
                 cx,
                 |this, _| {
@@ -172,12 +175,13 @@ pub fn render(
                         !this.store.config.app.always_run_as_admin;
                 },
             ),
-            toggle_row(
+            toggle_row_state(
                 app,
                 "ab-upd",
                 "Check for updates automatically",
                 "Checks GitHub Releases when MotionWMTray starts and periodically while running",
                 upd_on,
+                false,
                 t,
                 cx,
                 |this, _| {
@@ -185,12 +189,13 @@ pub fn render(
                         !this.store.config.updates.check_on_startup;
                 },
             ),
-            toggle_row(
+            toggle_row_state(
                 app,
                 "ab-auto",
                 "Install updates automatically",
                 "Downloads, verifies SHA-256 checksums, and updates installed copies",
                 auto_on,
+                false,
                 t,
                 cx,
                 |this, _| {

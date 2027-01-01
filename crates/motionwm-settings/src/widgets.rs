@@ -230,6 +230,16 @@ pub fn toggle_switch_animated(
     t: &Theme,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    toggle_switch_state(id, progress, false, t, on_click)
+}
+
+pub fn toggle_switch_state(
+    id: impl Into<ElementId>,
+    progress: f32,
+    disabled: bool,
+    t: &Theme,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> impl IntoElement {
     let p = progress.clamp(0.0, 1.0);
     let track_bg = crate::anim::lerp_hsla(t.switch_off, t.accent, p);
     let border_col = crate::anim::lerp_hsla(t.line_hi, with_alpha(t.accent, 0.45), p);
@@ -240,7 +250,7 @@ pub fn toggle_switch_animated(
     };
     let knob_bg = crate::anim::lerp_hsla(t.knob, on_knob, p);
     let knob_left = crate::anim::lerp_f32(2.0, 18.0, p);
-    div()
+    let mut el = div()
         .id(id.into())
         .relative()
         .w(px(36.0))
@@ -249,9 +259,7 @@ pub fn toggle_switch_animated(
         .bg(track_bg)
         .border_1()
         .border_color(border_col)
-        .cursor_pointer()
         .flex_shrink_0()
-        .on_click(move |_, window, cx| on_click(window, cx))
         .child(
             div()
                 .absolute()
@@ -260,7 +268,15 @@ pub fn toggle_switch_animated(
                 .size(px(14.0))
                 .rounded(px(99.0))
                 .bg(knob_bg),
-        )
+        );
+    if disabled {
+        el = el.opacity(0.42);
+    } else {
+        el = el
+            .cursor_pointer()
+            .on_click(move |_, window, cx| on_click(window, cx));
+    }
+    el
 }
 
 pub fn btn_primary(
@@ -931,47 +947,120 @@ pub fn text_input_box(
         bx = bx.flex_1().min_w(px(120.0));
     }
 
-    let mut content = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .text_size(px(12.0))
-        .text_color(if has_val { t.ink } else { t.ink_3 })
-        .whitespace_nowrap();
-    if mono {
-        content = content.font_family(t.mono_family);
-    }
-
-    if !has_val {
-        if focused {
-            content = content.child(div().mr(px(1.5)).w(px(1.5)).h(px(14.0)).bg(t.accent));
-        }
-        content = content.child(placeholder.to_owned());
+    let text_owned = if has_val {
+        value.to_owned()
     } else {
-        // Keep the insertion point inside the visible viewport when text exceeds box width.
-        let ch_w = if mono { 7.3 } else { 6.6 };
-        let max_vis = ((width_px.unwrap_or(280.0) - 22.0) / ch_w).max(6.0) as usize;
-        let win_start = if total_chars <= max_vis {
-            0
-        } else if cursor_pos >= max_vis {
-            (cursor_pos + 1).saturating_sub(max_vis)
-        } else {
-            0
-        };
-        let chars: Vec<char> = value.chars().collect();
-        let vis_end = (win_start + max_vis).min(chars.len());
-        let caret = cursor_pos.clamp(win_start, vis_end);
-        let before: String = chars[win_start..caret].iter().collect();
-        let after: String = chars[caret..vis_end].iter().collect();
-        if !before.is_empty() {
-            content = content.child(before);
-        }
-        if focused {
-            content = content.child(div().w(px(1.5)).h(px(14.0)).bg(t.accent));
-        }
-        if !after.is_empty() {
-            content = content.child(after);
-        }
-    }
-    bx.child(content)
+        placeholder.to_owned()
+    };
+    let text_col = if has_val { t.ink } else { t.ink_3 };
+    let accent_col = t.accent;
+    let family: &'static str = if mono { t.mono_family } else { t.ui_family };
+    let scroll_key = cursor_key;
+
+    let canvas_el = gpui::canvas(
+        |_, _, _| (),
+        move |bounds, _, window, cx| {
+            thread_local! {
+                static INPUT_SCROLLS: RefCell<HashMap<String, f32>> = RefCell::new(HashMap::new());
+            }
+            let view_w = f32::from(bounds.size.width).max(1.0);
+            let view_h = f32::from(bounds.size.height).max(1.0);
+            let x0 = f32::from(bounds.origin.x);
+            let y0 = f32::from(bounds.origin.y);
+            let line_h = 16.0f32;
+            let text_y = y0 + (view_h - line_h) * 0.5;
+            let font_size = px(12.0);
+            let font = gpui::font(family);
+
+            let make_run = |len: usize| gpui::TextRun {
+                len,
+                font: font.clone(),
+                color: text_col,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+
+            let shared_full: SharedString = text_owned.clone().into();
+            let full_len = shared_full.len();
+            let shaped_full = if full_len > 0 {
+                Some(window.text_system().shape_line(
+                    shared_full,
+                    font_size,
+                    &[make_run(full_len)],
+                    None,
+                ))
+            } else {
+                None
+            };
+            let total_w = shaped_full.as_ref().map_or(0.0, |l| f32::from(l.width));
+
+            let caret_x = if !has_val || cursor_pos == 0 {
+                0.0
+            } else {
+                let prefix_byte = text_owned
+                    .char_indices()
+                    .nth(cursor_pos)
+                    .map_or(text_owned.len(), |(b, _)| b);
+                let prefix: SharedString = text_owned[..prefix_byte].to_owned().into();
+                let plen = prefix.len();
+                if plen == 0 {
+                    0.0
+                } else {
+                    f32::from(
+                        window
+                            .text_system()
+                            .shape_line(prefix, font_size, &[make_run(plen)], None)
+                            .width,
+                    )
+                }
+            };
+
+            let caret_pad = 3.0f32;
+            let max_scroll = (total_w + caret_pad - view_w).max(0.0);
+            let mut scroll_x = INPUT_SCROLLS
+                .with(|m| m.borrow().get(&scroll_key).copied().unwrap_or(0.0))
+                .clamp(0.0, max_scroll);
+            if caret_x < scroll_x {
+                scroll_x = caret_x;
+            } else if caret_x + caret_pad > scroll_x + view_w {
+                scroll_x = (caret_x + caret_pad - view_w).max(0.0);
+            }
+            scroll_x = scroll_x.clamp(0.0, max_scroll);
+            INPUT_SCROLLS.with(|m| {
+                m.borrow_mut().insert(scroll_key.clone(), scroll_x);
+            });
+
+            let mask = gpui::ContentMask { bounds };
+            window.with_content_mask(Some(mask), |window| {
+                if let Some(line) = shaped_full {
+                    let _ = line.paint(
+                        gpui::point(px(x0 - scroll_x), px(text_y)),
+                        px(line_h),
+                        gpui::TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                }
+                if focused {
+                    let cx_pos = (x0 + caret_x - scroll_x).clamp(x0, x0 + view_w - 1.5);
+                    window.paint_quad(gpui::quad(
+                        gpui::Bounds {
+                            origin: gpui::point(px(cx_pos), px(y0 + (view_h - 14.0) * 0.5)),
+                            size: gpui::size(px(1.5), px(14.0)),
+                        },
+                        px(0.0),
+                        accent_col,
+                        px(0.0),
+                        gpui::rgba(0x00000000),
+                        Default::default(),
+                    ));
+                }
+            });
+        },
+    )
+    .size_full();
+
+    bx.child(canvas_el)
 }

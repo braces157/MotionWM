@@ -9,10 +9,10 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, KBDLLHOOKSTRUCT, KillTimer,
     MSG, PostQuitMessage, PostThreadMessageW, SetTimer, SetWindowsHookExW, TranslateMessage,
@@ -21,7 +21,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const WM_STOP_RECORDING: u32 = WM_APP + 1;
-const RELEASE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 const VK_BACK: u32 = 0x08;
 const VK_TAB: u32 = 0x09;
@@ -46,7 +45,6 @@ struct HookState {
     target_hwnd: isize,
     held: HashSet<u32>,
     done: bool,
-    drain_deadline: Option<Instant>,
 }
 
 thread_local! {
@@ -71,7 +69,6 @@ impl KeyCapture {
                     target_hwnd,
                     held: HashSet::new(),
                     done: false,
-                    drain_deadline: None,
                 });
             });
 
@@ -101,13 +98,9 @@ impl KeyCapture {
                             return true;
                         };
                         st.done = true;
-                        if st.held.is_empty() {
-                            true
-                        } else {
-                            st.drain_deadline
-                                .get_or_insert_with(|| Instant::now() + RELEASE_DRAIN_TIMEOUT);
-                            false
-                        }
+                        st.held
+                            .retain(|&vk| unsafe { GetAsyncKeyState(vk as i32) } < 0);
+                        st.held.is_empty()
                     });
                     if quit_now {
                         break;
@@ -121,18 +114,20 @@ impl KeyCapture {
                             return true;
                         };
                         if st.done {
-                            return st.held.is_empty()
-                                || st.drain_deadline.is_some_and(|d| Instant::now() >= d);
+                            // Only drop keys that are no longer physically pressed (handles lost key-ups
+                            // without ever cutting off a legitimately held chord past a fixed timer).
+                            st.held
+                                .retain(|&vk| unsafe { GetAsyncKeyState(vk as i32) } < 0);
+                            return st.held.is_empty();
                         }
                         if st.target_hwnd != 0 {
                             let fg = unsafe { GetForegroundWindow().0 as isize };
                             if fg != st.target_hwnd {
                                 st.done = true;
                                 let _ = st.tx.send(CaptureEvent::LostFocus);
-                                if st.held.is_empty() {
-                                    return true;
-                                }
-                                st.drain_deadline = Some(Instant::now() + RELEASE_DRAIN_TIMEOUT);
+                                st.held
+                                    .retain(|&vk| unsafe { GetAsyncKeyState(vk as i32) } < 0);
+                                return st.held.is_empty();
                             }
                         }
                         false
@@ -232,14 +227,12 @@ fn process_key_event(st: &mut HookState, vk: u32, down: bool) -> bool {
 
     if vk == VK_ESCAPE {
         st.done = true;
-        st.drain_deadline = Some(Instant::now() + RELEASE_DRAIN_TIMEOUT);
         let _ = st.tx.send(CaptureEvent::Cancelled);
         return true;
     }
 
     if mods.is_empty() && (vk == VK_BACK || vk == VK_DELETE) {
         st.done = true;
-        st.drain_deadline = Some(Instant::now() + RELEASE_DRAIN_TIMEOUT);
         let _ = st.tx.send(CaptureEvent::Cleared);
         return true;
     }
@@ -267,7 +260,6 @@ fn process_key_event(st: &mut HookState, vk: u32, down: bool) -> bool {
     chord.push('+');
     chord.push_str(&key_name);
     st.done = true;
-    st.drain_deadline = Some(Instant::now() + RELEASE_DRAIN_TIMEOUT);
     let _ = st.tx.send(CaptureEvent::Recorded(chord));
     true
 }
@@ -339,7 +331,6 @@ mod tests {
                 target_hwnd: 0,
                 held: HashSet::new(),
                 done: false,
-                drain_deadline: None,
             },
             rx,
         )

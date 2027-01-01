@@ -182,9 +182,11 @@ pub fn render_palette(
         .overflow_y_scroll()
         .p(px(6.0))
         .gap(px(2.0));
+    let rf_pick = app.root_focus.clone();
     for (idx, entry) in matches.iter().enumerate() {
         let active = idx == sel;
         let e_pick = ent.clone();
+        let rf_p = rf_pick.clone();
         let title = entry.title;
         list = list.child(
             div()
@@ -201,8 +203,9 @@ pub fn render_palette(
                     rgba(0x00000000).into()
                 })
                 .cursor_pointer()
-                .on_click(move |_, _, cx| {
+                .on_click(move |_, window, cx| {
                     if let Some(found) = PALETTE_INDEX.iter().find(|p| p.title == title) {
+                        rf_p.focus(window, cx);
                         e_pick.update(cx, |this, cx| {
                             this.jump_to_palette(found);
                             cx.notify();

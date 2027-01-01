@@ -1,6 +1,6 @@
 //! Core `SettingsApp` entity holding config state, animations, and tab dispatch.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -22,7 +22,7 @@ use crate::previews::{MotionEvent, fallback_displays, layout_preview_rects};
 use crate::shortcuts_data::{
     ShortcutCat, ShortcutEntry, default_shortcuts, find_conflict, rebind_shortcut,
 };
-use crate::store::ConfigStore;
+use crate::store::{ConfigStore, DiffKind, DiffLine};
 use crate::tabs;
 use crate::theme::Theme;
 
@@ -151,6 +151,8 @@ pub struct SettingsApp {
     pub sc_hint: Option<&'static str>,
     sc_capture_seq: u64,
     pub sc_conflict: Option<(usize, String, String)>,
+    pub sc_row_chords: BTreeMap<usize, String>,
+    pub sc_cleared_rows: HashSet<usize>,
     instance_guard: Arc<SingleInstanceGuard>,
     hwnd_registered: bool,
     pub sc_custom_open: bool,
@@ -177,6 +179,8 @@ pub struct SettingsApp {
     cached_diff_for: Option<motionwm::config::MotionConfig>,
     cached_diff_baseline: String,
     cached_diff_count: usize,
+    pub cached_diff_lines: Vec<DiffLine>,
+    pub cached_full_toml: String,
     // Editable draft strings for SizeAmount fields so partial input isn't discarded
     pub sp_width_draft: String,
     pub sp_height_draft: String,
@@ -253,6 +257,10 @@ impl SettingsApp {
             cached_diff_for: Some(store.config.clone()),
             cached_diff_baseline: store.baseline_toml.clone(),
             cached_diff_count: 0,
+            cached_diff_lines: Vec::new(),
+            cached_full_toml: store
+                .current_toml()
+                .unwrap_or_else(|e| format!("# Serialization error: {e}")),
             store,
             is_light: false,
             active_tab: Tab::Motion,
@@ -324,6 +332,8 @@ impl SettingsApp {
             sc_hint: None,
             sc_capture_seq: 0,
             sc_conflict: None,
+            sc_row_chords: BTreeMap::new(),
+            sc_cleared_rows: HashSet::new(),
             instance_guard,
             hwnd_registered: false,
             sc_custom_open: false,
@@ -366,10 +376,14 @@ impl SettingsApp {
             .map(|s| s.to_string())
             .unwrap_or_default();
         self.cached_diff_for = None;
+        self.sc_row_chords.clear();
+        self.sc_cleared_rows.clear();
     }
 
     pub fn refresh_startup_async(&mut self, cx: &mut Context<Self>) {
         if self.startup_loading {
+            // Queue a follow-up refresh so an in-flight query never leaves stale state.
+            self.startup_dirty = true;
             return;
         }
         self.startup_loading = true;
@@ -381,6 +395,10 @@ impl SettingsApp {
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 this.startup_loading = false;
+                if this.startup_dirty {
+                    this.refresh_startup_async(cx);
+                    return;
+                }
                 match result {
                     Ok(enabled) => {
                         this.startup_enabled = Some(enabled);
@@ -526,6 +544,8 @@ impl SettingsApp {
                             &target,
                             None,
                         );
+                        self.sc_row_chords.remove(&target.id);
+                        self.sc_cleared_rows.insert(target.id);
                         self.toast("Shortcut unbound", false, cx);
                     }
                     self.stop_shortcut_capture();
@@ -553,6 +573,8 @@ impl SettingsApp {
                                 &target,
                                 Some(&chord),
                             );
+                            self.sc_cleared_rows.remove(&target.id);
+                            self.sc_row_chords.insert(target.id, chord.clone());
                             self.toast(format!("Bound to {chord}"), false, cx);
                         }
                     }
@@ -721,6 +743,11 @@ impl SettingsApp {
                 self.cached_diff_for = Some(self.store.config.clone());
                 self.cached_diff_baseline = self.store.baseline_toml.clone();
                 self.cached_diff_count = 0;
+                self.cached_diff_lines.clear();
+                self.cached_full_toml = self
+                    .store
+                    .current_toml()
+                    .unwrap_or_else(|e| format!("# Serialization error: {e}"));
                 self.toml_validation =
                     Some(Ok("Saved to disk — reloading live session…".to_owned()));
                 self.toast("Saved to disk — reloading…", false, cx);
@@ -837,11 +864,27 @@ impl Render for SettingsApp {
             self.refresh_startup_async(cx);
         }
 
-        // Cache diff count so animation frames never re-serialize/parse/diff TOML.
+        // Cache diff lines, count, and full TOML so animation frames never
+        // re-serialize, re-parse, or rebuild the LCS matrix.
         if self.cached_diff_for.as_ref() != Some(&self.store.config)
             || self.cached_diff_baseline != self.store.baseline_toml
         {
-            self.cached_diff_count = self.store.dirty_diff_count();
+            self.cached_full_toml = self
+                .store
+                .current_toml()
+                .unwrap_or_else(|e| format!("# Serialization error: {e}"));
+            if self.store.is_dirty() {
+                let lines = self.store.diff_lines();
+                let changed = lines
+                    .iter()
+                    .filter(|l| !matches!(l.kind, DiffKind::Context))
+                    .count();
+                self.cached_diff_count = changed.max(1);
+                self.cached_diff_lines = lines;
+            } else {
+                self.cached_diff_count = 0;
+                self.cached_diff_lines.clear();
+            }
             self.cached_diff_for = Some(self.store.config.clone());
             self.cached_diff_baseline = self.store.baseline_toml.clone();
         }
@@ -877,6 +920,7 @@ impl Render for SettingsApp {
 
         let e_key = cx.entity();
         let pf = self.palette_focus.clone();
+        let rf_key = self.root_focus.clone();
         let save_p = self.save_bar_tw.sample(now);
         let toast_p = self.toast_tw.sample(now);
         let save_bar = render_save_bar(dirty_count, save_p, &t, cx);
@@ -895,9 +939,10 @@ impl Render for SettingsApp {
             .on_key_down(move |ev: &KeyDownEvent, window, cx| {
                 let ks = &ev.keystroke;
                 if ks.modifiers.control && ks.key.eq_ignore_ascii_case("k") {
-                    pf.focus(window, cx);
+                    let mut opening = false;
                     e_key.update(cx, |this, cx| {
                         this.palette_open = !this.palette_open;
+                        opening = this.palette_open;
                         this.palette_query.clear();
                         this.palette_sel = 0;
                         this.palette_scroll.scroll_to_item(0);
@@ -912,6 +957,11 @@ impl Render for SettingsApp {
                         }
                         cx.notify();
                     });
+                    if opening {
+                        pf.focus(window, cx);
+                    } else {
+                        rf_key.focus(window, cx);
+                    }
                     cx.stop_propagation();
                     return;
                 }

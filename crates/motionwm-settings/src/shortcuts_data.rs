@@ -201,11 +201,35 @@ pub fn norm_chord(keys: &str) -> String {
         key = format!("f{n}");
     }
     key = match key.as_str() {
-        "=" => "plus".to_owned(),
+        "return" => "enter".to_owned(),
+        "esc" => "escape".to_owned(),
+        "ins" => "insert".to_owned(),
+        "del" => "delete".to_owned(),
+        "mousel" => "mouseleft".to_owned(),
+        "mouser" => "mouseright".to_owned(),
+        "mousem" => "mousemiddle".to_owned(),
+        "xbutton1" | "mouse4" => "mouseback".to_owned(),
+        "xbutton2" | "mouse5" => "mouseforward".to_owned(),
+        "wheelscrollup" => "wheelup".to_owned(),
+        "wheelscrolldown" => "wheeldown".to_owned(),
+        "wheelscrollleft" => "wheelleft".to_owned(),
+        "wheelscrollright" => "wheelright".to_owned(),
+        "`" | "tilde" | "~" => "grave".to_owned(),
         "-" => "minus".to_owned(),
-        "`" => "grave".to_owned(),
+        "=" | "equal" => "plus".to_owned(),
         "," => "comma".to_owned(),
         "." => "period".to_owned(),
+        "/" => "slash".to_owned(),
+        ";" => "semicolon".to_owned(),
+        "'" | "apostrophe" => "quote".to_owned(),
+        "\\" => "backslash".to_owned(),
+        other
+            if other
+                .strip_prefix("num")
+                .is_some_and(|d| d.len() == 1 && d.as_bytes()[0].is_ascii_digit()) =>
+        {
+            format!("numpad{}", &other[3..])
+        }
         other => other.to_owned(),
     };
     mods.push(key);
@@ -255,6 +279,18 @@ pub fn resolve_shortcuts(
     style: LayoutStyle,
     defaults: &[ShortcutEntry],
 ) -> BTreeMap<usize, Option<String>> {
+    resolve_shortcuts_with_state(cfg, style, defaults, &BTreeMap::new(), &HashSet::new())
+}
+
+/// Resolves shortcuts while preserving session-level row ownership (`pinned`) and
+/// explicitly cleared rows (`cleared`) when multiple rows share the same command.
+pub fn resolve_shortcuts_with_state(
+    cfg: &MotionConfig,
+    style: LayoutStyle,
+    defaults: &[ShortcutEntry],
+    pinned: &BTreeMap<usize, String>,
+    cleared: &HashSet<usize>,
+) -> BTreeMap<usize, Option<String>> {
     let applicable: Vec<&ShortcutEntry> = defaults
         .iter()
         .filter(|e| e.scope.applies_to(style))
@@ -262,15 +298,38 @@ pub fn resolve_shortcuts(
     let mut resolved: BTreeMap<usize, Option<String>> = BTreeMap::new();
     let mut taken: HashSet<String> = HashSet::new();
 
+    // Pass 1: honor rows whose chord was explicitly rebound in this session.
     for entry in &applicable {
+        if let Some(pk) = pinned.get(&entry.id)
+            && effective_cmd_for_chord(cfg, defaults, style, pk).as_deref()
+                == Some(entry.cmd.as_str())
+        {
+            let norm = norm_chord(pk);
+            if taken.insert(norm) {
+                resolved.insert(entry.id, Some(pk.clone()));
+            }
+        }
+    }
+
+    // Pass 2: honor rows keeping their default chord.
+    for entry in &applicable {
+        if resolved.contains_key(&entry.id) {
+            continue;
+        }
+        if cleared.contains(&entry.id) {
+            resolved.insert(entry.id, None);
+            continue;
+        }
         let keeps = effective_cmd_for_chord(cfg, defaults, style, &entry.default_keys).as_deref()
             == Some(entry.cmd.as_str());
         if keeps {
-            taken.insert(norm_chord(&entry.default_keys));
-            resolved.insert(entry.id, Some(entry.default_keys.clone()));
-        } else {
-            resolved.insert(entry.id, None);
+            let norm = norm_chord(&entry.default_keys);
+            if taken.insert(norm) {
+                resolved.insert(entry.id, Some(entry.default_keys.clone()));
+                continue;
+            }
         }
+        resolved.insert(entry.id, None);
     }
 
     let style_map = table_for_style(cfg, style);
@@ -279,8 +338,9 @@ pub fn resolve_shortcuts(
         candidates.push(k.as_str());
     }
 
+    // Pass 3: match remaining unclaimed chords to non-cleared unbound rows.
     for entry in &applicable {
-        if resolved.get(&entry.id).is_some_and(Option::is_some) {
+        if cleared.contains(&entry.id) || resolved.get(&entry.id).is_some_and(Option::is_some) {
             continue;
         }
         if let Some(k) = candidates.iter().copied().find(|k| {
@@ -538,6 +598,13 @@ mod tests {
     fn norm_chord_matches_modifier_order_and_aliases() {
         assert_eq!(norm_chord("Shift+Win+F01"), norm_chord("win+shift+f1"));
         assert_eq!(norm_chord("Win+="), norm_chord("Win+Plus"));
+        assert_eq!(norm_chord("Win+="), norm_chord("Win+Equal"));
+        assert_eq!(norm_chord("Win+Return"), norm_chord("Win+Enter"));
+        assert_eq!(norm_chord("Ctrl+Esc"), norm_chord("Ctrl+Escape"));
+        assert_eq!(norm_chord("Alt+Del"), norm_chord("Alt+Delete"));
+        assert_eq!(norm_chord("Win+Tilde"), norm_chord("Win+Grave"));
+        assert_eq!(norm_chord("Win+Num1"), norm_chord("Win+Numpad1"));
+        assert_eq!(norm_chord("Win+WheelScrollUp"), norm_chord("Win+WheelUp"));
     }
 
     #[test]
@@ -550,6 +617,8 @@ mod tests {
             .collect();
         assert!(left_rows.len() >= 2, "expected Win+Left and Win+H");
         let mut cfg = MotionConfig::default();
+        let mut pinned = BTreeMap::new();
+        let mut cleared = HashSet::new();
 
         rebind_shortcut(
             &mut cfg,
@@ -558,6 +627,7 @@ mod tests {
             &left_rows[0],
             Some("Win+Alt+1"),
         );
+        pinned.insert(left_rows[0].id, "Win+Alt+1".to_owned());
         rebind_shortcut(
             &mut cfg,
             LayoutStyle::Niri,
@@ -565,10 +635,21 @@ mod tests {
             &left_rows[1],
             Some("Win+Alt+2"),
         );
+        pinned.insert(left_rows[1].id, "Win+Alt+2".to_owned());
 
-        let res = resolve_shortcuts(&cfg, LayoutStyle::Niri, &defaults);
+        let res =
+            resolve_shortcuts_with_state(&cfg, LayoutStyle::Niri, &defaults, &pinned, &cleared);
         assert_eq!(res[&left_rows[0].id].as_deref(), Some("Win+Alt+1"));
         assert_eq!(res[&left_rows[1].id].as_deref(), Some("Win+Alt+2"));
+
+        // Clearing row 0 must NOT steal row 1's chord.
+        rebind_shortcut(&mut cfg, LayoutStyle::Niri, &defaults, &left_rows[0], None);
+        pinned.remove(&left_rows[0].id);
+        cleared.insert(left_rows[0].id);
+        let res2 =
+            resolve_shortcuts_with_state(&cfg, LayoutStyle::Niri, &defaults, &pinned, &cleared);
+        assert_eq!(res2[&left_rows[0].id], None);
+        assert_eq!(res2[&left_rows[1].id].as_deref(), Some("Win+Alt+2"));
     }
 
     #[test]

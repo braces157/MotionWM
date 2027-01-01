@@ -428,274 +428,460 @@ pub fn render(
                 WindowRuleAction::RouteTags { .. } => 4,
             };
 
-            card = card.child(
-                div()
-                    .px(px(16.0))
-                    .py(px(12.0))
-                    .border_t_1()
-                    .border_color(t.line)
-                    .bg(t.bg_pill)
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(px(8.0))
-                            .child(text_input_box(
-                                ("re-n", idx),
-                                &n_fh,
-                                n_fh.is_focused(window),
-                                &rule.name,
-                                "rule-name",
-                                true,
-                                Some(180.0),
-                                t,
-                                move |v, _, cx| {
-                                    e_n.update(cx, |this, cx| {
-                                        if let Some(r) = this.store.config.rules.get_mut(idx) {
-                                            r.name = v;
-                                        }
-                                        cx.notify();
-                                    });
-                                },
-                                |_, _, _| {},
-                                move |w, cx| {
-                                    e_nf.focus(w, cx);
-                                },
-                            ))
-                            .child(text_input_box(
-                                ("re-p", idx),
-                                &p_fh,
-                                p_fh.is_focused(window),
-                                rule.process_equals.as_deref().unwrap_or(""),
-                                "process_equals",
-                                true,
-                                Some(180.0),
-                                t,
-                                move |v, _, cx| {
-                                    e_p.update(cx, |this, cx| {
-                                        if let Some(r) = this.store.config.rules.get_mut(idx) {
-                                            r.process_equals = (!v.trim().is_empty()).then_some(v);
-                                        }
-                                        cx.notify();
-                                    });
-                                },
-                                |_, _, _| {},
-                                move |w, cx| {
-                                    e_pf.focus(w, cx);
-                                },
-                            ))
-                            .child(text_input_box(
-                                ("re-t", idx),
-                                &ti_fh,
-                                ti_fh.is_focused(window),
-                                rule.title_contains.as_deref().unwrap_or(""),
-                                "title_contains (optional)",
-                                false,
-                                None,
-                                t,
-                                move |v, _, cx| {
-                                    e_ti.update(cx, |this, cx| {
-                                        if let Some(r) = this.store.config.rules.get_mut(idx) {
-                                            r.title_contains = (!v.trim().is_empty()).then_some(v);
-                                        }
-                                        cx.notify();
-                                    });
-                                },
-                                |_, _, _| {},
-                                move |w, cx| {
-                                    e_tif.focus(w, cx);
-                                },
-                            )),
-                    )
-                    .child(
+            let act_opts_row = match rule.action {
+                WindowRuleAction::Float {
+                    centered,
+                    topmost,
+                    pinned,
+                } => {
+                    let e_fc = ent.clone();
+                    let e_ft = ent.clone();
+                    let e_fp = ent.clone();
+                    Some(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
-                            .justify_between()
-                            .flex_wrap()
-                            .gap(px(10.0))
-                            .child(segmented_bar(
-                                "re-act",
-                                &[
-                                    (0u8, "Float"),
-                                    (1, "Tile"),
-                                    (2, "Ignore"),
-                                    (3, "Route WS 3"),
-                                    (4, "Tags 1+2"),
-                                ],
-                                act_idx,
+                            .gap(px(6.0))
+                            .child(btn_ghost(
+                                ("re-fc", idx),
+                                if centered {
+                                    "Centered: on"
+                                } else {
+                                    "Centered: off"
+                                },
+                                true,
                                 t,
-                                move |a, _, cx| {
-                                    e_act.update(cx, |this, cx| {
-                                        if let Some(r) = this.store.config.rules.get_mut(idx) {
-                                            let cur_idx = match r.action {
-                                                WindowRuleAction::Float { .. } => 0u8,
-                                                WindowRuleAction::Tile => 1,
-                                                WindowRuleAction::Ignore => 2,
-                                                WindowRuleAction::Route { .. } => 3,
-                                                WindowRuleAction::RouteTags { .. } => 4,
-                                            };
-                                            if a != cur_idx {
-                                                r.action = match a {
-                                                    0 => WindowRuleAction::Float {
-                                                        centered: true,
-                                                        topmost: true,
-                                                        pinned: false,
-                                                    },
-                                                    1 => WindowRuleAction::Tile,
-                                                    2 => WindowRuleAction::Ignore,
-                                                    3 => WindowRuleAction::Route {
-                                                        workspace: 3,
-                                                        monitor: None,
-                                                    },
-                                                    _ => WindowRuleAction::RouteTags {
-                                                        tags: TagMask::from_tags(&[1, 2]).unwrap(),
-                                                        monitor: None,
-                                                    },
-                                                };
+                                move |_, cx| {
+                                    e_fc.update(cx, |this, cx| {
+                                        if let Some(r) = this.store.config.rules.get_mut(idx)
+                                            && let WindowRuleAction::Float { centered, .. } =
+                                                &mut r.action
+                                        {
+                                            *centered = !*centered;
+                                        }
+                                        cx.notify();
+                                    });
+                                },
+                            ))
+                            .child(btn_ghost(
+                                ("re-ft", idx),
+                                if topmost {
+                                    "Topmost: on"
+                                } else {
+                                    "Topmost: off"
+                                },
+                                true,
+                                t,
+                                move |_, cx| {
+                                    e_ft.update(cx, |this, cx| {
+                                        if let Some(r) = this.store.config.rules.get_mut(idx)
+                                            && let WindowRuleAction::Float { topmost, .. } =
+                                                &mut r.action
+                                        {
+                                            *topmost = !*topmost;
+                                        }
+                                        cx.notify();
+                                    });
+                                },
+                            ))
+                            .child(btn_ghost(
+                                ("re-fp", idx),
+                                if pinned { "Pinned: on" } else { "Pinned: off" },
+                                true,
+                                t,
+                                move |_, cx| {
+                                    e_fp.update(cx, |this, cx| {
+                                        if let Some(r) = this.store.config.rules.get_mut(idx)
+                                            && let WindowRuleAction::Float { pinned, .. } =
+                                                &mut r.action
+                                        {
+                                            *pinned = !*pinned;
+                                        }
+                                        cx.notify();
+                                    });
+                                },
+                            ))
+                            .into_any_element(),
+                    )
+                }
+                WindowRuleAction::Route { workspace, .. } => {
+                    let e_wm = ent.clone();
+                    let e_wp = ent.clone();
+                    let max_ws = app.store.config.layout.max_workspaces_per_monitor;
+                    Some(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(t.ink_2)
+                                    .child(format!("Workspace {workspace}")),
+                            )
+                            .child(btn_ghost(("re-wm", idx), "−", true, t, move |_, cx| {
+                                e_wm.update(cx, |this, cx| {
+                                    if let Some(r) = this.store.config.rules.get_mut(idx)
+                                        && let WindowRuleAction::Route { workspace, .. } =
+                                            &mut r.action
+                                        && *workspace > 1
+                                    {
+                                        *workspace -= 1;
+                                    }
+                                    cx.notify();
+                                });
+                            }))
+                            .child(btn_ghost(("re-wp", idx), "+", true, t, move |_, cx| {
+                                e_wp.update(cx, |this, cx| {
+                                    if let Some(r) = this.store.config.rules.get_mut(idx)
+                                        && let WindowRuleAction::Route { workspace, .. } =
+                                            &mut r.action
+                                        && usize::from(*workspace) < max_ws
+                                    {
+                                        *workspace += 1;
+                                    }
+                                    cx.notify();
+                                });
+                            }))
+                            .into_any_element(),
+                    )
+                }
+                WindowRuleAction::RouteTags { tags, .. } => {
+                    let mut row = div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(div().text_size(px(11.5)).text_color(t.ink_2).child("Tags:"));
+                    for n in 1..=9u8 {
+                        let on = tags.contains(n);
+                        let e_tg = ent.clone();
+                        row = row.child(if on {
+                            btn_primary(
+                                ("re-tg", idx * 16 + usize::from(n)),
+                                n.to_string(),
+                                true,
+                                t,
+                                move |_, cx| {
+                                    e_tg.update(cx, |this, cx| {
+                                        if let Some(r) = this.store.config.rules.get_mut(idx)
+                                            && let WindowRuleAction::RouteTags { tags, .. } =
+                                                &mut r.action
+                                        {
+                                            let mut next: Vec<u8> = (1..=10u8)
+                                                .filter(|k| tags.contains(*k) && *k != n)
+                                                .collect();
+                                            if next.is_empty() {
+                                                next.push(n);
+                                            }
+                                            if let Some(m) = TagMask::from_tags(&next) {
+                                                *tags = m;
                                             }
                                         }
                                         cx.notify();
                                     });
                                 },
-                            ))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(12.0))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .text_size(px(11.5))
-                                            .text_color(t.ink_2)
-                                            .child("No anim")
-                                            .child(toggle_switch_animated(
-                                                ("re-na", idx),
-                                                p_na,
-                                                t,
-                                                move |_, cx| {
-                                                    e_na.update(cx, |this, cx| {
-                                                        if let Some(r) =
-                                                            this.store.config.rules.get_mut(idx)
-                                                        {
-                                                            r.effects.no_anim = !r.effects.no_anim;
-                                                        }
-                                                        cx.notify();
-                                                    });
+                            )
+                            .into_any_element()
+                        } else {
+                            btn_ghost(
+                                ("re-tg", idx * 16 + usize::from(n)),
+                                n.to_string(),
+                                true,
+                                t,
+                                move |_, cx| {
+                                    e_tg.update(cx, |this, cx| {
+                                        if let Some(r) = this.store.config.rules.get_mut(idx)
+                                            && let WindowRuleAction::RouteTags { tags, .. } =
+                                                &mut r.action
+                                        {
+                                            let next: Vec<u8> = (1..=10u8)
+                                                .filter(|k| tags.contains(*k) || *k == n)
+                                                .collect();
+                                            if let Some(m) = TagMask::from_tags(&next) {
+                                                *tags = m;
+                                            }
+                                        }
+                                        cx.notify();
+                                    });
+                                },
+                            )
+                            .into_any_element()
+                        });
+                    }
+                    Some(row.into_any_element())
+                }
+                _ => None,
+            };
+
+            let mut editor_body = div()
+                .px(px(16.0))
+                .py(px(12.0))
+                .border_t_1()
+                .border_color(t.line)
+                .bg(t.bg_pill)
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(8.0))
+                        .child(text_input_box(
+                            ("re-n", idx),
+                            &n_fh,
+                            n_fh.is_focused(window),
+                            &rule.name,
+                            "rule-name",
+                            true,
+                            Some(180.0),
+                            t,
+                            move |v, _, cx| {
+                                e_n.update(cx, |this, cx| {
+                                    if let Some(r) = this.store.config.rules.get_mut(idx) {
+                                        r.name = v;
+                                    }
+                                    cx.notify();
+                                });
+                            },
+                            |_, _, _| {},
+                            move |w, cx| {
+                                e_nf.focus(w, cx);
+                            },
+                        ))
+                        .child(text_input_box(
+                            ("re-p", idx),
+                            &p_fh,
+                            p_fh.is_focused(window),
+                            rule.process_equals.as_deref().unwrap_or(""),
+                            "process_equals",
+                            true,
+                            Some(180.0),
+                            t,
+                            move |v, _, cx| {
+                                e_p.update(cx, |this, cx| {
+                                    if let Some(r) = this.store.config.rules.get_mut(idx) {
+                                        r.process_equals = (!v.trim().is_empty()).then_some(v);
+                                    }
+                                    cx.notify();
+                                });
+                            },
+                            |_, _, _| {},
+                            move |w, cx| {
+                                e_pf.focus(w, cx);
+                            },
+                        ))
+                        .child(text_input_box(
+                            ("re-t", idx),
+                            &ti_fh,
+                            ti_fh.is_focused(window),
+                            rule.title_contains.as_deref().unwrap_or(""),
+                            "title_contains (optional)",
+                            false,
+                            None,
+                            t,
+                            move |v, _, cx| {
+                                e_ti.update(cx, |this, cx| {
+                                    if let Some(r) = this.store.config.rules.get_mut(idx) {
+                                        r.title_contains = (!v.trim().is_empty()).then_some(v);
+                                    }
+                                    cx.notify();
+                                });
+                            },
+                            |_, _, _| {},
+                            move |w, cx| {
+                                e_tif.focus(w, cx);
+                            },
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap(px(10.0))
+                        .child(segmented_bar(
+                            "re-act",
+                            &[
+                                (0u8, "Float"),
+                                (1, "Tile"),
+                                (2, "Ignore"),
+                                (3, "Route"),
+                                (4, "Tags"),
+                            ],
+                            act_idx,
+                            t,
+                            move |a, _, cx| {
+                                e_act.update(cx, |this, cx| {
+                                    if let Some(r) = this.store.config.rules.get_mut(idx) {
+                                        let cur_idx = match r.action {
+                                            WindowRuleAction::Float { .. } => 0u8,
+                                            WindowRuleAction::Tile => 1,
+                                            WindowRuleAction::Ignore => 2,
+                                            WindowRuleAction::Route { .. } => 3,
+                                            WindowRuleAction::RouteTags { .. } => 4,
+                                        };
+                                        if a != cur_idx {
+                                            r.action = match a {
+                                                0 => WindowRuleAction::Float {
+                                                    centered: true,
+                                                    topmost: true,
+                                                    pinned: false,
                                                 },
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .text_size(px(11.5))
-                                            .text_color(t.ink_2)
-                                            .child("No shadow")
-                                            .child(toggle_switch_animated(
-                                                ("re-ns", idx),
-                                                p_ns,
-                                                t,
-                                                move |_, cx| {
-                                                    e_ns.update(cx, |this, cx| {
-                                                        if let Some(r) =
-                                                            this.store.config.rules.get_mut(idx)
-                                                        {
-                                                            r.effects.no_shadow =
-                                                                !r.effects.no_shadow;
-                                                        }
-                                                        cx.notify();
-                                                    });
+                                                1 => WindowRuleAction::Tile,
+                                                2 => WindowRuleAction::Ignore,
+                                                3 => WindowRuleAction::Route {
+                                                    workspace: 3,
+                                                    monitor: None,
                                                 },
-                                            )),
-                                    )
-                                    .child(btn_ghost(
-                                        ("re-bd", idx),
-                                        format!(
-                                            "Backdrop: {}",
-                                            rule.effects
-                                                .backdrop
-                                                .map_or("default", BackdropStyle::as_str)
-                                        ),
-                                        true,
-                                        t,
-                                        move |_, cx| {
-                                            e_bd.update(cx, |this, cx| {
-                                                if let Some(r) =
-                                                    this.store.config.rules.get_mut(idx)
-                                                {
-                                                    r.effects.backdrop = match r.effects.backdrop {
-                                                        None => Some(BackdropStyle::Mica),
-                                                        Some(BackdropStyle::Mica) => {
-                                                            Some(BackdropStyle::MicaAlt)
+                                                _ => WindowRuleAction::RouteTags {
+                                                    tags: TagMask::from_tags(&[1, 2]).unwrap(),
+                                                    monitor: None,
+                                                },
+                                            };
+                                        }
+                                    }
+                                    cx.notify();
+                                });
+                            },
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(12.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .text_size(px(11.5))
+                                        .text_color(t.ink_2)
+                                        .child("No anim")
+                                        .child(toggle_switch_animated(
+                                            ("re-na", idx),
+                                            p_na,
+                                            t,
+                                            move |_, cx| {
+                                                e_na.update(cx, |this, cx| {
+                                                    if let Some(r) =
+                                                        this.store.config.rules.get_mut(idx)
+                                                    {
+                                                        r.effects.no_anim = !r.effects.no_anim;
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            },
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .text_size(px(11.5))
+                                        .text_color(t.ink_2)
+                                        .child("No shadow")
+                                        .child(toggle_switch_animated(
+                                            ("re-ns", idx),
+                                            p_ns,
+                                            t,
+                                            move |_, cx| {
+                                                e_ns.update(cx, |this, cx| {
+                                                    if let Some(r) =
+                                                        this.store.config.rules.get_mut(idx)
+                                                    {
+                                                        r.effects.no_shadow = !r.effects.no_shadow;
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            },
+                                        )),
+                                )
+                                .child(btn_ghost(
+                                    ("re-bd", idx),
+                                    format!(
+                                        "Backdrop: {}",
+                                        rule.effects
+                                            .backdrop
+                                            .map_or("default", BackdropStyle::as_str)
+                                    ),
+                                    true,
+                                    t,
+                                    move |_, cx| {
+                                        e_bd.update(cx, |this, cx| {
+                                            if let Some(r) = this.store.config.rules.get_mut(idx) {
+                                                r.effects.backdrop = match r.effects.backdrop {
+                                                    None => Some(BackdropStyle::Mica),
+                                                    Some(BackdropStyle::Mica) => {
+                                                        Some(BackdropStyle::MicaAlt)
+                                                    }
+                                                    Some(BackdropStyle::MicaAlt) => {
+                                                        Some(BackdropStyle::Acrylic)
+                                                    }
+                                                    Some(BackdropStyle::Acrylic) => {
+                                                        Some(BackdropStyle::LegacyBlur)
+                                                    }
+                                                    Some(BackdropStyle::LegacyBlur) => {
+                                                        Some(BackdropStyle::None)
+                                                    }
+                                                    Some(BackdropStyle::None) => None,
+                                                };
+                                            }
+                                            cx.notify();
+                                        });
+                                    },
+                                ))
+                                .child(btn_ghost(
+                                    ("re-an", idx),
+                                    format!(
+                                        "Style: {}",
+                                        rule.effects
+                                            .animation_style
+                                            .map_or("default", AnimationStyle::as_str)
+                                    ),
+                                    true,
+                                    t,
+                                    move |_, cx| {
+                                        e_an.update(cx, |this, cx| {
+                                            if let Some(r) = this.store.config.rules.get_mut(idx) {
+                                                r.effects.animation_style =
+                                                    match r.effects.animation_style {
+                                                        None => Some(AnimationStyle::PopIn),
+                                                        Some(AnimationStyle::PopIn) => {
+                                                            Some(AnimationStyle::Zoom)
                                                         }
-                                                        Some(BackdropStyle::MicaAlt) => {
-                                                            Some(BackdropStyle::Acrylic)
+                                                        Some(AnimationStyle::Zoom) => {
+                                                            Some(AnimationStyle::Slide)
                                                         }
-                                                        Some(BackdropStyle::Acrylic) => {
-                                                            Some(BackdropStyle::LegacyBlur)
+                                                        Some(AnimationStyle::Slide) => {
+                                                            Some(AnimationStyle::Fade)
                                                         }
-                                                        Some(BackdropStyle::LegacyBlur) => {
-                                                            Some(BackdropStyle::None)
+                                                        Some(AnimationStyle::Fade) => {
+                                                            Some(AnimationStyle::None)
                                                         }
-                                                        Some(BackdropStyle::None) => None,
+                                                        Some(AnimationStyle::None) => None,
                                                     };
-                                                }
-                                                cx.notify();
-                                            });
-                                        },
-                                    ))
-                                    .child(btn_ghost(
-                                        ("re-an", idx),
-                                        format!(
-                                            "Style: {}",
-                                            rule.effects
-                                                .animation_style
-                                                .map_or("default", AnimationStyle::as_str)
-                                        ),
-                                        true,
-                                        t,
-                                        move |_, cx| {
-                                            e_an.update(cx, |this, cx| {
-                                                if let Some(r) =
-                                                    this.store.config.rules.get_mut(idx)
-                                                {
-                                                    r.effects.animation_style =
-                                                        match r.effects.animation_style {
-                                                            None => Some(AnimationStyle::PopIn),
-                                                            Some(AnimationStyle::PopIn) => {
-                                                                Some(AnimationStyle::Zoom)
-                                                            }
-                                                            Some(AnimationStyle::Zoom) => {
-                                                                Some(AnimationStyle::Slide)
-                                                            }
-                                                            Some(AnimationStyle::Slide) => {
-                                                                Some(AnimationStyle::Fade)
-                                                            }
-                                                            Some(AnimationStyle::Fade) => {
-                                                                Some(AnimationStyle::None)
-                                                            }
-                                                            Some(AnimationStyle::None) => None,
-                                                        };
-                                                }
-                                                cx.notify();
-                                            });
-                                        },
-                                    )),
-                            ),
-                    ),
-            );
+                                            }
+                                            cx.notify();
+                                        });
+                                    },
+                                )),
+                        ),
+                );
+            if let Some(opts) = act_opts_row {
+                editor_body = editor_body.child(opts);
+            }
+            card = card.child(editor_body);
         }
         rows.push(card.into_any_element());
     }

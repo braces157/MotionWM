@@ -586,6 +586,7 @@ impl ConfigStore {
         self.config != self.baseline
     }
 
+    #[cfg(test)]
     pub fn dirty_diff_count(&self) -> usize {
         if !self.is_dirty() {
             return 0;
@@ -646,24 +647,34 @@ impl ConfigStore {
 
     /// Validates the current configuration (expanding sibling `imports` when present).
     pub fn validate(&self) -> Result<ConfigCheckReport, String> {
+        self.validate_with_temp_base(&env::temp_dir())
+    }
+
+    fn validate_with_temp_base(&self, temp_base: &Path) -> Result<ConfigCheckReport, String> {
         let text = self.current_toml()?;
         if self.has_imports() {
-            // Keep the temp file outside the config directory so `imports = ["*"]` never pulls it in,
-            // and suffix with a sequence counter so concurrent validations never collide.
+            // Put the temp file inside a dedicated subdirectory so even if `temp_base`
+            // equals the config directory, `imports = ["*"]` never pulls it in.
             static CHECK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let seq = CHECK_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let tmp = env::temp_dir().join(format!(
-                "motionwm-settings-check-{}-{seq}.toml",
+            let check_dir = temp_base.join(format!(
+                "motionwm-settings-check-{}-{seq}",
                 std::process::id()
             ));
-            fs::write(&tmp, &text).map_err(|e| format!("failed to write temp check file: {e}"))?;
+            fs::create_dir_all(&check_dir)
+                .map_err(|e| format!("failed to create temp check dir: {e}"))?;
+            let tmp = check_dir.join("check.toml");
+            if let Err(e) = fs::write(&tmp, &text) {
+                let _ = fs::remove_dir_all(&check_dir);
+                return Err(format!("failed to write temp check file: {e}"));
+            }
             let root = if self.path.parent().is_none_or(|p| p.as_os_str().is_empty()) {
                 Path::new(".").join(&self.path)
             } else {
                 self.path.clone()
             };
             let result = MotionConfig::check_file_with_root(&tmp, &root);
-            let _ = fs::remove_file(&tmp);
+            let _ = fs::remove_dir_all(&check_dir);
             return result.map_err(|e| e.to_string());
         }
         // In-memory validation when there are no external imports.
@@ -742,8 +753,14 @@ impl ConfigStore {
                         .to_owned(),
                 );
             }
-        } else if let Err(err) = replace_file_atomic(&tmp, &self.path) {
+        } else if let Err(err) = replace_file_no_overwrite(&tmp, &self.path) {
             let _ = fs::remove_file(&tmp);
+            if err.kind() == std::io::ErrorKind::AlreadyExists {
+                return Err(
+                    "config.toml was created on disk during save. Reload it before saving."
+                        .to_owned(),
+                );
+            }
             return Err(format!("failed to replace {}: {err}", self.path.display()));
         }
 
@@ -996,13 +1013,12 @@ fn replace_file_with_backup(tmp: &Path, dest: &Path, bak: &Path) -> std::io::Res
     }
 }
 
-fn replace_file_atomic(tmp: &Path, dest: &Path) -> std::io::Result<()> {
+fn replace_file_no_overwrite(tmp: &Path, dest: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
-        use windows::Win32::Storage::FileSystem::{
-            MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-        };
+        use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
+        use windows::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
         use windows::core::PCWSTR;
         let src: Vec<u16> = tmp.as_os_str().encode_wide().chain(Some(0)).collect();
         let dst: Vec<u16> = dest.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -1010,14 +1026,23 @@ fn replace_file_atomic(tmp: &Path, dest: &Path) -> std::io::Result<()> {
             MoveFileExW(
                 PCWSTR(src.as_ptr()),
                 PCWSTR(dst.as_ptr()),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                MOVEFILE_WRITE_THROUGH,
             )
         }
-        .map_err(|e| std::io::Error::other(e.to_string()))
+        .map_err(|e| {
+            let code = e.code();
+            if code == ERROR_ALREADY_EXISTS.to_hresult() || code == ERROR_FILE_EXISTS.to_hresult() {
+                std::io::Error::new(std::io::ErrorKind::AlreadyExists, e.to_string())
+            } else {
+                std::io::Error::other(e.to_string())
+            }
+        })
     }
     #[cfg(not(windows))]
     {
-        fs::rename(tmp, dest)
+        fs::hard_link(tmp, dest)?;
+        let _ = fs::remove_file(tmp);
+        Ok(())
     }
 }
 
@@ -1342,6 +1367,38 @@ backdrop = \"mica\"
             .write_validated()
             .expect_err("must block external deletion");
         assert!(err.contains("deleted on disk"), "got: {err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn star_import_in_temp_dir_does_not_include_validation_file() {
+        let dir = temp_dir("star-in-temp");
+        fs::write(dir.join("extra.toml"), "[gaps]\nouter_logical_px = 18\n").unwrap();
+        let main = dir.join("config.toml");
+        fs::write(&main, "imports = [\"*\"]\n").unwrap();
+
+        let store = ConfigStore::load(main);
+        // Simulate the worst case where env::temp_dir() == the config directory.
+        let report = store
+            .validate_with_temp_base(&dir)
+            .expect("validation file in subdir must not be matched by imports = [\"*\"]");
+        assert_eq!(report.imported_files.len(), 1);
+        assert_eq!(report.config.gaps.outer_logical_px, 18);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_file_move_refuses_to_overwrite_concurrent_creation() {
+        let dir = temp_dir("no-overwrite");
+        let tmp = dir.join("new.tmp");
+        let dest = dir.join("config.toml");
+        fs::write(&tmp, "new content").unwrap();
+        fs::write(&dest, "created externally").unwrap();
+
+        let err = replace_file_no_overwrite(&tmp, &dest)
+            .expect_err("must not overwrite externally created file");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "created externally");
         let _ = fs::remove_dir_all(&dir);
     }
 

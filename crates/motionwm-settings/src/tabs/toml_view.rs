@@ -35,12 +35,9 @@ pub fn render(
         },
     );
 
-    let full_toml = app
-        .store
-        .current_toml()
-        .unwrap_or_else(|e| format!("# Serialization error: {e}"));
+    let full_toml = app.cached_full_toml.clone();
     let diff_lines = if diff_mode {
-        app.store.diff_lines()
+        app.cached_diff_lines.clone()
     } else {
         Vec::new()
     };

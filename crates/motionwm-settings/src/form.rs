@@ -10,7 +10,7 @@ use crate::app::SettingsApp;
 use crate::theme::Theme;
 use crate::widgets::{
     color_swatch, quiet_row, ruler_slider_interactive, sec_note, text_input_box,
-    toggle_switch_animated,
+    toggle_switch_state,
 };
 
 /// Animated boolean setting row backed by `SettingsApp`'s toggle animation map.
@@ -25,12 +25,28 @@ pub fn toggle_row(
     cx: &mut Context<SettingsApp>,
     on_toggle: impl Fn(&mut SettingsApp, &mut Context<SettingsApp>) + 'static,
 ) -> AnyElement {
+    toggle_row_state(app, id, title, sub, checked, false, t, cx, on_toggle)
+}
+
+/// Animated boolean setting row with optional disabled state (muted, non-interactive).
+#[allow(clippy::too_many_arguments)]
+pub fn toggle_row_state(
+    app: &mut SettingsApp,
+    id: &'static str,
+    title: impl Into<SharedString>,
+    sub: impl Into<SharedString>,
+    checked: bool,
+    disabled: bool,
+    t: &Theme,
+    cx: &mut Context<SettingsApp>,
+    on_toggle: impl Fn(&mut SettingsApp, &mut Context<SettingsApp>) + 'static,
+) -> AnyElement {
     let progress = app.anim_toggle(id, checked, cx);
     let ent = cx.entity();
     quiet_row(
         title,
         sub,
-        toggle_switch_animated(id, progress, t, move |_, cx| {
+        toggle_switch_state(id, progress, disabled, t, move |_, cx| {
             ent.update(cx, |this, cx| {
                 on_toggle(this, cx);
                 cx.notify();

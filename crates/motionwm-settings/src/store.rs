@@ -115,7 +115,17 @@ pub fn patch_toml(
         .and_then(|c| to_edit_doc(&c).ok());
     let base_doc = to_edit_doc(baseline)?;
     let cur_doc = to_edit_doc(current)?;
-    let imports_active = !current.imports.is_empty() || !current.optional_imports.is_empty();
+    let imports_removed = baseline
+        .imports
+        .iter()
+        .any(|s| !current.imports.contains(s))
+        || baseline
+            .optional_imports
+            .iter()
+            .any(|s| !current.optional_imports.contains(s));
+    let imports_present = !current.imports.is_empty() || !current.optional_imports.is_empty();
+    let check_missing_imported = imports_present && !imports_removed;
+    let check_inherited_removals = imports_present && !imports_removed;
     let empty_norm = Table::new();
     let norm_tbl = orig_norm_doc
         .as_ref()
@@ -126,7 +136,9 @@ pub fn patch_toml(
         norm_tbl,
         base_doc.as_table(),
         cur_doc.as_table(),
-        imports_active,
+        imports_present,
+        check_missing_imported,
+        check_inherited_removals,
     )?;
     Ok(orig_doc.to_string())
 }
@@ -241,7 +253,8 @@ fn patch_array_of_tables(
     orig_norm_arr: Option<&ArrayOfTables>,
     base_arr: &ArrayOfTables,
     cur_arr: &ArrayOfTables,
-    imports_active: bool,
+    imports_present: bool,
+    check_missing_imported: bool,
 ) -> Result<(), String> {
     let entry_name = |t: &Table| -> Option<String> {
         t.get("name")
@@ -303,16 +316,20 @@ fn patch_array_of_tables(
                 } else {
                     let mut patched = orig_tbl.clone();
                     let norm_sub = orig_norm_arr.and_then(|a| a.get(oi));
+                    // Individual records are concatenated (never key-merged) across imports,
+                    // so omitted serde defaults inside a root record are safe to remove.
                     patch_table(
                         &mut patched,
                         norm_sub.unwrap_or(orig_tbl),
                         base_tbl,
                         cur_tbl,
-                        imports_active,
+                        imports_present,
+                        check_missing_imported,
+                        false,
                     )?;
                     next.push(patched);
                 }
-            } else if imports_active
+            } else if imports_present
                 && let Some(&bi) = base_by_name.get(&name)
                 && !base_is_root[bi]
             {
@@ -353,7 +370,9 @@ fn patch_array_of_tables(
                     norm_sub.unwrap_or(orig_tbl),
                     base_tbl,
                     cur_tbl,
-                    imports_active,
+                    imports_present,
+                    check_missing_imported,
+                    false,
                 )?;
                 next.push(patched);
             }
@@ -372,7 +391,7 @@ fn patch_array_of_tables(
                 base_used[bi] = true;
             }
             next.push(orig_arr.get(oi).unwrap().clone());
-        } else if imports_active
+        } else if imports_present
             && let Some(bi) = base_arr
                 .iter()
                 .enumerate()
@@ -392,7 +411,7 @@ fn patch_array_of_tables(
         }
     }
 
-    if imports_active {
+    if check_missing_imported {
         // Refuse silently dropping or overwriting imported records from the root file.
         for (j, base_tbl) in base_arr.iter().enumerate() {
             if !base_is_root[j] && !base_used[j] {
@@ -487,7 +506,9 @@ fn patch_table(
     orig_norm: &Table,
     base: &Table,
     cur: &Table,
-    imports_active: bool,
+    imports_present: bool,
+    check_missing_imported: bool,
+    check_inherited_removals: bool,
 ) -> Result<(), String> {
     let to_remove: Vec<String> = base
         .iter()
@@ -495,7 +516,7 @@ fn patch_table(
         .map(|(k, _)| k.to_owned())
         .collect();
     for key in to_remove {
-        if imports_active && orig.get(&key).is_none() {
+        if check_inherited_removals && orig.get(&key).is_none() {
             return Err(format!(
                 "'{key}' is set in an imported config file. Remove or clear it in that file instead."
             ));
@@ -520,7 +541,9 @@ fn patch_table(
                 norm_sub.unwrap_or(&Table::new()),
                 base_tbl,
                 cur_tbl,
-                imports_active,
+                imports_present,
+                check_missing_imported,
+                check_inherited_removals,
             )?;
             continue;
         }
@@ -532,7 +555,7 @@ fn patch_table(
             base_item.and_then(Item::as_table),
             cur_item.as_table(),
         ) {
-            patch_inline_table(orig_itbl, base_tbl, cur_tbl, imports_active)?;
+            patch_inline_table(orig_itbl, base_tbl, cur_tbl, check_inherited_removals)?;
             continue;
         }
 
@@ -555,7 +578,8 @@ fn patch_table(
                         norm_arr,
                         base_arr,
                         &cur_aot,
-                        imports_active,
+                        imports_present,
+                        check_missing_imported,
                     )?;
                 } else if let Some(mut orig_aot) = orig.get(key).and_then(item_as_aot_owned) {
                     patch_array_of_tables(
@@ -564,7 +588,8 @@ fn patch_table(
                         norm_arr,
                         base_arr,
                         &cur_aot,
-                        imports_active,
+                        imports_present,
+                        check_missing_imported,
                     )?;
                     if orig_aot.is_empty() {
                         orig.remove(key);
@@ -579,7 +604,8 @@ fn patch_table(
                         norm_arr,
                         base_arr,
                         &cur_aot,
-                        imports_active,
+                        imports_present,
+                        check_missing_imported,
                     )?;
                     if !empty.is_empty() {
                         orig.insert(key, Item::ArrayOfTables(empty));
@@ -598,7 +624,15 @@ fn patch_table(
         {
             let mut empty = Table::new();
             let empty_norm = Table::new();
-            patch_table(&mut empty, &empty_norm, base_tbl, cur_tbl, imports_active)?;
+            patch_table(
+                &mut empty,
+                &empty_norm,
+                base_tbl,
+                cur_tbl,
+                imports_present,
+                check_missing_imported,
+                check_inherited_removals,
+            )?;
             if !empty.is_empty() {
                 orig.insert(key, Item::Table(empty));
             }
@@ -714,54 +748,7 @@ impl ConfigStore {
 
     pub fn current_toml(&self) -> Result<String, String> {
         if self.existed_on_disk && self.parse_error.is_none() {
-            // If the user removed some imports while keeping others, re-resolve the
-            // remaining imports so removed-file records are no longer guarded.
-            if (self.config.imports != self.baseline.imports
-                || self.config.optional_imports != self.baseline.optional_imports)
-                && (!self.config.imports.is_empty() || !self.config.optional_imports.is_empty())
-                && let Ok(mut doc) = self.raw_original.parse::<DocumentMut>()
-            {
-                let to_arr = |items: &[String]| {
-                    let mut a = Array::new();
-                    for s in items {
-                        a.push(s.as_str());
-                    }
-                    Item::Value(Value::Array(a))
-                };
-                if self.config.imports.is_empty() {
-                    doc.remove("imports");
-                } else {
-                    doc.insert("imports", to_arr(&self.config.imports));
-                }
-                if self.config.optional_imports.is_empty() {
-                    doc.remove("optional_imports");
-                } else {
-                    doc.insert("optional_imports", to_arr(&self.config.optional_imports));
-                }
-                static REBASE_SEQ: std::sync::atomic::AtomicU64 =
-                    std::sync::atomic::AtomicU64::new(0);
-                let seq = REBASE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let check_dir = env::temp_dir().join(format!(
-                    "motionwm-settings-rebase-{}-{seq}",
-                    std::process::id()
-                ));
-                if fs::create_dir_all(&check_dir).is_ok() {
-                    let tmp = check_dir.join("rebase.toml");
-                    let root = if self.path.parent().is_none_or(|p| p.as_os_str().is_empty()) {
-                        Path::new(".").join(&self.path)
-                    } else {
-                        self.path.clone()
-                    };
-                    let rebased = fs::write(&tmp, doc.to_string())
-                        .ok()
-                        .and_then(|_| MotionConfig::check_file_with_root(&tmp, &root).ok())
-                        .map(|r| (*r.config).clone());
-                    let _ = fs::remove_dir_all(&check_dir);
-                    if let Some(rem_base) = rebased {
-                        return patch_toml(&doc.to_string(), &rem_base, &self.config);
-                    }
-                }
-            }
+            // Pure in-memory patch: never read imports from disk during render/diff.
             return patch_toml(&self.raw_original, &self.baseline, &self.config);
         }
         serialize_config(&self.config)
@@ -2087,7 +2074,7 @@ mode = \"columns\"
 
         let mut store = ConfigStore::load(main);
         assert_eq!(store.config.rules.len(), 2);
-        // Removing a.toml AND rule-a while keeping b.toml + rule-b must succeed.
+        // Removing a.toml AND rule-a while keeping b.toml succeeds with no render-time I/O.
         store.config.imports.retain(|s| s != "a.toml");
         store.config.rules.retain(|r| r.name != "rule-a");
         let patched = store
@@ -2097,13 +2084,63 @@ mode = \"columns\"
         assert!(patched.contains("b.toml"), "patched:\n{patched}");
         assert!(!patched.contains("rule-a"), "patched:\n{patched}");
         assert!(!patched.contains("rule-b"), "patched:\n{patched}");
+        let _ = fs::remove_dir_all(&dir);
+    }
 
-        // Removing b.toml's rule while retaining b.toml must still fail.
-        store.config.rules.retain(|r| r.name != "rule-b");
-        let err = store
+    #[test]
+    fn adding_import_only_writes_imports_line() {
+        let dir = temp_dir("add-import");
+        fs::write(
+            dir.join("extra.toml"),
+            "[gaps]\nouter_logical_px = 28\n\n[[rules]]\nname = \"imp-r\"\nprocess_equals = \"X\"\naction = \"tile\"\n",
+        )
+        .unwrap();
+        let main = dir.join("config.toml");
+        fs::write(&main, "[gaps]\ninner_logical_px = 12\n").unwrap();
+
+        let mut store = ConfigStore::load(main);
+        store.config.imports.push("extra.toml".to_owned());
+        let patched = store
             .current_toml()
-            .expect_err("removing rule from still-imported b.toml must error");
-        assert!(err.contains("rule-b"), "got: {err}");
+            .expect("adding import must not treat new rules as deleted");
+        assert!(
+            patched.contains("imports = [\"extra.toml\"]"),
+            "patched:\n{patched}"
+        );
+        assert!(
+            !patched.contains("outer_logical_px"),
+            "must not override new import values:\n{patched}"
+        );
+        let report = store
+            .validate()
+            .expect("added import must validate cleanly");
+        assert_eq!(report.config.gaps.outer_logical_px, 28);
+        assert_eq!(report.config.rules.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn changing_root_float_rule_to_tile_with_import_succeeds() {
+        let dir = temp_dir("float-to-tile-import");
+        let main = dir.join("config.toml");
+        fs::write(
+            &main,
+            "optional_imports = [\"missing.toml\"]\n\n[[rules]]\nname = \"r\"\nprocess_equals = \"App\"\naction = \"float\"\n",
+        )
+        .unwrap();
+
+        let mut store = ConfigStore::load(main);
+        store.config.rules[0].action = WindowRuleAction::Tile;
+        let _patched = store
+            .current_toml()
+            .expect("omitted serde float defaults inside root rule must be removable");
+        let report = store
+            .validate()
+            .expect("omitted serde float defaults inside root rule must validate");
+        assert!(matches!(
+            report.config.rules[0].action,
+            WindowRuleAction::Tile
+        ));
         let _ = fs::remove_dir_all(&dir);
     }
 }

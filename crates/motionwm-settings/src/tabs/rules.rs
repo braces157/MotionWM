@@ -93,13 +93,22 @@ pub fn render(
     });
 
     // ── 6 Beginner 1-Click Presets ──
+    let max_ws_preset = app.store.config.layout.max_workspaces_per_monitor.max(1);
+    let max_ws_u8 = max_ws_preset.min(10) as u8;
+    let disc_ws = 3u8.min(max_ws_u8);
+    let spot_ws = 4u8.min(max_ws_u8);
+    let term_tags_label = if max_ws_u8 >= 2 {
+        "Terminal on Tags 1 & 2"
+    } else {
+        "Terminal on Tag 1"
+    };
     let presets = [
-        ("Discord → WS 3", "discord"),
-        ("Chrome PiP on top", "pip"),
-        ("Spotify WS 4 · no shadow", "spotify"),
-        ("VS Code · Mica glass", "code"),
-        ("Terminal on Tags 1 & 2", "termtags"),
-        ("Ignore Valorant", "valorant"),
+        (format!("Discord → WS {disc_ws}"), "discord"),
+        ("Chrome PiP on top".to_owned(), "pip"),
+        (format!("Spotify WS {spot_ws} · no shadow"), "spotify"),
+        ("VS Code · Mica glass".to_owned(), "code"),
+        (term_tags_label.to_owned(), "termtags"),
+        ("Ignore Valorant".to_owned(), "valorant"),
     ];
     let mut preset_row = div()
         .flex()
@@ -108,11 +117,11 @@ pub fn render(
         .items_center()
         .gap(px(6.0))
         .child(sec_note("One-click presets:", t));
-    let max_ws_preset = app.store.config.layout.max_workspaces_per_monitor.max(1);
-    let max_ws_u8 = max_ws_preset.min(10) as u8;
     for (idx, (label, id)) in presets.into_iter().enumerate() {
         let e_p = ent.clone();
+        let lbl_toast = label.clone();
         preset_row = preset_row.child(btn_ghost(("r-pre", idx), label, true, t, move |_, cx| {
+            let lbl_toast = lbl_toast.clone();
             e_p.update(cx, |this, cx| {
                 let mut r = blank_rule(id);
                 match id {
@@ -120,7 +129,7 @@ pub fn render(
                         r.name = "discord-ws3".to_owned();
                         r.process_equals = Some("Discord".to_owned());
                         r.action = WindowRuleAction::Route {
-                            workspace: 3u8.min(max_ws_u8),
+                            workspace: disc_ws,
                             monitor: None,
                         };
                     }
@@ -139,7 +148,7 @@ pub fn render(
                         r.process_equals = Some("Spotify".to_owned());
                         r.effects.no_shadow = true;
                         r.action = WindowRuleAction::Route {
-                            workspace: 4u8.min(max_ws_u8),
+                            workspace: spot_ws,
                             monitor: None,
                         };
                     }
@@ -172,7 +181,7 @@ pub fn render(
                     }
                 }
                 this.store.config.rules.push(r);
-                this.toast(format!("Added preset: {label}"), false, cx);
+                this.toast(format!("Added preset: {lbl_toast}"), false, cx);
                 cx.notify();
             });
         }));

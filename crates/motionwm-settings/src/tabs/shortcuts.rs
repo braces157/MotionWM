@@ -546,36 +546,39 @@ pub fn render(
                                                     cx,
                                                 );
                                             } else {
-                                                match this.ck_scope {
-                                                    0 => {
-                                                        this.store.config.bindings.insert(k, c);
-                                                    }
-                                                    1 => {
-                                                        table_for_style_mut(
-                                                            &mut this.store.config,
-                                                            LayoutStyle::Hyprland,
-                                                        )
-                                                        .insert(k, c);
-                                                    }
-                                                    2 => {
-                                                        table_for_style_mut(
-                                                            &mut this.store.config,
-                                                            LayoutStyle::Niri,
-                                                        )
-                                                        .insert(k, c);
-                                                    }
-                                                    _ => {
-                                                        table_for_style_mut(
-                                                            &mut this.store.config,
-                                                            LayoutStyle::Tags,
-                                                        )
-                                                        .insert(k, c);
-                                                    }
+                                                let target_map = match this.ck_scope {
+                                                    0 => &mut this.store.config.bindings,
+                                                    1 => table_for_style_mut(
+                                                        &mut this.store.config,
+                                                        LayoutStyle::Hyprland,
+                                                    ),
+                                                    2 => table_for_style_mut(
+                                                        &mut this.store.config,
+                                                        LayoutStyle::Niri,
+                                                    ),
+                                                    _ => table_for_style_mut(
+                                                        &mut this.store.config,
+                                                        LayoutStyle::Tags,
+                                                    ),
+                                                };
+                                                let norm_k = crate::shortcuts_data::norm_chord(&k);
+                                                if target_map.keys().any(|ex| {
+                                                    crate::shortcuts_data::norm_chord(ex) == norm_k
+                                                }) {
+                                                    this.toast(
+                                                        format!(
+                                                            "'{k}' is already bound in this table — remove it first"
+                                                        ),
+                                                        true,
+                                                        cx,
+                                                    );
+                                                } else {
+                                                    target_map.insert(k, c);
+                                                    this.ck_keys.clear();
+                                                    this.ck_cmd.clear();
+                                                    this.sc_custom_open = false;
+                                                    this.toast("Custom shortcut added", false, cx);
                                                 }
-                                                this.ck_keys.clear();
-                                                this.ck_cmd.clear();
-                                                this.sc_custom_open = false;
-                                                this.toast("Custom shortcut added", false, cx);
                                             }
                                             cx.notify();
                                         });

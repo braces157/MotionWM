@@ -7,6 +7,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
@@ -15,11 +16,13 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, KBDLLHOOKSTRUCT, KillTimer,
     MSG, PostQuitMessage, PostThreadMessageW, SetTimer, SetWindowsHookExW, TranslateMessage,
-    UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_TIMER,
+    UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WM_TIMER,
 };
 
 const WM_STOP_RECORDING: u32 = WM_APP + 1;
+static ACTIVE_CAPTURE_GEN: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_CAPTURE_TID: AtomicU32 = AtomicU32::new(0);
 
 const VK_BACK: u32 = 0x08;
 const VK_TAB: u32 = 0x09;
@@ -44,6 +47,7 @@ struct HookState {
     target_hwnd: isize,
     held: HashSet<u32>,
     done: bool,
+    generation: u64,
 }
 
 thread_local! {
@@ -57,17 +61,32 @@ pub struct KeyCapture {
 
 impl KeyCapture {
     pub fn start(target_hwnd: isize) -> Result<Self, String> {
+        let my_gen = ACTIVE_CAPTURE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        // Retire any previous draining capture so overlapping hooks never leave a
+        // stale key-down swallowing ordinary typing after the newer hook takes its key-up.
+        let prev_tid = ACTIVE_CAPTURE_TID.swap(0, Ordering::AcqRel);
+        if prev_tid != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(prev_tid, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+        }
         let (tx, rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<u32, String>>();
 
         thread::spawn(move || {
+            if ACTIVE_CAPTURE_GEN.load(Ordering::Acquire) != my_gen {
+                let _ = ready_tx.send(Err("Shortcut capture superseded".to_owned()));
+                return;
+            }
             let tid = unsafe { GetCurrentThreadId() };
+            ACTIVE_CAPTURE_TID.store(tid, Ordering::Release);
             HOOK_STATE.with(|slot| {
                 *slot.borrow_mut() = Some(HookState {
                     tx,
                     target_hwnd,
                     held: HashSet::new(),
                     done: false,
+                    generation: my_gen,
                 });
             });
 
@@ -76,6 +95,12 @@ impl KeyCapture {
                 {
                     Ok(h) => h,
                     Err(e) => {
+                        let _ = ACTIVE_CAPTURE_TID.compare_exchange(
+                            tid,
+                            0,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
                         HOOK_STATE.with(|slot| *slot.borrow_mut() = None);
                         let _ = ready_tx.send(Err(format!("SetWindowsHookExW failed: {e}")));
                         return;
@@ -111,8 +136,10 @@ impl KeyCapture {
                             return true;
                         };
                         if st.done {
-                            // Keep swallowed keys tracked until their actual key-up arrives
-                            // (`GetAsyncKeyState` can report swallowed keys as up while held).
+                            // Exit if superseded by a newer capture, else keep waiting for key-up.
+                            if ACTIVE_CAPTURE_GEN.load(Ordering::Acquire) != st.generation {
+                                return true;
+                            }
                             return st.held.is_empty();
                         }
                         if st.target_hwnd != 0 {
@@ -144,6 +171,8 @@ impl KeyCapture {
             unsafe {
                 let _ = UnhookWindowsHookEx(hook);
             }
+            let _ =
+                ACTIVE_CAPTURE_TID.compare_exchange(tid, 0, Ordering::AcqRel, Ordering::Acquire);
             HOOK_STATE.with(|slot| *slot.borrow_mut() = None);
         });
 
@@ -324,6 +353,7 @@ mod tests {
                 target_hwnd: 0,
                 held: HashSet::new(),
                 done: false,
+                generation: 0,
             },
             rx,
         )

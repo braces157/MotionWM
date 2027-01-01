@@ -139,17 +139,18 @@ pub fn show_identify_overlays(displays: &[DisplayInfo], duration_ms: u32) {
 
         if is_current_gen(my_gen) {
             let timer = unsafe { SetTimer(None, 0, duration_ms, None) };
-            let mut msg = MSG::default();
-            while unsafe { GetMessageW(&mut msg, None, 0, 0).0 } > 0 {
-                if msg.message == WM_TIMER {
-                    break;
-                }
-                unsafe {
-                    let _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
-            }
+            // Skip the message loop if timer creation fails so the worker never hangs forever.
             if timer != 0 {
+                let mut msg = MSG::default();
+                while unsafe { GetMessageW(&mut msg, None, 0, 0).0 } > 0 {
+                    if msg.message == WM_TIMER {
+                        break;
+                    }
+                    unsafe {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
                 unsafe {
                     let _ = KillTimer(None, timer);
                 }

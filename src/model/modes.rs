@@ -232,6 +232,7 @@ impl WorkspaceModel {
         match managed.mode {
             WindowMode::Tiling => {
                 let ws = &mut self.monitors[managed.monitor].workspaces[ws_idx];
+                ws.record_sole_tile_width(&mut self.windows, id);
                 ws.remove_tiled(id);
                 ws.push_float(id, true);
                 ws.set_focus(Some(id));
@@ -265,7 +266,7 @@ impl WorkspaceModel {
                     self.leave_fullscreen(managed.monitor, ws_idx)?;
                     let ws = &mut self.monitors[managed.monitor].workspaces[ws_idx];
                     ws.floating.retain(|&w| w != id);
-                    ws.insert_tiled(id, usable, gap)?;
+                    ws.insert_tiled_with_width(id, usable, gap, managed.tiled_width)?;
                     ws.set_focus(Some(id));
                     if let Some(entry) = self.windows.get_mut(&id) {
                         entry.mode = WindowMode::Tiling;
@@ -379,6 +380,7 @@ impl WorkspaceModel {
             let ws = &mut self.scratchpad.special.workspace;
             let new_mode = match managed.mode {
                 WindowMode::Tiling => {
+                    ws.record_sole_tile_width(&mut self.windows, id);
                     ws.remove_tiled(id);
                     ws.floating.push(id);
                     ws.focused_window = Some(id);
@@ -386,7 +388,7 @@ impl WorkspaceModel {
                 }
                 WindowMode::Floating { .. } => {
                     ws.floating.retain(|&w| w != id);
-                    ws.insert_tiled(id, area, gap)?;
+                    ws.insert_tiled_with_width(id, area, gap, managed.tiled_width)?;
                     WindowMode::Tiling
                 }
                 WindowMode::Fullscreen {
@@ -397,10 +399,11 @@ impl WorkspaceModel {
                     ws.forget_fullscreen(id);
                     if previous_was_floating {
                         if !ws.owns_slot(id) {
-                            ws.insert_tiled(id, area, gap)?;
+                            ws.insert_tiled_with_width(id, area, gap, managed.tiled_width)?;
                         }
                         WindowMode::Tiling
                     } else {
+                        ws.record_sole_tile_width(&mut self.windows, id);
                         ws.remove_tiled(id);
                         ws.floating.push(id);
                         ws.focused_window = Some(id);
@@ -437,6 +440,7 @@ impl WorkspaceModel {
 
         let new_mode = match managed.mode {
             WindowMode::Tiling => {
+                ws.record_sole_tile_width(&mut self.windows, id);
                 ws.remove_tiled(id);
                 ws.floating.push(id);
                 ws.focused_window = Some(id);
@@ -444,7 +448,7 @@ impl WorkspaceModel {
             }
             WindowMode::Floating { .. } => {
                 ws.floating.retain(|&w| w != id);
-                ws.insert_tiled(id, usable, gap)?;
+                ws.insert_tiled_with_width(id, usable, gap, managed.tiled_width)?;
                 WindowMode::Tiling
             }
             WindowMode::Fullscreen {
@@ -455,10 +459,11 @@ impl WorkspaceModel {
                 ws.forget_fullscreen(id);
                 if previous_was_floating {
                     if !ws.owns_slot(id) {
-                        ws.insert_tiled(id, usable, gap)?;
+                        ws.insert_tiled_with_width(id, usable, gap, managed.tiled_width)?;
                     }
                     WindowMode::Tiling
                 } else {
+                    ws.record_sole_tile_width(&mut self.windows, id);
                     ws.remove_tiled(id);
                     ws.floating.push(id);
                     ws.focused_window = Some(id);
@@ -527,8 +532,7 @@ impl WorkspaceModel {
                 self.leave_special_fullscreen(area, gap)?;
             }
             let ws = &mut self.scratchpad.special.workspace;
-            let new_mode =
-                Self::apply_fullscreen_toggle(ws, id, managed.mode, area, gap, to_edges, false)?;
+            let new_mode = Self::apply_fullscreen_toggle(ws, managed, area, gap, to_edges, false)?;
             ws.set_focus(Some(id));
             if let Some(entry) = self.windows.get_mut(&id) {
                 entry.mode = new_mode;
@@ -552,8 +556,7 @@ impl WorkspaceModel {
         let gap = self.monitors[managed.monitor].inner_gap_px;
         let ws = &mut self.monitors[managed.monitor].workspaces[ws_idx];
 
-        let new_mode =
-            Self::apply_fullscreen_toggle(ws, id, managed.mode, usable, gap, to_edges, false)?;
+        let new_mode = Self::apply_fullscreen_toggle(ws, managed, usable, gap, to_edges, false)?;
         if matches!(new_mode, WindowMode::Fullscreen { .. }) {
             for pin in pinned_others {
                 if !ws.above_fullscreen.contains(&pin) {
@@ -572,14 +575,14 @@ impl WorkspaceModel {
 
     fn apply_fullscreen_toggle(
         ws: &mut AuthoritativeWorkspace,
-        id: WindowId,
-        mode: WindowMode,
+        managed: ManagedWindow,
         usable: Rect,
         gap: i32,
         to_edges: bool,
         exit_only: bool,
     ) -> Result<WindowMode, ModelError> {
-        let new_mode = match mode {
+        let id = managed.id;
+        let new_mode = match managed.mode {
             WindowMode::Fullscreen {
                 previous_was_floating,
                 floating,
@@ -601,7 +604,7 @@ impl WorkspaceModel {
                     } else {
                         // Sessions saved by older versions do not keep the tile.
                         if !ws.owns_slot(id) {
-                            ws.insert_tiled(id, usable, gap)?;
+                            ws.insert_tiled_with_width(id, usable, gap, managed.tiled_width)?;
                         }
                         WindowMode::Tiling
                     }
@@ -638,7 +641,7 @@ impl WorkspaceModel {
                     to_edges,
                 }
             }
-            WindowMode::NativeFullscreen { .. } | WindowMode::Minimized { .. } => mode,
+            WindowMode::NativeFullscreen { .. } | WindowMode::Minimized { .. } => managed.mode,
         };
         Ok(new_mode)
     }
@@ -690,8 +693,7 @@ impl WorkspaceModel {
         };
         let focused = self.scratchpad.special.workspace.focused_window;
         let ws = &mut self.scratchpad.special.workspace;
-        let new_mode =
-            Self::apply_fullscreen_toggle(ws, full, managed.mode, area, gap, false, true)?;
+        let new_mode = Self::apply_fullscreen_toggle(ws, managed, area, gap, false, true)?;
         ws.set_focus(focused.or(Some(full)));
         if let Some(entry) = self.windows.get_mut(&full) {
             entry.mode = new_mode;
@@ -716,8 +718,7 @@ impl WorkspaceModel {
         let usable = self.monitors[monitor].usable_rect;
         let gap = self.monitors[monitor].inner_gap_px;
         let ws = &mut self.monitors[monitor].workspaces[ws_idx];
-        let new_mode =
-            Self::apply_fullscreen_toggle(ws, full, managed.mode, usable, gap, false, true)?;
+        let new_mode = Self::apply_fullscreen_toggle(ws, managed, usable, gap, false, true)?;
         ws.set_focus(focused.or(Some(full)));
         if let Some(entry) = self.windows.get_mut(&full) {
             entry.mode = new_mode;
@@ -827,7 +828,13 @@ impl WorkspaceModel {
                 self.leave_special_fullscreen(area, gap)?;
             }
             let ws = &mut self.scratchpad.special.workspace;
-            let new_mode = Self::apply_minimize_toggle(ws, id, managed.mode, area, gap)?;
+            ws.record_sole_tile_width(&mut self.windows, id);
+            let saved_width = self
+                .windows
+                .get(&id)
+                .map_or(ColumnWidth::default(), |w| w.tiled_width);
+            let new_mode =
+                Self::apply_minimize_toggle(ws, id, managed.mode, area, gap, saved_width)?;
             if matches!(new_mode, WindowMode::Minimized { .. }) {
                 if !self.scratchpad.special.minimized.contains(&id) {
                     self.scratchpad.special.minimized.push(id);
@@ -854,8 +861,13 @@ impl WorkspaceModel {
         let usable = self.monitors[managed.monitor].usable_rect;
         let gap = self.monitors[managed.monitor].inner_gap_px;
         let ws = &mut self.monitors[managed.monitor].workspaces[ws_idx];
+        ws.record_sole_tile_width(&mut self.windows, id);
+        let saved_width = self
+            .windows
+            .get(&id)
+            .map_or(ColumnWidth::default(), |w| w.tiled_width);
 
-        let new_mode = Self::apply_minimize_toggle(ws, id, managed.mode, usable, gap)?;
+        let new_mode = Self::apply_minimize_toggle(ws, id, managed.mode, usable, gap, saved_width)?;
 
         if let Some(entry) = self.windows.get_mut(&id) {
             entry.mode = new_mode;
@@ -870,6 +882,7 @@ impl WorkspaceModel {
         mode: WindowMode,
         usable: Rect,
         gap: i32,
+        saved_width: ColumnWidth,
     ) -> Result<WindowMode, ModelError> {
         let new_mode = match mode {
             WindowMode::Minimized {
@@ -881,7 +894,7 @@ impl WorkspaceModel {
                     ws.set_focus(Some(id));
                     WindowMode::restore_float(floating, usable)
                 } else {
-                    ws.insert_tiled(id, usable, gap)?;
+                    ws.insert_tiled_with_width(id, usable, gap, saved_width)?;
                     WindowMode::Tiling
                 }
             }

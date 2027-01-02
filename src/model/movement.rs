@@ -188,6 +188,7 @@ impl WorkspaceModel {
         // Remove from the owning container (special overlay or normal source workspace).
         if was_in_special {
             let ws = &mut self.scratchpad.special.workspace;
+            ws.record_sole_tile_width(&mut self.windows, id);
             ws.remove_tiled(id);
             ws.floating.retain(|&w| w != id);
             ws.forget_fullscreen(id);
@@ -204,6 +205,7 @@ impl WorkspaceModel {
             self.remove_window_from_all_tags(managed.monitor, id);
         } else {
             let src_ws = &mut self.monitors[managed.monitor].workspaces[src_ws_idx];
+            src_ws.record_sole_tile_width(&mut self.windows, id);
             src_ws.remove_tiled(id);
             src_ws.floating.retain(|&w| w != id);
             src_ws.forget_fullscreen(id);
@@ -225,11 +227,12 @@ impl WorkspaceModel {
         let src_usable = self.monitors[managed.monitor].usable_rect;
         let dst_usable = self.monitors[dst_mon].usable_rect;
         let dst_gap = self.monitors[dst_mon].inner_gap_px;
+        let saved_width = self.saved_tiled_width(id);
         let dst_ws = &mut self.monitors[dst_mon].workspaces[dst_ws_idx];
         let mut demoted = None;
         match managed.mode {
             WindowMode::Tiling => {
-                dst_ws.insert_tiled(id, dst_usable, dst_gap)?;
+                dst_ws.insert_tiled_with_width(id, dst_usable, dst_gap, saved_width)?;
             }
             WindowMode::Floating { pinned, .. } => {
                 dst_ws.push_float(id, follow || pinned);
@@ -247,7 +250,7 @@ impl WorkspaceModel {
                     dst_ws.fullscreen = Some(id);
                 }
                 if !previous_was_floating {
-                    dst_ws.insert_tiled(id, dst_usable, dst_gap)?;
+                    dst_ws.insert_tiled_with_width(id, dst_usable, dst_gap, saved_width)?;
                     demoted = (!fills).then_some(WindowMode::Tiling);
                 } else if !fills {
                     let mut relocated = floating;
@@ -264,7 +267,7 @@ impl WorkspaceModel {
             }
             WindowMode::NativeFullscreen { previous } => match previous {
                 NativeFullscreenPrevious::Tiling => {
-                    dst_ws.insert_tiled(id, dst_usable, dst_gap)?;
+                    dst_ws.insert_tiled_with_width(id, dst_usable, dst_gap, saved_width)?;
                 }
                 NativeFullscreenPrevious::Floating { .. } => {
                     dst_ws.push_float(id, follow);
@@ -949,7 +952,13 @@ impl WorkspaceModel {
             let target = closest_slot(&slots, x, y);
             if target != from {
                 let side = nearest_side(slots[target].rect, (x, y), None);
-                ws.put_beside(window, slots[target].window, side);
+                ws.record_sole_tile_width(&mut self.windows, window);
+                ws.record_sole_tile_width(&mut self.windows, slots[target].window);
+                let width = self
+                    .windows
+                    .get(&window)
+                    .map_or(ColumnWidth::default(), |w| w.tiled_width);
+                ws.put_beside(window, slots[target].window, side, width);
                 ws.set_focus(Some(window));
                 self.focused_monitor = dest;
             }
@@ -1046,6 +1055,14 @@ impl WorkspaceModel {
                 self.focus_window(window)?;
                 return self.drop_tile_on(window, monitor, at);
             }
+            if let Some(src_mon) = self.monitors.get(old.monitor) {
+                let active_ws = src_mon.workspaces.get(src_mon.active_workspace);
+                if let Some(ws) = active_ws.filter(|ws| ws.owns_slot(window)) {
+                    ws.record_sole_tile_width(&mut self.windows, window);
+                } else if let Some(ws) = src_mon.workspaces.get(usize::from(old.workspace - 1)) {
+                    ws.record_sole_tile_width(&mut self.windows, window);
+                }
+            }
             self.switch_workspace(Some(monitor), workspace)?;
             return self.transfer_tile(window, monitor, at, true);
         }
@@ -1070,6 +1087,7 @@ impl WorkspaceModel {
         at: (i32, i32),
         joins: bool,
     ) {
+        let width = self.saved_tiled_width(window);
         let mon = &mut self.monitors[monitor];
         let ws = &mut mon.workspaces[mon.active_workspace];
         if shown.is_empty() {
@@ -1077,7 +1095,13 @@ impl WorkspaceModel {
         }
         let target = shown[closest_slot(&shown, at.0, at.1)];
         let axis = (!joins).then_some(ws.axis());
-        ws.put_beside(window, target.window, nearest_side(target.rect, at, axis));
+        ws.record_sole_tile_width(&mut self.windows, target.window);
+        ws.put_beside(
+            window,
+            target.window,
+            nearest_side(target.rect, at, axis),
+            width,
+        );
         ws.set_focus(Some(window));
     }
 
@@ -1520,10 +1544,28 @@ impl WorkspaceModel {
             let Ok(dst_idx) = self.monitors[fallback_idx].ensure_workspace(ws_num) else {
                 continue;
             };
+            for tile in &ws.equal_tiles {
+                ws.record_sole_tile_width(&mut self.windows, tile.id);
+            }
+            let tile_widths: Vec<(WindowId, ColumnWidth)> = ws
+                .equal_tiles
+                .iter()
+                .map(|tile| {
+                    let width = if ws.scrolls() && ws.stacks.iter().any(|s| s[0] == tile.id) {
+                        ws.column_width_of(tile.id).unwrap_or(tile.width)
+                    } else {
+                        self.windows
+                            .get(&tile.id)
+                            .map_or(tile.width, |w| w.tiled_width)
+                    };
+                    (tile.id, width)
+                })
+                .collect();
             let dst_ws = &mut self.monitors[fallback_idx].workspaces[dst_idx];
-            for tile in ws.equal_tiles {
-                let _ = dst_ws.insert_tiled(tile.id, fallback_usable, fallback_gap);
-                if let Some(w) = self.windows.get_mut(&tile.id) {
+            for (tile_id, width) in tile_widths {
+                let _ =
+                    dst_ws.insert_tiled_with_width(tile_id, fallback_usable, fallback_gap, width);
+                if let Some(w) = self.windows.get_mut(&tile_id) {
                     w.monitor = fallback_idx;
                 }
                 migrated += 1;
@@ -1574,7 +1616,12 @@ impl WorkspaceModel {
                 } else if demoted_float.is_some() {
                     dst_ws.floating.push(fs_id);
                 } else if !tiled {
-                    let _ = dst_ws.insert_tiled(fs_id, fallback_usable, fallback_gap);
+                    let width = self
+                        .windows
+                        .get(&fs_id)
+                        .map_or(ColumnWidth::default(), |w| w.tiled_width);
+                    let _ =
+                        dst_ws.insert_tiled_with_width(fs_id, fallback_usable, fallback_gap, width);
                 }
                 if let Some(w) = self.windows.get_mut(&fs_id) {
                     w.monitor = fallback_idx;

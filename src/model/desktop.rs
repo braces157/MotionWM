@@ -598,6 +598,9 @@ impl Session {
                 }
                 ws.ensure_focus();
                 ws.apply_default(mon.default_mode_for(i));
+                if restart {
+                    ws.seed_column_widths(&mut next.windows);
+                }
                 if i < mon.workspaces.len() {
                     mon.workspaces[i] = ws;
                 } else {
@@ -802,6 +805,9 @@ impl Session {
                 .collect();
             sp_ws.dwindle.remap(&sp_remap);
             sp_ws.ensure_focus();
+            if restart {
+                sp_ws.seed_column_widths(&mut next.windows);
+            }
             let sp_min: Vec<WindowId> = sp_min_source
                 .iter()
                 .filter_map(|w| sp_remap.get(w).copied())
@@ -1173,8 +1179,13 @@ impl WorkspaceModel {
                     win.mode = WindowMode::Tiling;
                 }
                 ws.focused_window = ws.equal_tiles.last().map(|tile| tile.id);
-                ws.insert_tiled(win.id, mon.usable_rect, mon.inner_gap_px)
-                    .expect("new member");
+                ws.insert_tiled_with_width(
+                    win.id,
+                    mon.usable_rect,
+                    mon.inner_gap_px,
+                    win.tiled_width,
+                )
+                .expect("new member");
             }
         }
         let prev = prev.filter(|&w| ws.shows(w));
@@ -3215,5 +3226,64 @@ mod tests {
         let vis_restored: Vec<WindowId> =
             visible(&after_disc).into_iter().map(|(id, _)| id).collect();
         assert_eq!(vis_restored, vec![term]);
+    }
+
+    #[test]
+    fn restart_seeds_saved_column_widths_even_when_saved_workspace_is_non_scrolling() {
+        let cfg: crate::config::MotionConfig =
+            toml::from_str("[layout]\nstyle = \"niri\"\n").unwrap();
+        let mut original = WorkspaceModel::new(vec![spec("main", 0, 1000, 800, 96)], 0).unwrap();
+        original.follow_config(None, &cfg, false);
+        open(&mut original, 1, 0, 1, None);
+        open(&mut original, 2, 0, 1, None);
+        open(&mut original, 3, 0, 1, None);
+
+        original.focus_window(WindowId(2)).unwrap();
+        original.stack(Direction::Left).unwrap();
+        original.change_column(ColumnChange::Width(70));
+        let custom = original
+            .strips()
+            .tiles
+            .iter()
+            .find(|t| t.window == WindowId(2))
+            .unwrap()
+            .rect
+            .width;
+
+        original
+            .set_workspace_layout_mode(0, 1, LayoutMode::Grid)
+            .unwrap();
+        let session = Session::capture(&original, &["main".to_owned()], ids(&original));
+
+        let mut live = WorkspaceModel::new(vec![spec("main", 0, 1000, 800, 96)], 0).unwrap();
+        live.follow_config(None, &cfg, false);
+        open(&mut live, 1, 0, 1, None);
+        open(&mut live, 2, 0, 1, None);
+        open(&mut live, 3, 0, 1, None);
+
+        let live_ids = ids(&live);
+        assert!(session.restore(
+            &mut live,
+            &["main".to_owned()],
+            live_ids,
+            &[],
+            &mut Disconnected::default(),
+        ));
+        live.set_workspace_layout_mode(0, 1, LayoutMode::Scrolling)
+            .unwrap();
+        live.focus_window(WindowId(2)).unwrap();
+        live.unstack().unwrap();
+
+        let width_of = |id| {
+            live.strips()
+                .tiles
+                .iter()
+                .find(|t| t.window == id)
+                .unwrap()
+                .rect
+                .width
+        };
+        assert_eq!(width_of(WindowId(1)), custom);
+        assert_eq!(width_of(WindowId(2)), custom);
     }
 }

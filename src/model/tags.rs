@@ -563,7 +563,7 @@ impl WorkspaceModel {
                     previous: NativeFullscreenPrevious::Tiling,
                 } => {
                     if !ws.owns_slot(id) {
-                        let _ = ws.insert_tiled(id, usable, gap);
+                        let _ = ws.insert_tiled_with_width(id, usable, gap, managed.tiled_width);
                     }
                 }
                 WindowMode::Floating { pinned, .. } => {
@@ -583,7 +583,7 @@ impl WorkspaceModel {
                     ..
                 } => {
                     if !previous_was_floating && !ws.owns_slot(id) {
-                        let _ = ws.insert_tiled(id, usable, gap);
+                        let _ = ws.insert_tiled_with_width(id, usable, gap, managed.tiled_width);
                     }
                     if ws.fullscreen.is_none() {
                         ws.fullscreen = Some(id);
@@ -697,6 +697,19 @@ impl WorkspaceModel {
         let Some(mon) = self.monitors.get_mut(monitor) else {
             return;
         };
+        let active_idx = mon.active_workspace;
+        if let Some(ws) = mon.workspaces.get(active_idx)
+            && ws.owns_slot(window)
+        {
+            ws.record_sole_tile_width(&mut self.windows, window);
+        } else if let Some((_, saved_ws)) = mon
+            .tag_state
+            .as_ref()
+            .and_then(|ts| ts.saved_primary.as_ref())
+            && saved_ws.owns_slot(window)
+        {
+            saved_ws.record_sole_tile_width(&mut self.windows, window);
+        }
         if let Some(ref mut ts) = mon.tag_state {
             ts.forget_window(window);
         }
@@ -923,13 +936,21 @@ impl WorkspaceModel {
                             .filter(|id| seen.insert(*id))
                             .collect();
                         if let Some(&leader) = fresh.first() {
-                            let _ = combined.insert_tiled(leader, usable, gap);
+                            let width = if fresh.len() > 1 && other_ws.scrolls() {
+                                other_ws.column_width_of(tile.id).unwrap_or(tile.width)
+                            } else {
+                                self.saved_tiled_width(leader)
+                            };
+                            let _ = combined.insert_tiled_with_width(leader, usable, gap, width);
                             if fresh.len() > 1 {
                                 combined.stacks.push(fresh);
                             }
                         }
                     } else if seen.insert(tile.id) {
-                        let _ = combined.insert_tiled(tile.id, usable, gap);
+                        let width = other_ws
+                            .sole_tile_width(tile.id)
+                            .unwrap_or_else(|| self.saved_tiled_width(tile.id));
+                        let _ = combined.insert_tiled_with_width(tile.id, usable, gap, width);
                     }
                 }
                 for &fl in &other_ws.floating {
@@ -1183,6 +1204,7 @@ impl WorkspaceModel {
         // Remove from special workspace or old monitor if transferring across monitors.
         if was_in_special {
             let ws = &mut self.scratchpad.special.workspace;
+            ws.record_sole_tile_width(&mut self.windows, id);
             ws.remove_tiled(id);
             ws.floating.retain(|&w| w != id);
             ws.forget_fullscreen(id);
@@ -1197,6 +1219,9 @@ impl WorkspaceModel {
             }
         } else if managed.monitor != dst_mon {
             self.remove_window_from_all_tags(managed.monitor, id);
+        } else {
+            let mon = &self.monitors[managed.monitor];
+            mon.workspaces[mon.active_workspace].record_sole_tile_width(&mut self.windows, id);
         }
         if managed.monitor != dst_mon {
             let src_usable = self.monitors[managed.monitor].usable_rect;

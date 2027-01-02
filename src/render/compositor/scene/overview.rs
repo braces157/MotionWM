@@ -241,10 +241,27 @@ impl Board {
         (sx, sy)
     }
 
+    /// Per-axis inset scales `(sx, sy)` at opening progress `openness` (`0.0` = desktop 1:1,
+    /// `1.0` = settled zoomed-out overview).
+    fn inset_scales_at(&self, openness: f32) -> (f32, f32) {
+        let p = openness.clamp(0.0, 1.0);
+        let (sx, sy) = self.inset_scales(false);
+        (1.0 + (sx - 1.0) * p, 1.0 + (sy - 1.0) * p)
+    }
+
     /// Equal centering margin `(inset_x, inset_y)` in world pixels corresponding to
     /// [`Self::inset_scales`].
     pub(super) fn inset_offset(&self, is_near: bool) -> (f32, f32) {
         let (sx, sy) = self.inset_scales(is_near);
+        (
+            self.area.width as f32 * (1.0 - sx) * 0.5,
+            self.area.height as f32 * (1.0 - sy) * 0.5,
+        )
+    }
+
+    /// Centering margin `(inset_x, inset_y)` at opening progress `openness`.
+    fn inset_offset_at(&self, openness: f32) -> (f32, f32) {
+        let (sx, sy) = self.inset_scales_at(openness);
         (
             self.area.width as f32 * (1.0 - sx) * 0.5,
             self.area.height as f32 * (1.0 - sy) * 0.5,
@@ -283,6 +300,13 @@ impl Board {
                 (0.0, dy)
             }
         }
+    }
+
+    /// Outward clearance shift in world pixels at opening progress `openness`.
+    fn offscreen_shift_at(&self, place: Rect, openness: f32) -> (f32, f32) {
+        let p = openness.clamp(0.0, 1.0);
+        let (dx, dy) = self.offscreen_shift(place, false);
+        (dx * p, dy * p)
     }
 
     /// From the beginning of one workspace to that of the next one.
@@ -406,8 +430,15 @@ impl Board {
         }
     }
 
-    /// What lies at a point, seen like this.
-    pub(super) fn hit(&self, camera: Spot, at: (i32, i32), panes: &[Seen]) -> Hit {
+    /// What lies at a point, seen like this, at the given opening progress (`0.0` = desktop 1:1,
+    /// `1.0` = settled zoomed-out overview).
+    pub(super) fn hit_at(
+        &self,
+        camera: Spot,
+        at: (i32, i32),
+        panes: &[Seen],
+        openness: f32,
+    ) -> Hit {
         let world = |at: i32, start: f32, scale: f32| ((at as f32 - start) / scale).round() as i32;
         let x = world(at.0, camera.x, camera.across);
         let y = world(at.1, camera.y, camera.down);
@@ -430,10 +461,10 @@ impl Board {
                 full(raw_local.1 - seen.y, seen.height, pane.place.height),
             )
         });
-        let (sx, sy) = self.inset_scales(false);
-        let (ix, iy) = self.inset_offset(false);
+        let (sx, sy) = self.inset_scales_at(openness);
+        let (ix, iy) = self.inset_offset_at(openness);
         let (dx, dy) = pane.map_or((0.0, 0.0), |(_, pane, _)| {
-            self.offscreen_shift(pane.place, false)
+            self.offscreen_shift_at(pane.place, openness)
         });
         let uninset = |v: i32, start: i32, scale: f32, margin: f32, shift: f32| {
             start + (((v - start) as f32 - margin - shift) / scale).round() as i32
@@ -451,6 +482,12 @@ impl Board {
                 .filter(|&w| w != NO_TILE),
             grip,
         }
+    }
+
+    /// What lies at a point, seen like this once overview rests zoomed out.
+    #[cfg(test)]
+    pub(super) fn hit(&self, camera: Spot, at: (i32, i32), panes: &[Seen]) -> Hit {
+        self.hit_at(camera, at, panes, 1.0)
     }
 }
 
@@ -483,7 +520,7 @@ impl Spot {
         }
     }
 
-    fn between(self, to: Self, part: f32) -> Self {
+    pub(super) fn between(self, to: Self, part: f32) -> Self {
         let mix = |from: f32, to: f32| from + (to - from) * part;
         Self {
             x: mix(self.x, to.x),
@@ -940,45 +977,65 @@ enum Phase {
     },
 }
 
-/// Tracks an in-flight cubic smoothstep opacity fade (`win_sched::opacity_ease`) so mid-zoom
-/// reversals resume from the exact current alpha instead of snapping.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub(super) enum TrackEase {
+    /// Cubic smoothstep `3u^2 - 2u^3` matching `win_sched::opacity_ease`.
+    Smoothstep,
+    /// Quartic ease-out `1 - (1 - u)^4` matching `Easing::Hyprland` (`Glide`).
+    Hyprland,
+}
+
+/// Tracks an in-flight scalar animation (`0.0..=1.0`) independently of `self.camera` so mid-zoom
+/// reversals and hit-testing during opening read the exact current progress without snapping.
 #[derive(Copy, Clone, Debug)]
-struct OpacityTrack {
+pub(super) struct ScalarTrack {
     from: f32,
     to: f32,
     start_ns: u64,
     duration_ns: u64,
+    ease: TrackEase,
 }
 
-impl OpacityTrack {
-    fn rest(value: f32) -> Self {
+impl ScalarTrack {
+    pub(super) fn rest(value: f32, ease: TrackEase) -> Self {
         Self {
             from: value,
             to: value,
             start_ns: 0,
             duration_ns: 0,
+            ease,
         }
     }
 
-    fn now(&self, now_ns: u64) -> f32 {
+    pub(super) fn now(&self, now_ns: u64) -> f32 {
         if self.duration_ns == 0 {
             return self.to;
         }
         let u =
-            (now_ns.saturating_sub(self.start_ns) as f32 / self.duration_ns as f32).clamp(0.0, 1.0);
-        let smooth = u * u * (3.0 - 2.0 * u);
-        (self.from + (self.to - self.from) * smooth).clamp(0.0, 1.0)
+            (now_ns.saturating_sub(self.start_ns) as f64 / self.duration_ns as f64).clamp(0.0, 1.0);
+        let shaped = match self.ease {
+            TrackEase::Smoothstep => u * u * (3.0 - 2.0 * u),
+            TrackEase::Hyprland => Easing::Hyprland.sample(u),
+        } as f32;
+        (self.from + (self.to - self.from) * shaped).clamp(0.0, 1.0)
     }
 
-    fn retarget(&mut self, now_ns: u64, duration_ns: u64, to: f32) -> (f32, f32) {
+    pub(super) fn retarget(&mut self, now_ns: u64, duration_ns: u64, to: f32) -> (f32, f32) {
         let from = self.now(now_ns);
         *self = Self {
             from,
             to,
             start_ns: now_ns,
             duration_ns,
+            ease: self.ease,
         };
         (from, to)
+    }
+
+    pub(super) fn shift_start(&mut self, expected_ns: u64, start_ns: u64) {
+        if self.duration_ns > 0 && self.start_ns == expected_ns {
+            self.start_ns = start_ns;
+        }
     }
 }
 
@@ -993,8 +1050,9 @@ pub(super) struct View {
     /// The first step of a motion is so long.
     ahead_ns: u64,
     camera: Way,
-    chrome_fade: OpacityTrack,
-    label_fade: OpacityTrack,
+    openness: ScalarTrack,
+    chrome_fade: ScalarTrack,
+    label_fade: ScalarTrack,
     cards: Vec<Card>,
     labels: Vec<Option<WorkspaceLabel>>,
     labels_config_key: Option<(bool, u32)>,
@@ -1107,8 +1165,9 @@ impl View {
             is_near: true,
             ahead_ns: lead_ns(stage.refresh_hz) / 2,
             camera: Way::rest(dev, &world, board.camera(true))?,
-            chrome_fade: OpacityTrack::rest(0.0),
-            label_fade: OpacityTrack::rest(0.0),
+            openness: ScalarTrack::rest(0.0, TrackEase::Hyprland),
+            chrome_fade: ScalarTrack::rest(0.0, TrackEase::Smoothstep),
+            label_fade: ScalarTrack::rest(0.0, TrackEase::Smoothstep),
             cards: Vec::new(),
             labels: Vec::new(),
             labels_config_key: None,
@@ -1241,7 +1300,11 @@ impl View {
                     unsafe { card.border_visual.AddVisual(&border.visual, false, None)? };
                     card.frame_border = Some(border);
                 }
-                if !self.is_near {
+                if !self.is_near
+                    && card
+                        .frame_key
+                        .is_some_and(|prev| prev.corner_tenths != frame_key.corner_tenths)
+                {
                     let clip = round_clip(dev, (area.width, area.height), &Glide::rest(corner))?;
                     unsafe { card.desktop_visual.SetClip(&clip)? };
                 }
@@ -1565,10 +1628,12 @@ impl View {
 
     /// Sets the clocks of everything that was to begin at the `expected` time.
     fn have_begun(&mut self, expected_ns: u64, start_ns: u64) {
-        for track in [&mut self.chrome_fade, &mut self.label_fade] {
-            if track.duration_ns > 0 && track.start_ns == expected_ns {
-                track.start_ns = start_ns;
-            }
+        for track in [
+            &mut self.openness,
+            &mut self.chrome_fade,
+            &mut self.label_fade,
+        ] {
+            track.shift_start(expected_ns, start_ns);
         }
         let timings = self.ways().filter_map(|way| way.timing.as_mut());
         for timing in timings.filter(|timing| timing.start_ns == expected_ns) {
@@ -1940,9 +2005,12 @@ impl View {
 
     /// Moves away from the workspaces, or back to the one that the display shows.
     fn zoom(&mut self, is_near: bool, tools: &Tools, motion: Motion) -> Result<()> {
-        let from_openness =
-            ((1.0 - self.camera.now(motion.timing.start_ns).across) / (1.0 - ZOOM)).clamp(0.0, 1.0);
-        let to_openness = if is_near { 0.0 } else { 1.0 };
+        let target_openness = if is_near { 0.0 } else { 1.0 };
+        let (from_openness, to_openness) = self.openness.retarget(
+            motion.timing.start_ns,
+            motion.timing.duration_ns,
+            target_openness,
+        );
         self.is_near = is_near;
         self.phase = if is_near { Phase::Zooms } else { Phase::Open };
         self.window.hear(!is_near);
@@ -2375,7 +2443,8 @@ impl HybridCompositor {
         });
         let panes: Vec<_> = panes.collect();
         let camera = view.camera.now(now_ns);
-        Some(board.hit(camera, (at.0 - area.x, at.1 - area.y), &panes))
+        let openness = view.openness.now(now_ns);
+        Some(board.hit_at(camera, (at.0 - area.x, at.1 - area.y), &panes, openness))
     }
 
     /// Stable world-space rectangles of every managed pane across the open Overview

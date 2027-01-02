@@ -1,4 +1,6 @@
-use super::overview::{Board, Hit, Pane, overview_card_pad_world, overview_label_gap_world};
+use super::overview::{
+    Board, Hit, Pane, ScalarTrack, TrackEase, overview_card_pad_world, overview_label_gap_world,
+};
 use super::{Rect, WindowId};
 use crate::layout::SplitAxis;
 use windows::Win32::Graphics::Direct2D::Common::D2D1_BORDER_MODE_HARD;
@@ -501,6 +503,156 @@ fn dcomp_gaussian_blur_effect_creates_and_commits_cleanly() {
         if let Some((_thumb, target, _win)) = hidden_target {
             let _ = target.SetRoot(None);
             let _ = dev.dcomp.Commit();
+        }
+    }
+}
+
+#[test]
+fn openness_track_reverses_from_own_clock_independent_of_camera_retarget() {
+    let dur = 260_000_000u64;
+    let mut openness = ScalarTrack::rest(0.0, TrackEase::Hyprland);
+    let (start, end) = openness.retarget(1_000, dur, 1.0);
+    assert_eq!((start, end), (0.0, 1.0));
+
+    // Actual first-frame display timestamp shifts start_ns when expected_ns matches, and ignores
+    // unrelated follow() timestamps (e.g. a mid-zoom workspace switch retargeting only camera).
+    openness.shift_start(1_000, 10_000);
+    openness.shift_start(90_000_000, 91_000_000);
+
+    let mid = 10_000 + dur / 2;
+    let expected_mid = (1.0f64 - 0.5f64.powi(4)) as f32; // 0.9375 on Easing::Hyprland
+    assert!(
+        (openness.now(mid) - expected_mid).abs() < 1e-5,
+        "mid-opening progress should follow openness clock: got {}",
+        openness.now(mid)
+    );
+
+    // Reversing to closed starts from exact current openness rather than a restarted camera clock.
+    let (rev_from, rev_to) = openness.retarget(mid, dur, 0.0);
+    assert!((rev_from - expected_mid).abs() < 1e-5);
+    assert_eq!(rev_to, 0.0);
+    assert!((openness.now(mid) - expected_mid).abs() < 1e-5);
+    assert_eq!(openness.now(mid + dur), 0.0);
+
+    // Smoothstep track matches 3u^2 - 2u^3 (0.5 at midpoint) on reversal too.
+    let mut fade = ScalarTrack::rest(0.0, TrackEase::Smoothstep);
+    fade.retarget(0, dur, 1.0);
+    assert!((fade.now(dur / 2) - 0.5).abs() < 1e-5);
+    let (fade_from, fade_to) = fade.retarget(dur / 2, dur / 2, 0.0);
+    assert!((fade_from - 0.5).abs() < 1e-5);
+    assert_eq!(fade_to, 0.0);
+}
+
+#[test]
+fn hit_at_inverts_animated_inset_during_opening() {
+    // Reproduces a mid-opening pointer hit / floating-window drop across both large and default
+    // padding scales (including 1024x768 @ 192 DPI with workspace_padding = 32 -> pad = 128).
+    let cases = [
+        (Rect::new(0, 0, 1024, 768), 192u32, 32u8),
+        (Rect::new(100, 50, 1920, 1080), 96u32, 6u8),
+    ];
+    for (area, dpi, pad_logical) in cases {
+        let pad = overview_card_pad_world(dpi, pad_logical);
+        let pane_rect = Rect::new(area.x + 96, area.y + 64, 360, 260);
+        let offscreen_rect = Rect::new(area.right() + 4, area.y + 96, 320, 260);
+        let p_on = pane(1, pane_rect);
+        let p_off = pane(2, offscreen_rect);
+        let board = Board {
+            area,
+            axis: SplitAxis::Vertical,
+            active: 0,
+            workspaces: vec![vec![p_on, p_off], vec![]],
+            workspace_names: vec![None, None],
+            card_pad_world: pad,
+            label_gap_world: 0,
+            focused: Some(p_on.window),
+            held: None,
+        };
+
+        for openness in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+            let camera = board.camera(true).between(board.camera(false), openness);
+            let spot_on = board
+                .spot_for(0, p_on.place, p_on.place, true)
+                .between(board.spot_for(0, p_on.place, p_on.place, false), openness);
+            let spot_off = board
+                .spot_for(0, p_off.place, p_off.place, true)
+                .between(board.spot_for(0, p_off.place, p_off.place, false), openness);
+            let seen_on = board.place_at(0, spot_on, p_on.place);
+            let seen_off = board.place_at(0, spot_off, p_off.place);
+            let panes = [(0, p_on, seen_on), (0, p_off, seen_off)];
+
+            // 1. Interior point (area.x + 128, area.y + 96) on the animated pane recovers exact
+            //    desktop coordinates and pane-relative grip (32, 32).
+            let target_on = (area.x + 128, area.y + 96);
+            let screen_on = (
+                (camera.x + (spot_on.x + 32.0 * spot_on.across) * camera.across).round() as i32,
+                (camera.y + (spot_on.y + 32.0 * spot_on.down) * camera.down).round() as i32,
+            );
+            let hit_on = board.hit_at(camera, screen_on, &panes, openness);
+            assert_eq!(hit_on.workspace, Some(0));
+            assert_eq!(hit_on.window, Some(p_on.window));
+            assert!(
+                hit_on.at.0.abs_diff(target_on.0) <= 1 && hit_on.at.1.abs_diff(target_on.1) <= 1,
+                "openness={openness}, pad={pad}, expected={target_on:?}, got={:?}",
+                hit_on.at
+            );
+            assert!(
+                hit_on.grip.0.abs_diff(32) <= 2 && hit_on.grip.1.abs_diff(32) <= 2,
+                "openness={openness}, pad={pad}, expected grip ~(32,32), got={:?}",
+                hit_on.grip
+            );
+
+            // 2. Empty desktop point inside the active card recovers exact desktop coordinates
+            //    (matching floating-window drops before opening completes).
+            let empty_desktop = (area.x + 620, area.y + 420);
+            let empty_spot = board
+                .spot_for(
+                    0,
+                    Rect::new(empty_desktop.0, empty_desktop.1, 10, 10),
+                    Rect::new(0, 0, 10, 10),
+                    true,
+                )
+                .between(
+                    board.spot_for(
+                        0,
+                        Rect::new(empty_desktop.0, empty_desktop.1, 10, 10),
+                        Rect::new(0, 0, 10, 10),
+                        false,
+                    ),
+                    openness,
+                );
+            let screen_empty = (
+                (camera.x + empty_spot.x * camera.across).round() as i32,
+                (camera.y + empty_spot.y * camera.down).round() as i32,
+            );
+            let hit_empty = board.hit_at(camera, screen_empty, &panes, openness);
+            assert_eq!(hit_empty.workspace, Some(0));
+            assert_eq!(hit_empty.window, None);
+            assert!(
+                hit_empty.at.0.abs_diff(empty_desktop.0) <= 1
+                    && hit_empty.at.1.abs_diff(empty_desktop.1) <= 1,
+                "openness={openness}, pad={pad}, expected={empty_desktop:?}, got={:?}",
+                hit_empty.at
+            );
+
+            // 3. Off-screen column point at mid-opening inverts both inset and animated shift.
+            if openness > 0.0 {
+                let target_off = (offscreen_rect.x + 20, offscreen_rect.y + 20);
+                let screen_off = (
+                    (camera.x + (spot_off.x + 20.0 * spot_off.across) * camera.across).round()
+                        as i32,
+                    (camera.y + (spot_off.y + 20.0 * spot_off.down) * camera.down).round() as i32,
+                );
+                let hit_off = board.hit_at(camera, screen_off, &panes, openness);
+                assert_eq!(hit_off.workspace, Some(0));
+                assert_eq!(hit_off.window, Some(p_off.window));
+                assert!(
+                    hit_off.at.0.abs_diff(target_off.0) <= 2
+                        && hit_off.at.1.abs_diff(target_off.1) <= 2,
+                    "offscreen openness={openness}, pad={pad}, expected={target_off:?}, got={:?}",
+                    hit_off.at
+                );
+            }
         }
     }
 }

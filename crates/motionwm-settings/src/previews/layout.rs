@@ -112,7 +112,7 @@ pub fn layout_hero_canvas(
                     },
                     Default::default(),
                 ));
-                if mode == LayoutMode::Deck && deck_tabs && i == 1 && clipped_w > 54.0 {
+                if mode.is_deck() && deck_tabs && i == 1 && clipped_w > 54.0 {
                     for tab in 0..3 {
                         window.paint_quad(quad(
                             Bounds {

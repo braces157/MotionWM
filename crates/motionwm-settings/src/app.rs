@@ -102,6 +102,7 @@ pub struct SettingsApp {
     // Motion tab
     pub motion_event: MotionEvent,
     pub ease_target_workspace: bool,
+    pub custom_bezier_draft: String,
     pub motion_speed: f64,
     pub ghost_curve: Option<Easing>,
     pub anim_running: bool,
@@ -114,6 +115,7 @@ pub struct SettingsApp {
     pub layout_single: bool,
     pub layout_vertical: bool,
     pub drawer_layout_scroll: bool,
+    pub drawer_layout_master: bool,
     pub drawer_layout_ws: bool,
     pub drawer_layout_bars: bool,
     pub drawer_scratchpads: bool,
@@ -141,6 +143,11 @@ pub struct SettingsApp {
     // Input tab
     pub new_tiled_preset: String,
     pub new_float_preset: String,
+    pub drawer_gestures: bool,
+    pub drawer_exec_once: bool,
+    pub new_gesture_trigger: String,
+    pub new_gesture_cmd: String,
+    pub new_exec_once: String,
 
     // Shortcuts tab
     pub default_shortcuts: Vec<ShortcutEntry>,
@@ -164,6 +171,8 @@ pub struct SettingsApp {
 
     // Rules tab
     pub rule_edit_idx: Option<usize>,
+    pub rule_width_draft: String,
+    pub rule_height_draft: String,
     pub rule_test_proc: String,
     pub rule_test_title: String,
 
@@ -251,6 +260,13 @@ impl SettingsApp {
                 .floating_move_step
                 .map(|s| s.to_string())
                 .unwrap_or_default(),
+            custom_bezier_draft: store
+                .config
+                .motion
+                .window_easing
+                .bezier_points()
+                .map(|_| store.config.motion.window_easing.to_string())
+                .unwrap_or_default(),
             startup_enabled: None,
             startup_error: None,
             startup_loading: false,
@@ -304,6 +320,7 @@ impl SettingsApp {
             layout_single: false,
             layout_vertical: false,
             drawer_layout_scroll: false,
+            drawer_layout_master: false,
             drawer_layout_ws: false,
             drawer_layout_bars: false,
             drawer_scratchpads: false,
@@ -325,6 +342,11 @@ impl SettingsApp {
             identify_until: None,
             new_tiled_preset: String::new(),
             new_float_preset: String::new(),
+            drawer_gestures: false,
+            drawer_exec_once: false,
+            new_gesture_trigger: String::new(),
+            new_gesture_cmd: String::new(),
+            new_exec_once: String::new(),
             default_shortcuts: default_shortcuts(),
             sc_style,
             sc_cat: ShortcutCat::All,
@@ -344,6 +366,8 @@ impl SettingsApp {
             ck_cmd: String::new(),
             ck_scope: 0,
             rule_edit_idx: None,
+            rule_width_draft: String::new(),
+            rule_height_draft: String::new(),
             rule_test_proc: "Taskmgr".to_owned(),
             rule_test_title: String::new(),
             toml_diff_mode: false,
@@ -378,9 +402,39 @@ impl SettingsApp {
             .floating_move_step
             .map(|s| s.to_string())
             .unwrap_or_default();
+        let active_ease = if self.ease_target_workspace {
+            self.store.config.motion.workspace_easing
+        } else {
+            self.store.config.motion.window_easing
+        };
+        self.custom_bezier_draft = active_ease
+            .bezier_points()
+            .map(|_| active_ease.to_string())
+            .unwrap_or_default();
+        self.sync_rule_drafts();
         self.cached_diff_for = None;
         self.sc_row_chords.clear();
         self.sc_cleared_rows.clear();
+    }
+
+    pub fn sync_rule_drafts(&mut self) {
+        if let Some(idx) = self.rule_edit_idx
+            && let Some(rule) = self.store.config.rules.get(idx)
+        {
+            self.rule_width_draft = rule
+                .effects
+                .width
+                .map(|w| w.to_string())
+                .unwrap_or_default();
+            self.rule_height_draft = rule
+                .effects
+                .height
+                .map(|h| h.to_string())
+                .unwrap_or_default();
+        } else {
+            self.rule_width_draft.clear();
+            self.rule_height_draft.clear();
+        }
     }
 
     pub fn refresh_startup_async(&mut self, cx: &mut Context<Self>) {
@@ -724,6 +778,18 @@ impl SettingsApp {
                 ));
             }
         }
+        if self.rule_edit_idx.is_some() {
+            for (label, raw) in [
+                ("Rule width", self.rule_width_draft.trim()),
+                ("Rule height", self.rule_height_draft.trim()),
+            ] {
+                if !raw.is_empty() && SizeAmount::parse_str(raw).is_err() {
+                    return Err(format!(
+                        "Invalid {label} '{raw}' — leave blank or enter a size like 60% or 960px."
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -810,6 +876,7 @@ impl SettingsApp {
             Some("motion_time") => self.drawer_motion_time = true,
             Some("motion_gpu") => self.drawer_motion_gpu = true,
             Some("layout_scroll") => self.drawer_layout_scroll = true,
+            Some("layout_master") => self.drawer_layout_master = true,
             Some("layout_ws") => self.drawer_layout_ws = true,
             Some("layout_bars") => self.drawer_layout_bars = true,
             Some("scratchpads") => self.drawer_scratchpads = true,
@@ -819,6 +886,8 @@ impl SettingsApp {
             Some("alt_borders") => self.drawer_alt_borders = true,
             Some("bar_compat") => self.drawer_bar_compat = true,
             Some("overview") => self.drawer_overview = true,
+            Some("gestures") => self.drawer_gestures = true,
+            Some("exec_once") => self.drawer_exec_once = true,
             Some("imports") => self.drawer_imports = true,
             _ => {}
         }

@@ -137,6 +137,22 @@ impl<'a> ImportGuard<'a> {
             Self::None => None,
         }
     }
+
+    fn imported_string_list(self, key: &str) -> Option<Vec<String>> {
+        let Self::Known(tbl) = self else {
+            return None;
+        };
+        let arr = tbl.get(key)?.as_array()?;
+        if arr.is_empty() || !arr.iter().all(toml::Value::is_str) {
+            return None;
+        }
+        Some(
+            arr.iter()
+                .filter_map(toml::Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+        )
+    }
 }
 
 fn normalized_aot_from_raw(raw_table: &toml::Table, key: &str) -> Option<ArrayOfTables> {
@@ -670,6 +686,57 @@ fn patch_table(
             continue;
         }
 
+        // `exec_once` concatenates non-empty imported string arrays before root entries,
+        // while an explicit `exec_once = []` clears inherited entries (matching `config_imports.rs`).
+        if key == "exec_once"
+            && let Some(imported) = guard.imported_string_list(key)
+            && let Some(cur_arr) = cur_item.as_value().and_then(Value::as_array)
+        {
+            let cur_list: Vec<String> = cur_arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            let orig_clears_imports = orig
+                .get(key)
+                .and_then(Item::as_value)
+                .and_then(Value::as_array)
+                .is_some_and(Array::is_empty);
+            if cur_list.is_empty() {
+                let empty_val = Value::Array(Array::new());
+                if let Some(orig_val) = orig.get_mut(key).and_then(Item::as_value_mut) {
+                    patch_value_in_place(orig_val, &empty_val);
+                } else {
+                    orig.insert(key, Item::Value(empty_val));
+                }
+                continue;
+            }
+            let write_entries: &[String] = if cur_list.starts_with(&imported) {
+                &cur_list[imported.len()..]
+            } else if orig_clears_imports {
+                &cur_list
+            } else {
+                return Err(
+                    "Entries in 'exec_once' from an imported config file must be edited or removed in that file (or clear all entries to override with exec_once = []).".to_owned(),
+                );
+            };
+            if write_entries.is_empty() {
+                orig.remove(key);
+            } else {
+                let mut next_arr = Array::new();
+                for entry in write_entries {
+                    next_arr.push(entry.as_str());
+                }
+                let next_val = Value::Array(next_arr);
+                if let Some(orig_val) = orig.get_mut(key).and_then(Item::as_value_mut) {
+                    patch_value_in_place(orig_val, &next_val);
+                } else {
+                    orig.insert(key, Item::Value(next_val));
+                }
+            }
+            continue;
+        }
+
         // Handle both standard `[[array]]` and inline `array = [{ ... }]` record arrays
         // (including clearing an entire array to `[]`).
         if let Some(base_arr) = base_item.and_then(Item::as_array_of_tables) {
@@ -889,6 +956,10 @@ fn is_toml_table_array(arr: &[toml::Value]) -> bool {
     !arr.is_empty() && arr.iter().all(toml::Value::is_table)
 }
 
+fn is_toml_string_array(arr: &[toml::Value]) -> bool {
+    !arr.is_empty() && arr.iter().all(toml::Value::is_str)
+}
+
 fn merge_toml_tables(base: &mut toml::Table, overlay: toml::Table) {
     for (key, value) in overlay {
         match (base.get_mut(&key), value) {
@@ -897,6 +968,13 @@ fn merge_toml_tables(base: &mut toml::Table, overlay: toml::Table) {
             }
             (Some(toml::Value::Array(base_arr)), toml::Value::Array(overlay_arr))
                 if is_toml_table_array(base_arr) && is_toml_table_array(&overlay_arr) =>
+            {
+                base_arr.extend(overlay_arr);
+            }
+            (Some(toml::Value::Array(base_arr)), toml::Value::Array(overlay_arr))
+                if key == "exec_once"
+                    && is_toml_string_array(base_arr)
+                    && is_toml_string_array(&overlay_arr) =>
             {
                 base_arr.extend(overlay_arr);
             }
@@ -1234,6 +1312,10 @@ impl ConfigStore {
             || a.layout.persistent_empty_workspaces != b.layout.persistent_empty_workspaces
             || a.layout.smart_gaps != b.layout.smart_gaps
             || a.layout.deck_tabs != b.layout.deck_tabs
+            || a.layout.default_nmaster != b.layout.default_nmaster
+            || a.layout.default_mfact != b.layout.default_mfact
+            || a.layout.new_is_master != b.layout.new_is_master
+            || a.layout.swallow_enabled != b.layout.swallow_enabled
             || a.layout.scrolling_columns != b.layout.scrolling_columns
             || a.layout.scrolling_direction != b.layout.scrolling_direction
             || a.layout.center_focused_column != b.layout.center_focused_column
@@ -1249,6 +1331,8 @@ impl ConfigStore {
             || a.bar_compat != b.bar_compat;
         let input = a.input != b.input
             || a.switcher != b.switcher
+            || a.gestures != b.gestures
+            || a.exec_once != b.exec_once
             || a.layout.focus_follows_cursor != b.layout.focus_follows_cursor
             || a.layout.mouse_follows_focus != b.layout.mouse_follows_focus;
         let shortcuts = a.bindings != b.bindings
@@ -1393,7 +1477,7 @@ impl ConfigStore {
         let sha256 = sha256_hex(text.as_bytes());
         let imports_changed = self.baseline.imports != self.config.imports
             || self.baseline.optional_imports != self.config.optional_imports;
-        if imports_changed {
+        if imports_changed || self.config.exec_once != report.config.exec_once {
             self.baseline = (*report.config).clone();
             self.config = (*report.config).clone();
             self.cached_imports = load_cached_imports(
@@ -1729,9 +1813,9 @@ mod tests {
     }
 
     #[test]
-    fn shortcuts_txt_loads_all_102_entries() {
+    fn shortcuts_txt_loads_all_entries() {
         let entries = crate::shortcuts_data::default_shortcuts();
-        assert_eq!(entries.len(), 102, "expected all 102 verbatim entries");
+        assert_eq!(entries.len(), 105, "expected all 105 verbatim entries");
     }
 
     #[test]
@@ -2686,6 +2770,332 @@ mode = \"columns\"
             report.config.rules[0].action,
             WindowRuleAction::Tile
         ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dirty_sections_tracks_mangowm_parity_fields() {
+        let new_store = || ConfigStore {
+            path: PathBuf::from("test.toml"),
+            existed_on_disk: false,
+            parse_error: None,
+            raw_original: String::new(),
+            baseline: starter_config(),
+            config: starter_config(),
+            baseline_toml: String::new(),
+            cached_imports: Vec::new(),
+            reset_pending: false,
+        };
+
+        let mut s = new_store();
+        s.config.layout.default_nmaster = 2;
+        assert!(s.dirty_sections().1);
+
+        let mut s = new_store();
+        s.config.layout.default_mfact = 60;
+        assert!(s.dirty_sections().1);
+
+        let mut s = new_store();
+        s.config.layout.new_is_master = true;
+        assert!(s.dirty_sections().1);
+
+        let mut s = new_store();
+        s.config.layout.swallow_enabled = true;
+        assert!(s.dirty_sections().1);
+
+        let mut s = new_store();
+        s.config.exec_once.push("wt.exe".to_owned());
+        assert!(s.dirty_sections().3);
+
+        let mut s = new_store();
+        s.config.gestures.enabled = true;
+        assert!(s.dirty_sections().3);
+    }
+
+    #[test]
+    fn patch_roundtrips_mangowm_parity_fields_preserving_comments() {
+        let raw = "\
+# keep header
+exec_once = [\"notepad.exe\"]
+
+[layout]
+default_mode = \"center_tile\" # keep layout comment
+default_nmaster = 1
+default_mfact = 50
+
+[motion]
+window_easing = [0.25, 0.1, 0.25, 1.0] # keep easing comment
+
+[gestures]
+enabled = false
+swipe_threshold_percent = 18
+cooldown_ms = 300
+
+[[tag_rules]]
+tag = 1
+mode = \"vertical_deck\"
+";
+        let dir = temp_dir("mangowm-parity");
+        let path = dir.join("config.toml");
+        fs::write(&path, raw).unwrap();
+
+        let mut store = ConfigStore::load(path);
+        store.config.exec_once.push("wt.exe --maximized".to_owned());
+        store.config.layout.default_nmaster = 2;
+        store.config.layout.default_mfact = 60;
+        store.config.layout.new_is_master = true;
+        store.config.layout.swallow_enabled = true;
+        store.config.motion.window_easing =
+            motionwm::config::Easing::parse_str("cubic-bezier(0.22, 1, 0.36, 1)").unwrap();
+        store.config.gestures.enabled = true;
+        store
+            .config
+            .gestures
+            .bindings
+            .insert("3:left".to_owned(), "focus --next-workspace".to_owned());
+        store.config.tag_rules[0].nmaster = Some(2);
+        store.config.tag_rules[0].mfact = Some(60);
+        store.config.tag_rules[0].new_is_master = Some(true);
+        store.config.rules.push(WindowRule {
+            name: "term-parity".to_owned(),
+            patterns: Default::default(),
+            process_equals: Some("WindowsTerminal".to_owned()),
+            process_prefix: None,
+            process_contains: None,
+            class_equals: None,
+            class_prefix: None,
+            title_equals: None,
+            title_contains: None,
+            effects: motionwm::rules::RuleEffects {
+                no_border: true,
+                opacity: Some(90),
+                hide_title_bars: Some(true),
+                width: Some(motionwm::config::SizeAmount::Percent(6000)),
+                height: Some(motionwm::config::SizeAmount::Pixels(720)),
+                scroller_proportion: Some(motionwm::config::ColumnPercent::try_from(50.0).unwrap()),
+                start_fullscreen: false,
+                start_fake_fullscreen: true,
+                silent: true,
+                is_terminal: true,
+                no_swallow: true,
+                ..Default::default()
+            },
+            action: WindowRuleAction::Tile,
+        });
+
+        let patched = store.current_toml().expect("parity patch must succeed");
+        assert!(patched.contains("# keep header"), "patched:\n{patched}");
+        assert!(
+            patched.contains("# keep layout comment"),
+            "patched:\n{patched}"
+        );
+        assert!(
+            patched.contains("# keep easing comment"),
+            "patched:\n{patched}"
+        );
+        assert!(
+            patched.contains("cubic-bezier(0.22, 1, 0.36, 1)"),
+            "patched:\n{patched}"
+        );
+        let parsed =
+            MotionConfig::from_toml_str(&patched).expect("patched parity config validates");
+        assert_eq!(parsed.exec_once, vec!["notepad.exe", "wt.exe --maximized"]);
+        assert_eq!(parsed.layout.default_nmaster, 2);
+        assert_eq!(parsed.layout.default_mfact, 60);
+        assert!(parsed.layout.new_is_master);
+        assert!(parsed.layout.swallow_enabled);
+        assert_eq!(
+            parsed.motion.window_easing.to_string(),
+            "cubic-bezier(0.22, 1, 0.36, 1)"
+        );
+        assert!(parsed.gestures.enabled);
+        assert_eq!(
+            parsed.gestures.bindings.get("3:left").map(String::as_str),
+            Some("focus --next-workspace")
+        );
+        assert_eq!(parsed.tag_rules[0].nmaster, Some(2));
+        assert_eq!(parsed.tag_rules[0].mfact, Some(60));
+        assert_eq!(parsed.tag_rules[0].new_is_master, Some(true));
+        let rule = parsed
+            .rules
+            .iter()
+            .find(|r| r.name == "term-parity")
+            .expect("rule present");
+        assert!(rule.effects.no_border);
+        assert_eq!(rule.effects.opacity, Some(90));
+        assert_eq!(rule.effects.hide_title_bars, Some(true));
+        assert_eq!(
+            rule.effects.width,
+            Some(motionwm::config::SizeAmount::Percent(6000))
+        );
+        assert_eq!(
+            rule.effects.height,
+            Some(motionwm::config::SizeAmount::Pixels(720))
+        );
+        assert_eq!(rule.effects.scroller_proportion.map(f64::from), Some(50.0));
+        assert!(rule.effects.start_fake_fullscreen);
+        assert!(rule.effects.silent);
+        assert!(rule.effects.is_terminal);
+        assert!(rule.effects.no_swallow);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn patch_roundtrips_workspaces_overrides_preserving_comments() {
+        let dir = temp_dir("workspaces-overrides");
+        let root_path = dir.join("config.toml");
+        let raw = concat!(
+            "# keep workspace comment\n",
+            "[[workspaces]]\n",
+            "name = \"dev\"\n",
+            "monitor = 0\n",
+            "workspace = 2\n",
+            "mode = \"vertical_stack\"\n",
+        );
+        fs::write(&root_path, raw).unwrap();
+
+        let mut store = ConfigStore::load(root_path.clone());
+        assert_eq!(store.config.workspaces.len(), 1);
+        store.config.workspaces[0].mode = Some(motionwm::model::LayoutMode::CenterTile);
+        store.config.workspaces[0].nmaster = Some(2);
+        store.config.workspaces[0].mfact = Some(60);
+        store.config.workspaces[0].new_is_master = Some(true);
+
+        let patched = store.current_toml().expect("patch workspaces overrides");
+        assert!(patched.contains("# keep workspace comment"));
+        let parsed = MotionConfig::from_toml_str(&patched).expect("patched workspaces valid");
+        assert_eq!(parsed.workspaces.len(), 1);
+        assert_eq!(
+            parsed.workspaces[0].mode,
+            Some(motionwm::model::LayoutMode::CenterTile)
+        );
+        assert_eq!(parsed.workspaces[0].nmaster, Some(2));
+        assert_eq!(parsed.workspaces[0].mfact, Some(60));
+        assert_eq!(parsed.workspaces[0].new_is_master, Some(true));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adding_exec_once_does_not_duplicate_imported_exec_once_into_root() {
+        let dir = temp_dir("exec-once-imports");
+        let autostart = dir.join("autostart.toml");
+        let root_path = dir.join("config.toml");
+        fs::write(&autostart, "exec_once = [\"a.exe\", \"b.exe\"]\n").unwrap();
+        fs::write(&root_path, "imports = [\"autostart.toml\"]\n").unwrap();
+
+        let mut store = ConfigStore::load(root_path.clone());
+        assert_eq!(
+            store.config.exec_once,
+            vec!["a.exe".to_owned(), "b.exe".to_owned()]
+        );
+
+        // Adding a root entry must write ONLY the root-owned entry, never duplicating imports.
+        store.config.exec_once.push("c.exe".to_owned());
+        let patched = store.current_toml().expect("patch exec_once");
+        let root_doc: toml::Table = toml::from_str(&patched).expect("valid root toml");
+        let root_exec: Vec<&str> = root_doc["exec_once"]
+            .as_array()
+            .expect("exec_once array")
+            .iter()
+            .filter_map(toml::Value::as_str)
+            .collect();
+        assert_eq!(root_exec, vec!["c.exe"]);
+
+        // Re-merging imports + patched root yields each command exactly once.
+        fs::write(&root_path, &patched).unwrap();
+        let reloaded = ConfigStore::load(root_path.clone());
+        assert_eq!(
+            reloaded.config.exec_once,
+            vec!["a.exe".to_owned(), "b.exe".to_owned(), "c.exe".to_owned()]
+        );
+
+        // Deleting an imported entry while keeping others is rejected with a clear message.
+        let mut store_err = reloaded;
+        store_err.config.exec_once.remove(0);
+        let err = store_err
+            .current_toml()
+            .expect_err("editing imported exec_once entry should error");
+        assert!(err.contains("imported"), "unexpected error: {err}");
+
+        // Clearing all entries writes explicit `exec_once = []` override.
+        store_err.config.exec_once.clear();
+        let cleared = store_err.current_toml().expect("clear exec_once override");
+        let cleared_doc: toml::Table = toml::from_str(&cleared).expect("valid cleared toml");
+        assert!(
+            cleared_doc["exec_once"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+        );
+
+        // Saving a new entry after an explicit `exec_once = []` override lifts the override
+        // cleanly and reconciles the store back to the effective merged list.
+        fs::write(&root_path, &cleared).unwrap();
+        let mut cleared_store = ConfigStore::load(root_path.clone());
+        assert!(cleared_store.config.exec_once.is_empty());
+        cleared_store.config.exec_once.push("d.exe".to_owned());
+        cleared_store
+            .write_validated()
+            .expect("adding exec_once after empty override must save");
+        let saved_root: toml::Table =
+            toml::from_str(&fs::read_to_string(&root_path).unwrap()).unwrap();
+        let saved_entries: Vec<&str> = saved_root["exec_once"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(toml::Value::as_str)
+            .collect();
+        assert_eq!(saved_entries, vec!["d.exe"]);
+        assert_eq!(
+            cleared_store.config.exec_once,
+            vec!["a.exe".to_owned(), "b.exe".to_owned(), "d.exe".to_owned()]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exec_once_save_refreshes_cached_imports_when_import_changed_on_disk() {
+        let dir = temp_dir("exec-once-import-refresh");
+        let extra = dir.join("extra.toml");
+        let root_path = dir.join("config.toml");
+        fs::write(&extra, "exec_once = [\"a.exe\"]\n").unwrap();
+        fs::write(&root_path, "imports = [\"extra.toml\"]\n").unwrap();
+
+        let mut store = ConfigStore::load(root_path.clone());
+        assert_eq!(store.config.exec_once, vec!["a.exe".to_owned()]);
+
+        // External edit updates extra.toml before saving a root exec_once append.
+        fs::write(&extra, "exec_once = [\"b.exe\"]\n").unwrap();
+
+        // First save adopts ["b.exe", "c.exe"] and must refresh cached_imports to ["b.exe"].
+        store.config.exec_once.push("c.exe".to_owned());
+        store
+            .write_validated()
+            .expect("first save after external import edit must succeed");
+        assert_eq!(
+            store.config.exec_once,
+            vec!["b.exe".to_owned(), "c.exe".to_owned()]
+        );
+
+        // Second save appends "d.exe" and must succeed without an imported-prefix error
+        // or duplicating "b.exe" into root config.toml.
+        store.config.exec_once.push("d.exe".to_owned());
+        store
+            .write_validated()
+            .expect("second save after cached import refresh must succeed");
+        assert_eq!(
+            store.config.exec_once,
+            vec!["b.exe".to_owned(), "c.exe".to_owned(), "d.exe".to_owned()]
+        );
+
+        let saved_root: toml::Table =
+            toml::from_str(&fs::read_to_string(&root_path).unwrap()).unwrap();
+        let saved_entries: Vec<&str> = saved_root["exec_once"]
+            .as_array()
+            .expect("exec_once array")
+            .iter()
+            .filter_map(toml::Value::as_str)
+            .collect();
+        assert_eq!(saved_entries, vec!["c.exe", "d.exe"]);
         let _ = fs::remove_dir_all(&dir);
     }
 

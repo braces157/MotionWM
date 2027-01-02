@@ -62,11 +62,17 @@ An app can close its window, hide in the notification area, or decline a close r
 | `bottom_main_horizontal_stack` | Main tile at the bottom. |
 | `dwindle` | Nested splits around the focused tile. |
 | `scrolling` | A strip of [columns that keep their width](scrolling.md). The display scrolls along it. |
+| `deck` | Master pane(s) on the left with a peeking/tabbed card stack on the right. |
+| `center_tile` | Main pane(s) centered between left and right vertical stacks (falls back to main left and stack right with two tiles). |
+| `spiral` | Recursive clockwise spiral splits (`left`, `top`, `right`, `bottom`). |
+| `vertical_deck` | Master pane(s) on top with a peeking/tabbed card stack below. |
+| `vertical_grid` | Column-major grid filling vertically before adding columns. |
+| `tgmix` | Hybrid layout: master-and-stack for up to three tiles, switching automatically to `grid` for four or more. |
 | `monocle` | Every tiled window fills the work area; only the active one is shown (Hyprland style; skipped by layout cycling in Niri style, where `toggle-monocle` only exits if already active). |
 
 ## Starting profiles
 
-Set `default_mode` in the [configuration](../config.example.toml) to choose one starting profile. With `style = "niri"`, that is always `scrolling`. To assign different profiles to the initial workspaces on each monitor, add `workspace_modes` to the existing `[layout]` section with one entry per configured slot (between `local_workspaces_per_monitor` and `max_workspaces_per_monitor`). The entries apply in order on each monitor and override `default_mode`.
+Set `default_mode` in the [configuration](../config.example.toml) to choose one starting profile. With `style = "niri"`, that is always `scrolling`. `[layout]` also supports `default_nmaster` (`1`–`8`, default `1`), `default_mfact` (`10`–`90`, default `50`), `new_is_master` (`false`), and opt-in terminal swallowing via `swallow_enabled` (`false`). Adjust the active workspace's master count at runtime with `inc-nmaster`, `dec-nmaster`, or `master --count +1|-1|N`. To assign different profiles to the initial workspaces on each monitor, add `workspace_modes` to the existing `[layout]` section with one entry per configured slot (between `local_workspaces_per_monitor` and `max_workspaces_per_monitor`). The entries apply in order on each monitor and override `default_mode`.
 
 ```toml
 workspace_modes = ["equal_columns", "grid", "vertical_stack", "dwindle"]
@@ -74,4 +80,4 @@ workspace_modes = ["equal_columns", "grid", "vertical_stack", "dwindle"]
 
 Press **Alt + Shift + O** to reload. Only slots whose configured profile changed reset to their new default. Cycling manually leaves the configuration file unchanged.
 
-Run `motionwm status` to see the focused workspace's profile. Bar clients can read `layout` in `query workspaces` and send `command layout grid`, `command layout next`, `command layout previous`, or `command move --direction up` over the configured WebSocket.
+Run `motionwm status` to see the focused workspace's profile, or use `motionwm query [--compact] <target>`, `motionwm command <args...>` (alias `c`), and `motionwm msg <query|get|command|c|-d|...>` from scripts. Bar clients can read `layout` in `query workspaces` and send `command layout grid`, `command layout next`, `command layout previous`, or `command move --direction up` over the configured WebSocket.

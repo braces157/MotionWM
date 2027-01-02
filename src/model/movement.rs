@@ -314,6 +314,9 @@ impl WorkspaceModel {
             .windows
             .get(&window)
             .ok_or(LayoutError::WindowNotFound(window))?;
+        if self.is_swallowed(window) {
+            return Ok(());
+        }
         if self.is_in_special_workspace(window) {
             self.focused_monitor = managed.monitor;
             if self.scratchpad.special.open_on != Some(managed.monitor) {
@@ -807,32 +810,7 @@ impl WorkspaceModel {
                     }
                 }
             }
-            LayoutMode::Deck if ws.equal_tiles.len() >= 3 && idx >= 1 => {
-                let deck = &ws.equal_tiles[1..];
-                let pos = idx - 1;
-                let len = deck.len();
-                match direction {
-                    Direction::Down => {
-                        if pos + 1 < len {
-                            Some(deck[pos + 1].id)
-                        } else if has_adj {
-                            None
-                        } else {
-                            Some(deck[0].id)
-                        }
-                    }
-                    Direction::Up => {
-                        if pos > 0 {
-                            Some(deck[pos - 1].id)
-                        } else if has_adj {
-                            None
-                        } else {
-                            Some(deck[len - 1].id)
-                        }
-                    }
-                    Direction::Left | Direction::Right => None,
-                }
-            }
+            mode if mode.is_deck() => deck_cycle_target(ws, idx, direction, has_adj),
             _ => None,
         }
     }
@@ -876,38 +854,13 @@ impl WorkspaceModel {
         let monitor = self.focused_monitor;
         let mon = &self.monitors[monitor];
         let ws = &mon.workspaces[mon.active_workspace];
-        if ws.mode != LayoutMode::Deck || ws.fullscreen.is_some() || ws.equal_tiles.len() < 3 {
+        if !ws.mode.is_deck() || ws.fullscreen.is_some() {
             return None;
         }
         let focused = ws.focused_window?;
         let idx = ws.index_of(focused)?;
-        if idx == 0 {
-            return None;
-        }
-        let deck = &ws.equal_tiles[1..];
-        let pos = idx - 1;
-        let len = deck.len();
-        match direction {
-            Direction::Down => {
-                if pos + 1 < len {
-                    Some(deck[pos + 1].id)
-                } else if self.adjacent_monitor(monitor, direction).is_some() {
-                    None
-                } else {
-                    Some(deck[0].id)
-                }
-            }
-            Direction::Up => {
-                if pos > 0 {
-                    Some(deck[pos - 1].id)
-                } else if self.adjacent_monitor(monitor, direction).is_some() {
-                    None
-                } else {
-                    Some(deck[len - 1].id)
-                }
-            }
-            Direction::Left | Direction::Right => None,
-        }
+        let has_adj = self.adjacent_monitor(monitor, direction).is_some();
+        deck_cycle_target(ws, idx, direction, has_adj)
     }
 
     /// The next window in this direction on the focused display, and where the way to it begins.
@@ -1009,7 +962,7 @@ impl WorkspaceModel {
                 ws.set_focus(Some(window));
                 self.focused_monitor = dest;
             }
-        } else if ws.mode == LayoutMode::Deck {
+        } else if ws.mode.is_deck() {
             let target = closest_slot(&slots, x, y);
             if target != from
                 && let Some(a_idx) = ws.index_of(slots[from].window)
@@ -1066,7 +1019,7 @@ impl WorkspaceModel {
         }
         if matches!(
             self.monitors[dest].workspaces[dest_ws_idx].mode,
-            LayoutMode::Monocle | LayoutMode::Deck
+            LayoutMode::Monocle | LayoutMode::Deck | LayoutMode::VerticalDeck
         ) {
             return Ok(());
         }
@@ -1226,6 +1179,7 @@ impl WorkspaceModel {
         let Some(from) = ws.index_of(focused) else {
             return Ok(());
         };
+        let m = ws.master_count();
         let to = if from == 0 {
             if ws.scrolls() {
                 let col_end = ws.column_of(0).end;
@@ -1234,8 +1188,10 @@ impl WorkspaceModel {
                 } else {
                     1
                 }
-            } else if ws.mode == LayoutMode::Deck {
+            } else if ws.mode.is_deck() {
                 ws.deck_active().and_then(|id| ws.index_of(id)).unwrap_or(1)
+            } else if m < ws.equal_tiles.len() {
+                m
             } else {
                 1
             }
@@ -1299,28 +1255,20 @@ impl WorkspaceModel {
         {
             let mon = &mut self.monitors[monitor];
             let ws = &mut mon.workspaces[mon.active_workspace];
-            if ws.mode == LayoutMode::Deck
+            if ws.mode.is_deck()
                 && ws.fullscreen.is_none()
                 && ws.equal_tiles.len() >= 2
                 && let Some(idx) = ws.index_of(focused)
+                && let Some(other) = deck_swap_target(ws, idx, direction)
             {
-                let swap_with = match (idx, direction) {
-                    (0, Direction::Right) => ws.deck_active().and_then(|id| ws.index_of(id)),
-                    (i, Direction::Left) if i >= 1 => Some(0),
-                    (i, Direction::Down) if i >= 1 && i + 1 < ws.equal_tiles.len() => Some(i + 1),
-                    (i, Direction::Up) if i > 1 => Some(i - 1),
-                    _ => None,
-                };
-                if let Some(other) = swap_with {
-                    let a = ws.equal_tiles[idx].id;
-                    let b = ws.equal_tiles[other].id;
-                    ws.equal_tiles[idx].id = b;
-                    ws.equal_tiles[other].id = a;
-                    let _ = ws.dwindle.swap(a, b);
-                    ws.set_focus(Some(focused));
-                    let _ = ws.dwindle.set_focus(focused);
-                    return Ok(());
-                }
+                let a = ws.equal_tiles[idx].id;
+                let b = ws.equal_tiles[other].id;
+                ws.equal_tiles[idx].id = b;
+                ws.equal_tiles[other].id = a;
+                let _ = ws.dwindle.swap(a, b);
+                ws.set_focus(Some(focused));
+                let _ = ws.dwindle.set_focus(focused);
+                return Ok(());
             }
             if ws.mode == LayoutMode::Monocle
                 && ws.fullscreen.is_none()
@@ -1391,28 +1339,18 @@ impl WorkspaceModel {
             if ws.scrolls() && ws.fullscreen.is_none() && ws.move_on_strip(direction) {
                 return Ok(());
             }
-            if ws.mode == LayoutMode::Deck && ws.fullscreen.is_none() {
+            if ws.mode.is_deck() && ws.fullscreen.is_none() {
                 if ws.equal_tiles.len() >= 2
                     && let Some(idx) = ws.index_of(focused)
+                    && let Some(other) = deck_swap_target(ws, idx, direction)
                 {
-                    let swap_with = match (idx, direction) {
-                        (0, Direction::Right) => ws.deck_active().and_then(|id| ws.index_of(id)),
-                        (i, Direction::Left) if i >= 1 => Some(0),
-                        (i, Direction::Down) if i >= 1 && i + 1 < ws.equal_tiles.len() => {
-                            Some(i + 1)
-                        }
-                        (i, Direction::Up) if i > 1 => Some(i - 1),
-                        _ => None,
-                    };
-                    if let Some(other) = swap_with {
-                        let a = ws.equal_tiles[idx].id;
-                        let b = ws.equal_tiles[other].id;
-                        ws.equal_tiles[idx].id = b;
-                        ws.equal_tiles[other].id = a;
-                        let _ = ws.dwindle.swap(a, b);
-                        ws.set_focus(Some(focused));
-                        let _ = ws.dwindle.set_focus(focused);
-                    }
+                    let a = ws.equal_tiles[idx].id;
+                    let b = ws.equal_tiles[other].id;
+                    ws.equal_tiles[idx].id = b;
+                    ws.equal_tiles[other].id = a;
+                    let _ = ws.dwindle.swap(a, b);
+                    ws.set_focus(Some(focused));
+                    let _ = ws.dwindle.set_focus(focused);
                 }
                 return Ok(());
             }
@@ -1848,6 +1786,86 @@ fn drop_change(
     } else {
         let boundary = target + usize::from(offset > 0.0);
         SlotChange::Insert(boundary - usize::from(from < boundary))
+    }
+}
+
+fn deck_dirs(mode: LayoutMode) -> (Direction, Direction, Direction, Direction) {
+    match mode.axis() {
+        SplitAxis::Horizontal => (
+            Direction::Right,
+            Direction::Left,
+            Direction::Down,
+            Direction::Up,
+        ),
+        SplitAxis::Vertical => (
+            Direction::Down,
+            Direction::Up,
+            Direction::Right,
+            Direction::Left,
+        ),
+    }
+}
+
+fn deck_cycle_target(
+    ws: &AuthoritativeWorkspace,
+    idx: usize,
+    direction: Direction,
+    has_adj: bool,
+) -> Option<WindowId> {
+    let m = ws.master_count();
+    if ws.equal_tiles.len() < m + 2 || idx < m {
+        return None;
+    }
+    let (_, _, deck_next, deck_prev) = deck_dirs(ws.mode);
+    let deck = &ws.equal_tiles[m..];
+    let pos = idx - m;
+    let len = deck.len();
+    if direction == deck_next {
+        if pos + 1 < len {
+            Some(deck[pos + 1].id)
+        } else if has_adj {
+            None
+        } else {
+            Some(deck[0].id)
+        }
+    } else if direction == deck_prev {
+        if pos > 0 {
+            Some(deck[pos - 1].id)
+        } else if has_adj {
+            None
+        } else {
+            Some(deck[len - 1].id)
+        }
+    } else {
+        None
+    }
+}
+
+fn deck_swap_target(
+    ws: &AuthoritativeWorkspace,
+    idx: usize,
+    direction: Direction,
+) -> Option<usize> {
+    let m = ws.master_count();
+    let (to_deck, to_master, deck_next, deck_prev) = deck_dirs(ws.mode);
+    if idx < m {
+        if direction == to_deck {
+            ws.deck_active().and_then(|id| ws.index_of(id))
+        } else if m > 1 && direction == deck_next && idx + 1 < m.min(ws.equal_tiles.len()) {
+            Some(idx + 1)
+        } else if m > 1 && direction == deck_prev && idx > 0 {
+            Some(idx - 1)
+        } else {
+            None
+        }
+    } else if direction == to_master {
+        Some(0)
+    } else if direction == deck_next && idx + 1 < ws.equal_tiles.len() {
+        Some(idx + 1)
+    } else if idx > m && direction == deck_prev {
+        Some(idx - 1)
+    } else {
+        None
     }
 }
 

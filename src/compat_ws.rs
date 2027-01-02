@@ -81,6 +81,10 @@ pub enum CompatCommand {
     },
     /// Show or hide the Windows taskbar.
     ToggleTaskbar,
+    /// Gracefully close the focused window (`None`) or a specific managed window (`Some(id)`).
+    CloseWindow {
+        window: Option<WindowId>,
+    },
     DisableBindingMode {
         name: String,
     },
@@ -119,6 +123,7 @@ pub struct BarWindow {
     pub stack_bar_height: i32,
     pub is_visible: bool,
     pub is_pinned: bool,
+    pub is_fake_fullscreen: bool,
     pub window_tag_mask: u16,
     pub state_type: &'static str,
     pub process_name: String,
@@ -271,6 +276,7 @@ impl BarStateSnapshot {
                         stack_bar_height: model.stack_bar_height(managed.id),
                         is_visible: visible.iter().any(|p| p.window == managed.id),
                         is_pinned: model.has_pinned_state(managed.id),
+                        is_fake_fullscreen: model.is_fake_fullscreen(managed.id),
                         window_tag_mask,
                         stack: stack.iter().map(|id| format!("win-{}", id.0)).collect(),
                         state_type,
@@ -611,7 +617,7 @@ fn window_to_json(w: &BarWindow) -> Value {
         "displayState": if w.is_visible { "shown" } else { "hidden" },
         "activeDrag": Value::Null,
         "state": { "type": w.state_type },
-        "stack": w.stack, "isVisible":w.is_visible,"isPinned":w.is_pinned,"windowTagMask":w.window_tag_mask,"stackBarHeight":w.stack_bar_height,
+        "stack": w.stack, "isVisible":w.is_visible,"isPinned":w.is_pinned,"isFakeFullscreen":w.is_fake_fullscreen,"windowTagMask":w.window_tag_mask,"stackBarHeight":w.stack_bar_height,
         "isStackActive": w.stack.first().is_none_or(|id| id==&w.id),
         "processName": w.process_name,
         "className": w.class_name,
@@ -824,6 +830,62 @@ pub struct CompatWsServer {
     accept_thread: Option<JoinHandle<()>>,
 }
 
+/// Serializes `AppearanceSection` to the GlazeWM/MotionWM bar JSON shape.
+pub fn appearance_json(a: &crate::config::AppearanceSection) -> Value {
+    let bar = a.active_stack_bar_colors();
+    let focused = a.active_border_hex(true, false);
+    let unfocused = a.active_border_hex(false, false);
+    let stacked_focused = a.active_border_hex(true, true);
+    let stacked_unfocused = a.active_border_hex(false, true);
+    json!({
+        "bordersEnabled": a.borders_enabled,
+        "focusedBorderEnabled": a.focused_border_enabled,
+        "unfocusedBorderEnabled": a.unfocused_border_enabled,
+        "stackTabs": a.stack_tabs,
+        "borderWidth": a.border_width,
+        "roundedCorners": a.rounded_corners,
+        "borderRadius": a.effective_border_radius_logical_px(),
+        "isLightTheme": a.windows_light_theme,
+        "focusedBorder": focused,
+        "unfocusedBorder": unfocused,
+        "stackedFocusedBorder": stacked_focused,
+        "stackedUnfocusedBorder": stacked_unfocused,
+        "stackBarHeight": a.stack_bar_height,
+        "stackBarBg": bar.bg,
+        "stackBarActiveBg": bar.active_bg,
+        "stackBarHoverBg": bar.hover_bg,
+        "stackBarText": bar.text,
+        "stackBarActiveText": bar.active_text,
+        "stackBarIndicator": bar.indicator,
+        "stackBarRounded": a.stack_bar_rounded,
+    })
+}
+
+/// Evaluates a read-only query target (shared between GlazeWM v3 WebSocket and `motionwm query` CLI).
+/// Supports standard GlazeWM targets plus MangoWM/`mmsg`-friendly aliases (`version`, `clients`,
+/// `focusing-client`, `tags`).
+pub fn query_snapshot_json(
+    target: &str,
+    snapshot: &BarStateSnapshot,
+    appearance: &crate::config::AppearanceSection,
+) -> Result<Value, String> {
+    match target {
+        "appearance" => Ok(appearance_json(appearance)),
+        "monitors" | "all-monitors" => Ok(snapshot.monitors_json()),
+        "workspaces" | "tags" => Ok(snapshot.workspaces_json()),
+        "windows" | "clients" | "all-clients" => Ok(snapshot.windows_json()),
+        "focused" | "focusing-client" => Ok(snapshot.focused_json()),
+        "paused" => Ok(json!({ "paused": snapshot.paused })),
+        "tiling-direction" => Ok(snapshot.tiling_direction_json()),
+        "binding-modes" => Ok(snapshot.binding_modes_json()),
+        "scratchpad" => Ok(snapshot.scratchpad_json()),
+        "app-metadata" | "version" => Ok(json!({
+            "version": concat!("motionwm-", env!("CARGO_PKG_VERSION")),
+        })),
+        other => Err(format!("unsupported query '{other}'")),
+    }
+}
+
 impl CompatWsServer {
     pub fn start(
         bind_addr: &str,
@@ -956,33 +1018,7 @@ impl CompatWsServer {
 
     pub fn set_appearance(&self, a: &crate::config::AppearanceSection) {
         if let Ok(mut value) = self.hub.appearance.write() {
-            let bar = a.active_stack_bar_colors();
-            let focused = a.active_border_hex(true, false);
-            let unfocused = a.active_border_hex(false, false);
-            let stacked_focused = a.active_border_hex(true, true);
-            let stacked_unfocused = a.active_border_hex(false, true);
-            *value = json!({
-                "bordersEnabled": a.borders_enabled,
-                "focusedBorderEnabled": a.focused_border_enabled,
-                "unfocusedBorderEnabled": a.unfocused_border_enabled,
-                "stackTabs": a.stack_tabs,
-                "borderWidth": a.border_width,
-                "roundedCorners": a.rounded_corners,
-                "borderRadius": a.effective_border_radius_logical_px(),
-                "isLightTheme": a.windows_light_theme,
-                "focusedBorder": focused,
-                "unfocusedBorder": unfocused,
-                "stackedFocusedBorder": stacked_focused,
-                "stackedUnfocusedBorder": stacked_unfocused,
-                "stackBarHeight": a.stack_bar_height,
-                "stackBarBg": bar.bg,
-                "stackBarActiveBg": bar.active_bg,
-                "stackBarHoverBg": bar.hover_bg,
-                "stackBarText": bar.text,
-                "stackBarActiveText": bar.active_text,
-                "stackBarIndicator": bar.indicator,
-                "stackBarRounded": a.stack_bar_rounded,
-            });
+            *value = appearance_json(a);
         }
     }
     pub fn update_snapshot(&self, snapshot: BarStateSnapshot) {
@@ -1330,28 +1366,20 @@ fn process_client_message(
             let Some(&what) = tokens.get(1) else {
                 return client_error(raw, "query requires target");
             };
-            let snapshot = || {
+            if what == "appearance" {
+                return client_ok(raw, hub.appearance.read().unwrap().clone());
+            }
+            let snapshot = {
                 let guard = hub.snapshot.read().expect("bar snapshot lock poisoned");
                 Arc::clone(&guard)
             };
-            match what {
-                "appearance" => client_ok(raw, hub.appearance.read().unwrap().clone()),
-                "monitors" => client_ok(raw, snapshot().monitors_json()),
-                "workspaces" => client_ok(raw, snapshot().workspaces_json()),
-                "windows" => client_ok(raw, snapshot().windows_json()),
-                "focused" => client_ok(raw, snapshot().focused_json()),
-                "paused" => client_ok(
-                    raw,
-                    json!({ "paused": hub.snapshot.read().unwrap().paused }),
-                ),
-                "tiling-direction" => client_ok(raw, snapshot().tiling_direction_json()),
-                "binding-modes" => client_ok(raw, snapshot().binding_modes_json()),
-                "scratchpad" => client_ok(raw, snapshot().scratchpad_json()),
-                "app-metadata" => client_ok(
-                    raw,
-                    json!({ "version": concat!("motionwm-", env!("CARGO_PKG_VERSION")) }),
-                ),
-                other => client_error(raw, &format!("unsupported query '{other}'")),
+            match query_snapshot_json(
+                what,
+                &snapshot,
+                &crate::config::AppearanceSection::default(),
+            ) {
+                Ok(data) => client_ok(raw, data),
+                Err(msg) => client_error(raw, &msg),
             }
         }
         "command" | "c" => {
@@ -1411,7 +1439,7 @@ impl CompatCommand {
 
     /// Whether executing this command mutates or targets the currently focused container
     /// (rather than being global or explicitly targeting a workspace/window by name/id).
-    fn targets_focused_container(&self) -> bool {
+    pub fn targets_focused_container(&self) -> bool {
         use crate::commands::ManagerCommand as M;
         match self {
             Self::WithSubject { command, .. } => command.targets_focused_container(),
@@ -1424,6 +1452,7 @@ impl CompatCommand {
                     | Self::Redraw
                     | Self::ToggleOverview
                     | Self::ToggleTaskbar
+                    | Self::CloseWindow { window: Some(_) }
                     | Self::DisableBindingMode { .. }
                     | Self::Exit
                     | Self::Direct(
@@ -1679,7 +1708,28 @@ pub fn parse_compat_command(args: &[&str]) -> Option<CompatCommand> {
         ["toggle-special-workspace"] => Some(CompatCommand::ToggleSpecialWorkspace),
         ["move-to-special-workspace"] => Some(CompatCommand::MoveToSpecialWorkspace),
         ["toggle-fullscreen"] => Some(CompatCommand::ToggleFullscreen),
+        ["toggle-fake-fullscreen"] => Some(Direct(M::ToggleFakeFullscreen)),
+        ["inc-nmaster"] => Some(Direct(M::AdjustMasterCount { delta: 1 })),
+        ["dec-nmaster"] => Some(Direct(M::AdjustMasterCount { delta: -1 })),
+        ["master", "--count", raw] => {
+            if let Some(rest) = raw.strip_prefix('+') {
+                let d: i8 = rest.parse().ok()?;
+                (d > 0).then_some(Direct(M::AdjustMasterCount { delta: d }))
+            } else if raw.starts_with('-') {
+                let d: i8 = raw.parse().ok()?;
+                (d < 0).then_some(Direct(M::AdjustMasterCount { delta: d }))
+            } else {
+                let n: u8 = raw.parse().ok()?;
+                (1..=8)
+                    .contains(&n)
+                    .then_some(Direct(M::SetMasterCount { count: n }))
+            }
+        }
         ["toggle-maximize-edges" | "maximize-to-edges"] => Some(Direct(M::ToggleMaximizeEdges)),
+        ["close"] => Some(CompatCommand::CloseWindow { window: None }),
+        ["close", "--window", id] => Some(CompatCommand::CloseWindow {
+            window: Some(WindowId(id.strip_prefix("win-")?.parse().ok()?)),
+        }),
         ["close-all" | "close-workspace"] => Some(Direct(M::CloseAll)),
         ["toggle-minimized"] => Some(CompatCommand::ToggleMinimized),
         ["wm-disable-binding-mode", "--name", name] => Some(CompatCommand::DisableBindingMode {

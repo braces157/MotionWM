@@ -39,6 +39,9 @@ struct Opening {
     monitor: Option<usize>,
     /// How small it can get.
     minimum: Option<Receiver<Option<(i32, i32)>>>,
+    /// Early Tier 1 terminal ancestor captured at `EVENT_OBJECT_CREATE` before short-lived
+    /// App Execution Alias / CLI shim parents exit.
+    early_swallow: Option<WindowId>,
     /// Windows does not zoom it in, because the overlay is there.
     still: bool,
 }
@@ -150,6 +153,10 @@ impl LiveSession {
             });
         }
         let destination = decision.action.destination(source, model.monitor_count());
+        let effects = self.rules.effects(&win.identity);
+        let dpi = monitor
+            .and_then(|i| model.monitor_spec(i))
+            .map_or(96, |s| s.dpi);
         Some(match destination {
             Some((monitor, workspace)) => ManagerCommand::RouteWindow {
                 window,
@@ -168,7 +175,9 @@ impl LiveSession {
                     monitor
                         .and_then(|i| model.monitor_usable_rect(i))
                         .unwrap_or(win.rect),
+                    dpi,
                     decision.float_options(),
+                    effects,
                 ),
             },
         })
@@ -201,10 +210,23 @@ impl LiveSession {
             return;
         };
         let fingerprint = win.fingerprint;
-        let tile = self
-            .controller
-            .tile_for_new(command)
-            .filter(|_| !self.openings.odd.contains(&app_of(&win)));
+        let rule_effects = self.rules.effects(&win.identity);
+        let early_swallow = self.probe_early_swallow_terminal(
+            command,
+            fingerprint.pid,
+            &win.identity.process_name,
+            &rule_effects,
+        );
+        let tile = if let Some(term) = early_swallow {
+            focused_place(self.controller.model(), Some(term))
+        } else {
+            self.controller
+                .tile_for_new(command)
+                .filter(|_| !self.openings.odd.contains(&app_of(&win)))
+        };
+        if tile.is_none() && rule_effects.silent {
+            return;
+        }
         let moved = tile.filter(|&tile| {
             let placed = self.controller.backend_mut().set_bounds(fingerprint, tile);
             placed.is_ok()
@@ -219,6 +241,7 @@ impl LiveSession {
             moved: moved.map(|tile| (win.rect, tile)),
             monitor,
             minimum: tile.and_then(|_| ask_minimum_size(fingerprint)),
+            early_swallow,
             still: false,
         };
         if monitor.is_some_and(|m| self.cover_display(m, now_ns)) {
@@ -376,6 +399,14 @@ impl LiveSession {
         }
     }
 
+    /// Returns and clears any early Tier 1 terminal ancestor captured at `window_created`.
+    pub(super) fn take_early_swallow(&mut self, hwnd: isize) -> Option<WindowId> {
+        self.openings
+            .windows
+            .get_mut(&hwnd)
+            .and_then(|opening| opening.early_swallow.take())
+    }
+
     /// A window has shown up. Returns where it was before it got its tile, if that was a
     /// mistake.
     pub(super) fn opening_shows(&mut self, win: &DiscoveredWindow, now_ns: u64) -> Option<Rect> {
@@ -452,6 +483,12 @@ impl LiveSession {
             ManagerCommand::OpenWindow {
                 window, monitor, ..
             } => (window, monitor),
+            ManagerCommand::OpenSwallowing {
+                terminal, window, ..
+            } => (
+                window,
+                self.controller.model().window(terminal).map(|w| w.monitor),
+            ),
             ManagerCommand::RouteWindow {
                 window, monitor, ..
             }
@@ -562,7 +599,7 @@ mod tests {
 
     #[test]
     fn a_new_window_gets_its_tile_and_an_overlay_before_it_shows() {
-        let mut session = session("tile");
+        let (_turn, mut session) = session("tile");
         let area = session.area();
         let own = Rect::new(area.x + 200, area.y + 100, 420, 260);
         let first = App::new(own);
@@ -741,7 +778,7 @@ mod tests {
 
     #[test]
     fn the_overlay_does_not_wait_forever_for_a_window() {
-        let mut session = session("tile");
+        let (_turn, mut session) = session("tile");
         let area = session.area();
         let hidden = App::new(Rect::new(area.x + 200, area.y + 100, 420, 260));
         session.window_created(hidden.id(), session.now());
@@ -790,7 +827,7 @@ mod tests {
 
     #[test]
     fn a_window_that_nobody_gets_to_see_goes_back() {
-        let mut session = session("tile");
+        let (_turn, mut session) = session("tile");
         let area = session.area();
         let place = Rect::new(area.x + 200, area.y + 100, 420, 260);
         let hidden = App::new(place);
@@ -824,7 +861,7 @@ mod tests {
 
     #[test]
     fn a_window_that_shows_up_during_a_pause_opens_where_its_app_wants() {
-        let mut session = session("tile");
+        let (_turn, mut session) = session("tile");
         let area = session.area();
         let place = Rect::new(area.x + 200, area.y + 100, 420, 260);
         let app = App::new(place);
@@ -841,7 +878,7 @@ mod tests {
 
     #[test]
     fn how_small_a_window_can_get_only_counts_on_the_display_where_it_was_asked() {
-        let mut session = session("tile");
+        let (_turn, mut session) = session("tile");
         let area = session.area();
         let app = App::new(Rect::new(area.x + 200, area.y + 100, 420, 260));
         session.window_created(app.id(), session.now());
@@ -869,7 +906,7 @@ mod tests {
             },
         ];
         for leaves in leaves {
-            let mut session = session("tile");
+            let (_turn, mut session) = session("tile");
             let area = session.area();
             let place = Rect::new(area.x + 200, area.y + 100, 420, 260);
             let apps = [App::new(place), App::new(place)];
@@ -898,7 +935,7 @@ mod tests {
 
     #[test]
     fn a_window_that_turns_out_to_be_no_tile_goes_back() {
-        let mut session = session("tile");
+        let (_turn, mut session) = session("tile");
         let area = session.area();
         let place = Rect::new(area.x + 200, area.y + 100, 420, 260);
         let first = App::new(place);
@@ -921,7 +958,7 @@ mod tests {
     #[test]
     fn a_dialog_that_gets_its_owner_late_opens_in_its_own_size() {
         for is_centered in [false, true] {
-            let mut session = session("tile");
+            let (_turn, mut session) = session("tile");
             let area = session.area();
             let place = Rect::new(area.x + 200, area.y + 100, 420, 260);
             let (main, dialog) = (App::new(area), App::new(place));
@@ -968,7 +1005,7 @@ mod tests {
         assert!(is_deferred_opening_class("winuidesktopwin32windowclass"));
         assert!(!is_deferred_opening_class("Chrome_WidgetWin_1"));
 
-        let mut session = session("tile");
+        let (_turn, mut session) = session("tile");
         let area = session.area();
         let own = Rect::new(area.x + 200, area.y + 100, 420, 260);
         let first = App::new(own);
@@ -1037,7 +1074,7 @@ mod tests {
 
     #[test]
     fn switcher_cover_only_covers_displays_with_hidden_windows() {
-        let mut session = session("tile");
+        let (_turn, mut session) = session("tile");
         let area = session.area();
         let place = Rect::new(area.x + 200, area.y + 100, 420, 260);
         let first = App::new(place);
@@ -1093,6 +1130,7 @@ mod tests {
                 moved: Some((from, tile)),
                 monitor: Some(0),
                 minimum: None,
+                early_swallow: None,
                 still: false,
             };
             let moved = Rect::new(tile.x + 60, tile.y - 20, tile.width, tile.height);

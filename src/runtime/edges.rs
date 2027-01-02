@@ -270,8 +270,8 @@ mod tests {
     use crate::layout::Direction;
 
     /// Two tiles, and where the line between them is.
-    fn desk() -> (LiveSession, [App; 2], (i32, i32)) {
-        let mut session = session("tile");
+    fn desk() -> (Turn, LiveSession, [App; 2], (i32, i32)) {
+        let (turn, mut session) = session("tile");
         let area = session.area();
         let place = Rect::new(area.x + 200, area.y + 100, 420, 260);
         let apps = [(); 2].map(|()| App::normal(place));
@@ -280,7 +280,7 @@ mod tests {
         }
         session.turn_for(700);
         let line = apps[0].rect().right();
-        (session, apps, (line, area.y + 200))
+        (turn, session, apps, (line, area.y + 200))
     }
 
     impl LiveSession {
@@ -305,7 +305,7 @@ mod tests {
     /// The tile has another neighbor then, or none on this side.
     #[test]
     fn a_shortcut_ends_the_drag() {
-        let (mut session, apps, (line, y)) = desk();
+        let (_turn, mut session, apps, (line, y)) = desk();
         let mouse = |by: i32| {
             let at = (line + by, y);
             Some(Mouse { at, is_down: true })
@@ -329,7 +329,7 @@ mod tests {
 
     #[test]
     fn a_drag_ends_where_the_mouse_was_seen_last() {
-        let (mut session, apps, (line, y)) = desk();
+        let (_turn, mut session, apps, (line, y)) = desk();
         let mouse = |by: i32, is_down| {
             let at = (line + by, y);
             Some(Mouse { at, is_down })

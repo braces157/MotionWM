@@ -41,6 +41,8 @@ both | Win+Alt+F | column --fill | Maximize column across the display, and back
 both | Win+Alt+C | column --center | Column in the middle
 both | Win+Alt+T | column --tabbed | Tab or split the focused column
 both | Win+Alt+Enter | swap-master | Swap window with the master slot
+hyprland,tags | Win+Alt+I | inc-nmaster | Add one master slot
+hyprland,tags | Win+Alt+Shift+I | dec-nmaster | Remove one master slot
 both | Alt+Comma | focus --prev-monitor | Focus the previous monitor
 both | Alt+Period | focus --next-monitor | Focus the next monitor
 both | Alt+Shift+Comma | move --prev-monitor | Move the window to the previous monitor
@@ -87,6 +89,7 @@ both | Alt+Shift+M | move-to-scratchpad | Move the window to the scratchpad
 both | Win+Alt+Space | toggle-special-workspace | Show or hide the special overlay workspace
 both | Win+Alt+Shift+Space | move-to-special-workspace | Move the window to or from the special workspace
 both | Alt+Shift+F | toggle-fullscreen | Full screen, and back
+both | Win+Alt+Shift+F | toggle-fake-fullscreen | Fake fullscreen inside the tile, and back
 both | Alt+Shift+E | mode resize | Resize with the arrow keys
 both | Alt+Plus | resize --width step | Wider, one step (=/+ key without Shift)
 both | Alt+Minus | resize --width -step | Narrower, one step

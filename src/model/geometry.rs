@@ -54,55 +54,172 @@ impl AuthoritativeWorkspace {
                     |i, r| emit(tiles[i].id, r),
                 );
             }
-            LayoutMode::Grid => {
-                let cols = grid_columns(tiles.len());
-                let rows = tiles.len().div_ceil(cols);
+            LayoutMode::Grid => emit_grid(usable, gap, tiles, &mut emit),
+            LayoutMode::VerticalGrid => {
+                let rows = grid_columns(tiles.len());
+                let cols = tiles.len().div_ceil(rows);
                 partition(
                     usable,
                     gap,
-                    SplitAxis::Vertical,
-                    rows,
+                    SplitAxis::Horizontal,
+                    cols,
                     |_| 1,
-                    |row, area| {
-                        let start = row * cols;
-                        let row = &tiles[start..(start + cols).min(tiles.len())];
+                    |col, area| {
+                        let start = col * rows;
+                        let col = &tiles[start..(start + rows).min(tiles.len())];
                         partition(
                             area,
                             gap,
-                            SplitAxis::Horizontal,
-                            row.len(),
-                            |i| row[i].weight,
-                            |i, r| emit(row[i].id, r),
+                            SplitAxis::Vertical,
+                            col.len(),
+                            |i| col[i].weight,
+                            |i, r| emit(col[i].id, r),
                         );
                     },
                 );
             }
-            LayoutMode::Deck => {
-                let (main, deck) =
-                    split_rect(usable, SplitAxis::Horizontal, self.main_ratio_bps, gap);
-                emit(tiles[0].id, main);
-                if let Some(active) = self.deck_active() {
-                    emit(active, deck);
+            LayoutMode::Tgmix => {
+                if tiles.len() <= 3 {
+                    emit_master_stack(
+                        usable,
+                        gap,
+                        SplitAxis::Horizontal,
+                        true,
+                        self.main_ratio_bps,
+                        self.master_count(),
+                        tiles,
+                        &mut emit,
+                    );
+                } else {
+                    emit_grid(usable, gap, tiles, &mut emit);
                 }
             }
-            _ => {
-                let (main, stack) = match self.mode {
-                    LayoutMode::RightMainVerticalStack | LayoutMode::BottomMainHorizontalStack => {
-                        let (stack, main) =
-                            split_rect(usable, axis, 10_000 - self.main_ratio_bps, gap);
-                        (main, stack)
+            LayoutMode::CenterTile => {
+                let m = self.master_count().min(tiles.len());
+                let masters = &tiles[..m];
+                let stack = &tiles[m..];
+                if stack.is_empty() {
+                    partition(
+                        usable,
+                        gap,
+                        SplitAxis::Vertical,
+                        masters.len(),
+                        |i| masters[i].weight,
+                        |i, r| emit(masters[i].id, r),
+                    );
+                } else if stack.len() == 1 {
+                    let (main, right) =
+                        split_rect(usable, SplitAxis::Horizontal, self.main_ratio_bps, gap);
+                    partition(
+                        main,
+                        gap,
+                        SplitAxis::Vertical,
+                        masters.len(),
+                        |i| masters[i].weight,
+                        |i, r| emit(masters[i].id, r),
+                    );
+                    emit(stack[0].id, right);
+                } else {
+                    let (left_rect, center_rect, right_rect) =
+                        center_tile_rects(usable, self.main_ratio_bps, gap);
+                    let left_count = stack.len() / 2;
+                    let left = &stack[..left_count];
+                    let right = &stack[left_count..];
+                    // Emit in `equal_tiles` slice order (masters, then left stack, then right
+                    // stack) so slot indices stay aligned with `equal_tiles` for swap/drag.
+                    partition(
+                        center_rect,
+                        gap,
+                        SplitAxis::Vertical,
+                        masters.len(),
+                        |i| masters[i].weight,
+                        |i, r| emit(masters[i].id, r),
+                    );
+                    partition(
+                        left_rect,
+                        gap,
+                        SplitAxis::Vertical,
+                        left.len(),
+                        |i| left[i].weight,
+                        |i, r| emit(left[i].id, r),
+                    );
+                    partition(
+                        right_rect,
+                        gap,
+                        SplitAxis::Vertical,
+                        right.len(),
+                        |i| right[i].weight,
+                        |i, r| emit(right[i].id, r),
+                    );
+                }
+            }
+            LayoutMode::Spiral => {
+                let mut rem = usable;
+                for (i, tile) in tiles.iter().enumerate().take(tiles.len() - 1) {
+                    let ratio = if i == 0 {
+                        self.main_ratio_bps
+                    } else {
+                        spiral_split_ratio_bps(tile.weight)
+                    };
+                    let (tile_rect, next_rem) = match i % 4 {
+                        0 => split_rect(rem, SplitAxis::Horizontal, ratio, gap),
+                        1 => split_rect(rem, SplitAxis::Vertical, ratio, gap),
+                        2 => {
+                            let (first, second) =
+                                split_rect(rem, SplitAxis::Horizontal, 10_000 - ratio, gap);
+                            (second, first)
+                        }
+                        _ => {
+                            let (first, second) =
+                                split_rect(rem, SplitAxis::Vertical, 10_000 - ratio, gap);
+                            (second, first)
+                        }
+                    };
+                    emit(tile.id, tile_rect);
+                    rem = next_rem;
+                }
+                emit(tiles[tiles.len() - 1].id, rem);
+            }
+            mode if mode.is_deck() => {
+                let m = self.master_count().min(tiles.len());
+                if tiles.len() <= m {
+                    partition(
+                        usable,
+                        gap,
+                        axis.toggled(),
+                        tiles.len(),
+                        |i| tiles[i].weight,
+                        |i, r| emit(tiles[i].id, r),
+                    );
+                } else {
+                    let (main, deck) = split_rect(usable, axis, self.main_ratio_bps, gap);
+                    partition(
+                        main,
+                        gap,
+                        axis.toggled(),
+                        m,
+                        |i| tiles[i].weight,
+                        |i, r| emit(tiles[i].id, r),
+                    );
+                    if let Some(active) = self.deck_active() {
+                        emit(active, deck);
                     }
-                    _ => split_rect(usable, axis, self.main_ratio_bps, gap),
-                };
-                emit(tiles[0].id, main);
-                let rest = &tiles[1..];
-                partition(
-                    stack,
+                }
+            }
+            mode => {
+                let main_first = !matches!(
+                    mode,
+                    LayoutMode::RightMainVerticalStack | LayoutMode::BottomMainHorizontalStack
+                );
+                emit_master_stack(
+                    usable,
                     gap,
-                    axis.toggled(),
-                    rest.len(),
-                    |i| rest[i].weight,
-                    |i, r| emit(rest[i].id, r),
+                    axis,
+                    main_first,
+                    self.main_ratio_bps,
+                    self.master_count(),
+                    tiles,
+                    &mut emit,
                 );
             }
         }
@@ -288,8 +405,30 @@ impl WorkspaceModel {
         };
         match tiled_resize_target(ws, index, axis) {
             Some(TiledResizeTarget::MainRatio) => {
-                let effective_gap = if gap > 0 && span > gap + 2 { gap } else { 0 };
-                (span - effective_gap).max(1)
+                let gap_count: i32 = if ws.mode == LayoutMode::CenterTile
+                    && ws.equal_tiles.len() >= ws.master_count() + 2
+                {
+                    2
+                } else {
+                    1
+                };
+                let effective_gap =
+                    if gap > 0 && span > gap_count.saturating_mul(gap) + gap_count + 1 {
+                        gap
+                    } else {
+                        0
+                    };
+                (span - gap_count.saturating_mul(effective_gap)).max(1)
+            }
+            Some(TiledResizeTarget::SpiralSplit { split_index, .. }) => {
+                let rem = spiral_remaining_area(ws, area, gap, split_index);
+                let rem_span = span_on_axis(rem, axis);
+                let effective_gap = if gap > 0 && rem_span > gap + 2 {
+                    gap
+                } else {
+                    0
+                };
+                (rem_span - effective_gap).max(1)
             }
             Some(TiledResizeTarget::Weights(range)) => {
                 let n = range.len();
@@ -344,12 +483,29 @@ impl WorkspaceModel {
                 resize_weights_bps(&mut ws.equal_tiles[range], offset, delta_bps);
             }
             TiledResizeTarget::MainRatio => {
-                let sign = if index == 0 { 1 } else { -1 };
-                let delta = sign * i64::from(delta_bps);
+                let delta = if is_center_tile_side(ws, index) {
+                    // Growing a side column by +delta in 3-column CenterTile takes 2*delta from center.
+                    -2 * i64::from(delta_bps)
+                } else {
+                    let sign = if is_main_slot(ws, index) { 1 } else { -1 };
+                    sign * i64::from(delta_bps)
+                };
                 ws.main_ratio_bps = (i64::from(ws.main_ratio_bps) + delta).clamp(
                     i64::from(MIN_SPLIT_RATIO_BPS),
                     i64::from(MAX_SPLIT_RATIO_BPS),
                 ) as u16;
+            }
+            TiledResizeTarget::SpiralSplit {
+                split_index,
+                is_first_side,
+            } => {
+                let current_ratio = spiral_split_ratio_bps(ws.equal_tiles[split_index].weight);
+                let sign = if is_first_side { 1 } else { -1 };
+                let next_ratio = (i64::from(current_ratio) + sign * i64::from(delta_bps)).clamp(
+                    i64::from(MIN_SPLIT_RATIO_BPS),
+                    i64::from(MAX_SPLIT_RATIO_BPS),
+                ) as u16;
+                ws.equal_tiles[split_index].weight = spiral_weight_for_ratio_bps(next_ratio);
             }
         }
 
@@ -495,10 +651,51 @@ impl WorkspaceModel {
                 ws.dwindle.resize_bps(axis, next - i32::from(current))?;
             }
             TiledResizeTarget::MainRatio => {
-                let current = if index == 0 {
-                    ws.main_ratio_bps
+                if is_center_tile_side(ws, index) {
+                    let current_side = (10_000i32 - i32::from(ws.main_ratio_bps)) / 2;
+                    let min_side = (10_000 - i32::from(MAX_SPLIT_RATIO_BPS)) / 2;
+                    let max_side = (10_000 - i32::from(MIN_SPLIT_RATIO_BPS)) / 2;
+                    let resolved = resolve_bps(presets, min_side, max_side);
+                    let Some(next_side) = next_preset_value(current_side, &resolved, reverse, 2)
+                    else {
+                        return Ok(());
+                    };
+                    ws.main_ratio_bps = (10_000 - 2 * next_side).clamp(
+                        i32::from(MIN_SPLIT_RATIO_BPS),
+                        i32::from(MAX_SPLIT_RATIO_BPS),
+                    ) as u16;
                 } else {
-                    10_000u16.saturating_sub(ws.main_ratio_bps)
+                    let in_main = is_main_slot(ws, index);
+                    let current = if in_main {
+                        ws.main_ratio_bps
+                    } else {
+                        10_000u16.saturating_sub(ws.main_ratio_bps)
+                    };
+                    let resolved = resolve_bps(
+                        presets,
+                        i32::from(MIN_SPLIT_RATIO_BPS),
+                        i32::from(MAX_SPLIT_RATIO_BPS),
+                    );
+                    let Some(next) = next_preset_value(i32::from(current), &resolved, reverse, 2)
+                    else {
+                        return Ok(());
+                    };
+                    let ratio = if in_main { next } else { 10_000 - next };
+                    ws.main_ratio_bps = ratio.clamp(
+                        i32::from(MIN_SPLIT_RATIO_BPS),
+                        i32::from(MAX_SPLIT_RATIO_BPS),
+                    ) as u16;
+                }
+            }
+            TiledResizeTarget::SpiralSplit {
+                split_index,
+                is_first_side,
+            } => {
+                let ratio = spiral_split_ratio_bps(ws.equal_tiles[split_index].weight);
+                let current = if is_first_side {
+                    ratio
+                } else {
+                    10_000u16.saturating_sub(ratio)
                 };
                 let resolved = resolve_bps(
                     presets,
@@ -509,11 +706,11 @@ impl WorkspaceModel {
                 else {
                     return Ok(());
                 };
-                let ratio = if index == 0 { next } else { 10_000 - next };
-                ws.main_ratio_bps = ratio.clamp(
+                let next_ratio = if is_first_side { next } else { 10_000 - next }.clamp(
                     i32::from(MIN_SPLIT_RATIO_BPS),
                     i32::from(MAX_SPLIT_RATIO_BPS),
                 ) as u16;
+                ws.equal_tiles[split_index].weight = spiral_weight_for_ratio_bps(next_ratio);
             }
             TiledResizeTarget::Weights(range) => {
                 let offset = index - range.start;
@@ -902,9 +1099,208 @@ pub(super) fn grid_columns(count: usize) -> usize {
     root + usize::from(root * root < count)
 }
 
+fn emit_grid(usable: Rect, gap: i32, tiles: &[EqualTile], emit: &mut impl FnMut(WindowId, Rect)) {
+    let cols = grid_columns(tiles.len());
+    let rows = tiles.len().div_ceil(cols);
+    partition(
+        usable,
+        gap,
+        SplitAxis::Vertical,
+        rows,
+        |_| 1,
+        |row, area| {
+            let start = row * cols;
+            let row = &tiles[start..(start + cols).min(tiles.len())];
+            partition(
+                area,
+                gap,
+                SplitAxis::Horizontal,
+                row.len(),
+                |i| row[i].weight,
+                |i, r| emit(row[i].id, r),
+            );
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_master_stack(
+    usable: Rect,
+    gap: i32,
+    axis: SplitAxis,
+    main_first: bool,
+    main_ratio_bps: u16,
+    master_count: usize,
+    tiles: &[EqualTile],
+    emit: &mut impl FnMut(WindowId, Rect),
+) {
+    let m = master_count.min(tiles.len());
+    if tiles.len() <= m {
+        partition(
+            usable,
+            gap,
+            axis.toggled(),
+            tiles.len(),
+            |i| tiles[i].weight,
+            |i, r| emit(tiles[i].id, r),
+        );
+        return;
+    }
+    let (main, stack) = if main_first {
+        split_rect(usable, axis, main_ratio_bps, gap)
+    } else {
+        let (stack, main) = split_rect(usable, axis, 10_000 - main_ratio_bps, gap);
+        (main, stack)
+    };
+    partition(
+        main,
+        gap,
+        axis.toggled(),
+        m,
+        |i| tiles[i].weight,
+        |i, r| emit(tiles[i].id, r),
+    );
+    let rest = &tiles[m..];
+    partition(
+        stack,
+        gap,
+        axis.toggled(),
+        rest.len(),
+        |i| rest[i].weight,
+        |i, r| emit(rest[i].id, r),
+    );
+}
+
+pub(super) fn center_tile_rects(usable: Rect, ratio_bps: u16, gap: i32) -> (Rect, Rect, Rect) {
+    let effective_gap = if gap > 0 && usable.width > gap.saturating_mul(2).saturating_add(3) {
+        gap
+    } else {
+        0
+    };
+    let total_avail = (usable.width - 2 * effective_gap).max(0);
+    if total_avail < 3 {
+        let cw = total_avail.min(1);
+        let rw = (total_avail - cw).min(1);
+        let lw = total_avail - cw - rw;
+        return (
+            Rect::new(usable.x, usable.y, lw, usable.height),
+            Rect::new(usable.x.saturating_add(lw), usable.y, cw, usable.height),
+            Rect::new(
+                usable.x.saturating_add(lw + cw),
+                usable.y,
+                rw,
+                usable.height,
+            ),
+        );
+    }
+    let center_w = ((i64::from(total_avail) * i64::from(ratio_bps) + 5_000) / 10_000)
+        .clamp(1, i64::from(total_avail - 2)) as i32;
+    let rem = total_avail - center_w;
+    let left_w = rem / 2;
+    let right_w = rem - left_w;
+    let left_rect = Rect::new(usable.x, usable.y, left_w, usable.height);
+    let center_x = usable
+        .x
+        .saturating_add(left_w)
+        .saturating_add(effective_gap);
+    let center_rect = Rect::new(center_x, usable.y, center_w, usable.height);
+    let right_x = center_x
+        .saturating_add(center_w)
+        .saturating_add(effective_gap);
+    let right_rect = Rect::new(right_x, usable.y, right_w, usable.height);
+    (left_rect, center_rect, right_rect)
+}
+
+pub(super) fn center_tile_group(
+    count: usize,
+    master_count: usize,
+    index: usize,
+) -> std::ops::Range<usize> {
+    let m = master_count.min(count);
+    if index < m {
+        0..m
+    } else {
+        let stack_len = count - m;
+        if stack_len == 1 {
+            m..count
+        } else {
+            let left_count = stack_len / 2;
+            let split = m + left_count;
+            if index < split {
+                m..split
+            } else {
+                split..count
+            }
+        }
+    }
+}
+
+fn is_main_slot(ws: &AuthoritativeWorkspace, index: usize) -> bool {
+    if ws.mode == LayoutMode::Spiral {
+        index == 0
+    } else {
+        index < ws.master_count().min(ws.equal_tiles.len())
+    }
+}
+
+fn is_center_tile_side(ws: &AuthoritativeWorkspace, index: usize) -> bool {
+    ws.mode == LayoutMode::CenterTile
+        && ws.equal_tiles.len() >= ws.master_count() + 2
+        && !is_main_slot(ws, index)
+}
+
+fn spiral_split_ratio_bps(weight: u32) -> u16 {
+    ((u64::from(weight) * 10_000) / (u64::from(weight) + u64::from(DEFAULT_TILE_WEIGHT))).clamp(
+        u64::from(MIN_SPLIT_RATIO_BPS),
+        u64::from(MAX_SPLIT_RATIO_BPS),
+    ) as u16
+}
+
+fn spiral_weight_for_ratio_bps(ratio_bps: u16) -> u32 {
+    let r = u64::from(ratio_bps.clamp(MIN_SPLIT_RATIO_BPS, MAX_SPLIT_RATIO_BPS));
+    let denom = 10_000 - r;
+    let w = (u64::from(DEFAULT_TILE_WEIGHT) * r + denom / 2) / denom;
+    (w as u32).max(MIN_TILE_WEIGHT)
+}
+
+fn spiral_remaining_area(
+    ws: &AuthoritativeWorkspace,
+    usable: Rect,
+    gap: i32,
+    split_index: usize,
+) -> Rect {
+    let mut rem = usable;
+    let limit = split_index.min(ws.equal_tiles.len().saturating_sub(1));
+    for i in 0..limit {
+        let ratio = if i == 0 {
+            ws.main_ratio_bps
+        } else {
+            spiral_split_ratio_bps(ws.equal_tiles[i].weight)
+        };
+        let (_, next_rem) = match i % 4 {
+            0 => split_rect(rem, SplitAxis::Horizontal, ratio, gap),
+            1 => split_rect(rem, SplitAxis::Vertical, ratio, gap),
+            2 => {
+                let (first, second) = split_rect(rem, SplitAxis::Horizontal, 10_000 - ratio, gap);
+                (second, first)
+            }
+            _ => {
+                let (first, second) = split_rect(rem, SplitAxis::Vertical, 10_000 - ratio, gap);
+                (second, first)
+            }
+        };
+        rem = next_rem;
+    }
+    rem
+}
+
 enum TiledResizeTarget {
     Dwindle,
     MainRatio,
+    SpiralSplit {
+        split_index: usize,
+        is_first_side: bool,
+    },
     Weights(std::ops::Range<usize>),
 }
 
@@ -966,16 +1362,108 @@ fn tiled_resize_target(
             let start = index / cols * cols;
             TiledResizeTarget::Weights(start..(start + cols).min(count))
         }
-        LayoutMode::Deck if split == SplitAxis::Horizontal => TiledResizeTarget::MainRatio,
+        LayoutMode::VerticalGrid if axis == ResizeAxis::Height => {
+            let rows = grid_columns(count);
+            let start = index / rows * rows;
+            TiledResizeTarget::Weights(start..(start + rows).min(count))
+        }
+        LayoutMode::Tgmix if count >= 4 => {
+            if axis == ResizeAxis::Width {
+                let cols = grid_columns(count);
+                let start = index / cols * cols;
+                TiledResizeTarget::Weights(start..(start + cols).min(count))
+            } else {
+                return None;
+            }
+        }
+        LayoutMode::CenterTile => {
+            let m = ws.master_count().min(count);
+            match axis {
+                ResizeAxis::Width if count > m => TiledResizeTarget::MainRatio,
+                ResizeAxis::Height => {
+                    TiledResizeTarget::Weights(center_tile_group(count, m, index))
+                }
+                _ => return None,
+            }
+        }
+        LayoutMode::Spiral => {
+            if index == 0 || count == 2 {
+                if axis == ResizeAxis::Width {
+                    TiledResizeTarget::MainRatio
+                } else {
+                    return None;
+                }
+            } else if index < count - 1 {
+                let own_axis = if index % 2 == 0 {
+                    SplitAxis::Horizontal
+                } else {
+                    SplitAxis::Vertical
+                };
+                if split == own_axis {
+                    TiledResizeTarget::SpiralSplit {
+                        split_index: index,
+                        is_first_side: true,
+                    }
+                } else if index == 1 && split == SplitAxis::Horizontal {
+                    TiledResizeTarget::MainRatio
+                } else {
+                    return None;
+                }
+            } else {
+                let parent_axis = if (index - 1) % 2 == 0 {
+                    SplitAxis::Horizontal
+                } else {
+                    SplitAxis::Vertical
+                };
+                if split == parent_axis {
+                    TiledResizeTarget::SpiralSplit {
+                        split_index: index - 1,
+                        is_first_side: false,
+                    }
+                } else {
+                    return None;
+                }
+            }
+        }
         LayoutMode::EqualColumns
         | LayoutMode::Rows
         | LayoutMode::Grid
-        | LayoutMode::Deck
+        | LayoutMode::VerticalGrid
         | LayoutMode::Monocle => {
             return None;
         }
-        _ if split == ws.mode.axis() => TiledResizeTarget::MainRatio,
-        _ => TiledResizeTarget::Weights(1..count),
+        mode if mode.is_deck() => {
+            let m = ws.master_count().min(count);
+            if count <= m {
+                if split == mode.axis().toggled() {
+                    TiledResizeTarget::Weights(0..count)
+                } else {
+                    return None;
+                }
+            } else if split == mode.axis() {
+                TiledResizeTarget::MainRatio
+            } else if index < m {
+                TiledResizeTarget::Weights(0..m)
+            } else {
+                return None;
+            }
+        }
+        mode => {
+            let m = ws.master_count().min(count);
+            if count <= m {
+                if split == mode.axis().toggled() {
+                    TiledResizeTarget::Weights(0..count)
+                } else {
+                    return None;
+                }
+            } else if split == mode.axis() {
+                TiledResizeTarget::MainRatio
+            } else if index < m {
+                TiledResizeTarget::Weights(0..m)
+            } else {
+                TiledResizeTarget::Weights(m..count)
+            }
+        }
     };
     if let TiledResizeTarget::Weights(range) = &target
         && (range.len() < 2 || !range.contains(&index))

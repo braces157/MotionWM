@@ -2,10 +2,16 @@ use super::*;
 use crate::config::{LayoutSection, LayoutStyle, MotionConfig, TagRule, WorkspaceProfile};
 use crate::layout::scale_logical_px;
 
+const fn default_preset_nmaster() -> u8 {
+    crate::config::DEFAULT_NMASTER
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct LayoutPreset {
     mode: LayoutMode,
     main_ratio_bps: u16,
+    #[serde(default = "default_preset_nmaster")]
+    nmaster: u8,
     tiles: Vec<EqualTile>,
     tree: DwindleTree,
 }
@@ -58,6 +64,36 @@ impl MonitorOptions {
         self.layout.deck_tabs
     }
 
+    pub(super) fn default_nmaster_for(&self, i: usize) -> u8 {
+        let tag_rule = self.is_tags().then(|| self.tag_rule(i)).flatten();
+        let profile = self.profile(i);
+        tag_rule
+            .and_then(|t| t.nmaster)
+            .or_else(|| profile.and_then(|p| p.nmaster))
+            .unwrap_or(self.layout.default_nmaster)
+            .clamp(1, 8)
+    }
+
+    pub(super) fn default_mfact_bps_for(&self, i: usize) -> u16 {
+        let tag_rule = self.is_tags().then(|| self.tag_rule(i)).flatten();
+        let profile = self.profile(i);
+        let pct = tag_rule
+            .and_then(|t| t.mfact)
+            .or_else(|| profile.and_then(|p| p.mfact))
+            .unwrap_or(self.layout.default_mfact)
+            .clamp(10, 90);
+        u16::from(pct) * 100
+    }
+
+    pub(super) fn new_is_master_for(&self, i: usize) -> bool {
+        let tag_rule = self.is_tags().then(|| self.tag_rule(i)).flatten();
+        let profile = self.profile(i);
+        tag_rule
+            .and_then(|t| t.new_is_master)
+            .or_else(|| profile.and_then(|p| p.new_is_master))
+            .unwrap_or(self.layout.new_is_master)
+    }
+
     /// The axis of the strips on a display, unless a workspace has another one.
     pub(super) fn axis(&self, spec: &MonitorSpec) -> SplitAxis {
         self.layout.scrolling_direction.axis(spec.monitor_rect)
@@ -95,18 +131,20 @@ impl MonitorOptions {
 
 impl AuthoritativeMonitor {
     pub(super) fn has_tab_bars(&self, ws: &AuthoritativeWorkspace) -> bool {
+        let m = ws.master_count();
         self.options.tabs
             && (!ws.stacks.is_empty()
                 || (self.options.layout.deck_tabs
-                    && ws.mode == LayoutMode::Deck
-                    && ws.equal_tiles.len() >= 3))
+                    && ws.mode.is_deck()
+                    && ws.equal_tiles.len() >= m + 2))
     }
 
     pub(super) fn tab_height(&self, ws: &AuthoritativeWorkspace, id: WindowId) -> i32 {
+        let m = ws.master_count();
         let is_deck_card = self.options.layout.deck_tabs
-            && ws.mode == LayoutMode::Deck
-            && ws.equal_tiles.len() >= 3
-            && ws.equal_tiles[1..].iter().any(|t| t.id == id);
+            && ws.mode.is_deck()
+            && ws.equal_tiles.len() >= m + 2
+            && ws.equal_tiles[m..].iter().any(|t| t.id == id);
         if self.options.tabs && (ws.stacks.iter().any(|s| s[0] == id) || is_deck_card) {
             let logical = match self.options.stack_bar_height {
                 0 => 26,
@@ -252,11 +290,14 @@ impl WorkspaceModel {
             1
         };
         let most = layout.max_workspaces_per_monitor;
+        let prev_ws_lens: Vec<usize> = self.monitors.iter().map(|m| m.workspaces.len()).collect();
         self.configure_workspaces(stay, most, layout.common_mode(), &layout.modes());
         for monitor in 0..self.monitor_count() {
+            let prev_len = prev_ws_lens.get(monitor).copied().unwrap_or(0);
             for number in 1..=self.open_workspace_count(monitor) as u8 {
                 let mode = layout.mode_for_workspace(number);
-                if previous.is_none_or(|old| old.mode_for_workspace(number) != mode) {
+                let is_new = usize::from(number - 1) >= prev_len;
+                if is_new || previous.is_none_or(|old| old.mode_for_workspace(number) != mode) {
                     self.reset_layout(monitor, number);
                 }
             }
@@ -306,6 +347,10 @@ impl WorkspaceModel {
                 let tag_mode_changed = both_tags
                     && mon.options.tag_rule(i).and_then(|t| t.mode)
                         != old_options.tag_rule(i).and_then(|t| t.mode);
+                let new_nmaster = mon.options.default_nmaster_for(i);
+                let nmaster_changed = new_nmaster != old_options.default_nmaster_for(i);
+                let new_mfact = mon.options.default_mfact_bps_for(i);
+                let mfact_changed = new_mfact != old_options.default_mfact_bps_for(i);
                 let ws = &mut mon.workspaces[i];
                 if tag_mode_changed {
                     ws.layout_source = LayoutSource::Default;
@@ -316,6 +361,12 @@ impl WorkspaceModel {
                     || old_options.mode_override(i).is_some()
                 {
                     ws.apply_default(mode);
+                }
+                if nmaster_changed {
+                    ws.nmaster = new_nmaster;
+                }
+                if mfact_changed {
+                    ws.main_ratio_bps = new_mfact;
                 }
             }
             if let Some((saved_idx, mode)) = mon
@@ -329,6 +380,10 @@ impl WorkspaceModel {
                         != old_options.tag_rule(saved_idx).and_then(|t| t.mode);
                 let has_override = mon.options.mode_override(saved_idx).is_some()
                     || old_options.mode_override(saved_idx).is_some();
+                let new_nmaster = mon.options.default_nmaster_for(saved_idx);
+                let nmaster_changed = new_nmaster != old_options.default_nmaster_for(saved_idx);
+                let new_mfact = mon.options.default_mfact_bps_for(saved_idx);
+                let mfact_changed = new_mfact != old_options.default_mfact_bps_for(saved_idx);
                 if let Some(ref mut ts) = mon.tag_state
                     && let Some((_, ref mut saved_ws)) = ts.saved_primary
                 {
@@ -339,6 +394,12 @@ impl WorkspaceModel {
                         saved_ws.mode = mode;
                     } else if has_override {
                         saved_ws.apply_default(mode);
+                    }
+                    if nmaster_changed {
+                        saved_ws.nmaster = new_nmaster;
+                    }
+                    if mfact_changed {
+                        saved_ws.main_ratio_bps = new_mfact;
                     }
                 }
             }
@@ -426,6 +487,7 @@ impl WorkspaceModel {
         ws.preset = Some(LayoutPreset {
             mode: ws.mode,
             main_ratio_bps: ws.main_ratio_bps,
+            nmaster: ws.nmaster.clamp(1, 8),
             tiles: ws.equal_tiles.clone(),
             tree: ws.dwindle.clone(),
         });
@@ -462,6 +524,7 @@ impl WorkspaceModel {
         ws.main_ratio_bps = p
             .main_ratio_bps
             .clamp(MIN_SPLIT_RATIO_BPS, MAX_SPLIT_RATIO_BPS);
+        ws.nmaster = p.nmaster.clamp(1, 8);
         ws.set_manual(p.mode);
         if applied_tiles {
             if ws.scrolls() {

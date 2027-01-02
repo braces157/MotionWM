@@ -206,9 +206,10 @@ impl WorkspaceModel {
             };
             ws
         };
-        if ws.mode == LayoutMode::Deck
-            && ws.equal_tiles.len() >= 3
-            && ws.equal_tiles[1..].iter().any(|t| t.id == id)
+        let m = ws.master_count();
+        if ws.mode.is_deck()
+            && ws.equal_tiles.len() >= m + 2
+            && ws.equal_tiles[m..].iter().any(|t| t.id == id)
         {
             return ws.deck_members().unwrap_or_default();
         }
@@ -342,8 +343,9 @@ impl WorkspaceModel {
             let mon = &self.monitors[self.focused_monitor];
             &mon.workspaces[mon.active_workspace]
         };
-        if ws.mode == LayoutMode::Deck && ws.fullscreen.is_none() && ws.equal_tiles.len() >= 3 {
-            let deck = &ws.equal_tiles[1..];
+        let m = ws.master_count();
+        if ws.mode.is_deck() && ws.fullscreen.is_none() && ws.equal_tiles.len() >= m + 2 {
+            let deck = &ws.equal_tiles[m..];
             let cur = ws
                 .deck_active()
                 .and_then(|active| deck.iter().position(|t| t.id == active))
@@ -412,11 +414,15 @@ impl WorkspaceModel {
         let m = &mut self.monitors[index];
         let i = usize::from(workspace - 1);
         let mode = m.default_mode_for(i);
+        let nmaster = m.options.default_nmaster_for(i);
+        let main_ratio_bps = m.options.default_mfact_bps_for(i);
         let ws = &mut m.workspaces[i];
         ws.layout_source = LayoutSource::Default;
         ws.preselect = None;
         ws.pre_monocle = None;
         ws.mode = mode;
+        ws.nmaster = nmaster;
+        ws.main_ratio_bps = main_ratio_bps;
         if let Some(ref mut ts) = m.tag_state
             && let Some((saved_idx, ref mut saved_ws)) = ts.saved_primary
             && saved_idx == i
@@ -425,6 +431,8 @@ impl WorkspaceModel {
             saved_ws.preselect = None;
             saved_ws.pre_monocle = None;
             saved_ws.mode = mode;
+            saved_ws.nmaster = nmaster;
+            saved_ws.main_ratio_bps = main_ratio_bps;
         }
     }
 

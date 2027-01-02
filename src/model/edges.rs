@@ -25,6 +25,7 @@ impl AuthoritativeWorkspace {
         let Some(index) = self.index_of(window) else {
             return false;
         };
+        let m = self.master_count().min(count);
         let row = match self.mode {
             LayoutMode::Dwindle => return self.dwindle.put_line(line, area, gap),
             LayoutMode::Scrolling if axis == self.axis() => {
@@ -37,26 +38,151 @@ impl AuthoritativeWorkspace {
                 let start = index / columns * columns;
                 start..(start + columns).min(count)
             }
-            LayoutMode::Deck if axis != SplitAxis::Horizontal => return false,
+            LayoutMode::VerticalGrid if axis == SplitAxis::Vertical => {
+                let rows = geometry::grid_columns(count);
+                let start = index / rows * rows;
+                start..(start + rows).min(count)
+            }
+            LayoutMode::Tgmix if count >= 4 => {
+                if axis == SplitAxis::Horizontal {
+                    let columns = geometry::grid_columns(count);
+                    let start = index / columns * columns;
+                    start..(start + columns).min(count)
+                } else {
+                    return false;
+                }
+            }
+            LayoutMode::Spiral => {
+                if count >= 2 && axis == SplitAxis::Horizontal {
+                    if index == 0 && at_end {
+                        self.main_ratio_bps = ratio_at(
+                            area,
+                            SplitAxis::Horizontal,
+                            self.main_ratio_bps,
+                            gap,
+                            (true, to),
+                        );
+                        return true;
+                    }
+                    if count == 2 && index == 1 && !at_end {
+                        self.main_ratio_bps = ratio_at(
+                            area,
+                            SplitAxis::Horizontal,
+                            self.main_ratio_bps,
+                            gap,
+                            (false, to),
+                        );
+                        return true;
+                    }
+                }
+                return false;
+            }
+            LayoutMode::CenterTile => {
+                if count <= m {
+                    if axis == SplitAxis::Vertical {
+                        0..count
+                    } else {
+                        return false;
+                    }
+                } else if axis == SplitAxis::Vertical {
+                    geometry::center_tile_group(count, m, index)
+                } else if count == m + 1 {
+                    if (index < m && at_end) || (index == m && !at_end) {
+                        self.main_ratio_bps = ratio_at(
+                            area,
+                            SplitAxis::Horizontal,
+                            self.main_ratio_bps,
+                            gap,
+                            (index < m, to),
+                        );
+                        return true;
+                    }
+                    return false;
+                } else {
+                    let effective_gap =
+                        if gap > 0 && area.width > gap.saturating_mul(2).saturating_add(3) {
+                            gap
+                        } else {
+                            0
+                        };
+                    let total_avail = area.width - 2 * effective_gap;
+                    if total_avail < 3 {
+                        return false;
+                    }
+                    let split = m + (count - m) / 2;
+                    let new_side_w = if index >= m && index < split && at_end {
+                        i64::from(to) - i64::from(area.x)
+                    } else if index < m && !at_end {
+                        i64::from(to) - i64::from(effective_gap) - i64::from(area.x)
+                    } else if index < m && at_end {
+                        i64::from(area.right()) - (i64::from(to) + i64::from(effective_gap))
+                    } else if index >= split && !at_end {
+                        i64::from(area.right()) - i64::from(to)
+                    } else {
+                        return false;
+                    };
+                    let total_avail_i64 = i64::from(total_avail);
+                    let new_center_w =
+                        (total_avail_i64 - 2 * new_side_w).clamp(1, total_avail_i64 - 2);
+                    let bps = (new_center_w * 10_000 + total_avail_i64 / 2) / total_avail_i64;
+                    self.main_ratio_bps =
+                        (bps as u16).clamp(MIN_SPLIT_RATIO_BPS, MAX_SPLIT_RATIO_BPS);
+                    return true;
+                }
+            }
             LayoutMode::EqualColumns
             | LayoutMode::Rows
             | LayoutMode::Grid
+            | LayoutMode::VerticalGrid
             | LayoutMode::Monocle => return false,
-            // The line between the main tile and all others.
-            mode if axis == mode.axis() => {
-                let main_first = !matches!(
-                    mode,
-                    LayoutMode::RightMainVerticalStack | LayoutMode::BottomMainHorizontalStack
-                );
-                if count < 2 || at_end != ((index == 0) == main_first) {
+            mode if mode.is_deck() => {
+                let mode_axis = mode.axis();
+                if count <= m {
+                    if axis == mode_axis.toggled() {
+                        0..count
+                    } else {
+                        return false;
+                    }
+                } else if axis == mode_axis {
+                    if at_end != (index < m) {
+                        return false;
+                    }
+                    self.main_ratio_bps =
+                        ratio_at(area, axis, self.main_ratio_bps, gap, (at_end, to));
+                    return true;
+                } else if index < m {
+                    0..m
+                } else {
                     return false;
                 }
-                let turn = |bps: u16| if main_first { bps } else { 10_000 - bps };
-                let ratio = ratio_at(area, axis, turn(self.main_ratio_bps), gap, (at_end, to));
-                self.main_ratio_bps = turn(ratio);
-                return true;
             }
-            _ => 1..count,
+            // Master-stack layouts and Tgmix with <= 3 windows.
+            mode => {
+                let mode_axis = mode.axis();
+                if count <= m {
+                    if axis == mode_axis.toggled() {
+                        0..count
+                    } else {
+                        return false;
+                    }
+                } else if axis == mode_axis {
+                    let main_first = !matches!(
+                        mode,
+                        LayoutMode::RightMainVerticalStack | LayoutMode::BottomMainHorizontalStack
+                    );
+                    if at_end != ((index < m) == main_first) {
+                        return false;
+                    }
+                    let turn = |bps: u16| if main_first { bps } else { 10_000 - bps };
+                    let ratio = ratio_at(area, axis, turn(self.main_ratio_bps), gap, (at_end, to));
+                    self.main_ratio_bps = turn(ratio);
+                    return true;
+                } else if index < m {
+                    0..m
+                } else {
+                    m..count
+                }
+            }
         };
         let first = index.checked_sub(usize::from(!at_end));
         let Some(first) = first.filter(|i| row.contains(i) && row.contains(&(i + 1))) else {

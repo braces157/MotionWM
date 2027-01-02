@@ -77,17 +77,19 @@ pub fn easing_label(e: Easing) -> &'static str {
         Easing::Smooth => "Smooth",
         Easing::Glide => "Glide",
         Easing::Linear => "Linear",
+        Easing::Bezier { .. } => "Custom Bezier",
     }
 }
 
-pub fn easing_note(e: Easing) -> &'static str {
+pub fn easing_note(e: Easing) -> String {
     match e {
-        Easing::Hyprland => "Snappy default",
-        Easing::Balanced => "Gentle start",
-        Easing::EaseOut => "Classic settle",
-        Easing::Smooth => "Soft cubic",
-        Easing::Glide => "Cross-fade WS",
-        Easing::Linear => "Constant speed",
+        Easing::Hyprland => "Snappy default".to_owned(),
+        Easing::Balanced => "Gentle start".to_owned(),
+        Easing::EaseOut => "Classic settle".to_owned(),
+        Easing::Smooth => "Soft cubic".to_owned(),
+        Easing::Glide => "Cross-fade WS".to_owned(),
+        Easing::Linear => "Constant speed".to_owned(),
+        Easing::Bezier { .. } => e.to_string(),
     }
 }
 
@@ -103,6 +105,11 @@ pub fn layout_mode_label(m: LayoutMode) -> &'static str {
         LayoutMode::Dwindle => "Dwindle",
         LayoutMode::Scrolling => "Scrolling",
         LayoutMode::Deck => "Deck",
+        LayoutMode::CenterTile => "Center tile",
+        LayoutMode::Spiral => "Spiral",
+        LayoutMode::VerticalDeck => "Vertical deck",
+        LayoutMode::VerticalGrid => "Vertical grid",
+        LayoutMode::Tgmix => "Tgmix",
         LayoutMode::Monocle => "Monocle",
     }
 }
@@ -119,6 +126,11 @@ pub fn layout_mode_sub(m: LayoutMode) -> &'static str {
         LayoutMode::Dwindle => "Spiral binary splits",
         LayoutMode::Scrolling => "Niri column strip",
         LayoutMode::Deck => "Main + stacked cards",
+        LayoutMode::CenterTile => "Main center, dual stacks",
+        LayoutMode::Spiral => "Rotating inward splits",
+        LayoutMode::VerticalDeck => "Main top + stacked cards",
+        LayoutMode::VerticalGrid => "Column-major matrix",
+        LayoutMode::Tgmix => "Stack ≤3, grid for 4+",
         LayoutMode::Monocle => "One full tile",
     }
 }
@@ -143,7 +155,7 @@ pub fn backdrop_sub(b: BackdropStyle) -> &'static str {
     }
 }
 
-/// Returns normalized `(x, y, w, h)` rects inside `[0, 1]` for all 11 MotionWM `LayoutMode`s.
+/// Returns normalized `(x, y, w, h)` rects inside `[0, 1]` for all 16 MotionWM `LayoutMode`s.
 pub fn layout_preview_rects(mode: LayoutMode, single: bool) -> Vec<(f32, f32, f32, f32)> {
     if single {
         return vec![(0.0, 0.0, 1.0, 1.0)];
@@ -197,6 +209,34 @@ pub fn layout_preview_rects(mode: LayoutMode, single: bool) -> Vec<(f32, f32, f3
             (0.88, 0.0, 0.24, 1.0),
         ],
         LayoutMode::Deck => vec![(0.0, 0.0, 0.56, 1.0), (0.56, 0.0, 0.44, 1.0)],
+        LayoutMode::CenterTile => vec![
+            (0.25, 0.0, 0.50, 1.0),
+            (0.0, 0.0, 0.25, 1.0),
+            (0.75, 0.0, 0.25, 0.5),
+            (0.75, 0.5, 0.25, 0.5),
+        ],
+        LayoutMode::Spiral => vec![
+            (0.0, 0.0, 0.55, 1.0),
+            (0.55, 0.0, 0.45, 0.52),
+            (0.775, 0.52, 0.225, 0.48),
+            (0.55, 0.76, 0.225, 0.24),
+            (0.55, 0.52, 0.225, 0.24),
+        ],
+        LayoutMode::VerticalDeck => vec![(0.0, 0.0, 1.0, 0.56), (0.0, 0.56, 1.0, 0.44)],
+        LayoutMode::VerticalGrid => vec![
+            (0.0, 0.0, 0.5, 1.0 / 3.0),
+            (0.0, 1.0 / 3.0, 0.5, 1.0 / 3.0),
+            (0.0, 2.0 / 3.0, 0.5, 1.0 / 3.0),
+            (0.5, 0.0, 0.5, 0.5),
+            (0.5, 0.5, 0.5, 0.5),
+        ],
+        LayoutMode::Tgmix => vec![
+            (0.0, 0.0, 1.0 / 3.0, 0.5),
+            (1.0 / 3.0, 0.0, 1.0 / 3.0, 0.5),
+            (2.0 / 3.0, 0.0, 1.0 / 3.0, 0.5),
+            (0.0, 0.5, 0.5, 0.5),
+            (0.5, 0.5, 0.5, 0.5),
+        ],
         LayoutMode::Monocle => vec![(0.0, 0.0, 1.0, 1.0)],
     }
 }

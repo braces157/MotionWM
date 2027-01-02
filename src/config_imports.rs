@@ -318,6 +318,10 @@ fn is_table_array(arr: &[toml::Value]) -> bool {
     !arr.is_empty() && arr.iter().all(toml::Value::is_table)
 }
 
+fn is_string_array(arr: &[toml::Value]) -> bool {
+    !arr.is_empty() && arr.iter().all(toml::Value::is_str)
+}
+
 fn merge_tables(base: &mut toml::Table, overlay: toml::Table) {
     for (key, value) in overlay {
         match (base.get_mut(&key), value) {
@@ -325,7 +329,10 @@ fn merge_tables(base: &mut toml::Table, overlay: toml::Table) {
                 merge_tables(base_tbl, overlay_tbl);
             }
             (Some(toml::Value::Array(base_arr)), toml::Value::Array(overlay_arr))
-                if is_table_array(base_arr) && is_table_array(&overlay_arr) =>
+                if (is_table_array(base_arr) && is_table_array(&overlay_arr))
+                    || (key == "exec_once"
+                        && is_string_array(base_arr)
+                        && is_string_array(&overlay_arr)) =>
             {
                 base_arr.extend(overlay_arr);
             }
@@ -417,5 +424,170 @@ mod tests {
             .map(|r| r["name"].as_str().unwrap())
             .collect();
         assert_eq!(rule_names, vec!["imported-rule", "root-rule"]);
+    }
+
+    #[test]
+    fn merge_tables_concatenates_exec_once_and_allows_empty_override() {
+        let mut base: toml::Table = toml::from_str(
+            r#"
+            exec_once = ["bar.exe", "tray.exe"]
+            "#,
+        )
+        .unwrap();
+        let overlay: toml::Table = toml::from_str(
+            r#"
+            exec_once = ["term.exe"]
+            "#,
+        )
+        .unwrap();
+        merge_tables(&mut base, overlay);
+
+        let cmds: Vec<&str> = base["exec_once"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(cmds, vec!["bar.exe", "tray.exe", "term.exe"]);
+
+        let clear: toml::Table = toml::from_str("exec_once = []").unwrap();
+        merge_tables(&mut base, clear);
+        assert!(base["exec_once"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn merge_tables_deep_merges_gestures_and_bindings() {
+        let mut base: toml::Table = toml::from_str(
+            r#"
+            [gestures]
+            enabled = true
+            swipe_threshold_percent = 20
+            cooldown_ms = 250
+
+            [gestures.bindings]
+            "3:left" = "workspace-prev"
+            "3:right" = "workspace-next"
+            "#,
+        )
+        .unwrap();
+        let overlay: toml::Table = toml::from_str(
+            r#"
+            [gestures]
+            cooldown_ms = 400
+
+            [gestures.bindings]
+            "3:right" = "unbind"
+            "4:up" = "toggle-overview"
+            "#,
+        )
+        .unwrap();
+
+        merge_tables(&mut base, overlay);
+
+        assert_eq!(base["gestures"]["enabled"].as_bool(), Some(true));
+        assert_eq!(
+            base["gestures"]["swipe_threshold_percent"].as_integer(),
+            Some(20)
+        );
+        assert_eq!(base["gestures"]["cooldown_ms"].as_integer(), Some(400));
+        assert_eq!(
+            base["gestures"]["bindings"]["3:left"].as_str(),
+            Some("workspace-prev")
+        );
+        assert_eq!(
+            base["gestures"]["bindings"]["3:right"].as_str(),
+            Some("unbind")
+        );
+        assert_eq!(
+            base["gestures"]["bindings"]["4:up"].as_str(),
+            Some("toggle-overview")
+        );
+    }
+
+    #[test]
+    fn load_merged_toml_concatenates_exec_once_in_import_order_and_merges_gestures() {
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock after epoch")
+            .as_nanos();
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "motionwm-config-imports-{}-{nanos}",
+            std::process::id()
+        )));
+        fs::create_dir_all(&dir.0).unwrap();
+
+        let first = dir.0.join("01-base.toml");
+        let second = dir.0.join("02-extra.toml");
+        let root = dir.0.join("config.toml");
+
+        fs::write(
+            &first,
+            r#"
+            exec_once = ["first.exe"]
+
+            [gestures]
+            enabled = true
+            swipe_threshold_percent = 18
+
+            [gestures.bindings]
+            "3:left" = "workspace-prev"
+            "3:right" = "workspace-next"
+            "#,
+        )
+        .unwrap();
+        fs::write(
+            &second,
+            r#"
+            exec_once = ["second.exe"]
+
+            [gestures]
+            cooldown_ms = 200
+
+            [gestures.bindings]
+            "3:down" = "close"
+            "#,
+        )
+        .unwrap();
+
+        let root_raw = r#"
+            imports = ["01-base.toml", "02-extra.toml"]
+            exec_once = ["root.exe"]
+
+            [gestures]
+            cooldown_ms = 350
+
+            [gestures.bindings]
+            "3:right" = "focus-next"
+        "#;
+
+        let (merged, summary) = load_merged_toml_with_root(&root, root_raw).unwrap();
+        assert_eq!(summary.imported_files, vec![first, second]);
+        assert!(summary.warnings.is_empty());
+
+        let cmds: Vec<&str> = merged["exec_once"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(cmds, vec!["first.exe", "second.exe", "root.exe"]);
+
+        let gestures = &merged["gestures"];
+        assert_eq!(gestures["enabled"].as_bool(), Some(true));
+        assert_eq!(gestures["swipe_threshold_percent"].as_integer(), Some(18));
+        assert_eq!(gestures["cooldown_ms"].as_integer(), Some(350));
+        assert_eq!(
+            gestures["bindings"]["3:left"].as_str(),
+            Some("workspace-prev")
+        );
+        assert_eq!(gestures["bindings"]["3:right"].as_str(), Some("focus-next"));
+        assert_eq!(gestures["bindings"]["3:down"].as_str(), Some("close"));
     }
 }

@@ -476,14 +476,14 @@ pub fn motion_hero_canvas(
                         } else if fade_only
                             || matches!(eff_style, AnimationStyle::Zoom | AnimationStyle::PopIn)
                         {
-                            1.0 - pf
+                            (1.0 - pf).clamp(0.0, 1.0)
                         } else {
                             0.90
                         };
                         let a_in = if snap {
                             1.0
                         } else if fade_only || eff_style == AnimationStyle::PopIn {
-                            pf
+                            pf.clamp(0.0, 1.0)
                         } else {
                             1.0
                         };
@@ -710,13 +710,13 @@ pub fn curve_plot_canvas(
                 }
             }
 
+            let plot_y = |sample: f64| {
+                (y0 + pad_y + ph * (1.0 - sample as f32)).clamp(y0 + 3.0, y0 + h - 3.0)
+            };
             let mut base_pb = PathBuilder::stroke(px(1.5));
             for i in 0..=56 {
                 let t = i as f64 / 56.0;
-                let pt = point(
-                    px(x0 + pad_x + pw * t as f32),
-                    px(y0 + pad_y + ph * (1.0 - easing.sample(t) as f32)),
-                );
+                let pt = point(px(x0 + pad_x + pw * t as f32), px(plot_y(easing.sample(t))));
                 if i == 0 {
                     base_pb.move_to(pt);
                 } else {
@@ -745,7 +745,7 @@ pub fn curve_plot_canvas(
                             let t = i as f64 / 56.0;
                             fill_pb.line_to(point(
                                 px(x0 + pad_x + pw * t as f32),
-                                px(y0 + pad_y + ph * (1.0 - easing.sample(t) as f32)),
+                                px(plot_y(easing.sample(t))),
                             ));
                         }
                         fill_pb.line_to(point(px(x0 + pad_x + pw), px(y0 + pad_y + ph)));
@@ -767,10 +767,7 @@ pub fn curve_plot_canvas(
                     let mut main_pb = PathBuilder::stroke(px(2.1));
                     for i in 0..=56 {
                         let t = i as f64 / 56.0;
-                        let p = point(
-                            px(x0 + pad_x + pw * t as f32),
-                            px(y0 + pad_y + ph * (1.0 - easing.sample(t) as f32)),
-                        );
+                        let p = point(px(x0 + pad_x + pw * t as f32), px(plot_y(easing.sample(t))));
                         if i == 0 {
                             glow.move_to(p);
                             main_pb.move_to(p);
@@ -789,7 +786,7 @@ pub fn curve_plot_canvas(
             );
 
             if show_grid {
-                let dy = y0 + pad_y + ph * (1.0 - easing.sample(pt) as f32);
+                let dy = plot_y(easing.sample(pt));
                 window.paint_quad(quad(
                     Bounds {
                         origin: point(px(play_x - 0.5), px(dy)),

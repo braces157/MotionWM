@@ -107,6 +107,13 @@ impl<B: PlatformBackend> Controller<B> {
         }
     }
 
+    /// Immediately reveals a single late window if the overlay is still standing in for it.
+    pub fn reveal_late_window(&mut self, window: WindowId, now_ms: u64) {
+        if self.late.contains(window) {
+            self.show_now(|id| id == window, now_ms);
+        }
+    }
+
     /// Shows late windows without waiting for the end of their motion.
     pub(super) fn show_now(&mut self, wanted: impl Fn(WindowId) -> bool, now_ms: u64) {
         let late: Vec<_> = self.late.0.extract_if(.., |l| wanted(l.window)).collect();

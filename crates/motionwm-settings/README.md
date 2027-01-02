@@ -46,7 +46,7 @@ src/
 ├── instance.rs        # Shared Local\MotionWM_Settings mutex + wake event watcher
 ├── key_capture.rs     # Scoped WH_KEYBOARD_LL thread for live shortcut recording
 ├── startup.rs         # Startup\MotionWM.lnk + StartupApproved + scheduled task helper
-├── shortcuts_data.rs  # Verbatim loader for desktop/ui/shortcuts.txt (102 entries) + conflicts
+├── shortcuts_data.rs  # Verbatim loader for desktop/ui/shortcuts.txt (105 entries) + conflicts
 ├── previews/          # mod.rs, motion.rs, layout.rs, surfaces.rs
 └── tabs/              # motion/, layout/, surfaces/, displays, input, shortcuts, rules, toml_view, about
 ```

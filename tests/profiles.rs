@@ -101,7 +101,9 @@ fn every_profile_fits_one_through_five_tiles_and_survives_closes() {
             assert_eq!(
                 tiles.len(),
                 match mode {
-                    LayoutMode::Scrolling | LayoutMode::Deck => count.min(2),
+                    LayoutMode::Scrolling | LayoutMode::Deck | LayoutMode::VerticalDeck => {
+                        count.min(2)
+                    }
                     LayoutMode::Monocle => 1,
                     _ => count,
                 }
@@ -204,14 +206,19 @@ fn focus_and_swap_follow_geometry_in_every_layout() {
         let origin = tile(&model, 1);
         let (direction, target) = match mode {
             LayoutMode::Rows => (Direction::Down, 2),
-            LayoutMode::Grid => (Direction::Down, 3),
+            LayoutMode::Grid | LayoutMode::Tgmix => (Direction::Down, 3),
+            LayoutMode::VerticalGrid => (Direction::Right, 3),
             LayoutMode::HorizontalStack => (Direction::Down, 3),
             LayoutMode::BottomMainHorizontalStack => (Direction::Up, 3),
             LayoutMode::RightMainVerticalStack => (Direction::Left, 3),
             LayoutMode::VerticalStack => (Direction::Right, 3),
             LayoutMode::EqualColumns => (Direction::Right, 2),
-            LayoutMode::Dwindle | LayoutMode::Scrolling => (Direction::Right, 2),
+            LayoutMode::Dwindle | LayoutMode::Scrolling | LayoutMode::Spiral => {
+                (Direction::Right, 2)
+            }
+            LayoutMode::CenterTile => (Direction::Left, 2),
             LayoutMode::Deck => (Direction::Right, 4),
+            LayoutMode::VerticalDeck => (Direction::Down, 4),
             LayoutMode::Monocle => unreachable!("handled above"),
         };
         let destination = tile(&model, target);
@@ -1148,8 +1155,13 @@ mod dragged_edges {
             .flat_map(|m| (1..=6).map(move |n| (*m, n)))
             // A strip that is longer than the display moves along with the line.
             // Monocle has no split lines to drag.
+            // CenterTile resizes symmetrically across both sides of the master pane, and
+            // Spiral reflows all remaining nested leaves; both have dedicated checks below.
             .filter(|&(mode, count)| {
-                mode != LayoutMode::Monocle && (mode != LayoutMode::Scrolling || count <= 2)
+                !matches!(
+                    mode,
+                    LayoutMode::Monocle | LayoutMode::CenterTile | LayoutMode::Spiral
+                ) && (mode != LayoutMode::Scrolling || count <= 2)
             })
         {
             let mut model = setup(mode, count);
@@ -1229,6 +1241,83 @@ mod dragged_edges {
             moved > 900 && stopped > 100,
             "{moved} moved, {stopped} stopped"
         );
+    }
+
+    #[test]
+    fn center_tile_and_spiral_drag_edges_stay_tight_and_bounded() {
+        for mode in [LayoutMode::CenterTile, LayoutMode::Spiral] {
+            for count in 1..=6 {
+                let mut model = setup(mode, count);
+                for id_num in 1..=count {
+                    let id = WindowId(id_num);
+                    for side in SIDES {
+                        let old = tiles(&model);
+                        let before = old[&id];
+                        let from = edge(before, side);
+                        let to = from
+                            + if matches!(side, Direction::Right | Direction::Down) {
+                                120
+                            } else {
+                                -120
+                            };
+                        model.drag_edge(id, side, to);
+                        let new = tiles(&model);
+                        let after = new[&id];
+                        let place = format!("{mode:?} {count}: {id:?} {side:?} {from} to {to}");
+                        assert!(is_tight(&new), "{place}: {new:?}");
+                        let along = |r: &Rect| match side {
+                            Direction::Left | Direction::Right => r.width,
+                            _ => r.height,
+                        };
+                        for (other, rect) in &new {
+                            assert!(
+                                along(rect) >= SMALLEST.min(along(&old[other])),
+                                "{place} {other:?}"
+                            );
+                        }
+                        if mode == LayoutMode::Spiral {
+                            for other_side in SIDES.into_iter().filter(|&s| s != side) {
+                                assert_eq!(
+                                    edge(after, other_side),
+                                    edge(before, other_side),
+                                    "{place} {other_side:?}"
+                                );
+                            }
+                        }
+                        model.drag_edge(id, side, from);
+                        let restored = tiles(&model);
+                        assert!(is_tight(&restored), "{place} restored");
+                    }
+                }
+            }
+        }
+
+        // CenterTile resizes left and right columns symmetrically around center master.
+        let mut center = setup(LayoutMode::CenterTile, 5);
+        let right_before = tile(&center, 4);
+        center.drag_edge(WindowId(1), Direction::Right, right_before.left() + 80);
+        let left_after = tile(&center, 2);
+        let right_after = tile(&center, 4);
+        assert!(left_after.width.abs_diff(right_after.width) <= 1);
+        assert!(right_after.width < right_before.width);
+        // Vertical drag inside left stack does not move center or right columns.
+        let c_mid = tile(&center, 1);
+        let r_mid = tile(&center, 4);
+        let l2_before = tile(&center, 2);
+        center.drag_edge(WindowId(2), Direction::Down, l2_before.bottom() + 60);
+        assert_eq!(tile(&center, 1), c_mid);
+        assert_eq!(tile(&center, 4), r_mid);
+        assert_eq!(tile(&center, 2).bottom(), l2_before.bottom() + 60);
+
+        // Spiral main seam drag moves window 1's right edge while keeping its other 3 edges fixed.
+        let mut spiral = setup(LayoutMode::Spiral, 5);
+        let s1_before = tile(&spiral, 1);
+        spiral.drag_edge(WindowId(1), Direction::Right, s1_before.right() + 100);
+        let s1_after = tile(&spiral, 1);
+        assert_eq!(s1_after.left(), s1_before.left());
+        assert_eq!(s1_after.top(), s1_before.top());
+        assert_eq!(s1_after.bottom(), s1_before.bottom());
+        assert_eq!(s1_after.right(), s1_before.right() + 100);
     }
 
     #[test]

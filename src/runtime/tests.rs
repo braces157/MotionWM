@@ -1289,6 +1289,7 @@ mod live {
         ManagedMeta {
             window_id: WindowId(window),
             fingerprint: HandleFingerprint { hwnd: 42, pid: 7 },
+            process_creation_time: 0,
             drag_pointer: None,
             identity_at_open: WindowIdentity::default(),
             float_options: None,

@@ -15,7 +15,9 @@ use crate::previews::{
     ALL_EASINGS, MotionEvent, curve_plot_canvas, easing_label, easing_note, feel_card_canvas,
 };
 use crate::theme::{Theme, with_alpha};
-use crate::widgets::{page_head, quiet_list, sec_head, sec_note, segmented_bar};
+use crate::widgets::{
+    btn_ghost, page_head, quiet_list, sec_head, sec_note, segmented_bar, tag_pill, text_input_box,
+};
 
 pub(super) const STYLE_OPTS: [(AnimationStyle, &str); 5] = [
     (AnimationStyle::PopIn, "Pop-in"),
@@ -209,7 +211,7 @@ fn feel_matches(app: &SettingsApp, f: &FeelPreset) -> bool {
 pub fn render(
     app: &mut SettingsApp,
     t: &Theme,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<SettingsApp>,
 ) -> AnyElement {
     let ent = cx.entity();
@@ -346,6 +348,15 @@ pub fn render(
         move |val, _, cx| {
             e_et.update(cx, |this, cx| {
                 this.ease_target_workspace = val;
+                let active = if val {
+                    this.store.config.motion.workspace_easing
+                } else {
+                    this.store.config.motion.window_easing
+                };
+                this.custom_bezier_draft = active
+                    .bezier_points()
+                    .map(|_| active.to_string())
+                    .unwrap_or_default();
                 cx.notify();
             });
         },
@@ -430,6 +441,144 @@ pub fn render(
         }
         curve_grid = curve_grid.child(row);
     }
+
+    let bz_fh = app.focus_for("m_custom_bezier", cx);
+    let bz_foc = bz_fh.is_focused(window);
+    let bz_draft = app.custom_bezier_draft.clone();
+    let bz_active = selected_curve.bezier_points().is_some();
+    let (bz_status_msg, bz_is_err) = if bz_draft.trim().is_empty() {
+        (
+            bz_active.then(|| format!("Active: {selected_curve}")),
+            false,
+        )
+    } else {
+        match Easing::parse_str(&bz_draft) {
+            Ok(parsed) => (Some(format!("Valid: {parsed}")), false),
+            Err(err) => (Some(err), true),
+        }
+    };
+    let e_bz_ed = ent.clone();
+    let e_bz_sub = ent.clone();
+    let e_bz_apply = ent.clone();
+    let e_bz_foc = bz_fh.clone();
+    let custom_bezier_card = div()
+        .mt(px(10.0))
+        .p(px(12.0))
+        .rounded(px(10.0))
+        .bg(if bz_active {
+            with_alpha(t.accent, if t.is_light { 0.08 } else { 0.11 })
+        } else {
+            t.bg_card
+        })
+        .border_1()
+        .border_color(if bz_active { t.accent } else { t.line_hi })
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(px(12.2))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(t.ink)
+                                .child("Custom CSS cubic-bezier"),
+                        )
+                        .child(if bz_active {
+                            tag_pill("Active", true, t).into_any_element()
+                        } else {
+                            div().into_any_element()
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(text_input_box(
+                            "m-bezier-in",
+                            &bz_fh,
+                            bz_foc,
+                            &bz_draft,
+                            "cubic-bezier(0.22, 1, 0.36, 1)",
+                            true,
+                            Some(270.0),
+                            t,
+                            move |next, _, cx| {
+                                e_bz_ed.update(cx, |this, cx| {
+                                    this.custom_bezier_draft = next;
+                                    cx.notify();
+                                });
+                            },
+                            move |val, _, cx| {
+                                e_bz_sub.update(cx, |this, cx| match Easing::parse_str(&val) {
+                                    Ok(parsed) => {
+                                        if this.ease_target_workspace {
+                                            this.store.config.motion.workspace_easing = parsed;
+                                        } else {
+                                            this.store.config.motion.window_easing = parsed;
+                                        }
+                                        this.custom_bezier_draft = parsed.to_string();
+                                        this.replay_motion(cx);
+                                    }
+                                    Err(err) => {
+                                        this.toast(err, true, cx);
+                                        cx.notify();
+                                    }
+                                });
+                            },
+                            move |w, cx| e_bz_foc.focus(w, cx),
+                        ))
+                        .child(btn_ghost(
+                            "m-bezier-apply",
+                            "Apply",
+                            true,
+                            t,
+                            move |_, cx| {
+                                e_bz_apply.update(cx, |this, cx| {
+                                    let val = this.custom_bezier_draft.clone();
+                                    match Easing::parse_str(&val) {
+                                        Ok(parsed) => {
+                                            if this.ease_target_workspace {
+                                                this.store.config.motion.workspace_easing = parsed;
+                                            } else {
+                                                this.store.config.motion.window_easing = parsed;
+                                            }
+                                            this.custom_bezier_draft = parsed.to_string();
+                                            this.replay_motion(cx);
+                                        }
+                                        Err(err) => {
+                                            this.toast(err, true, cx);
+                                            cx.notify();
+                                        }
+                                    }
+                                });
+                            },
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .font_family(t.mono_family)
+                .text_size(px(11.0))
+                .text_color(if bz_is_err { t.err } else { t.ink_3 })
+                .child(bz_status_msg.unwrap_or_else(|| {
+                    "x1, x2 in 0.0..=1.0 · y1, y2 in -2.0..=3.0 (overshoot supported)".to_owned()
+                })),
+        );
 
     let core = quiet_list(
         vec![
@@ -537,6 +686,7 @@ pub fn render(
                 .flex_col()
                 .child(sec_head("Easing curve", Some(et_seg.into_any_element()), t))
                 .child(curve_grid)
+                .child(custom_bezier_card)
                 .child(
                     div()
                         .mt(px(6.0))

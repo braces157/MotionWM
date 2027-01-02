@@ -143,7 +143,8 @@ namespace MotionWM.Desktop
                         style = StyleSection.IsMatch(header);
                     }
                     else if (style || checkKeys && !SimpleKey.IsMatch(s)) return false;
-                    else if (root && Regex.IsMatch(s, @"^(imports|optional_imports|layout|gaps|appearance|input|switcher|motion|updates|app|scratchpad|bar_compat|bindings|hyprland|niri|tags|tag_rules)\s*=")) return false;
+                    else if (checkKeys && Regex.IsMatch(s, @"^(window_easing|workspace_easing)\s*=\s*\[")) return false;
+                    else if (root && Regex.IsMatch(s, @"^(imports|optional_imports|exec_once|layout|gaps|appearance|input|gestures|switcher|motion|updates|app|scratchpad|bar_compat|bindings|hyprland|niri|tags|tag_rules)\s*=")) return false;
                     else bracketDepth = UpdateBracketDepth(s, 0);
                 }
                 return bracketDepth == 0;

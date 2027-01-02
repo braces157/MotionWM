@@ -70,6 +70,12 @@ pub enum IpcRequest {
     },
     TogglePause,
     ToggleTaskbar,
+    Query {
+        target: String,
+    },
+    Command {
+        args: Vec<String>,
+    },
     Stop,
     Recover,
 }
@@ -86,6 +92,8 @@ pub struct IpcResponse {
     pub managed_windows: Option<usize>,
     #[serde(default)]
     pub hidden_windows: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
 }
 
 impl IpcResponse {
@@ -97,6 +105,19 @@ impl IpcResponse {
             generation: None,
             managed_windows: None,
             hidden_windows: None,
+            data: None,
+        }
+    }
+
+    pub fn ok_data(message: impl Into<String>, data: serde_json::Value) -> Self {
+        Self {
+            ok: true,
+            message: message.into(),
+            paused: None,
+            generation: None,
+            managed_windows: None,
+            hidden_windows: None,
+            data: Some(data),
         }
     }
 
@@ -108,6 +129,7 @@ impl IpcResponse {
             generation: None,
             managed_windows: None,
             hidden_windows: None,
+            data: None,
         }
     }
 
@@ -126,6 +148,7 @@ impl IpcResponse {
             generation: self.generation,
             managed_windows: self.managed_windows,
             hidden_windows: self.hidden_windows,
+            data: self.data.clone(),
         };
         let suffix_bytes =
             serde_json::to_vec(&candidate).map_err(|e| IpcError::Codec(e.to_string()))?;
@@ -134,7 +157,10 @@ impl IpcResponse {
             let empty_bytes =
                 serde_json::to_vec(&candidate).map_err(|e| IpcError::Codec(e.to_string()))?;
             if empty_bytes.len() > max_bytes {
-                return Err(IpcError::Io("pipe message exceeds 1 MiB".into()));
+                // Structured JSON data alone exceeded the 1 MiB cap; return an explicit error
+                // instead of emitting truncated/malformed JSON.
+                let overflow = Self::err("IPC response payload exceeds 1 MiB limit");
+                return serde_json::to_vec(&overflow).map_err(|e| IpcError::Codec(e.to_string()));
             }
             return Ok(empty_bytes);
         }
@@ -408,6 +434,7 @@ mod tests {
             generation: Some(99),
             managed_windows: Some(5),
             hidden_windows: Some(2),
+            data: None,
         };
         let limit = 256;
         let encoded = oversized_ok.serialize_bounded(limit).unwrap();

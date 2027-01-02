@@ -57,6 +57,97 @@ fn glide_position_and_slope(t: f64) -> (f64, f64) {
     (u * u * (3.0 - 2.0 * u), 6.0 * u * (1.0 - u) / dx(u))
 }
 
+const MAX_BEZIER_SLOPE: f64 = 50.0;
+
+// General CSS cubic-bezier(x1, y1, x2, y2) solver returning (y, dy/dx).
+// With x1, x2 in [0, 1], x(u) is monotonically non-decreasing, so bracketed
+// Newton-Raphson with bisection fallback converges reliably without NaN/Inf.
+fn cubic_bezier_position_and_slope(x1: f64, y1: f64, x2: f64, y2: f64, t: f64) -> (f64, f64) {
+    if t.is_nan() {
+        return (0.0, 1.0);
+    }
+    let t = t.clamp(0.0, 1.0);
+    if t <= 0.0 {
+        let slope = if x1 > 1e-5 {
+            y1 / x1
+        } else if x2 > 1e-5 {
+            y2 / x2
+        } else {
+            1.0
+        };
+        return (0.0, slope.clamp(-MAX_BEZIER_SLOPE, MAX_BEZIER_SLOPE));
+    }
+    if t >= 1.0 {
+        let dx_end = 1.0 - x2;
+        let dx_prev = 1.0 - x1;
+        let slope = if dx_end > 1e-5 {
+            (1.0 - y2) / dx_end
+        } else if dx_prev > 1e-5 {
+            (1.0 - y1) / dx_prev
+        } else {
+            1.0
+        };
+        return (1.0, slope.clamp(-MAX_BEZIER_SLOPE, MAX_BEZIER_SLOPE));
+    }
+
+    let cx = 3.0 * x1;
+    let bx = 3.0 * (x2 - x1) - cx;
+    let ax = 1.0 - cx - bx;
+
+    let cy = 3.0 * y1;
+    let by = 3.0 * (y2 - y1) - cy;
+    let ay = 1.0 - cy - by;
+
+    let sample_x = |u: f64| ((ax * u + bx) * u + cx) * u;
+    let sample_dx = |u: f64| (3.0 * ax * u + 2.0 * bx) * u + cx;
+    let sample_y = |u: f64| ((ay * u + by) * u + cy) * u;
+    let sample_dy = |u: f64| (3.0 * ay * u + 2.0 * by) * u + cy;
+
+    let mut lo = 0.0;
+    let mut hi = 1.0;
+    let mut u = t;
+    for _ in 0..8 {
+        let err = sample_x(u) - t;
+        if err.abs() < 1e-9 {
+            break;
+        }
+        if err < 0.0 {
+            lo = u;
+        } else {
+            hi = u;
+        }
+        let dx = sample_dx(u);
+        u = if dx.abs() < 1e-6 {
+            0.5 * (lo + hi)
+        } else {
+            let newton = u - err / dx;
+            if newton > lo && newton < hi {
+                newton
+            } else {
+                0.5 * (lo + hi)
+            }
+        };
+    }
+
+    for _ in 0..12 {
+        let err = sample_x(u) - t;
+        if err.abs() <= 1e-7 {
+            break;
+        }
+        if err < 0.0 {
+            lo = u;
+        } else {
+            hi = u;
+        }
+        u = 0.5 * (lo + hi);
+    }
+
+    let y = sample_y(u);
+    let dx = sample_dx(u).max(1e-5);
+    let slope = (sample_dy(u) / dx).clamp(-MAX_BEZIER_SLOPE, MAX_BEZIER_SLOPE);
+    (y, slope)
+}
+
 impl Easing {
     pub(crate) fn derivative(self, t: f64) -> f64 {
         match self {
@@ -69,6 +160,9 @@ impl Easing {
             Easing::Linear => 1.0,
             Easing::Glide => glide_position_and_slope(t).1,
             Easing::Hyprland => 4.0 * (1.0 - t).powi(3),
+            Easing::Bezier { .. } => self.bezier_points().map_or(1.0, |(x1, y1, x2, y2)| {
+                cubic_bezier_position_and_slope(x1, y1, x2, y2, t).1
+            }),
         }
     }
 
@@ -86,6 +180,9 @@ impl Easing {
             Self::Linear => t,
             Self::Glide => glide_position_and_slope(t).0,
             Self::Hyprland => 1.0 - (1.0 - t).powi(4),
+            Self::Bezier { .. } => self.bezier_points().map_or(t, |(x1, y1, x2, y2)| {
+                cubic_bezier_position_and_slope(x1, y1, x2, y2, t).0
+            }),
         }
     }
 }
@@ -203,20 +300,28 @@ impl Pose {
 
     #[inline]
     pub fn interpolate(start: Self, end: Self, progress: f64) -> Self {
-        let p = progress.clamp(0.0, 1.0);
-        if p <= 0.0 {
-            return start;
-        }
-        if p >= 1.0 {
+        if !progress.is_finite() {
             return end;
         }
-        let lerp_i32 =
-            |a: i32, b: i32| -> i32 { (a as f64 + (b as f64 - a as f64) * p).round() as i32 };
-        let left = lerp_i32(start.rect.left(), end.rect.left());
-        let top = lerp_i32(start.rect.top(), end.rect.top());
-        let right = lerp_i32(start.rect.right(), end.rect.right());
-        let bottom = lerp_i32(start.rect.bottom(), end.rect.bottom());
-        let alpha = lerp_i32(start.alpha as i32, end.alpha as i32).clamp(0, 255) as u8;
+        if progress == 0.0 {
+            return start;
+        }
+        if progress == 1.0 {
+            return end;
+        }
+        let lerp_f64 =
+            |a: i32, b: i32| -> f64 { (a as f64 + (b as f64 - a as f64) * progress).round() };
+        let left = lerp_f64(start.rect.left(), end.rect.left())
+            .clamp(i32::MIN as f64, (i32::MAX - 1) as f64) as i32;
+        let top = lerp_f64(start.rect.top(), end.rect.top())
+            .clamp(i32::MIN as f64, (i32::MAX - 1) as f64) as i32;
+        let right = lerp_f64(start.rect.right(), end.rect.right())
+            .clamp(i32::MIN as f64, i32::MAX as f64) as i32;
+        let bottom = lerp_f64(start.rect.bottom(), end.rect.bottom())
+            .clamp(i32::MIN as f64, i32::MAX as f64) as i32;
+        let right = right.max(left.saturating_add(1));
+        let bottom = bottom.max(top.saturating_add(1));
+        let alpha = lerp_f64(start.alpha as i32, end.alpha as i32).clamp(0.0, 255.0) as u8;
         Self {
             rect: Rect::from_ltrb(left, top, right, bottom),
             alpha,
@@ -897,10 +1002,11 @@ impl MotionTimeline {
     #[cfg(windows)]
     pub(crate) fn needs_start_frame(&self) -> bool {
         self.composed_ns.is_none()
-            && matches!(
-                self.slide_curve,
-                SlideCurve::Preset(Easing::Linear | Easing::Glide)
-            )
+            && match self.slide_curve {
+                SlideCurve::Preset(Easing::Linear | Easing::Glide) => true,
+                SlideCurve::Preset(easing @ Easing::Bezier { .. }) => easing.derivative(0.0) <= 1.0,
+                _ => false,
+            }
     }
 
     // SetWindowPos can finish before the compositor has the larger surface.
@@ -1281,7 +1387,10 @@ impl MotionTimeline {
             // A redirect can replace the preset with a continuation curve.
             // Keep the original axis policy through that replacement.
             shared_axes: self.uses_glide()
-                || matches!(self.motion.window_easing, Easing::Hyprland | Easing::Linear),
+                || matches!(
+                    self.motion.window_easing,
+                    Easing::Hyprland | Easing::Linear | Easing::Bezier { .. }
+                ),
         })
     }
 

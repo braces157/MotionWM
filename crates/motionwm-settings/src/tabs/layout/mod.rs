@@ -1,4 +1,4 @@
-//! Layout tab: Hyprland/Niri/Tags switcher, live morphing wireframe hero, 11 layouts, and drawers.
+//! Layout tab: Hyprland/Niri/Tags switcher, live morphing wireframe hero, 16 layouts, and drawers.
 
 mod drawers;
 
@@ -288,7 +288,7 @@ pub fn render(
                 app,
                 "l-dt",
                 "Show tabs in Deck layout",
-                "Clickable card tabs above the right-hand stack in Deck mode",
+                "Clickable card tabs above the stack pane in Deck & Vertical Deck modes",
                 l.deck_tabs,
                 t,
                 cx,
@@ -300,6 +300,7 @@ pub fn render(
         t,
     );
 
+    let d_master = drawers::master_stack_drawer(app, t, cx);
     let d_scroll = drawers::scroll_drawer(app, t, window, cx);
     let d_ws = drawers::workspaces_drawer(app, t, cx);
     let d_bars = drawers::reserved_bars_drawer(app, t, cx);
@@ -325,7 +326,7 @@ pub fn render(
                 .child(sec_head(
                     "Arrangement",
                     Some(
-                        sec_note("All 11 MotionWM layouts · default for new workspaces", t)
+                        sec_note("All 16 MotionWM layouts · default for new workspaces", t)
                             .into_any_element(),
                     ),
                     t,
@@ -333,6 +334,7 @@ pub fn render(
                 .child(grid),
         )
         .child(core)
+        .child(d_master)
         .child(d_scroll)
         .child(d_ws)
         .child(d_bars)

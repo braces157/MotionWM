@@ -24,15 +24,15 @@
 
 Open an app and it takes its place. Close it and the others fill the space. You move, resize and switch from the keyboard, and every window glides to where it goes.
 
-- **Motion that keeps up.** Windows start moving within a few frames, even if an app needs half a second to redraw. A picture of the app covers the tile until then. Press the next shortcut whenever you like: windows turn around from where they are. Choose per-event animation styles (`slide`, `zoom`, `fade`, `popin`, or `none`) globally or per app rule.
+- **Motion that keeps up.** Windows start moving within a few frames, even if an app needs half a second to redraw. A picture of the app covers the tile until then. Press the next shortcut whenever you like: windows turn around from where they are. Choose per-event animation styles (`slide`, `zoom`, `fade`, `popin`, or `none`) globally or per app rule, and named or custom `cubic-bezier(...)` easing curves.
 - **Visual polish.** Optional anti-aliased custom borders, soft drop shadows, and opt-in Windows 11 DWM backdrop blur (`mica`, `mica_alt`, `acrylic`, `legacy_blur`) — with per-app rule overrides for shadows, backdrops, and animations.
 - **Workspaces per display.** Every monitor has its own workspaces, four to start with and up to ten. Switching one leaves the others alone.
 - **Three styles, one switch.** Tile to fill the display like Hyprland, scroll along fixed-width column strips like Niri, or use dwm/MangoWM-style bitmask tags (`style = "tags"`) to view and combine multiple tags at once with per-tag layouts.
-- **Nine layouts.** Columns, rows, grid, four main-and-stack variants, dwindle and scrolling columns. Each workspace remembers its own.
+- **Sixteen layouts.** Columns, rows, grid, four main-and-stack variants, dwindle, scrolling columns, deck, center tile, spiral, vertical deck, vertical grid, tgmix, and monocle. Each workspace remembers its own, with per-workspace or per-tag `nmaster`/`mfact`/`new_is_master` defaults and opt-in terminal swallowing (`swallow_enabled`).
 - **Mouse works too.** Hold <kbd>Win</kbd> and drag from anywhere inside a window: the left button moves it, the right one resizes it. Drop it on another tile to swap them, or near an edge to choose a new place. Title bars and the edges between tiles work as well.
 - **See everything at once.** <kbd>Win</kbd> + <kbd>O</kbd> shows all workspaces with live windows. Drag them from one to another with the mouse.
 - **Groups and floating windows.** Put several apps in one tile with tabs, or float one above the rest.
-- **App rules.** Send an app to a workspace, float it, or leave it alone, by process, class or title.
+- **App rules & scripting.** Send an app to a workspace or tag set, float it, override opacity/borders/title bars/size/fake fullscreen, or leave it alone, by process, class or title. Launch startup apps with `exec_once`, bind Precision Touchpad `[gestures]`, and script live sessions with `motionwm query`, `motionwm command`, or `motionwm msg`.
 - **Your windows come back.** After a restart, open apps return to their workspace, order and size. If a session ends badly, the next start brings hidden windows back.
 - **Bring your own bar.** Works with bars that speak the GlazeWM protocol, such as YASB, Zebar and Caelestia. Restart the bar whenever you like, your windows stay in place.
 
@@ -141,7 +141,7 @@ MotionWM is young. A few things to know:
 
 | Guide | About |
 | --- | --- |
-| [Layouts and dragging](docs/tiling-profiles.md) | All nine layouts, starting layouts, moving tiles with the mouse |
+| [Layouts and dragging](docs/tiling-profiles.md) | All sixteen layouts, master counts, starting layouts, moving tiles with the mouse |
 | [Scrolling columns](docs/scrolling.md) | The style of Niri: shortcuts, widths, workspaces and displays |
 | [Workspace controls](docs/workspace-controls.md) | The overview, groups, rules, custom shortcuts and modes |
 | [Motion](docs/motion.md) | Durations, easing, and how the animations work |

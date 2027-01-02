@@ -41,6 +41,46 @@ impl KeyboardInput {
         self.2
     }
 
+    pub fn needs_mode_epoch(&self) -> bool {
+        self.1.is_some_and(|mode| mode.epoch().is_none())
+            || match &self.0 {
+                Batch::Single(InputAction::FinishMode(mode)) => mode.epoch().is_none(),
+                Batch::Sequence(steps) => steps.iter().any(|step| {
+                    matches!(
+                        step,
+                        Step::Dispatch(InputAction::FinishMode(mode)) if mode.epoch().is_none()
+                    )
+                }),
+                _ => false,
+            }
+    }
+
+    pub fn stamp_mode_epoch_if_none(&mut self, epoch: u64) {
+        if let Some(mode) = self.1.as_mut() {
+            mode.with_epoch_if_none(epoch);
+        }
+        match &mut self.0 {
+            Batch::Single(InputAction::FinishMode(mode)) => mode.with_epoch_if_none(epoch),
+            Batch::Sequence(steps)
+                if steps.iter().any(|step| {
+                    matches!(
+                        step,
+                        Step::Dispatch(InputAction::FinishMode(mode)) if mode.epoch().is_none()
+                    )
+                }) =>
+            {
+                let mut cloned = steps.to_vec();
+                for step in &mut cloned {
+                    if let Step::Dispatch(InputAction::FinishMode(mode)) = step {
+                        mode.with_epoch_if_none(epoch);
+                    }
+                }
+                self.0 = Batch::Sequence(cloned.into());
+            }
+            _ => {}
+        }
+    }
+
     pub fn has_switcher_step(&self) -> bool {
         self.switcher_step_action().is_some()
     }
@@ -101,6 +141,14 @@ impl KeyboardInput {
             }
             true
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn dispatch_for_test(
+        self,
+        launch: impl FnMut(&str, &[String]) -> bool,
+    ) -> impl Iterator<Item = InputAction> {
+        self.dispatch(launch)
     }
 
     fn dispatch(

@@ -9,6 +9,7 @@ mod compatibility;
 pub use compatibility::Band;
 pub(crate) mod edge_window;
 pub mod events;
+pub mod gestures;
 #[cfg(windows)]
 pub(crate) mod grip;
 pub mod hooks;
@@ -34,6 +35,7 @@ mod rights;
 pub(crate) mod shadow_overlay;
 #[cfg(windows)]
 mod shell;
+pub mod swallow;
 #[cfg(windows)]
 pub(crate) mod switcher_overlay;
 #[cfg(windows)]

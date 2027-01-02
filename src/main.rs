@@ -21,51 +21,17 @@ fn main() -> ExitCode {
         Some("replay") => cmd_replay(&args[1..]),
         Some("config-check" | "check-config") => cmd_config_check(&args[1..]),
         Some("session") => cmd_session(&args[1..]),
-        Some("explain") => {
-            let hwnd = match &args[1..] {
-                [] => None,
-                [raw] => raw
-                    .strip_prefix("0x")
-                    .map_or_else(|| raw.parse().ok(), |v| isize::from_str_radix(v, 16).ok())
-                    .filter(|&v| v > 0),
-                _ => None,
-            };
-            if hwnd.is_none() && args.len() > 1 {
-                eprintln!("expected a decimal or hexadecimal HWND");
-                return ExitCode::FAILURE;
-            }
-            cmd_ipc(IpcRequest::Explain { hwnd })
-        }
+        Some("query") => cmd_query(&args[1..]),
+        Some("command" | "c") => cmd_command(&args[1..]),
+        Some("msg") => cmd_msg(&args[1..]),
+        Some("explain") => cmd_explain(&args[1..]),
         Some("status") => cmd_ipc(IpcRequest::Status),
-        Some("reload") => match &args[1..] {
-            [] => cmd_ipc(IpcRequest::Reload),
-            [flag, path, sha256]
-                if flag == "--expect"
-                    && sha256.len() == 64
-                    && sha256.bytes().all(|b| b.is_ascii_hexdigit()) =>
-            {
-                cmd_ipc(IpcRequest::ReloadChecked {
-                    path: path.into(),
-                    sha256: sha256.to_ascii_lowercase(),
-                })
-            }
-            _ => {
-                eprintln!("usage: motionwm reload [--expect <config-path> <sha256>]");
-                ExitCode::FAILURE
-            }
-        },
+        Some("reload") => cmd_reload(&args[1..]),
         Some("reload-app") => cmd_reload_app(&args[1..]),
         Some("pause") => cmd_ipc(IpcRequest::TogglePause),
         Some("taskbar") => cmd_ipc(IpcRequest::ToggleTaskbar),
         Some("stop") => cmd_stop(),
-        Some("recover") => match &args[1..] {
-            [] => cmd_recover(false),
-            [flag] if flag == "--unless-running" => cmd_recover(true),
-            _ => {
-                eprintln!("usage: motionwm recover [--unless-running]");
-                ExitCode::FAILURE
-            }
-        },
+        Some("recover") => cmd_recover_args(&args[1..]),
         Some("--version" | "-V") => {
             println!("motionwm {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -89,6 +55,9 @@ Usage: motionwm <command>
 
   session --opt-in [--config <file>]  Start tiling. The tray icon does this for you
   status                              Show whether a session runs, and its state
+  query [--compact] <target>          Query session state as JSON
+  command <args...>                   Send a runtime command (alias: c)
+  msg <subcommand> [args...]          mmsg-style alias (query|get, command|c|-d, status, reload, ...)
   reload                              Read the configuration file again
   reload-app                          Restart the MotionWM tray and tiling session
   pause                               Pause or resume tiling
@@ -378,9 +347,191 @@ fn cmd_config_check(args: &[String]) -> ExitCode {
     }
 }
 
+const QUERY_USAGE: &str = "usage: motionwm query [--compact] <target>";
+const COMMAND_USAGE: &str = "usage: motionwm command <args...>";
+const MSG_USAGE: &str = "\
+usage: motionwm msg <subcommand> [args...]
+  query|get [--compact] <target>      Query session state as JSON
+  command|c|-d <args...>              Send a runtime command
+  status|reload|reload-app|pause|taskbar|stop|recover|explain";
+
+fn cmd_explain(args: &[String]) -> ExitCode {
+    let hwnd = match args {
+        [] => None,
+        [raw] => raw
+            .strip_prefix("0x")
+            .map_or_else(|| raw.parse().ok(), |v| isize::from_str_radix(v, 16).ok())
+            .filter(|&v| v > 0),
+        _ => None,
+    };
+    if hwnd.is_none() && !args.is_empty() {
+        eprintln!("expected a decimal or hexadecimal HWND");
+        return ExitCode::FAILURE;
+    }
+    cmd_ipc(IpcRequest::Explain { hwnd })
+}
+
+fn cmd_reload(args: &[String]) -> ExitCode {
+    match args {
+        [] => cmd_ipc(IpcRequest::Reload),
+        [flag, path, sha256]
+            if flag == "--expect"
+                && sha256.len() == 64
+                && sha256.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            cmd_ipc(IpcRequest::ReloadChecked {
+                path: path.into(),
+                sha256: sha256.to_ascii_lowercase(),
+            })
+        }
+        _ => {
+            eprintln!("usage: motionwm reload [--expect <config-path> <sha256>]");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn cmd_recover_args(args: &[String]) -> ExitCode {
+    match args {
+        [] => cmd_recover(false),
+        [flag] if flag == "--unless-running" => cmd_recover(true),
+        _ => {
+            eprintln!("usage: motionwm recover [--unless-running]");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn cmd_query(args: &[String]) -> ExitCode {
+    let mut compact = false;
+    let mut target: Option<&str> = None;
+    for arg in args {
+        match arg.as_str() {
+            "--compact" => compact = true,
+            other if other.starts_with('-') => {
+                eprintln!("error: unknown option '{other}' for query");
+                eprintln!("{QUERY_USAGE}");
+                return ExitCode::FAILURE;
+            }
+            other => {
+                if target.replace(other).is_some() {
+                    eprintln!("{QUERY_USAGE}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+    }
+    let Some(target) = target.map(str::trim).filter(|t| !t.is_empty()) else {
+        eprintln!("{QUERY_USAGE}");
+        return ExitCode::FAILURE;
+    };
+    match send_ipc_request(&IpcRequest::Query {
+        target: target.to_owned(),
+    }) {
+        Ok(resp) if resp.ok => {
+            let value = resp.data.as_ref().unwrap_or(&serde_json::Value::Null);
+            let serialized = if compact {
+                serde_json::to_string(value)
+            } else {
+                serde_json::to_string_pretty(value)
+            };
+            match serialized {
+                Ok(text) => {
+                    println!("{text}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error: failed to serialize query response: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Ok(resp) => {
+            let msg = if resp.message.is_empty() {
+                "query failed"
+            } else {
+                resp.message.as_str()
+            };
+            eprintln!("error: {msg}");
+            ExitCode::FAILURE
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn cmd_command(args: &[String]) -> ExitCode {
+    if args.is_empty() {
+        eprintln!("{COMMAND_USAGE}");
+        return ExitCode::FAILURE;
+    }
+    match send_ipc_request(&IpcRequest::Command {
+        args: args.to_vec(),
+    }) {
+        Ok(resp) if resp.ok => {
+            if !resp.message.is_empty() {
+                println!("{}", resp.message);
+            }
+            ExitCode::SUCCESS
+        }
+        Ok(resp) => {
+            let msg = if resp.message.is_empty() {
+                "command failed"
+            } else {
+                resp.message.as_str()
+            };
+            eprintln!("error: {msg}");
+            ExitCode::FAILURE
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn cmd_msg(args: &[String]) -> ExitCode {
+    match args.first().map(String::as_str) {
+        Some("query" | "get") => cmd_query(&args[1..]),
+        Some("command" | "c" | "-d") => cmd_command(&args[1..]),
+        Some("explain") => cmd_explain(&args[1..]),
+        Some("status") => cmd_ipc(IpcRequest::Status),
+        Some("reload") => cmd_reload(&args[1..]),
+        Some("reload-app") => cmd_reload_app(&args[1..]),
+        Some("pause") => cmd_ipc(IpcRequest::TogglePause),
+        Some("taskbar") => cmd_ipc(IpcRequest::ToggleTaskbar),
+        Some("stop") => cmd_stop(),
+        Some("recover") => cmd_recover_args(&args[1..]),
+        Some("--help" | "-h" | "help") => {
+            println!("{MSG_USAGE}");
+            ExitCode::SUCCESS
+        }
+        None => {
+            eprintln!("{MSG_USAGE}");
+            ExitCode::FAILURE
+        }
+        Some(other) => {
+            eprintln!("error: unknown msg subcommand '{other}'");
+            eprintln!("{MSG_USAGE}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 #[cfg(windows)]
+fn send_ipc_request(request: &IpcRequest) -> Result<motionwm::ipc::IpcResponse, String> {
+    send_request(DEFAULT_IPC_PIPE, request).map_err(|err| err.to_string())
+}
+
+#[cfg(not(windows))]
+fn send_ipc_request(_request: &IpcRequest) -> Result<motionwm::ipc::IpcResponse, String> {
+    Err("local IPC requires Windows".to_owned())
+}
+
 fn cmd_ipc(request: IpcRequest) -> ExitCode {
-    match send_request(DEFAULT_IPC_PIPE, &request) {
+    match send_ipc_request(&request) {
         Ok(resp) => {
             println!("{}", resp.message);
             if resp.ok {
@@ -394,12 +545,6 @@ fn cmd_ipc(request: IpcRequest) -> ExitCode {
             ExitCode::FAILURE
         }
     }
-}
-
-#[cfg(not(windows))]
-fn cmd_ipc(_request: IpcRequest) -> ExitCode {
-    eprintln!("error: local IPC requires Windows");
-    ExitCode::FAILURE
 }
 
 fn cmd_reload_app(args: &[String]) -> ExitCode {

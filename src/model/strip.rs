@@ -358,11 +358,12 @@ impl AuthoritativeWorkspace {
     }
 
     /// Gives a tile a column of its own, before or behind the column of another one.
-    fn part_from(&mut self, id: WindowId, other: WindowId, behind: bool) {
+    fn part_from(&mut self, id: WindowId, other: WindowId, behind: bool, width: ColumnWidth) {
         let Some(mut tile) = self.index_of(id).map(|i| self.take_tile(i)) else {
             return;
         };
         tile.weight = DEFAULT_TILE_WEIGHT;
+        tile.width = width;
         let column = self.index_of(other).map(|i| self.column_of(i));
         let at = column.map_or(
             self.equal_tiles.len(),
@@ -400,10 +401,16 @@ impl AuthoritativeWorkspace {
     }
 
     /// Puts a tile next to a side of another one. Along the strip it gets a column of its own.
-    pub(super) fn put_beside(&mut self, id: WindowId, other: WindowId, side: Direction) {
+    pub(super) fn put_beside(
+        &mut self,
+        id: WindowId,
+        other: WindowId,
+        side: Direction,
+        width: ColumnWidth,
+    ) {
         let (axis, behind) = side.along();
         if axis == self.strip.axis {
-            self.part_from(id, other, behind);
+            self.part_from(id, other, behind, width);
         } else {
             self.join(id, other, behind);
         }
@@ -470,7 +477,13 @@ impl AuthoritativeWorkspace {
 
     /// Takes the focused tile out of its column. If it is alone there, it goes into the next
     /// column.
-    pub(super) fn join_or_part(&mut self, behind: bool, usable: Rect, inner_gap: i32) {
+    pub(super) fn join_or_part(
+        &mut self,
+        behind: bool,
+        usable: Rect,
+        inner_gap: i32,
+        width: ColumnWidth,
+    ) {
         let Some(index) = self.focused_tile() else {
             return;
         };
@@ -478,7 +491,7 @@ impl AuthoritativeWorkspace {
         let centered = self.view.centered == Some(id);
         if column.len() > 1 {
             let other = column.start + usize::from(index == column.start);
-            self.part_from(id, self.equal_tiles[other].id, behind);
+            self.part_from(id, self.equal_tiles[other].id, behind, width);
         } else if self.stacks.iter().any(|s| s[0] == id) {
             let col_start = column.start;
             self.detach_member(id);
@@ -486,8 +499,13 @@ impl AuthoritativeWorkspace {
                 self.view.centered = Some(id);
             }
             let heir = self.equal_tiles[col_start].id;
-            self.equal_tiles
-                .insert(col_start + usize::from(behind), EqualTile::new(id));
+            self.equal_tiles.insert(
+                col_start + usize::from(behind),
+                EqualTile {
+                    width,
+                    ..EqualTile::new(id)
+                },
+            );
             let _ = self.dwindle.set_focus(heir);
             let _ = self.dwindle.open_directed(id, usable, inner_gap, None);
             self.follow_order();
@@ -513,6 +531,69 @@ impl AuthoritativeWorkspace {
             } else {
                 self.join(id, self.equal_tiles[next.end - 1].id, true);
             }
+        }
+    }
+
+    /// Returns the column width of `id` if it is tiled or belongs to a tabbed stack.
+    pub(super) fn column_width_of(&self, id: WindowId) -> Option<ColumnWidth> {
+        let slot_id = self
+            .stacks
+            .iter()
+            .find(|s| s.contains(&id))
+            .map_or(id, |s| s[0]);
+        let idx = self.index_of(slot_id)?;
+        Some(self.equal_tiles[self.column_of(idx).start].width)
+    }
+
+    /// Returns the column width of `id` when it is the sole occupant of its column on a scrolling
+    /// workspace (neither sharing a vertical column nor belonging to a tabbed stack).
+    pub(super) fn sole_tile_width(&self, id: WindowId) -> Option<ColumnWidth> {
+        if !self.scrolls() || self.stacks.iter().any(|s| s.contains(&id)) {
+            return None;
+        }
+        let idx = self.index_of(id)?;
+        let col = self.column_of(idx);
+        (col.len() == 1).then(|| self.equal_tiles[col.start].width)
+    }
+
+    /// Captures `id`'s live column width into `ManagedWindow::tiled_width` when `id` is alone in
+    /// its column, preserving its pre-stack width when it is stacked or tabbed.
+    pub(super) fn record_sole_tile_width(&self, windows: &mut Windows, id: WindowId) {
+        if let Some(width) = self.sole_tile_width(id)
+            && let Some(win) = windows.get_mut(&id)
+        {
+            win.tiled_width = width;
+        }
+    }
+
+    /// Copies the width of the column containing `head` to every window in that column
+    /// (both vertical tiles and tabbed stack members).
+    pub(super) fn sync_column_width(&self, windows: &mut Windows, head: usize) {
+        let col = self.column_of(head);
+        let width = self.equal_tiles[col.start].width;
+        for tile in &self.equal_tiles[col] {
+            if let Some(win) = windows.get_mut(&tile.id) {
+                win.tiled_width = width;
+            }
+            if let Some(stack) = self.stacks.iter().find(|s| s[0] == tile.id) {
+                for &member in &stack[1..] {
+                    if let Some(win) = windows.get_mut(&member) {
+                        win.tiled_width = width;
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn sync_focused_column_width(&self, windows: &mut Windows) {
+        if let Some(index) = self.focused_tile() {
+            self.sync_column_width(windows, index);
+        }
+    }
+
+    pub(super) fn sync_all_column_widths(&self, windows: &mut Windows) {
+        for col in self.columns() {
+            self.sync_column_width(windows, col.start);
         }
     }
 
@@ -1302,7 +1383,25 @@ impl WorkspaceModel {
         let (usable, gap) = (mon.usable_rect, mon.inner_gap_px);
         let ws = &mut mon.workspaces[mon.active_workspace];
         if ws.scrolls() && ws.fullscreen.is_none() {
-            ws.join_or_part(behind, usable, gap);
+            let width = if let Some(id) = ws.focused_window {
+                if let Some(sole) = ws.sole_tile_width(id) {
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        win.tiled_width = sole;
+                    }
+                    if let Some(next) = ws.next_column(behind)
+                        && next.len() == 1
+                    {
+                        let target = ws.equal_tiles[next.start].id;
+                        ws.record_sole_tile_width(&mut self.windows, target);
+                    }
+                }
+                self.windows
+                    .get(&id)
+                    .map_or(ColumnWidth::default(), |w| w.tiled_width)
+            } else {
+                ColumnWidth::default()
+            };
+            ws.join_or_part(behind, usable, gap, width);
         }
     }
 
@@ -1407,6 +1506,7 @@ impl WorkspaceModel {
                 ws.equal_tiles[head].width = old_width;
                 return;
             }
+            ws.sync_column_width(&mut self.windows, head);
             if others_count > 0 {
                 if ws.view.centered == ws.focused_window {
                     ws.view.centered = None;
@@ -1445,8 +1545,37 @@ impl WorkspaceModel {
         }
         let prev_focus = self.focused_window();
         let widths = self.monitors[self.focused_monitor].options.widths();
-        if let Some(ws) = self.focused_strip() {
+        let mon_idx = self.focused_monitor;
+        let ws_idx = self.monitors[mon_idx].active_workspace;
+        let is_strip = !self.is_special_focused()
+            && self.monitors[mon_idx].workspaces[ws_idx].scrolls()
+            && self.monitors[mon_idx].workspaces[ws_idx]
+                .fullscreen
+                .is_none();
+        if is_strip {
+            let ws = &mut self.monitors[mon_idx].workspaces[ws_idx];
+            let changes_width = matches!(
+                change,
+                ColumnChange::Fill
+                    | ColumnChange::Width(_)
+                    | ColumnChange::NextWidth
+                    | ColumnChange::PreviousWidth
+            );
+            let before = changes_width
+                .then(|| {
+                    ws.focused_tile()
+                        .map(|i| ws.equal_tiles[ws.column_of(i).start].width)
+                })
+                .flatten();
             ws.change_column(change, &widths);
+            if changes_width {
+                let after = ws
+                    .focused_tile()
+                    .map(|i| ws.equal_tiles[ws.column_of(i).start].width);
+                if after != before {
+                    ws.sync_focused_column_width(&mut self.windows);
+                }
+            }
         }
         if matches!(change, ColumnChange::FocusFirst | ColumnChange::FocusLast) {
             let next_focus = self.focused_window();

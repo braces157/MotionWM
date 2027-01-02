@@ -436,6 +436,7 @@ impl WorkspaceModel {
         let ws = &mut m.workspaces[m.active_workspace];
         let Some(p) = &ws.preset else { return };
         let mut tree = p.tree.clone();
+        let mut applied_tiles = false;
         if p.tiles.len() == ws.equal_tiles.len() {
             let ids = p
                 .tiles
@@ -455,12 +456,16 @@ impl WorkspaceModel {
                         ..*old
                     };
                 }
+                applied_tiles = true;
             }
         }
         ws.main_ratio_bps = p
             .main_ratio_bps
             .clamp(MIN_SPLIT_RATIO_BPS, MAX_SPLIT_RATIO_BPS);
         ws.set_manual(p.mode);
+        if applied_tiles && ws.scrolls() {
+            ws.sync_all_column_widths(&mut self.windows);
+        }
     }
 
     // Exchange active workspace contents in a single generation. No unrelated
@@ -683,6 +688,9 @@ impl WorkspaceModel {
             return false;
         }
         let focused = ws.focused_window;
+        if let Some(width) = ws.sole_tile_width(id) {
+            w.tiled_width = width;
+        }
         ws.remove_tiled(id);
         ws.floating.push(id);
         ws.set_focus(focused);

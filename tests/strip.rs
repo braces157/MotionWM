@@ -2139,3 +2139,716 @@ fn check(desk: &Desk, displays: &[Rect], what: &str) {
         assert!(usize::from(window.workspace) <= count, "{what}: {window:?}");
     }
 }
+
+#[test]
+fn moving_between_workspaces_preserves_column_width() {
+    // Niri allows moving into an empty workspace without fills_alone widening it.
+    let mut empty = Desk::niri(2);
+    let default = empty.rect(2).width;
+    empty.change(ColumnChange::Width(70));
+    let custom = empty.rect(2).width;
+    assert_ne!(custom, default);
+    empty.run(ManagerCommand::MoveAndFollow {
+        window: None,
+        monitor: None,
+        workspace: 2,
+    });
+    assert_eq!(empty.model.window(WindowId(2)).unwrap().workspace, 2);
+    assert_eq!(empty.rect(2).width, custom);
+    empty.run(ManagerCommand::MoveAndFollow {
+        window: None,
+        monitor: None,
+        workspace: 1,
+    });
+    assert_eq!(empty.rect(2).width, custom);
+    assert_eq!(empty.rect(1).width, default);
+
+    // Cover MoveAndFollow, SendToWorkspace, and DropOnWorkspace in both Niri and Hyprland
+    // scrolling styles, keeping 2+ windows on workspace 2 so fills_alone cannot mask bugs.
+    for style in [NIRI, HYPRLAND] {
+        for how in 0..3 {
+            let mut desk = Desk::new(style, &[wide()]);
+            desk.open(1..=2);
+            let default = desk.rect(2).width;
+            desk.run(ManagerCommand::SwitchWorkspace {
+                monitor: None,
+                workspace: 2,
+            });
+            desk.open([10, 11]);
+            desk.run(ManagerCommand::SwitchWorkspace {
+                monitor: None,
+                workspace: 1,
+            });
+            desk.focus(2);
+            desk.change(ColumnChange::Width(70));
+            let custom = desk.rect(2).width;
+            assert_ne!(custom, default);
+
+            match how {
+                0 => {
+                    desk.run(ManagerCommand::MoveAndFollow {
+                        window: None,
+                        monitor: None,
+                        workspace: 2,
+                    });
+                }
+                1 => {
+                    desk.run(ManagerCommand::SendToWorkspace {
+                        monitor: None,
+                        workspace: 2,
+                    });
+                    desk.run(ManagerCommand::SwitchWorkspace {
+                        monitor: None,
+                        workspace: 2,
+                    });
+                }
+                _ => {
+                    drops(&mut desk, 2, (0, 2), (995, 410));
+                    assert_eq!(desk.rect(2).height, 800);
+                }
+            }
+
+            assert_eq!(desk.model.window(WindowId(2)).unwrap().workspace, 2);
+            assert_eq!(desk.rect(2).width, custom, "how={how}");
+            assert_eq!(desk.rect(10).width, default, "how={how}");
+            assert_eq!(desk.rect(11).width, default, "how={how}");
+        }
+    }
+}
+
+#[test]
+fn moving_across_monitors_preserves_column_width() {
+    let right = Rect::new(1020, 0, 1020, 820);
+    for style in [NIRI, HYPRLAND] {
+        for how in 0..3 {
+            let mut desk = Desk::new(style, &[wide(), right]);
+            desk.open(1..=3);
+            let default = desk.rect(2).width;
+            desk.run(ManagerCommand::SwitchWorkspace {
+                monitor: Some(1),
+                workspace: 1,
+            });
+            desk.open([11, 12]);
+            desk.run(ManagerCommand::SwitchWorkspace {
+                monitor: Some(0),
+                workspace: 1,
+            });
+            desk.focus(2);
+            desk.change(ColumnChange::Width(70));
+            let custom = desk.rect(2).width;
+            assert_ne!(custom, default);
+
+            match how {
+                0 => {
+                    desk.run(ManagerCommand::MoveAndFollow {
+                        window: None,
+                        monitor: Some(1),
+                        workspace: 1,
+                    });
+                }
+                1 => {
+                    desk.run(ManagerCommand::SendToWorkspace {
+                        monitor: Some(1),
+                        workspace: 1,
+                    });
+                    desk.run(ManagerCommand::SwitchWorkspace {
+                        monitor: Some(1),
+                        workspace: 1,
+                    });
+                }
+                _ => {
+                    drops(&mut desk, 2, (1, 1), (2015, 410));
+                    assert_eq!(desk.rect(2).height, 800);
+                }
+            }
+
+            assert_eq!(desk.model.window(WindowId(2)).unwrap().monitor, 1);
+            assert_eq!(desk.rect(2).width, custom, "how={how}");
+            assert_eq!(desk.rect(1).width, default, "how={how}");
+            assert_eq!(desk.rect(11).width, default, "how={how}");
+            assert_eq!(desk.rect(12).width, default, "how={how}");
+        }
+    }
+}
+
+#[test]
+fn expelling_from_vertical_column_preserves_column_width() {
+    // Window 2 has custom width before joining default-width column 1.
+    let mut desk = Desk::niri(3);
+    let default = desk.rect(1).width;
+    desk.focus(2);
+    desk.change(ColumnChange::Width(70));
+    let custom = desk.rect(2).width;
+    assert_ne!(custom, default);
+
+    for expel in [
+        ManagerCommand::Unstack,
+        ManagerCommand::Stack(Right),
+        ManagerCommand::Stack(Left),
+    ] {
+        desk.focus(2);
+        desk.run(ManagerCommand::Stack(Left));
+        assert_eq!(desk.rect(1).width, default);
+        assert_eq!(desk.rect(2).width, default);
+        desk.run(expel);
+        assert_eq!(desk.rect(2).width, custom, "{expel:?}");
+        assert_eq!(desk.rect(1).width, default, "{expel:?}");
+    }
+
+    // Joining right into column 3 and expelling left also restores window 2's width.
+    let mut desk = Desk::niri(3);
+    let default = desk.rect(3).width;
+    desk.focus(2);
+    desk.change(ColumnChange::Width(70));
+    let custom = desk.rect(2).width;
+    assert_ne!(custom, default);
+    desk.run(ManagerCommand::Stack(Right));
+    assert_eq!(desk.rect(2).width, default);
+    desk.run(ManagerCommand::Stack(Left));
+    assert_eq!(desk.rect(2).width, custom);
+    assert_eq!(desk.rect(3).width, default);
+
+    // Resizing a stacked vertical column [1, 2] propagates to both windows when either is expelled.
+    for (target, expel) in [
+        (2, ManagerCommand::Unstack),
+        (2, ManagerCommand::Stack(Right)),
+        (1, ManagerCommand::Stack(Left)),
+    ] {
+        let mut desk = Desk::niri(3);
+        let default = desk.rect(1).width;
+        desk.focus(2);
+        desk.run(ManagerCommand::Stack(Left));
+        desk.change(ColumnChange::Width(70));
+        let col_w = desk.rect(2).width;
+        assert_ne!(col_w, default);
+
+        desk.focus(target);
+        desk.run(expel);
+        assert_eq!(desk.rect(1).width, col_w, "target={target}, {expel:?}");
+        assert_eq!(desk.rect(2).width, col_w, "target={target}, {expel:?}");
+    }
+}
+
+#[test]
+fn expelling_from_tabbed_column_preserves_column_width() {
+    // Window 3 has custom width before joining a default-width tabbed column [2, 1].
+    let mut desk = Desk::niri(4);
+    let default = desk.rect(1).width;
+    desk.focus(2);
+    desk.run(ManagerCommand::Stack(Left));
+    desk.change(ColumnChange::ToggleTabbed);
+    desk.focus(3);
+    desk.change(ColumnChange::Width(70));
+    let custom = desk.rect(3).width;
+    assert_ne!(custom, default);
+
+    for (join, expel) in [
+        (Left, ManagerCommand::Stack(Right)),
+        (Left, ManagerCommand::Stack(Left)),
+        (Right, ManagerCommand::Unstack),
+    ] {
+        desk.focus(3);
+        desk.run(ManagerCommand::Stack(join));
+        assert_eq!(
+            desk.model.stack_members(WindowId(3)),
+            Some([WindowId(3), WindowId(2), WindowId(1)].as_slice())
+        );
+        assert_eq!(desk.rect(3).width, default);
+        desk.run(expel);
+        assert_eq!(desk.model.stack_members(WindowId(3)), None);
+        assert_eq!(
+            desk.model.stack_members(WindowId(2)),
+            Some([WindowId(2), WindowId(1)].as_slice())
+        );
+        assert_eq!(desk.rect(3).width, custom, "{expel:?}");
+        assert_eq!(desk.rect(2).width, default, "{expel:?}");
+    }
+
+    // Tabbing via Stack(Up) after joining keeps the window's pre-stack width on expel.
+    for expel in [ManagerCommand::Stack(Right), ManagerCommand::Unstack] {
+        let mut desk = Desk::niri(3);
+        let default = desk.rect(1).width;
+        desk.focus(2);
+        desk.change(ColumnChange::Width(70));
+        let custom = desk.rect(2).width;
+        assert_ne!(custom, default);
+        desk.run(ManagerCommand::Stack(Left));
+        desk.focus(2);
+        desk.run(ManagerCommand::Stack(Up));
+        assert_eq!(
+            desk.model.stack_members(WindowId(2)),
+            Some([WindowId(2), WindowId(1)].as_slice())
+        );
+        assert_eq!(desk.rect(2).width, default);
+        desk.run(expel);
+        assert_eq!(desk.model.stack_members(WindowId(2)), None);
+        assert_eq!(desk.rect(2).width, custom, "{expel:?}");
+        assert_eq!(desk.rect(1).width, default, "{expel:?}");
+    }
+
+    // Resizing a tabbed column [2, 1] preserves the new width for both windows on expel.
+    for (cycle, expel) in [
+        (false, ManagerCommand::Stack(Right)),
+        (false, ManagerCommand::Stack(Left)),
+        (false, ManagerCommand::Unstack),
+        (true, ManagerCommand::Unstack),
+    ] {
+        let mut desk = Desk::niri(3);
+        let default = desk.rect(1).width;
+        desk.focus(2);
+        desk.run(ManagerCommand::Stack(Left));
+        desk.change(ColumnChange::ToggleTabbed);
+        desk.change(ColumnChange::Width(70));
+        let col_w = desk.rect(2).width;
+        assert_ne!(col_w, default);
+
+        if cycle {
+            desk.run(ManagerCommand::CycleStack { reverse: false });
+            assert_eq!(desk.focused(), 1);
+        }
+        desk.run(expel);
+        assert_eq!(desk.rect(2).width, col_w, "cycle={cycle}, {expel:?}");
+        assert_eq!(desk.rect(1).width, col_w, "cycle={cycle}, {expel:?}");
+    }
+}
+
+#[test]
+fn minimizing_and_unminimizing_preserves_column_width() {
+    // Plain tiled window minimized via MinimizeWindow or ToggleMinimized and restored via FocusWindow.
+    for style in [NIRI, HYPRLAND] {
+        for use_toggle in [false, true] {
+            let mut desk = Desk::new(style, &[wide()]);
+            desk.open(1..=3);
+            let default = desk.rect(1).width;
+            desk.focus(2);
+            desk.change(ColumnChange::Width(70));
+            let custom = desk.rect(2).width;
+            assert_ne!(custom, default);
+
+            if use_toggle {
+                desk.run(ManagerCommand::ToggleMinimized);
+            } else {
+                desk.run(ManagerCommand::MinimizeWindow {
+                    window: WindowId(2),
+                });
+            }
+            assert!(matches!(
+                desk.model.window(WindowId(2)).unwrap().mode,
+                WindowMode::Minimized { .. }
+            ));
+
+            desk.focus(2);
+            assert_eq!(
+                desk.model.window(WindowId(2)).unwrap().mode,
+                WindowMode::Tiling
+            );
+            assert_eq!(desk.rect(2).width, custom, "toggle={use_toggle}");
+        }
+    }
+
+    // Window minimized while Fullscreen (entered from tiled 70%) restores its 70% tiled width.
+    let mut fs = Desk::niri(3);
+    let default = fs.rect(1).width;
+    fs.focus(2);
+    fs.change(ColumnChange::Width(70));
+    let custom = fs.rect(2).width;
+    assert_ne!(custom, default);
+    fs.run(ManagerCommand::ToggleFullscreen);
+    assert!(matches!(
+        fs.model.window(WindowId(2)).unwrap().mode,
+        WindowMode::Fullscreen { .. }
+    ));
+    fs.run(ManagerCommand::MinimizeWindow {
+        window: WindowId(2),
+    });
+    fs.focus(2);
+    assert_eq!(
+        fs.model.window(WindowId(2)).unwrap().mode,
+        WindowMode::Tiling
+    );
+    assert_eq!(fs.rect(2).width, custom);
+
+    // Window minimized while vertically stacked retains its pre-stack 70% width.
+    let mut vstack = Desk::niri(3);
+    let default = vstack.rect(1).width;
+    vstack.focus(2);
+    vstack.change(ColumnChange::Width(70));
+    let custom = vstack.rect(2).width;
+    assert_ne!(custom, default);
+    vstack.run(ManagerCommand::Stack(Left));
+    assert_eq!(vstack.rect(2).width, default);
+    vstack.run(ManagerCommand::MinimizeWindow {
+        window: WindowId(2),
+    });
+    assert_eq!(vstack.rect(1).width, default);
+    vstack.focus(2);
+    assert_eq!(vstack.rect(2).width, custom);
+    assert_eq!(vstack.rect(1).width, default);
+
+    // Window minimized while in a tabbed stack retains its pre-stack 70% width.
+    let mut tabbed = Desk::niri(3);
+    let default = tabbed.rect(1).width;
+    tabbed.focus(2);
+    tabbed.run(ManagerCommand::Stack(Left));
+    tabbed.change(ColumnChange::ToggleTabbed);
+    tabbed.focus(3);
+    tabbed.change(ColumnChange::Width(70));
+    let custom = tabbed.rect(3).width;
+    assert_ne!(custom, default);
+    tabbed.run(ManagerCommand::Stack(Left));
+    assert_eq!(tabbed.rect(3).width, default);
+    tabbed.run(ManagerCommand::MinimizeWindow {
+        window: WindowId(3),
+    });
+    assert_eq!(tabbed.rect(2).width, default);
+    tabbed.focus(3);
+    assert_eq!(tabbed.rect(3).width, custom);
+    assert_eq!(tabbed.rect(2).width, default);
+
+    // Window moved to another workspace while minimized restores its 70% width there.
+    for style in [NIRI, HYPRLAND] {
+        let mut desk = Desk::new(style, &[wide()]);
+        desk.open(1..=2);
+        let default = desk.rect(1).width;
+        desk.run(ManagerCommand::SwitchWorkspace {
+            monitor: None,
+            workspace: 2,
+        });
+        desk.open([10, 11]);
+        desk.run(ManagerCommand::SwitchWorkspace {
+            monitor: None,
+            workspace: 1,
+        });
+        desk.focus(2);
+        desk.change(ColumnChange::Width(70));
+        let custom = desk.rect(2).width;
+        assert_ne!(custom, default);
+        desk.run(ManagerCommand::MinimizeWindow {
+            window: WindowId(2),
+        });
+        desk.run(ManagerCommand::MoveAndFollow {
+            window: Some(WindowId(2)),
+            monitor: Some(0),
+            workspace: 2,
+        });
+        assert_eq!(desk.model.window(WindowId(2)).unwrap().workspace, 2);
+        assert!(matches!(
+            desk.model.window(WindowId(2)).unwrap().mode,
+            WindowMode::Minimized { .. }
+        ));
+        desk.focus(2);
+        assert_eq!(
+            desk.model.window(WindowId(2)).unwrap().mode,
+            WindowMode::Tiling
+        );
+        assert_eq!(desk.rect(2).width, custom);
+        assert_eq!(desk.rect(10).width, default);
+        assert_eq!(desk.rect(11).width, default);
+    }
+}
+
+#[test]
+fn fill_state_survives_workspace_moves_and_minimize() {
+    for style in [NIRI, HYPRLAND] {
+        let mut desk = Desk::new(style, &[wide()]);
+        desk.open(1..=2);
+        let default = desk.rect(2).width;
+        desk.run(ManagerCommand::SwitchWorkspace {
+            monitor: None,
+            workspace: 2,
+        });
+        desk.open([10, 11]);
+        desk.run(ManagerCommand::SwitchWorkspace {
+            monitor: None,
+            workspace: 1,
+        });
+        desk.focus(2);
+        desk.change(ColumnChange::Width(70));
+        let custom = desk.rect(2).width;
+        assert_ne!(custom, default);
+        desk.change(ColumnChange::Fill);
+        let filled = desk.rect(2).width;
+        assert_eq!(filled, 1000);
+
+        // MoveAndFollow into workspace 2 (3 windows) keeps filled state and underlying custom width.
+        desk.run(ManagerCommand::MoveAndFollow {
+            window: None,
+            monitor: None,
+            workspace: 2,
+        });
+        assert_eq!(desk.rect(2).width, filled);
+        desk.change(ColumnChange::Fill);
+        assert_eq!(desk.rect(2).width, custom);
+
+        // Minimize/unminimize keeps filled state and underlying custom width.
+        desk.change(ColumnChange::Fill);
+        assert_eq!(desk.rect(2).width, filled);
+        desk.run(ManagerCommand::MinimizeWindow {
+            window: WindowId(2),
+        });
+        desk.focus(2);
+        assert_eq!(desk.rect(2).width, filled);
+        desk.change(ColumnChange::Fill);
+        assert_eq!(desk.rect(2).width, custom);
+
+        // SendToWorkspace back to workspace 1 (2 windows) also keeps filled state.
+        desk.change(ColumnChange::Fill);
+        desk.run(ManagerCommand::SendToWorkspace {
+            monitor: None,
+            workspace: 1,
+        });
+        desk.run(ManagerCommand::SwitchWorkspace {
+            monitor: None,
+            workspace: 1,
+        });
+        assert_eq!(desk.rect(2).width, filled);
+        desk.change(ColumnChange::Fill);
+        assert_eq!(desk.rect(2).width, custom);
+    }
+}
+
+#[test]
+fn drag_edge_width_survives_workspace_move_and_minimize() {
+    // Via BeginUserDrag + DragEdges (command dispatcher path).
+    let mut desk = Desk::niri(3);
+    let default = desk.rect(3).width;
+    desk.run(ManagerCommand::BeginUserDrag {
+        window: WindowId(3),
+    });
+    desk.run(ManagerCommand::DragEdges {
+        window: WindowId(3),
+        edges: [Some((Left, 415)), None],
+    });
+    let dragged = desk.rect(3).width;
+    assert_eq!(dragged, 595);
+    assert_ne!(dragged, default);
+    desk.run(ManagerCommand::MoveAndFollow {
+        window: None,
+        monitor: None,
+        workspace: 2,
+    });
+    assert_eq!(desk.rect(3).width, dragged);
+    desk.run(ManagerCommand::MinimizeWindow {
+        window: WindowId(3),
+    });
+    desk.focus(3);
+    assert_eq!(desk.rect(3).width, dragged);
+
+    // Via direct WorkspaceModel::drag_edge call.
+    let mut desk = Desk::niri(3);
+    let default = desk.rect(2).width;
+    desk.focus(2);
+    desk.model.drag_edge(WindowId(2), Right, 605);
+    let dragged = desk.rect(2).width;
+    assert_eq!(dragged, 595);
+    assert_ne!(dragged, default);
+    desk.run(ManagerCommand::MoveAndFollow {
+        window: None,
+        monitor: None,
+        workspace: 2,
+    });
+    assert_eq!(desk.rect(2).width, dragged);
+    desk.run(ManagerCommand::MinimizeWindow {
+        window: WindowId(2),
+    });
+    desk.focus(2);
+    assert_eq!(desk.rect(2).width, dragged);
+}
+
+#[test]
+fn special_workspace_round_trip_preserves_column_width() {
+    let scrolling_special = format!("{NIRI}\n[scratchpad]\nspecial_mode = \"scrolling\"");
+    for config in [NIRI.to_string(), scrolling_special] {
+        let mut desk = Desk::new(&config, &[wide()]);
+        desk.open(1..=3);
+        let default = desk.rect(1).width;
+        // Put another window in special so scrolling special holds 2+ windows.
+        desk.focus(3);
+        desk.run(ManagerCommand::MoveToSpecialWorkspace);
+        assert!(desk.model.is_in_special_workspace(WindowId(3)));
+
+        desk.focus(2);
+        desk.change(ColumnChange::Width(70));
+        let custom = desk.rect(2).width;
+        assert_ne!(custom, default);
+        desk.run(ManagerCommand::MoveToSpecialWorkspace);
+        assert!(desk.model.is_in_special_workspace(WindowId(2)));
+
+        desk.run(ManagerCommand::ToggleSpecialWorkspace);
+        desk.focus(2);
+        assert!(desk.model.is_in_special_workspace(WindowId(2)));
+        assert_eq!(desk.focused(), 2);
+        desk.run(ManagerCommand::MoveToSpecialWorkspace);
+        assert!(!desk.model.is_in_special_workspace(WindowId(2)));
+        assert_eq!(desk.rect(2).width, custom);
+        assert_eq!(desk.rect(1).width, default);
+    }
+}
+
+#[test]
+fn toggling_floating_preserves_column_width() {
+    for style in [NIRI, HYPRLAND] {
+        let mut desk = Desk::new(style, &[wide()]);
+        desk.open(1..=2);
+        let default = desk.rect(1).width;
+        desk.focus(2);
+        desk.change(ColumnChange::Width(70));
+        let custom = desk.rect(2).width;
+        assert_ne!(custom, default);
+
+        desk.run(ManagerCommand::ToggleFloating);
+        assert!(matches!(
+            desk.model.window(WindowId(2)).unwrap().mode,
+            WindowMode::Floating { .. }
+        ));
+
+        desk.run(ManagerCommand::ToggleFloating);
+        assert_eq!(
+            desk.model.window(WindowId(2)).unwrap().mode,
+            WindowMode::Tiling
+        );
+        assert_eq!(desk.rect(2).width, custom);
+        assert_eq!(desk.rect(1).width, default);
+    }
+}
+
+#[test]
+fn tag_mode_set_window_tag_preserves_column_width() {
+    const TAGS_SCROLL: &str = "[layout]\nstyle = \"tags\"\ndefault_mode = \"scrolling\"\n[gaps]\ninner_logical_px = 10\nouter_logical_px = 10";
+    let mut desk = Desk::new(TAGS_SCROLL, &[wide()]);
+    desk.open(1..=2);
+    let default = desk.rect(1).width;
+    desk.run(ManagerCommand::ViewTag {
+        monitor: None,
+        tag: 2,
+    });
+    desk.open([10, 11]);
+    desk.run(ManagerCommand::ViewTag {
+        monitor: None,
+        tag: 1,
+    });
+    desk.focus(2);
+    desk.change(ColumnChange::Width(70));
+    let custom = desk.rect(2).width;
+    assert_ne!(custom, default);
+
+    desk.run(ManagerCommand::SetWindowTag {
+        monitor: None,
+        tag: 2,
+    });
+    desk.run(ManagerCommand::ViewTag {
+        monitor: None,
+        tag: 2,
+    });
+    assert!(desk.order(0).contains(&2));
+    assert_eq!(desk.rect(2).width, custom);
+    assert_eq!(desk.rect(10).width, default);
+    assert_eq!(desk.rect(11).width, default);
+
+    desk.focus(2);
+    desk.run(ManagerCommand::SetWindowTag {
+        monitor: None,
+        tag: 1,
+    });
+    desk.run(ManagerCommand::ViewTag {
+        monitor: None,
+        tag: 1,
+    });
+    assert!(desk.order(0).contains(&2));
+    assert_eq!(desk.rect(2).width, custom);
+    assert_eq!(desk.rect(1).width, default);
+}
+
+#[test]
+fn load_layout_syncs_stacked_column_width() {
+    let mut desk = Desk::niri(2);
+    let default = desk.rect(1).width;
+    desk.focus(2);
+    desk.run(ManagerCommand::Stack(Left));
+    desk.change(ColumnChange::Width(70));
+    let saved = desk.rect(2).width;
+    assert_ne!(saved, default);
+
+    desk.run(ManagerCommand::SaveLayout);
+    desk.run(ManagerCommand::Unstack);
+    desk.focus(1);
+    desk.change(ColumnChange::Width(30));
+    desk.focus(2);
+    desk.change(ColumnChange::Width(40));
+    assert_ne!(desk.rect(2).width, saved);
+
+    desk.run(ManagerCommand::LoadLayout);
+    assert_eq!(desk.rect(2).width, saved);
+    desk.focus(2);
+    desk.run(ManagerCommand::Unstack);
+    assert_eq!(desk.rect(2).width, saved);
+    assert_eq!(desk.rect(1).width, saved);
+}
+
+#[test]
+fn multi_tag_view_keeps_pre_stack_width_of_non_primary_tag_window() {
+    const TAGS_SCROLL: &str = "[layout]\nstyle = \"tags\"\ndefault_mode = \"scrolling\"\n[gaps]\ninner_logical_px = 10\nouter_logical_px = 10";
+    let mut desk = Desk::new(TAGS_SCROLL, &[wide()]);
+    desk.open(1..=2);
+    let default = desk.rect(1).width;
+    desk.run(ManagerCommand::ViewTag {
+        monitor: None,
+        tag: 2,
+    });
+    desk.open([10, 11, 12]);
+    desk.focus(11);
+    desk.change(ColumnChange::Width(70));
+    let custom = desk.rect(11).width;
+    assert_ne!(custom, default);
+    desk.run(ManagerCommand::Stack(Left));
+    assert_eq!(desk.rect(11).width, default);
+
+    desk.run(ManagerCommand::ViewTag {
+        monitor: None,
+        tag: 1,
+    });
+    desk.run(ManagerCommand::ToggleViewTag {
+        monitor: None,
+        tag: 2,
+    });
+    assert_eq!(desk.rect(11).width, custom);
+
+    desk.focus(11);
+    desk.run(ManagerCommand::MinimizeWindow {
+        window: WindowId(11),
+    });
+    desk.focus(11);
+    assert_eq!(desk.rect(11).width, custom);
+}
+
+#[test]
+fn removing_monitor_preserves_tabbed_stack_column_width() {
+    let right = Rect::new(1020, 0, 1020, 820);
+    let mut desk = Desk::new(NIRI, &[wide(), right]);
+    desk.open(1..=2);
+    let default = desk.rect(1).width;
+    desk.run(ManagerCommand::SwitchWorkspace {
+        monitor: Some(1),
+        workspace: 1,
+    });
+    desk.open([10, 11]);
+    desk.focus(11);
+    desk.change(ColumnChange::Width(70));
+    let custom = desk.rect(11).width;
+    assert_ne!(custom, default);
+
+    // Join default-width 10 into 70% column 11, then tab with 10 active.
+    desk.focus(10);
+    desk.run(ManagerCommand::Stack(Right));
+    desk.change(ColumnChange::ToggleTabbed);
+    assert_eq!(desk.focused(), 10);
+    assert_eq!(desk.rect(10).width, custom);
+
+    desk.model.remove_monitor(1).unwrap();
+    assert_eq!(desk.model.window(WindowId(10)).unwrap().monitor, 0);
+    assert_eq!(
+        desk.model.stack_members(WindowId(10)),
+        Some([WindowId(10), WindowId(11)].as_slice())
+    );
+    assert_eq!(desk.rect(10).width, custom);
+}

@@ -586,6 +586,9 @@ impl Session {
                 }
                 ws.ensure_focus();
                 ws.apply_default(mon.default_mode_for(i));
+                if restart && ws.scrolls() {
+                    ws.sync_all_column_widths(&mut next.windows);
+                }
                 if i < mon.workspaces.len() {
                     mon.workspaces[i] = ws;
                 } else {
@@ -790,6 +793,9 @@ impl Session {
                 .collect();
             sp_ws.dwindle.remap(&sp_remap);
             sp_ws.ensure_focus();
+            if restart && sp_ws.scrolls() {
+                sp_ws.sync_all_column_widths(&mut next.windows);
+            }
             let sp_min: Vec<WindowId> = sp_min_source
                 .iter()
                 .filter_map(|w| sp_remap.get(w).copied())
@@ -1059,8 +1065,13 @@ impl WorkspaceModel {
                     win.mode = WindowMode::Tiling;
                 }
                 ws.focused_window = ws.equal_tiles.last().map(|tile| tile.id);
-                ws.insert_tiled(win.id, mon.usable_rect, mon.inner_gap_px)
-                    .expect("new member");
+                ws.insert_tiled_with_width(
+                    win.id,
+                    mon.usable_rect,
+                    mon.inner_gap_px,
+                    win.tiled_width,
+                )
+                .expect("new member");
             }
         }
         let prev = prev.filter(|&w| ws.shows(w));

@@ -144,22 +144,53 @@ impl WorkspaceModel {
             return;
         };
         let mon = &self.monitors[line.monitor];
-        let (start, end) = mon.slot_area(mon.active_workspace).0.span(side.along().0);
+        let ws_idx = mon.active_workspace;
+        let (start, end) = mon.slot_area(ws_idx).0.span(side.along().0);
         let to = (to + line.tabs).clamp(start, end);
+        let before_widths: Vec<(WindowId, ColumnWidth)> = {
+            let ws = &mon.workspaces[ws_idx];
+            if ws.scrolls() {
+                ws.columns()
+                    .into_iter()
+                    .map(|col| {
+                        let head = ws.equal_tiles[col.start];
+                        (head.id, head.width)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        };
         let mut reaches = |to| {
             let place = (window, side, to);
             self.try_line(line.monitor, place, &line.slots, &line.shown)
         };
-        if !reaches(line.at) || reaches(to) {
+        if !reaches(line.at) {
             return;
         }
-        let (mut good, mut bad) = (line.at, to);
-        while good.abs_diff(bad) > 1 {
-            let middle = good + (bad - good) / 2;
-            if reaches(middle) {
-                good = middle;
-            } else {
-                bad = middle;
+        if !reaches(to) {
+            let (mut good, mut bad) = (line.at, to);
+            while good.abs_diff(bad) > 1 {
+                let middle = good + (bad - good) / 2;
+                if reaches(middle) {
+                    good = middle;
+                } else {
+                    bad = middle;
+                }
+            }
+        }
+        let ws = &self.monitors[line.monitor].workspaces[ws_idx];
+        if ws.scrolls() {
+            for col in ws.columns() {
+                let head_tile = ws.equal_tiles[col.start];
+                if before_widths
+                    .iter()
+                    .find(|&&(id, _)| id == head_tile.id)
+                    .map(|&(_, w)| w)
+                    != Some(head_tile.width)
+                {
+                    ws.sync_column_width(&mut self.windows, col.start);
+                }
             }
         }
     }

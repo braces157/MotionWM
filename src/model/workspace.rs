@@ -242,6 +242,8 @@ impl WorkspaceModel {
         }
         let mon = &mut self.monitors[index];
         let ws = &mut mon.workspaces[mon.active_workspace];
+        ws.record_sole_tile_width(&mut self.windows, id);
+        ws.record_sole_tile_width(&mut self.windows, target);
         ws.remove_tiled(id);
         if let Some(stack) = ws.stacks.iter_mut().find(|s| s[0] == target) {
             stack.insert(0, id);
@@ -379,10 +381,14 @@ impl WorkspaceModel {
         if ws.fullscreen.is_none()
             && let Some(id) = ws.focused_window
         {
+            let saved_width = self
+                .windows
+                .get(&id)
+                .map_or(ColumnWidth::default(), |w| w.tiled_width);
             if ws.detach_member(id) {
-                ws.insert_tiled(id, mon.usable_rect, mon.inner_gap_px)?;
+                ws.insert_tiled_with_width(id, mon.usable_rect, mon.inner_gap_px, saved_width)?;
             } else if ws.scrolls() && ws.has_company() {
-                ws.join_or_part(true, mon.usable_rect, mon.inner_gap_px);
+                ws.join_or_part(true, mon.usable_rect, mon.inner_gap_px, saved_width);
             }
         }
         Ok(())

@@ -1257,26 +1257,14 @@ impl LiveSession {
             && (self.config.motion.diagnostics
                 || std::env::var_os("MOTIONWM_DIAGNOSTICS")
                     .is_some_and(|v| v != "0" && !v.is_empty()))
-            && let Some(data) = std::env::var_os("LOCALAPPDATA")
         {
-            use std::io::Write;
-            let path = std::path::PathBuf::from(data)
-                .join("MotionWM")
-                .join("motion.log");
-            if let Ok(mut file) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-            {
-                let _ = writeln!(
-                    file,
-                    "[swallow-diag] child={child_process_name} pid={child_pid} hwnd={child_hwnd} cands={} prev_focus={prev_focus_win:?} prev_fg={prev_fg_hwnd:?} prev_fg_pid={prev_fg_pid:?} enter={enter:?} consumed={} now={now_tick_ms} last_wm_cmd={} launcher={} early={early_swallow:?} matched={swallow_match:?}",
-                    candidates.len(),
-                    self.activity.consumed_enter_seq,
-                    self.activity.last_wm_command_tick,
-                    self.focus.launcher.is_some(),
-                );
-            }
+            log_swallow_diag_async(format!(
+                "[swallow-diag] child={child_process_name} pid={child_pid} hwnd={child_hwnd} cands={} prev_focus={prev_focus_win:?} prev_fg={prev_fg_hwnd:?} prev_fg_pid={prev_fg_pid:?} enter={enter:?} consumed={} now={now_tick_ms} last_wm_cmd={} launcher={} early={early_swallow:?} matched={swallow_match:?}",
+                candidates.len(),
+                self.activity.consumed_enter_seq,
+                self.activity.last_wm_command_tick,
+                self.focus.launcher.is_some(),
+            ));
         }
         let swallow_match = swallow_match?;
         if let Some(seq) = swallow_match.consumed_enter_seq() {
@@ -2214,6 +2202,43 @@ pub(super) fn bar_events(
         extras[2] = Some("focus_changed");
     }
     (extras, event_name)
+}
+
+/// Appends `[swallow-diag]` records to `%LOCALAPPDATA%\MotionWM\motion.log` on a lazy bounded
+/// background thread so diagnostics I/O never stalls animations or input on the session loop.
+fn log_swallow_diag_async(line: String) {
+    use std::io::Write;
+    use std::sync::OnceLock;
+    use std::sync::mpsc::{SyncSender, sync_channel};
+
+    static LOG_TX: OnceLock<SyncSender<String>> = OnceLock::new();
+    let tx = LOG_TX.get_or_init(|| {
+        let (tx, rx) = sync_channel::<String>(64);
+        let _ = std::thread::Builder::new()
+            .name("motionwm-swallow-diag".to_owned())
+            .spawn(move || {
+                let Some(data) = std::env::var_os("LOCALAPPDATA") else {
+                    return;
+                };
+                let path = std::path::PathBuf::from(data)
+                    .join("MotionWM")
+                    .join("motion.log");
+                for entry in rx {
+                    if let Some(parent) = path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    if let Ok(mut file) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&path)
+                    {
+                        let _ = writeln!(file, "{entry}");
+                    }
+                }
+            });
+        tx
+    });
+    let _ = tx.try_send(line);
 }
 
 #[cfg(test)]

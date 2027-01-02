@@ -1544,7 +1544,9 @@ impl WorkspaceModel {
             let special_area = self.special_area(target_mon);
             let gap = self.monitors[target_mon].inner_gap_px;
             let ws = &mut self.scratchpad.special.workspace;
+            let child_had_focus = ws.focused_window == Some(child);
             let replaced = if ws.tiling_contains(child) {
+                // `replace_slot` transfers focus to `terminal` iff `child` held it.
                 ws.replace_slot(child, terminal);
                 if let Some(stack) = ws.stacks.iter_mut().find(|s| s.contains(&child)) {
                     for member in stack.iter_mut() {
@@ -1553,7 +1555,6 @@ impl WorkspaceModel {
                         }
                     }
                 }
-                ws.set_focus(Some(terminal));
                 true
             } else if let Some(stack) = ws.stacks.iter_mut().find(|s| s.contains(&child)) {
                 for member in stack.iter_mut() {
@@ -1566,9 +1567,14 @@ impl WorkspaceModel {
                 false
             };
             if !replaced {
+                let prev_focus = ws.focused_window;
+                let prev_recent = ws.recent_focus.clone();
                 let _ =
                     ws.insert_tiled_with_width(terminal, special_area, gap, term_win.tiled_width);
-                ws.set_focus(Some(terminal));
+                if !child_had_focus && prev_focus.is_some() {
+                    ws.focused_window = prev_focus;
+                    ws.recent_focus = prev_recent;
+                }
             }
             if let Some(entry) = self.windows.get_mut(&terminal) {
                 entry.monitor = target_mon;
@@ -1599,8 +1605,14 @@ impl WorkspaceModel {
         let usable = self.monitors[target_mon].usable_rect;
         let gap = self.monitors[target_mon].inner_gap_px;
 
+        let child_had_focus = self.monitors[target_mon]
+            .workspaces
+            .get(ws_idx)
+            .is_some_and(|ws| ws.focused_window == Some(child));
         let replaced = if let Some(ws) = self.monitors[target_mon].workspaces.get_mut(ws_idx) {
             if ws.tiling_contains(child) {
+                // `replace_slot` transfers focus to `terminal` iff `child` held it, preserving
+                // active focus and Deck/Monocle selection on background closes.
                 ws.replace_slot(child, terminal);
                 if let Some(stack) = ws.stacks.iter_mut().find(|s| s.contains(&child)) {
                     for member in stack.iter_mut() {
@@ -1609,7 +1621,6 @@ impl WorkspaceModel {
                         }
                     }
                 }
-                ws.set_focus(Some(terminal));
                 true
             } else if let Some(stack) = ws.stacks.iter_mut().find(|s| s.contains(&child)) {
                 for member in stack.iter_mut() {
@@ -1625,8 +1636,13 @@ impl WorkspaceModel {
             false
         };
         if !replaced && let Some(ws) = self.monitors[target_mon].workspaces.get_mut(ws_idx) {
+            let prev_focus = ws.focused_window;
+            let prev_recent = ws.recent_focus.clone();
             let _ = ws.insert_tiled_with_width(terminal, usable, gap, term_win.tiled_width);
-            ws.set_focus(Some(terminal));
+            if !child_had_focus && prev_focus.is_some() {
+                ws.focused_window = prev_focus;
+                ws.recent_focus = prev_recent;
+            }
         }
         if let Some(entry) = self.windows.get_mut(&terminal) {
             entry.monitor = target_mon;
@@ -1646,11 +1662,30 @@ impl WorkspaceModel {
         Some(terminal)
     }
 
-    /// Releases every swallowed terminal back into its workspace alongside its child window
-    /// in deterministic order (used on clean shutdown/pause so neither terminal nor child is lost).
+    /// Releases every swallowed terminal back into its workspace alongside its child window,
+    /// unwinding each chain from its final visible child first so moved chains land together.
     pub fn unswallow_all(&mut self) -> Vec<WindowId> {
-        let mut pairs: Vec<(WindowId, WindowId)> = self.swallowed.drain().collect();
-        pairs.sort_by_key(|&(child, term)| (child.0, term.0));
+        let mut remaining: Vec<(WindowId, WindowId)> = self.swallowed.drain().collect();
+        remaining.sort_by_key(|&(child, term)| (child.0, term.0));
+        let mut pairs = Vec::with_capacity(remaining.len());
+        while !remaining.is_empty() {
+            let still_swallowed: HashSet<WindowId> =
+                remaining.iter().map(|&(_, term)| term).collect();
+            let before = remaining.len();
+            let mut deferred = Vec::new();
+            for pair in remaining {
+                if !still_swallowed.contains(&pair.0) {
+                    pairs.push(pair);
+                } else {
+                    deferred.push(pair);
+                }
+            }
+            if deferred.len() == before {
+                pairs.extend(deferred);
+                break;
+            }
+            remaining = deferred;
+        }
         let mut restored = Vec::new();
         for (child, terminal) in pairs {
             let Some(term_win) = self.windows.get(&terminal).copied() else {

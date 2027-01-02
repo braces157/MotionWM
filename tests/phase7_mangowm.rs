@@ -2710,6 +2710,169 @@ fn scroller_proportion_and_unswallow_fallback_preserve_tiled_width() {
     );
 }
 
+#[test]
+fn background_swallow_child_close_preserves_focus_and_deck_or_monocle_card() {
+    // 1. EqualColumns: closing an unfocused swallowing child restores its terminal in-slot
+    //    without stealing focus from the currently focused window.
+    let mut eq = single_monitor_mode(LayoutMode::EqualColumns, 2);
+    eq.focus_window(WindowId(1)).unwrap();
+    CommandDispatcher::dispatch(
+        &mut eq,
+        ManagerCommand::OpenSwallowing {
+            terminal: WindowId(1),
+            window: WindowId(3),
+            handle: HandleFingerprint { hwnd: 501, pid: 50 },
+        },
+        1,
+    )
+    .unwrap();
+    eq.focus_window(WindowId(2)).unwrap();
+    assert_eq!(eq.focused_window(), Some(WindowId(2)));
+    eq.close_window(Some(WindowId(3))).unwrap();
+    assert!(!eq.is_swallowed(WindowId(1)));
+    assert_eq!(
+        eq.focused_window(),
+        Some(WindowId(2)),
+        "closing a background swallowing child must not steal focus"
+    );
+
+    // 2. Deck: closing an unfocused swallowing card keeps the currently viewed deck card active.
+    let mut deck = single_monitor_mode(LayoutMode::Deck, 3);
+    // Window 1 = master, Windows 2 & 3 = deck cards. Swallow terminal 2 with 4, then view card 3.
+    deck.focus_window(WindowId(2)).unwrap();
+    CommandDispatcher::dispatch(
+        &mut deck,
+        ManagerCommand::OpenSwallowing {
+            terminal: WindowId(2),
+            window: WindowId(4),
+            handle: HandleFingerprint { hwnd: 502, pid: 51 },
+        },
+        2,
+    )
+    .unwrap();
+    deck.focus_window(WindowId(3)).unwrap();
+    assert_eq!(deck.focused_window(), Some(WindowId(3)));
+    deck.close_window(Some(WindowId(4))).unwrap();
+    assert!(!deck.is_swallowed(WindowId(2)));
+    assert_eq!(deck.focused_window(), Some(WindowId(3)));
+    let deck_vis: Vec<WindowId> = placements(&deck).iter().map(|p| p.window).collect();
+    assert!(
+        deck_vis.contains(&WindowId(1)) && deck_vis.contains(&WindowId(3)),
+        "Deck must keep master + active card 3 visible, got {deck_vis:?}"
+    );
+    assert!(
+        !deck_vis.contains(&WindowId(2)),
+        "restored background deck card must not replace the active card"
+    );
+
+    // 3. Monocle: closing an unfocused swallowing child (including floated fallback) keeps active card.
+    let mut monocle = single_monitor_mode(LayoutMode::Monocle, 2);
+    monocle.focus_window(WindowId(1)).unwrap();
+    CommandDispatcher::dispatch(
+        &mut monocle,
+        ManagerCommand::OpenSwallowing {
+            terminal: WindowId(1),
+            window: WindowId(3),
+            handle: HandleFingerprint { hwnd: 503, pid: 52 },
+        },
+        3,
+    )
+    .unwrap();
+    CommandDispatcher::dispatch(&mut monocle, ManagerCommand::ToggleFloating, 4).unwrap();
+    monocle.focus_window(WindowId(2)).unwrap();
+    assert_eq!(monocle.focused_window(), Some(WindowId(2)));
+    monocle.close_window(Some(WindowId(3))).unwrap();
+    assert!(!monocle.is_swallowed(WindowId(1)));
+    assert_eq!(monocle.focused_window(), Some(WindowId(2)));
+    let monocle_vis: Vec<WindowId> = placements(&monocle).iter().map(|p| p.window).collect();
+    assert_eq!(monocle_vis, vec![WindowId(2)]);
+}
+
+#[test]
+fn unswallow_all_unwinds_moved_chain_to_final_child_workspace() {
+    // Chain A (1) -> B (2) -> C (3) on workspace 1, then move C to workspace 2 and unswallow_all().
+    let mut model = single_monitor_mode(LayoutMode::EqualColumns, 1);
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::OpenSwallowing {
+            terminal: WindowId(1),
+            window: WindowId(2),
+            handle: HandleFingerprint { hwnd: 601, pid: 60 },
+        },
+        1,
+    )
+    .unwrap();
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::OpenSwallowing {
+            terminal: WindowId(2),
+            window: WindowId(3),
+            handle: HandleFingerprint { hwnd: 602, pid: 61 },
+        },
+        2,
+    )
+    .unwrap();
+    assert!(model.is_swallowed(WindowId(1)) && model.is_swallowed(WindowId(2)));
+
+    // Move final child C (3) to workspace 2 and switch there.
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::MoveAndFollow {
+            window: Some(WindowId(3)),
+            monitor: Some(0),
+            workspace: 2,
+        },
+        3,
+    )
+    .unwrap();
+    assert_eq!(model.window(WindowId(3)).map(|w| w.workspace), Some(2));
+
+    let restored = model.unswallow_all();
+    assert_eq!(
+        restored,
+        vec![WindowId(2), WindowId(1)],
+        "chain must unwind from final child C -> B -> A"
+    );
+    assert_eq!(model.window(WindowId(1)).map(|w| w.workspace), Some(2));
+    assert_eq!(model.window(WindowId(2)).map(|w| w.workspace), Some(2));
+    assert_eq!(model.window(WindowId(3)).map(|w| w.workspace), Some(2));
+    let vis_ws2: Vec<u32> = placements(&model).iter().map(|p| p.window.0).collect();
+    assert!(
+        vis_ws2.contains(&1) && vis_ws2.contains(&2) && vis_ws2.contains(&3),
+        "all members of moved chain must appear on workspace 2, got {vis_ws2:?}"
+    );
+
+    // Also verify moved chain into the special workspace restores all terminals into special.
+    let mut sp = single_monitor_mode(LayoutMode::EqualColumns, 1);
+    CommandDispatcher::dispatch(
+        &mut sp,
+        ManagerCommand::OpenSwallowing {
+            terminal: WindowId(1),
+            window: WindowId(2),
+            handle: HandleFingerprint { hwnd: 603, pid: 62 },
+        },
+        4,
+    )
+    .unwrap();
+    CommandDispatcher::dispatch(
+        &mut sp,
+        ManagerCommand::OpenSwallowing {
+            terminal: WindowId(2),
+            window: WindowId(3),
+            handle: HandleFingerprint { hwnd: 604, pid: 63 },
+        },
+        5,
+    )
+    .unwrap();
+    CommandDispatcher::dispatch(&mut sp, ManagerCommand::MoveToSpecialWorkspace, 6).unwrap();
+    assert!(sp.is_in_special_workspace(WindowId(3)));
+    let sp_restored = sp.unswallow_all();
+    assert_eq!(sp_restored, vec![WindowId(2), WindowId(1)]);
+    assert!(sp.is_in_special_workspace(WindowId(1)));
+    assert!(sp.is_in_special_workspace(WindowId(2)));
+    assert!(sp.is_in_special_workspace(WindowId(3)));
+}
+
 #[cfg(windows)]
 fn wait_send_request(
     pipe_name: &str,

@@ -1102,6 +1102,14 @@ impl WorkspaceModel {
                 self.focus_window(window)?;
                 return self.drop_tile_on(window, monitor, at);
             }
+            if let Some(src_mon) = self.monitors.get(old.monitor) {
+                let active_ws = src_mon.workspaces.get(src_mon.active_workspace);
+                if let Some(ws) = active_ws.filter(|ws| ws.owns_slot(window)) {
+                    ws.record_sole_tile_width(&mut self.windows, window);
+                } else if let Some(ws) = src_mon.workspaces.get(usize::from(old.workspace - 1)) {
+                    ws.record_sole_tile_width(&mut self.windows, window);
+                }
+            }
             self.switch_workspace(Some(monitor), workspace)?;
             return self.transfer_tile(window, monitor, at, true);
         }

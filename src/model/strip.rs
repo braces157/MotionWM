@@ -597,6 +597,16 @@ impl AuthoritativeWorkspace {
         }
     }
 
+    /// Seeds `ManagedWindow::tiled_width` from non-default column widths regardless of whether
+    /// `self` currently scrolls, without letting default widths overwrite a previously seeded width.
+    pub(super) fn seed_column_widths(&self, windows: &mut Windows) {
+        for col in self.columns() {
+            if self.equal_tiles[col.start].width != ColumnWidth::default() {
+                self.sync_column_width(windows, col.start);
+            }
+        }
+    }
+
     /// Folds the focused column into one tabbed stack, or untabs a single tabbed column back
     /// into vertical tiles.
     pub(super) fn toggle_column_tabbed(&mut self, usable: Rect, inner_gap: i32) {

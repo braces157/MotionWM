@@ -463,8 +463,12 @@ impl WorkspaceModel {
             .main_ratio_bps
             .clamp(MIN_SPLIT_RATIO_BPS, MAX_SPLIT_RATIO_BPS);
         ws.set_manual(p.mode);
-        if applied_tiles && ws.scrolls() {
-            ws.sync_all_column_widths(&mut self.windows);
+        if applied_tiles {
+            if ws.scrolls() {
+                ws.sync_all_column_widths(&mut self.windows);
+            } else {
+                ws.seed_column_widths(&mut self.windows);
+            }
         }
     }
 

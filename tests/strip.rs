@@ -2852,3 +2852,87 @@ fn removing_monitor_preserves_tabbed_stack_column_width() {
     );
     assert_eq!(desk.rect(10).width, custom);
 }
+
+#[test]
+fn load_layout_syncs_stacked_column_width_for_non_scrolling_preset() {
+    let mut desk = Desk::niri(3);
+    let default = desk.rect(1).width;
+    desk.focus(2);
+    desk.run(ManagerCommand::Stack(Left));
+    desk.change(ColumnChange::Width(70));
+    let saved = desk.rect(2).width;
+    assert_ne!(saved, default);
+
+    desk.model
+        .set_workspace_layout_mode(0, 1, LayoutMode::Grid)
+        .unwrap();
+    desk.run(ManagerCommand::SaveLayout);
+    desk.model
+        .set_workspace_layout_mode(0, 1, LayoutMode::Scrolling)
+        .unwrap();
+    desk.focus(2);
+    desk.run(ManagerCommand::Unstack);
+    desk.focus(1);
+    desk.change(ColumnChange::Width(30));
+    desk.focus(2);
+    desk.change(ColumnChange::Width(40));
+
+    desk.run(ManagerCommand::LoadLayout);
+    desk.model
+        .set_workspace_layout_mode(0, 1, LayoutMode::Scrolling)
+        .unwrap();
+    desk.focus(2);
+    desk.run(ManagerCommand::Unstack);
+    assert_eq!(desk.rect(2).width, saved);
+    assert_eq!(desk.rect(1).width, saved);
+}
+
+#[test]
+fn overview_drop_across_tags_captures_source_tag_width() {
+    const TAGS_SCROLL: &str = "[layout]\nstyle = \"tags\"\ndefault_mode = \"scrolling\"\n[gaps]\ninner_logical_px = 10\nouter_logical_px = 10";
+    let mut desk = Desk::new(TAGS_SCROLL, &[wide()]);
+    desk.open(1..=2);
+    let default = desk.rect(1).width;
+
+    desk.run(ManagerCommand::ViewTag {
+        monitor: None,
+        tag: 2,
+    });
+    desk.open([10, 11]);
+    desk.run(ManagerCommand::ViewTag {
+        monitor: None,
+        tag: 3,
+    });
+    desk.open([20, 21]);
+
+    desk.run(ManagerCommand::ViewTag {
+        monitor: None,
+        tag: 1,
+    });
+    desk.focus(2);
+    desk.run(ManagerCommand::ToggleWindowTag {
+        window: None,
+        tag: 2,
+    });
+    desk.change(ColumnChange::Width(70));
+    let width_on_tag1 = desk.rect(2).width;
+    assert_ne!(width_on_tag1, default);
+
+    desk.run(ManagerCommand::ViewTag {
+        monitor: None,
+        tag: 2,
+    });
+    desk.focus(2);
+    desk.change(ColumnChange::Width(30));
+    let width_on_tag2 = desk.rect(2).width;
+    assert_ne!(width_on_tag2, width_on_tag1);
+
+    desk.run(ManagerCommand::ViewTag {
+        monitor: None,
+        tag: 1,
+    });
+    assert_eq!(desk.rect(2).width, width_on_tag1);
+
+    drops(&mut desk, 2, (0, 3), (995, 410));
+    assert_eq!(desk.rect(2).width, width_on_tag1);
+}

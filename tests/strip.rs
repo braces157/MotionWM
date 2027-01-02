@@ -2936,3 +2936,36 @@ fn overview_drop_across_tags_captures_source_tag_width() {
     drops(&mut desk, 2, (0, 3), (995, 410));
     assert_eq!(desk.rect(2).width, width_on_tag1);
 }
+
+#[test]
+fn dragging_intact_tabbed_column_preserves_live_width() {
+    let mut desk = Desk::niri(3);
+    let default = desk.rect(3).width;
+    desk.focus(1);
+    desk.change(ColumnChange::Width(70));
+    let custom = desk.rect(1).width;
+    assert_ne!(custom, default);
+
+    // Join default-width window 2 into 70% column 1, then toggle tabbed with window 2 active.
+    desk.focus(2);
+    desk.run(ManagerCommand::Stack(Left));
+    desk.change(ColumnChange::ToggleTabbed);
+    assert_eq!(desk.focused(), 2);
+    assert_eq!(desk.rect(2).width, custom);
+
+    // Drag the intact tabbed column beside window 3 along the strip.
+    let target = desk.rect(3);
+    desk.run(ManagerCommand::BeginUserDrag {
+        window: WindowId(2),
+    });
+    desk.run(ManagerCommand::DropTile {
+        x: target.right() - 2,
+        y: target.y + target.height / 2,
+    });
+    assert_eq!(
+        desk.model.stack_members(WindowId(2)),
+        Some([WindowId(2), WindowId(1)].as_slice())
+    );
+    assert_eq!(desk.rect(2).width, custom);
+    assert_eq!(desk.rect(3).width, default);
+}

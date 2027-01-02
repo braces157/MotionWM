@@ -359,11 +359,15 @@ impl AuthoritativeWorkspace {
 
     /// Gives a tile a column of its own, before or behind the column of another one.
     fn part_from(&mut self, id: WindowId, other: WindowId, behind: bool, width: ColumnWidth) {
-        let Some(mut tile) = self.index_of(id).map(|i| self.take_tile(i)) else {
+        let Some(index) = self.index_of(id) else {
             return;
         };
+        let parting_column = self.column_of(index).len() > 1;
+        let mut tile = self.take_tile(index);
         tile.weight = DEFAULT_TILE_WEIGHT;
-        tile.width = width;
+        if parting_column {
+            tile.width = width;
+        }
         let column = self.index_of(other).map(|i| self.column_of(i));
         let at = column.map_or(
             self.equal_tiles.len(),

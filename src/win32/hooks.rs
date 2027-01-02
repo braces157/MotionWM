@@ -910,6 +910,11 @@ fn route_key(ev: KeyEvent, time: u32, injected: bool, alt_down: bool, tag: usize
             && !state.router.win_down()
             && !state.router.is_alt_held()
             && !is_key_physically_down(vk::CTRL)
+            && !is_key_physically_down(vk::LCTRL)
+            && !is_key_physically_down(vk::RCTRL)
+            && !is_key_physically_down(vk::SHIFT)
+            && !is_key_physically_down(vk::LSHIFT)
+            && !is_key_physically_down(vk::RSHIFT)
         {
             record_app_enter();
         }

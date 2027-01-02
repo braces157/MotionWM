@@ -47,6 +47,8 @@ pub(crate) struct Session {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     fake_fullscreen: Vec<WindowId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    swallowed: Vec<(WindowId, WindowId)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     focus_mru: Vec<WindowId>,
 }
 
@@ -139,6 +141,12 @@ impl Session {
         } else {
             1
         };
+        let mut swallowed: Vec<(WindowId, WindowId)> = model
+            .swallowed
+            .iter()
+            .map(|(&child, &term)| (child, term))
+            .collect();
+        swallowed.sort_unstable();
         Self {
             version,
             focused: keys[model.focused_monitor].clone(),
@@ -151,6 +159,7 @@ impl Session {
             special_monitor_key,
             pinned_from_tiling: model.pinned_from_tiling.clone(),
             fake_fullscreen: model.fake_fullscreen.iter().copied().collect(),
+            swallowed,
             focus_mru: model.focus_mru.clone(),
         }
     }
@@ -224,9 +233,8 @@ impl Session {
         let mut next = model.clone();
         next.windows.clear();
         for monitor in &mut next.monitors {
-            for ws in &mut monitor.workspaces {
-                *ws = AuthoritativeWorkspace::with_mode(ws.mode);
-            }
+            let count = monitor.workspaces.len();
+            monitor.workspaces = (0..count).map(|i| monitor.new_workspace(i)).collect();
         }
         let mut saved_pins: HashMap<WindowId, (WindowMode, Rect, Option<usize>)> = HashMap::new();
         let mut saved_tag_masks: HashMap<WindowId, (TagMask, Option<usize>)> = HashMap::new();
@@ -821,6 +829,7 @@ impl Session {
             .filter_map(|old| ids.get(&old).copied())
             .filter(|id| next.windows.contains_key(id))
             .collect();
+        restore_swallowed_pairs(next, &self.swallowed, ids, live);
         next.focus_mru = self
             .focus_mru
             .into_iter()
@@ -829,6 +838,59 @@ impl Session {
             .collect();
         next.sync_focus_mru();
         true
+    }
+}
+
+/// Reattaches `(child, swallowed_terminal)` pairs whose child already lives in `next`
+/// (iterating to a fixed point so chained swallows `c -> mid -> term` attach in order).
+fn restore_swallowed_pairs(
+    next: &mut WorkspaceModel,
+    pairs: &[(WindowId, WindowId)],
+    ids: &HashMap<WindowId, WindowId>,
+    live: &WorkspaceModel,
+) {
+    if pairs.is_empty() {
+        return;
+    }
+    let mut progress = true;
+    while progress {
+        progress = false;
+        for &(old_child, old_term) in pairs {
+            let (Some(&new_child), Some(&new_term)) = (ids.get(&old_child), ids.get(&old_term))
+            else {
+                continue;
+            };
+            if new_child == new_term
+                || next.swallowed.contains_key(&new_child)
+                || next.windows.contains_key(&new_term)
+            {
+                continue;
+            }
+            let Some(child_win) = next.windows.get(&new_child).copied() else {
+                continue;
+            };
+            let Some(mut term_win) = live.window(new_term).copied() else {
+                continue;
+            };
+            term_win.monitor = child_win.monitor;
+            term_win.workspace = child_win.workspace;
+            term_win.mode = WindowMode::Tiling;
+            next.windows.insert(new_term, term_win);
+            next.swallowed.insert(new_child, new_term);
+            if next.is_tag_mode(child_win.monitor) {
+                let mask = live
+                    .window_tags(new_term)
+                    .map(|m| m.clamp_to_count(next.monitors[child_win.monitor].max_workspaces))
+                    .or_else(|| next.window_tags(new_child))
+                    .or_else(|| TagMask::single(child_win.workspace));
+                if let Some(mask) = mask
+                    && let Some(ts) = next.monitors[child_win.monitor].tag_state.as_mut()
+                {
+                    ts.window_tags.insert(new_term, mask);
+                }
+            }
+            progress = true;
+        }
     }
 }
 
@@ -887,8 +949,20 @@ impl Disconnected {
             .copied()
             .collect();
         extra.sort_by_key(|w| (w.monitor, w.workspace, w.id));
+        let mut swallowed_pairs: Vec<(WindowId, WindowId)> = old
+            .swallowed
+            .iter()
+            .map(|(&child, &term)| (child, term))
+            .collect();
+        swallowed_pairs.sort_unstable();
+        let swallowed_terms: HashSet<WindowId> = old.swallowed.values().copied().collect();
+        let mut deferred_swallowed = Vec::new();
         let mut rebuild_combined = HashSet::new();
         for mut w in extra {
+            if swallowed_terms.contains(&w.id) {
+                deferred_swallowed.push(w);
+                continue;
+            }
             let index = keys
                 .iter()
                 .position(|k| k == &old_keys[w.monitor])
@@ -915,6 +989,36 @@ impl Disconnected {
             let ws = home.workspaces.get(usize::from(w.workspace - 1));
             let above = active_pin || ws.is_some_and(|ws| ws.above_fullscreen.contains(&w.id));
             next.append_unmatched(w, index, fallback_ws, home.usable_rect, above, live_tags);
+            if next
+                .monitors
+                .get(index)
+                .and_then(|m| m.tag_state.as_ref())
+                .is_some_and(|ts| ts.saved_primary.is_some())
+            {
+                rebuild_combined.insert(index);
+            }
+        }
+        // Reattach swallowed terminals whose swallowing child landed via fallback placement;
+        // only fall back to tiling a deferred terminal if its child no longer exists.
+        restore_swallowed_pairs(&mut next, &swallowed_pairs, &ids, old);
+        for w in deferred_swallowed {
+            if next.windows.contains_key(&w.id) {
+                continue;
+            }
+            let index = keys
+                .iter()
+                .position(|k| k == &old_keys[w.monitor])
+                .unwrap_or(primary);
+            let home = &old.monitors[w.monitor];
+            let live_tags = old.window_tags(w.id).map(|m| {
+                if next.is_tag_mode(index) {
+                    m.clamp_to_count(next.monitors[index].max_workspaces)
+                } else {
+                    m
+                }
+            });
+            let fallback_ws = live_tags.map_or(w.workspace, |t| t.first_tag());
+            next.append_unmatched(w, index, fallback_ws, home.usable_rect, false, live_tags);
             if next
                 .monitors
                 .get(index)
@@ -3036,5 +3140,80 @@ mod tests {
         assert_eq!(rec.window_tags(WindowId(22)), TagMask::single(2));
         assert_eq!(rec.window(WindowId(22)).map(|w| w.workspace), Some(2));
         assert_eq!(rec.window(WindowId(23)).map(|w| w.workspace), Some(1));
+    }
+
+    #[test]
+    fn display_rebuild_preserves_swallowed_terminal_and_restores_on_close() {
+        let mut old = WorkspaceModel::new(
+            vec![
+                spec("main", 0, 1920, 1080, 96),
+                spec("side", 1920, 1920, 1080, 96),
+            ],
+            0,
+        )
+        .unwrap();
+        let term = WindowId(1);
+        let child = WindowId(2);
+        let term_fp = HandleFingerprint { hwnd: 901, pid: 91 };
+        let child_fp = HandleFingerprint { hwnd: 902, pid: 92 };
+        old.open_window(term, Some(term_fp), Some(1), Some(1), None)
+            .unwrap();
+        old.open_swallowing(term, child, Some(child_fp)).unwrap();
+        assert!(old.is_swallowed(term));
+
+        // 1. Live DPI / work-area change on the same displays preserves swallowing.
+        let dpi_next = WorkspaceModel::new(
+            vec![
+                spec("main", 0, 1920, 1080, 144),
+                spec("side", 1920, 1920, 1080, 144),
+            ],
+            0,
+        )
+        .unwrap();
+        let mut disc = Disconnected::default();
+        let after_dpi = disc
+            .reconcile(
+                &old,
+                &["main".to_owned(), "side".to_owned()],
+                dpi_next,
+                &["main".to_owned(), "side".to_owned()],
+            )
+            .unwrap();
+        assert!(
+            after_dpi.is_swallowed(term),
+            "swallowed terminal must remain swallowed after DPI/work-area rebuild"
+        );
+        let vis_after_dpi: Vec<WindowId> =
+            visible(&after_dpi).into_iter().map(|(id, _)| id).collect();
+        assert!(vis_after_dpi.contains(&child));
+        assert!(
+            !vis_after_dpi.contains(&term),
+            "swallowed terminal must not reappear beside child: {vis_after_dpi:?}"
+        );
+
+        // 2. Disconnecting the side monitor moves child to main and keeps terminal swallowed.
+        let single_next = WorkspaceModel::new(vec![spec("main", 0, 1920, 1080, 144)], 0).unwrap();
+        let mut after_disc = disc
+            .reconcile(
+                &after_dpi,
+                &["main".to_owned(), "side".to_owned()],
+                single_next,
+                &["main".to_owned()],
+            )
+            .unwrap();
+        assert!(
+            after_disc.is_swallowed(term),
+            "swallowed terminal must follow child across monitor disconnect"
+        );
+        let vis_after_disc: Vec<WindowId> =
+            visible(&after_disc).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(vis_after_disc, vec![child]);
+
+        // 3. Closing child restores the terminal cleanly into its slot.
+        after_disc.close_window(Some(child)).unwrap();
+        assert!(!after_disc.is_swallowed(term));
+        let vis_restored: Vec<WindowId> =
+            visible(&after_disc).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(vis_restored, vec![term]);
     }
 }

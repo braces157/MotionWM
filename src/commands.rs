@@ -236,6 +236,12 @@ pub enum ManagerCommand {
     /// Re-center the focused floating window inside the monitor's usable work area.
     CenterFloating,
     ToggleFullscreen,
+    /// Explicitly enter or exit managed fullscreen for a specific window (e.g., `start_fullscreen`
+    /// rules on routed windows that do not take focus).
+    SetFullscreen {
+        window: WindowId,
+        active: bool,
+    },
     /// Maximize the focused window to the monitor work area edges (zero outer gaps, bars visible).
     ToggleMaximizeEdges,
     SetNativeFullscreen {
@@ -736,6 +742,9 @@ impl CommandDispatcher {
             }
             ManagerCommand::ToggleFullscreen => {
                 model.toggle_fullscreen()?;
+            }
+            ManagerCommand::SetFullscreen { window, active } => {
+                model.set_window_fullscreen(window, active)?;
             }
             ManagerCommand::ToggleMaximizeEdges => {
                 model.toggle_maximize_edges()?;

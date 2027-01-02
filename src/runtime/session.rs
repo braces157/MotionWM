@@ -1186,6 +1186,14 @@ impl LiveSession {
     }
 
     pub(super) fn execute_and_animate(&mut self, command: ManagerCommand, now_ns: u64) -> bool {
+        self.execute_and_animate_checked(command, now_ns).is_ok()
+    }
+
+    pub(super) fn execute_and_animate_checked(
+        &mut self,
+        command: ManagerCommand,
+        now_ns: u64,
+    ) -> Result<(), String> {
         let command = command.resolved(self.controller.model());
         let background_route = match command {
             ManagerCommand::RouteWindow { handle, .. }
@@ -1217,7 +1225,7 @@ impl LiveSession {
                 self.renderer.evict_hidden_windows(&[id]);
                 let _ = unsafe { ShowWindowAsync(HWND(fp.hwnd as *mut _), SW_MINIMIZE) };
             }
-            return true;
+            return Ok(());
         }
         if matches!(command, ManagerCommand::CloseWindow { window: None }) {
             self.clear_hover_highlight(now_ns / 1_000_000);
@@ -1243,7 +1251,7 @@ impl LiveSession {
                     };
                 }
             }
-            return true;
+            return Ok(());
         }
         if matches!(command, ManagerCommand::CloseAll) {
             self.clear_hover_highlight(now_ns / 1_000_000);
@@ -1267,7 +1275,7 @@ impl LiveSession {
                     }
                 }
             }
-            return true;
+            return Ok(());
         }
         let ends_pause =
             matches!(command, ManagerCommand::TogglePause) && self.controller.model().is_paused();
@@ -1347,7 +1355,7 @@ impl LiveSession {
                         }
                     }
                 }
-                return false;
+                return Err(err.to_string());
             }
         };
 
@@ -1389,7 +1397,7 @@ impl LiveSession {
             self.manage_new_windows(now_ns);
         }
         self.follow_overview();
-        true
+        Ok(())
     }
 
     fn finish_placement(

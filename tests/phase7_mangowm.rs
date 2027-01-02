@@ -2141,6 +2141,180 @@ fn ipc_query_and_command_named_pipe_round_trip() {
     assert_eq!(c_resp.message, "applied");
 }
 
+#[test]
+fn later_created_workspaces_inherit_configured_nmaster_and_mfact() {
+    let spec = monitor("main", 1200, 800, 10, 10);
+    let mut cfg = MotionConfig::default();
+    cfg.layout.default_mode = LayoutMode::VerticalStack;
+    cfg.layout.default_nmaster = 2;
+    cfg.layout.default_mfact = 65;
+    cfg.layout.local_workspaces_per_monitor = 4;
+    cfg.layout.max_workspaces_per_monitor = 8;
+
+    let mut model = WorkspaceModel::new(vec![spec.clone()], 0).unwrap();
+    model.follow_config(None, &cfg, false);
+
+    // Switching to workspace 5 creates it dynamically after config load.
+    model.switch_workspace(Some(0), 5).unwrap();
+    for id in 1..=3 {
+        model
+            .open_window(WindowId(id), None, Some(0), Some(5), None)
+            .unwrap();
+    }
+    let vis = placements(&model);
+    assert_eq!(vis.len(), 3);
+    // With nmaster = 2 and mfact = 65%, two windows share the left 65% master column and one
+    // sits in the right 35% stack column.
+    let min_x = vis.iter().map(|p| p.rect.x).min().unwrap();
+    let masters: Vec<_> = vis.iter().filter(|p| p.rect.x == min_x).collect();
+    let stack: Vec<_> = vis.iter().filter(|p| p.rect.x > min_x).collect();
+    assert_eq!(masters.len(), 2, "workspace 5 must inherit nmaster = 2");
+    assert_eq!(stack.len(), 1);
+    let usable_w = spec.usable_rect().width;
+    let gap = spec.inner_gap_px();
+    let expected_master_w = ((i64::from(usable_w - gap) * 6500 + 5000) / 10_000) as i32;
+    assert!(
+        (masters[0].rect.width - expected_master_w).abs() <= 2,
+        "workspace 5 must inherit mfact = 65% (got {}, expected ~{expected_master_w})",
+        masters[0].rect.width
+    );
+}
+
+#[test]
+fn spiral_resize_modifies_only_selected_split_without_changing_other_splits() {
+    let mut model = single_monitor_mode(LayoutMode::Spiral, 4);
+
+    let w1_before = tile(&model, 1);
+    let w2_before = tile(&model, 2);
+    let w3_before = tile(&model, 3);
+    let w4_before = tile(&model, 4);
+
+    // Grow window 3's width (index 2, own horizontal split with window 4).
+    model.focus_window(WindowId(3)).unwrap();
+    model.resize_step_focused(ResizeAxis::Width, true).unwrap();
+
+    let w1_after = tile(&model, 1);
+    let w2_after = tile(&model, 2);
+    let w3_after = tile(&model, 3);
+    let w4_after = tile(&model, 4);
+
+    assert_eq!(w1_after, w1_before, "window 1 must stay unchanged");
+    assert_eq!(
+        w2_after, w2_before,
+        "window 2 height/rect must stay unchanged when resizing window 3"
+    );
+    assert!(w3_after.width > w3_before.width, "window 3 must grow wider");
+    assert!(
+        w4_after.width < w4_before.width,
+        "window 4 must shrink to balance window 3"
+    );
+}
+
+#[test]
+fn center_tile_side_column_presets_use_individual_side_width() {
+    let spec = monitor("main", 1200, 800, 10, 10);
+    let mut cfg = MotionConfig::default();
+    cfg.layout.default_mode = LayoutMode::CenterTile;
+    cfg.input.tiled_resize_presets = Some(vec![
+        motionwm::config::SizeAmount::Percent(2500),
+        motionwm::config::SizeAmount::Percent(4000),
+    ]);
+
+    let mut model = WorkspaceModel::new(vec![spec.clone()], 0).unwrap();
+    model.follow_config(None, &cfg, false);
+    for id in 1..=3 {
+        model
+            .open_window(WindowId(id), None, Some(0), Some(1), None)
+            .unwrap();
+    }
+
+    // Focus the left side column (index 1, WindowId(2)) and cycle up to the 40% preset.
+    model.focus_window(WindowId(2)).unwrap();
+    model.cycle_size_focused(ResizeAxis::Width, false).unwrap();
+
+    let side = tile(&model, 2);
+    let usable_w = spec.usable_rect().width;
+    let gap = spec.inner_gap_px();
+    let total_avail = usable_w - 2 * gap;
+    let expected_40_pct = (total_avail * 40) / 100;
+    assert!(
+        (side.width - expected_40_pct).abs() <= 4,
+        "focused side column should reach ~40% ({expected_40_pct}px), got {}px",
+        side.width
+    );
+}
+
+#[test]
+fn routed_window_set_fullscreen_applies_without_taking_focus() {
+    let mut model = WorkspaceModel::new(vec![monitor("main", 1200, 800, 10, 10)], 0).unwrap();
+    model
+        .open_window(WindowId(1), None, Some(0), Some(1), None)
+        .unwrap();
+    assert_eq!(model.focused_window(), Some(WindowId(1)));
+
+    // Route window 2 onto inactive workspace 2 without following focus, then apply SetFullscreen.
+    let fp2 = HandleFingerprint { hwnd: 202, pid: 22 };
+    let _ = CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::RouteWindow {
+            window: WindowId(2),
+            handle: fp2,
+            monitor: 0,
+            workspace: 2,
+        },
+        1,
+    )
+    .unwrap();
+    assert_eq!(model.focused_window(), Some(WindowId(1)));
+
+    let _ = CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::SetFullscreen {
+            window: WindowId(2),
+            active: true,
+        },
+        2,
+    )
+    .unwrap();
+    assert!(matches!(
+        model.window(WindowId(2)).map(|w| w.mode),
+        Some(motionwm::model::WindowMode::Fullscreen { .. })
+    ));
+    assert_eq!(
+        model.focused_window(),
+        Some(WindowId(1)),
+        "background workspace fullscreen must not steal active focus"
+    );
+
+    // Also verify non-following RouteWindow onto the ACTIVE workspace honors SetFullscreen.
+    let fp3 = HandleFingerprint { hwnd: 303, pid: 33 };
+    let _ = CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::RouteWindow {
+            window: WindowId(3),
+            handle: fp3,
+            monitor: 0,
+            workspace: 1,
+        },
+        3,
+    )
+    .unwrap();
+    assert_eq!(model.focused_window(), Some(WindowId(1)));
+    let _ = CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::SetFullscreen {
+            window: WindowId(3),
+            active: true,
+        },
+        4,
+    )
+    .unwrap();
+    assert!(matches!(
+        model.window(WindowId(3)).map(|w| w.mode),
+        Some(motionwm::model::WindowMode::Fullscreen { .. })
+    ));
+}
+
 #[cfg(windows)]
 fn wait_send_request(
     pipe_name: &str,

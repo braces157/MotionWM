@@ -491,6 +491,28 @@ impl WorkspaceModel {
 
     fn toggle_fullscreen_mode(&mut self, to_edges: bool) -> Result<(), ModelError> {
         let id = self.focused_window().ok_or(LayoutError::NoFocusedWindow)?;
+        self.toggle_fullscreen_for_window(id, to_edges)
+    }
+
+    /// Explicitly enters or exits managed fullscreen for a specific window (even when it is
+    /// routed onto a non-focused or background workspace without stealing focus).
+    pub fn set_window_fullscreen(&mut self, id: WindowId, active: bool) -> Result<(), ModelError> {
+        let managed = *self
+            .windows
+            .get(&id)
+            .ok_or(LayoutError::WindowNotFound(id))?;
+        let is_fs = matches!(managed.mode, WindowMode::Fullscreen { .. });
+        if is_fs == active {
+            return Ok(());
+        }
+        self.toggle_fullscreen_for_window(id, false)
+    }
+
+    fn toggle_fullscreen_for_window(
+        &mut self,
+        id: WindowId,
+        to_edges: bool,
+    ) -> Result<(), ModelError> {
         let managed = *self
             .windows
             .get(&id)

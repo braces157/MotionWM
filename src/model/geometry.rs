@@ -159,12 +159,7 @@ impl AuthoritativeWorkspace {
                     let ratio = if i == 0 {
                         self.main_ratio_bps
                     } else {
-                        ((u64::from(tile.weight) * 10_000)
-                            / (u64::from(tile.weight) + u64::from(DEFAULT_TILE_WEIGHT)))
-                        .clamp(
-                            u64::from(MIN_SPLIT_RATIO_BPS),
-                            u64::from(MAX_SPLIT_RATIO_BPS),
-                        ) as u16
+                        spiral_split_ratio_bps(tile.weight)
                     };
                     let (tile_rect, next_rem) = match i % 4 {
                         0 => split_rect(rem, SplitAxis::Horizontal, ratio, gap),
@@ -425,6 +420,16 @@ impl WorkspaceModel {
                     };
                 (span - gap_count.saturating_mul(effective_gap)).max(1)
             }
+            Some(TiledResizeTarget::SpiralSplit { split_index, .. }) => {
+                let rem = spiral_remaining_area(ws, area, gap, split_index);
+                let rem_span = span_on_axis(rem, axis);
+                let effective_gap = if gap > 0 && rem_span > gap + 2 {
+                    gap
+                } else {
+                    0
+                };
+                (rem_span - effective_gap).max(1)
+            }
             Some(TiledResizeTarget::Weights(range)) => {
                 let n = range.len();
                 let gap_count = (n.saturating_sub(1)) as i32;
@@ -478,12 +483,29 @@ impl WorkspaceModel {
                 resize_weights_bps(&mut ws.equal_tiles[range], offset, delta_bps);
             }
             TiledResizeTarget::MainRatio => {
-                let sign = if is_main_slot(ws, index) { 1 } else { -1 };
-                let delta = sign * i64::from(delta_bps);
+                let delta = if is_center_tile_side(ws, index) {
+                    // Growing a side column by +delta in 3-column CenterTile takes 2*delta from center.
+                    -2 * i64::from(delta_bps)
+                } else {
+                    let sign = if is_main_slot(ws, index) { 1 } else { -1 };
+                    sign * i64::from(delta_bps)
+                };
                 ws.main_ratio_bps = (i64::from(ws.main_ratio_bps) + delta).clamp(
                     i64::from(MIN_SPLIT_RATIO_BPS),
                     i64::from(MAX_SPLIT_RATIO_BPS),
                 ) as u16;
+            }
+            TiledResizeTarget::SpiralSplit {
+                split_index,
+                is_first_side,
+            } => {
+                let current_ratio = spiral_split_ratio_bps(ws.equal_tiles[split_index].weight);
+                let sign = if is_first_side { 1 } else { -1 };
+                let next_ratio = (i64::from(current_ratio) + sign * i64::from(delta_bps)).clamp(
+                    i64::from(MIN_SPLIT_RATIO_BPS),
+                    i64::from(MAX_SPLIT_RATIO_BPS),
+                ) as u16;
+                ws.equal_tiles[split_index].weight = spiral_weight_for_ratio_bps(next_ratio);
             }
         }
 
@@ -620,11 +642,51 @@ impl WorkspaceModel {
                 ws.dwindle.resize_bps(axis, next - i32::from(current))?;
             }
             TiledResizeTarget::MainRatio => {
-                let in_main = is_main_slot(ws, index);
-                let current = if in_main {
-                    ws.main_ratio_bps
+                if is_center_tile_side(ws, index) {
+                    let current_side = (10_000i32 - i32::from(ws.main_ratio_bps)) / 2;
+                    let min_side = (10_000 - i32::from(MAX_SPLIT_RATIO_BPS)) / 2;
+                    let max_side = (10_000 - i32::from(MIN_SPLIT_RATIO_BPS)) / 2;
+                    let resolved = resolve_bps(presets, min_side, max_side);
+                    let Some(next_side) = next_preset_value(current_side, &resolved, reverse, 2)
+                    else {
+                        return Ok(());
+                    };
+                    ws.main_ratio_bps = (10_000 - 2 * next_side).clamp(
+                        i32::from(MIN_SPLIT_RATIO_BPS),
+                        i32::from(MAX_SPLIT_RATIO_BPS),
+                    ) as u16;
                 } else {
-                    10_000u16.saturating_sub(ws.main_ratio_bps)
+                    let in_main = is_main_slot(ws, index);
+                    let current = if in_main {
+                        ws.main_ratio_bps
+                    } else {
+                        10_000u16.saturating_sub(ws.main_ratio_bps)
+                    };
+                    let resolved = resolve_bps(
+                        presets,
+                        i32::from(MIN_SPLIT_RATIO_BPS),
+                        i32::from(MAX_SPLIT_RATIO_BPS),
+                    );
+                    let Some(next) = next_preset_value(i32::from(current), &resolved, reverse, 2)
+                    else {
+                        return Ok(());
+                    };
+                    let ratio = if in_main { next } else { 10_000 - next };
+                    ws.main_ratio_bps = ratio.clamp(
+                        i32::from(MIN_SPLIT_RATIO_BPS),
+                        i32::from(MAX_SPLIT_RATIO_BPS),
+                    ) as u16;
+                }
+            }
+            TiledResizeTarget::SpiralSplit {
+                split_index,
+                is_first_side,
+            } => {
+                let ratio = spiral_split_ratio_bps(ws.equal_tiles[split_index].weight);
+                let current = if is_first_side {
+                    ratio
+                } else {
+                    10_000u16.saturating_sub(ratio)
                 };
                 let resolved = resolve_bps(
                     presets,
@@ -635,11 +697,11 @@ impl WorkspaceModel {
                 else {
                     return Ok(());
                 };
-                let ratio = if in_main { next } else { 10_000 - next };
-                ws.main_ratio_bps = ratio.clamp(
+                let next_ratio = if is_first_side { next } else { 10_000 - next }.clamp(
                     i32::from(MIN_SPLIT_RATIO_BPS),
                     i32::from(MAX_SPLIT_RATIO_BPS),
                 ) as u16;
+                ws.equal_tiles[split_index].weight = spiral_weight_for_ratio_bps(next_ratio);
             }
             TiledResizeTarget::Weights(range) => {
                 let offset = index - range.start;
@@ -1167,9 +1229,64 @@ fn is_main_slot(ws: &AuthoritativeWorkspace, index: usize) -> bool {
     }
 }
 
+fn is_center_tile_side(ws: &AuthoritativeWorkspace, index: usize) -> bool {
+    ws.mode == LayoutMode::CenterTile
+        && ws.equal_tiles.len() >= ws.master_count() + 2
+        && !is_main_slot(ws, index)
+}
+
+fn spiral_split_ratio_bps(weight: u32) -> u16 {
+    ((u64::from(weight) * 10_000) / (u64::from(weight) + u64::from(DEFAULT_TILE_WEIGHT))).clamp(
+        u64::from(MIN_SPLIT_RATIO_BPS),
+        u64::from(MAX_SPLIT_RATIO_BPS),
+    ) as u16
+}
+
+fn spiral_weight_for_ratio_bps(ratio_bps: u16) -> u32 {
+    let r = u64::from(ratio_bps.clamp(MIN_SPLIT_RATIO_BPS, MAX_SPLIT_RATIO_BPS));
+    let denom = 10_000 - r;
+    let w = (u64::from(DEFAULT_TILE_WEIGHT) * r + denom / 2) / denom;
+    (w as u32).max(MIN_TILE_WEIGHT)
+}
+
+fn spiral_remaining_area(
+    ws: &AuthoritativeWorkspace,
+    usable: Rect,
+    gap: i32,
+    split_index: usize,
+) -> Rect {
+    let mut rem = usable;
+    let limit = split_index.min(ws.equal_tiles.len().saturating_sub(1));
+    for i in 0..limit {
+        let ratio = if i == 0 {
+            ws.main_ratio_bps
+        } else {
+            spiral_split_ratio_bps(ws.equal_tiles[i].weight)
+        };
+        let (_, next_rem) = match i % 4 {
+            0 => split_rect(rem, SplitAxis::Horizontal, ratio, gap),
+            1 => split_rect(rem, SplitAxis::Vertical, ratio, gap),
+            2 => {
+                let (first, second) = split_rect(rem, SplitAxis::Horizontal, 10_000 - ratio, gap);
+                (second, first)
+            }
+            _ => {
+                let (first, second) = split_rect(rem, SplitAxis::Vertical, 10_000 - ratio, gap);
+                (second, first)
+            }
+        };
+        rem = next_rem;
+    }
+    rem
+}
+
 enum TiledResizeTarget {
     Dwindle,
     MainRatio,
+    SpiralSplit {
+        split_index: usize,
+        is_first_side: bool,
+    },
     Weights(std::ops::Range<usize>),
 }
 
@@ -1269,7 +1386,10 @@ fn tiled_resize_target(
                     SplitAxis::Vertical
                 };
                 if split == own_axis {
-                    TiledResizeTarget::Weights(1..count)
+                    TiledResizeTarget::SpiralSplit {
+                        split_index: index,
+                        is_first_side: true,
+                    }
                 } else if index == 1 && split == SplitAxis::Horizontal {
                     TiledResizeTarget::MainRatio
                 } else {
@@ -1282,7 +1402,10 @@ fn tiled_resize_target(
                     SplitAxis::Vertical
                 };
                 if split == parent_axis {
-                    TiledResizeTarget::Weights(1..count)
+                    TiledResizeTarget::SpiralSplit {
+                        split_index: index - 1,
+                        is_first_side: false,
+                    }
                 } else {
                     return None;
                 }

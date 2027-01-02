@@ -309,9 +309,11 @@ impl Default for AuthoritativeWorkspace {
 }
 
 impl AuthoritativeWorkspace {
-    fn with_mode(mode: LayoutMode) -> Self {
+    fn with_defaults(mode: LayoutMode, nmaster: u8, main_ratio_bps: u16) -> Self {
         Self {
             mode,
+            nmaster: nmaster.clamp(1, 8),
+            main_ratio_bps: main_ratio_bps.clamp(MIN_SPLIT_RATIO_BPS, MAX_SPLIT_RATIO_BPS),
             ..Self::default()
         }
     }
@@ -541,15 +543,22 @@ impl AuthoritativeMonitor {
             .unwrap_or(self.default_mode)
     }
 
+    fn new_workspace(&self, ws_idx: usize) -> AuthoritativeWorkspace {
+        AuthoritativeWorkspace::with_defaults(
+            self.default_mode_for(ws_idx),
+            self.options.default_nmaster_for(ws_idx),
+            self.options.default_mfact_bps_for(ws_idx),
+        )
+    }
+
     fn ensure_workspace(&mut self, workspace: u8) -> Result<usize, LayoutError> {
         if workspace == 0 || usize::from(workspace) > self.max_workspaces {
             return Err(LayoutError::InvalidWorkspace(workspace));
         }
         let idx = usize::from(workspace - 1);
         while self.workspaces.len() <= idx {
-            let mode = self.default_mode_for(self.workspaces.len());
-            self.workspaces
-                .push(AuthoritativeWorkspace::with_mode(mode));
+            let ws_idx = self.workspaces.len();
+            self.workspaces.push(self.new_workspace(ws_idx));
         }
         Ok(idx)
     }

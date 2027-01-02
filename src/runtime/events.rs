@@ -778,10 +778,14 @@ impl LiveSession {
                             }
                             self.sync_border_overlays();
                         }
-                        if rule_effects.start_fullscreen
-                            && self.controller.model().focused_window() == Some(win_id)
-                        {
-                            self.execute_and_animate(ManagerCommand::ToggleFullscreen, now_ns);
+                        if rule_effects.start_fullscreen {
+                            self.execute_and_animate(
+                                ManagerCommand::SetFullscreen {
+                                    window: win_id,
+                                    active: true,
+                                },
+                                now_ns,
+                            );
                         }
                         if rule_effects.silent {
                             let mut visible_now = Vec::new();
@@ -1758,7 +1762,10 @@ impl LiveSession {
         {
             let command = command.resolved(self.controller.model());
             let command = self.take_along(command, now_ns);
-            self.execute_and_animate(command, command_start_ns(command, now_ns, self.origin));
+            self.execute_and_animate_checked(
+                command,
+                command_start_ns(command, now_ns, self.origin),
+            )?;
         }
         if reload_requested {
             return Err("use `motionwm reload` to reload configuration".into());
@@ -1917,6 +1924,7 @@ pub(super) fn workspaces_affected_before(
         }
         ManagerCommand::OpenSwallowing { terminal, .. } => Some(terminal),
         ManagerCommand::MinimizeWindow { window }
+        | ManagerCommand::SetFullscreen { window, .. }
         | ManagerCommand::SetNativeFullscreen { window, .. }
         | ManagerCommand::LearnMinimum { window, .. }
         | ManagerCommand::FloatRefusing { window, .. }

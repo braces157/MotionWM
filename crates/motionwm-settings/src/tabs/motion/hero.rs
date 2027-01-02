@@ -315,7 +315,9 @@ pub fn render_hero(app: &SettingsApp, t: &Theme, cx: &mut Context<SettingsApp>) 
                                         Some(Easing::EaseOut) => Some(Easing::Smooth),
                                         Some(Easing::Smooth) => Some(Easing::Glide),
                                         Some(Easing::Glide) => Some(Easing::Hyprland),
-                                        Some(Easing::Hyprland) => None,
+                                        Some(Easing::Hyprland) | Some(Easing::Bezier { .. }) => {
+                                            None
+                                        }
                                     };
                                     cx.notify();
                                 });

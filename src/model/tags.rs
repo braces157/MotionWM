@@ -630,6 +630,7 @@ impl WorkspaceModel {
                 w.monitor == monitor
                     && !self.is_in_special_workspace(w.id)
                     && !self.is_stashed_scratchpad(w.id)
+                    && !self.is_swallowed(w.id)
                     && !matches!(w.mode, WindowMode::Minimized { .. })
                     && ((include_pinned && self.is_pinned(w.id))
                         || (!self.is_pinned(w.id)
@@ -908,6 +909,9 @@ impl WorkspaceModel {
             }
 
             // Append windows from every other active tag in ascending tag order, deduplicated.
+            // Anchor insert_tiled after the last primary tile so primary-tag order is never split
+            // when primary focus sits at slot 0 (e.g. with `new_is_master = true`).
+            combined.focused_window = combined.equal_tiles.last().map(|t| t.id);
             for other_tag in new_mask.iter().filter(|&t| t != new_primary) {
                 let other_idx = usize::from(other_tag - 1);
                 let other_ws = self.monitors[monitor].workspaces[other_idx].clone();

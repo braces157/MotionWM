@@ -836,6 +836,13 @@ impl AuthoritativeWorkspace {
         };
     }
 
+    pub(super) fn set_tile_column_share(&mut self, id: WindowId, share: u16) {
+        if let Some(idx) = self.index_of(id) {
+            let head = self.column_of(idx).start;
+            self.set_share(head, i32::from(share));
+        }
+    }
+
     /// Puts one end of a column somewhere else on the display. The other end stays where it is,
     /// and the columns behind the line move along. If the display shows the whole strip, or
     /// there is not enough outside of it to come in, the next column gives or takes the space.
@@ -1120,28 +1127,39 @@ impl WorkspaceModel {
             return;
         };
         let is_active = mon.active_workspace == i;
-        if ws.mode == LayoutMode::Deck && ws.equal_tiles.len() >= 2 {
+        let m = ws.master_count();
+        if ws.mode.is_deck() && ws.equal_tiles.len() > m {
             let (area, gap) = mon.slot_area(i);
             if area.is_empty() {
                 return;
             }
-            let (main, deck) = split_rect(area, SplitAxis::Horizontal, ws.main_ratio_bps, gap);
+            let axis = ws.mode.axis();
+            let (main, deck) = split_rect(area, axis, ws.main_ratio_bps, gap);
             let visible_deck = (is_active && ws.fullscreen.is_none())
                 .then(|| ws.deck_active())
                 .flatten();
             if !is_active {
-                let mut tile = TilePlacement {
-                    window: ws.equal_tiles[0].id,
-                    monitor,
-                    workspace,
-                    rect: main,
-                };
-                let h = mon.reserved_tab_height(ws, &tile);
-                tile.rect.y += h;
-                tile.rect.height -= h;
-                out.push(tile);
+                partition(
+                    main,
+                    gap,
+                    axis.toggled(),
+                    m,
+                    |idx| ws.equal_tiles[idx].weight,
+                    |idx, rect| {
+                        let mut tile = TilePlacement {
+                            window: ws.equal_tiles[idx].id,
+                            monitor,
+                            workspace,
+                            rect,
+                        };
+                        let h = mon.reserved_tab_height(ws, &tile);
+                        tile.rect.y += h;
+                        tile.rect.height -= h;
+                        out.push(tile);
+                    },
+                );
             }
-            for t in &ws.equal_tiles[1..] {
+            for t in &ws.equal_tiles[m..] {
                 if Some(t.id) != visible_deck {
                     let mut tile = TilePlacement {
                         window: t.id,

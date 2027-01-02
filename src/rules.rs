@@ -2,7 +2,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{AnimationStyle, BackdropStyle};
+use crate::config::{AnimationStyle, BackdropStyle, ColumnPercent, SizeAmount};
 use crate::lab::LAB_WINDOW_CLASS;
 use crate::model::tags::{TagMask, tag_mask_list};
 
@@ -107,7 +107,7 @@ impl Patterns {
     }
 }
 
-/// Optional per-window motion and appearance overrides attached to `[[rules]]`.
+/// Optional per-window motion, appearance, geometry, and behavior overrides attached to `[[rules]]`.
 #[derive(Copy, Clone, Default, Eq, PartialEq, Debug, Serialize, Deserialize)]
 pub struct RuleEffects {
     #[serde(default)]
@@ -117,7 +117,39 @@ pub struct RuleEffects {
     #[serde(default)]
     pub no_shadow: bool,
     #[serde(default)]
+    pub no_border: bool,
+    #[serde(default)]
     pub backdrop: Option<BackdropStyle>,
+    /// Per-window opacity percentage (`10..=100`), overriding global focused/unfocused opacity.
+    #[serde(default)]
+    pub opacity: Option<u8>,
+    /// Per-window title-bar hiding override (`Some(true)` hides, `Some(false)` keeps visible).
+    #[serde(default)]
+    pub hide_title_bars: Option<bool>,
+    /// Initial floating window width (`%` of usable display or logical `px`).
+    #[serde(default)]
+    pub width: Option<SizeAmount>,
+    /// Initial floating window height (`%` of usable display or logical `px`).
+    #[serde(default)]
+    pub height: Option<SizeAmount>,
+    /// Initial column width proportion when tiled in a scrolling / Niri strip (`10..=100`%).
+    #[serde(default)]
+    pub scroller_proportion: Option<ColumnPercent>,
+    /// Start this window in MotionWM fullscreen on open.
+    #[serde(default)]
+    pub start_fullscreen: bool,
+    /// Start this window in borderless-in-tile fake fullscreen on open.
+    #[serde(default)]
+    pub start_fake_fullscreen: bool,
+    /// Route to another workspace/tag silently without switching view or stealing focus.
+    #[serde(default)]
+    pub silent: bool,
+    /// Mark this window as a terminal eligible for swallowing child GUI windows.
+    #[serde(default)]
+    pub is_terminal: bool,
+    /// Prevent this window from swallowing its parent terminal.
+    #[serde(default)]
+    pub no_swallow: bool,
 }
 
 #[derive(Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
@@ -437,8 +469,29 @@ impl RuleEngine {
             if out.backdrop.is_none() {
                 out.backdrop = rule.effects.backdrop;
             }
+            if out.opacity.is_none() {
+                out.opacity = rule.effects.opacity;
+            }
+            if out.hide_title_bars.is_none() {
+                out.hide_title_bars = rule.effects.hide_title_bars;
+            }
+            if out.width.is_none() {
+                out.width = rule.effects.width;
+            }
+            if out.height.is_none() {
+                out.height = rule.effects.height;
+            }
+            if out.scroller_proportion.is_none() {
+                out.scroller_proportion = rule.effects.scroller_proportion;
+            }
             out.no_anim |= rule.effects.no_anim;
             out.no_shadow |= rule.effects.no_shadow;
+            out.no_border |= rule.effects.no_border;
+            out.start_fullscreen |= rule.effects.start_fullscreen;
+            out.start_fake_fullscreen |= rule.effects.start_fake_fullscreen;
+            out.silent |= rule.effects.silent;
+            out.is_terminal |= rule.effects.is_terminal;
+            out.no_swallow |= rule.effects.no_swallow;
         }
         out
     }

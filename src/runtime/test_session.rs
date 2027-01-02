@@ -250,6 +250,9 @@ pub(super) fn bare(
     let origin = Instant::now();
     let mut controller = Controller::new(model, Win32Backend::new(), RecoveryJournal::in_memory());
     controller.set_motion(config.motion);
+    let (gesture_tx, _) = mpsc::channel();
+    let (input_tx, _) = mpsc::channel();
+    let wake_fn: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
     LiveSession {
         bars: Bars {
             server: None,
@@ -261,8 +264,10 @@ pub(super) fn bare(
         activity: Activity {
             workspace_keys_applied: 0,
             last_wm_tick: 0,
+            last_wm_command_tick: 0,
             last_input: 0,
             last_key_seq: 0,
+            consumed_enter_seq: 0,
             command_key_seq: 0,
             keys_before_command: 0,
             took_over: false,
@@ -283,10 +288,15 @@ pub(super) fn bare(
         overview: Default::default(),
         jump: Default::default(),
         switcher: Default::default(),
+        gestures_guard: None,
+        gesture_tx,
+        gesture_bindings: HashMap::new(),
+        input_tx,
+        wake_fn: Arc::clone(&wake_fn),
         last_settle_poll: origin,
         wincast_message: None,
         pacer: CompositorPacer::spawn(|_| {}),
-        renderer: ActiveRenderer::new(&displays, origin, &config, Arc::new(|| {})),
+        renderer: ActiveRenderer::new(&displays, origin, &config, wake_fn),
         origin,
         desktop: DesktopState {
             displays,

@@ -292,6 +292,7 @@ impl<B: PlatformBackend> Controller<B> {
 
     pub(super) fn hide_mode_for(&self, window: WindowId) -> HideMode {
         if self.model.is_scratchpad_hidden(window)
+            || self.model.is_swallowed(window)
             || (self.hide_inactive_workspace_windows && !self.is_on_active_workspace(window))
         {
             HideMode::Hide
@@ -302,6 +303,19 @@ impl<B: PlatformBackend> Controller<B> {
 
     pub(super) fn should_hide_minimized(&self, window: WindowId) -> bool {
         self.hide_inactive_workspace_windows && !self.is_on_active_workspace(window)
+    }
+
+    /// Unswallows every swallowed terminal and reveals any that were hidden via `HideMode::Hide`.
+    pub fn unswallow_and_reveal(&mut self, now_ms: u64) -> Vec<WindowId> {
+        let restored = self.model.unswallow_all();
+        for &id in &restored {
+            if let Some(fp) = self.model.window(id).and_then(|w| w.handle)
+                && self.recovery.contains(fp)
+            {
+                self.release(id, fp, now_ms);
+            }
+        }
+        restored
     }
 
     /// Re-applies the active `hide_inactive_workspace_windows` policy to currently hidden
@@ -696,6 +710,7 @@ impl<B: PlatformBackend> Controller<B> {
         };
         let mut transition = CommandDispatcher::dispatch(&mut self.model, command, now_ns)?;
         if let ManagerCommand::OpenWindow { window, .. }
+        | ManagerCommand::OpenSwallowing { window, .. }
         | ManagerCommand::RouteWindow { window, .. }
         | ManagerCommand::RouteWindowTags { window, .. } = command
             && let Some(w) = self.model.window(window)
@@ -785,7 +800,26 @@ impl<B: PlatformBackend> Controller<B> {
                 self.cancel_preview(Some(area));
             }
         }
-        if transition.reflow_suppressed_by_drag || self.model.is_paused() {
+        if self.model.is_paused() {
+            let now_ms = now_ns / 1_000_000;
+            if matches!(command, ManagerCommand::TogglePause) {
+                // Entering pause: unswallow terminals so none remain stuck SW_HIDE while paused.
+                let _ = self.unswallow_and_reveal(now_ms);
+            } else {
+                // A child closing while paused may unswallow its parent terminal; reveal it now.
+                for vc in &transition.visibility_changes {
+                    if vc.before == Visibility::Hidden
+                        && vc.after == Visibility::Visible
+                        && let Some(fp) = self.model.window(vc.window).and_then(|w| w.handle)
+                        && self.recovery.contains(fp)
+                    {
+                        self.release(vc.window, fp, now_ms);
+                    }
+                }
+            }
+            return Ok(transition);
+        }
+        if transition.reflow_suppressed_by_drag {
             return Ok(transition);
         }
         if matches!(command, ManagerCommand::TogglePause) {
@@ -939,10 +973,10 @@ impl<B: PlatformBackend> Controller<B> {
                     || self.model.tab_members(id).len() > 1
                     || self.model.window(id).is_some_and(|w| {
                         w.mode == WindowMode::Tiling
-                            && matches!(
-                                self.model.workspace_layout_mode(w.monitor, w.workspace),
-                                Some(LayoutMode::Monocle | LayoutMode::Deck)
-                            )
+                            && self
+                                .model
+                                .workspace_layout_mode(w.monitor, w.workspace)
+                                .is_some_and(|m| m == LayoutMode::Monocle || m.is_deck())
                     })
             })
             && transition.before.len() == transition.after.len()
@@ -3020,7 +3054,9 @@ fn classify_transition(
         ManagerCommand::MoveAndFollow { .. } | ManagerCommand::DropOnWorkspace { .. } => {
             TransitionKind::MoveAndFollow
         }
-        ManagerCommand::OpenWindow { .. } => TransitionKind::Open,
+        ManagerCommand::OpenWindow { .. } | ManagerCommand::OpenSwallowing { .. } => {
+            TransitionKind::Open
+        }
         ManagerCommand::MoveDirection { .. } if focused_is_floating => {
             TransitionKind::SmallAdjustment
         }

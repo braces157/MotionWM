@@ -159,6 +159,55 @@ pub fn passed_app_key_seq() -> u64 {
     PASSED_APP_KEY_SEQ.load(Ordering::Relaxed)
 }
 
+/// Snapshot of the most recent unmodified physical `Enter` passed through to a foreground app.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct AppEnterEvent {
+    pub hwnd: isize,
+    pub tick_ms: u64,
+    pub seq: u64,
+}
+
+static PASSED_APP_ENTER_SEQ: AtomicU64 = AtomicU64::new(0);
+static LAST_APP_ENTER: Mutex<Option<AppEnterEvent>> = Mutex::new(None);
+
+/// Returns the most recent unmodified physical `Enter` passed through to a foreground app, if not
+/// invalidated by a subsequent Win/hotkey action.
+pub fn last_app_enter() -> Option<AppEnterEvent> {
+    LAST_APP_ENTER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .copied()
+}
+
+/// Clears any recorded foreground-app `Enter` event (e.g. when a WM command or launcher fires).
+pub fn clear_app_enter() {
+    *LAST_APP_ENTER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+}
+
+#[cfg(windows)]
+fn record_app_enter() {
+    use windows::Win32::System::SystemInformation::GetTickCount64;
+    use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, GetForegroundWindow};
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.0.is_null() {
+        return;
+    }
+    let root = unsafe { GetAncestor(fg, GA_ROOT) };
+    let hwnd = if root.0.is_null() { fg.0 } else { root.0 } as isize;
+    if hwnd == 0 {
+        return;
+    }
+    let tick_ms = unsafe { GetTickCount64() };
+    let seq = PASSED_APP_ENTER_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    *LAST_APP_ENTER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+        Some(AppEnterEvent { hwnd, tick_ms, seq });
+}
+
 static COMMAND_KEY_SEQ: AtomicU64 = AtomicU64::new(0);
 
 static COMMAND_KEY_TIME: AtomicU32 = AtomicU32::new(0);
@@ -856,6 +905,20 @@ fn route_key(ev: KeyEvent, time: u32, injected: bool, alt_down: bool, tag: usize
         state.route_physical_with_flags(ev, time, alt_down, is_key_physically_down);
     if decision.is_app_key_press(ev) {
         PASSED_APP_KEY_SEQ.fetch_add(1, Ordering::Relaxed);
+        if ev.vk == vk::RETURN
+            && !alt_down
+            && !state.router.win_down()
+            && !state.router.is_alt_held()
+            && !is_key_physically_down(vk::CTRL)
+        {
+            record_app_enter();
+        }
+    }
+    if input.is_some()
+        || (ev.is_key_down && matches!(ev.vk, vk::LWIN | vk::RWIN))
+        || decision.action == InputAction::ToggleWincast
+    {
+        clear_app_enter();
     }
     let mut wake = old_mode != state.router.custom_mode_id();
     // With another modifier, the user may scroll or click in the app.

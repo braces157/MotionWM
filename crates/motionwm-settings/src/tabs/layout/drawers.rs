@@ -1,4 +1,4 @@
-//! Collapsible Layout drawers: scrolling strip, workspaces/tags, bar margins, scratchpads, and tables.
+//! Collapsible Layout drawers: master-stack & swallowing, scrolling strip, workspaces/tags, bar margins, scratchpads, and tables.
 
 use gpui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, div, px};
 use motionwm::config::{
@@ -15,6 +15,97 @@ use crate::widgets::{
     btn_danger, btn_ghost, btn_primary, more_drawer, quiet_list, quiet_row, sec_head, sec_note,
     segmented_bar, tag_pill, text_input_box,
 };
+
+pub fn master_stack_drawer(
+    app: &mut SettingsApp,
+    t: &Theme,
+    cx: &mut Context<SettingsApp>,
+) -> AnyElement {
+    let l = app.store.config.layout.clone();
+    let ent = cx.entity();
+    let body = quiet_list(
+        vec![
+            slider_row(
+                app,
+                "l-nmaster",
+                "Default master count",
+                "Master windows in master-stack, center-tile, and deck layouts (1–8)",
+                l.default_nmaster as f64,
+                1.0,
+                8.0,
+                1.0,
+                "",
+                136.0,
+                t,
+                cx,
+                |this, v, _| {
+                    this.store.config.layout.default_nmaster = v.round().clamp(1.0, 8.0) as u8;
+                },
+            ),
+            slider_row(
+                app,
+                "l-mfact",
+                "Default master split",
+                "Master area size percentage before resizing (10–90%)",
+                l.default_mfact as f64,
+                10.0,
+                90.0,
+                1.0,
+                "%",
+                136.0,
+                t,
+                cx,
+                |this, v, _| {
+                    this.store.config.layout.default_mfact = v.round().clamp(10.0, 90.0) as u8;
+                },
+            ),
+            toggle_row(
+                app,
+                "l-new-master",
+                "Insert new tiles as master",
+                "Place newly opened tiled windows in slot 0 instead of after focus",
+                l.new_is_master,
+                t,
+                cx,
+                |this, _| {
+                    this.store.config.layout.new_is_master =
+                        !this.store.config.layout.new_is_master;
+                },
+            ),
+            toggle_row(
+                app,
+                "l-swallow",
+                "Terminal swallowing",
+                "Hide a managed terminal while a GUI child window it launched is open",
+                l.swallow_enabled,
+                t,
+                cx,
+                |this, _| {
+                    this.store.config.layout.swallow_enabled =
+                        !this.store.config.layout.swallow_enabled;
+                },
+            ),
+        ],
+        t,
+    );
+
+    more_drawer(
+        "drawer-layout-master",
+        "Master-stack & swallowing",
+        "Default master count, master split ratio, insertion order, and terminal swallowing",
+        "4 options",
+        app.drawer_layout_master,
+        body.into_any_element(),
+        t,
+        move |_, cx| {
+            ent.update(cx, |this, cx| {
+                this.drawer_layout_master = !this.drawer_layout_master;
+                cx.notify();
+            });
+        },
+    )
+    .into_any_element()
+}
 
 pub fn scroll_drawer(
     app: &mut SettingsApp,
@@ -335,7 +426,7 @@ pub fn workspaces_drawer(
             rows.push(
                 quiet_row(
                     format!("Workspace {} starting layout", i + 1),
-                    "Click to cycle through all 11 layouts",
+                    "Click to cycle through all 16 layouts",
                     btn_ghost(
                         ("ws-mode-cyc", i),
                         layout_mode_label(mode),
@@ -738,12 +829,28 @@ pub fn advanced_tables_drawer(
     for (i, tr) in cfg.tag_rules.iter().enumerate() {
         let e_rm = ent.clone();
         let e_m = ent.clone();
+        let e_nm = ent.clone();
+        let e_mf = ent.clone();
+        let e_nim = ent.clone();
+        let nm_lbl = tr
+            .nmaster
+            .map_or_else(|| "Master: auto".to_owned(), |n| format!("Master: {n}"));
+        let mf_lbl = tr
+            .mfact
+            .map_or_else(|| "Split: auto".to_owned(), |m| format!("Split: {m}%"));
+        let nim_lbl = match tr.new_is_master {
+            None => "New: auto",
+            Some(true) => "New: master",
+            Some(false) => "New: stack",
+        };
         tr_rows = tr_rows.child(
             div()
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
+                .gap(px(8.0))
                 .px(px(10.0))
                 .py(px(6.0))
                 .rounded(px(7.0))
@@ -754,8 +861,9 @@ pub fn advanced_tables_drawer(
                     div()
                         .flex()
                         .flex_row()
+                        .flex_wrap()
                         .items_center()
-                        .gap(px(8.0))
+                        .gap(px(6.0))
                         .child(tag_pill(format!("Tag {}", tr.tag), true, t))
                         .child(
                             div()
@@ -777,7 +885,43 @@ pub fn advanced_tables_drawer(
                                     cx.notify();
                                 });
                             },
-                        )),
+                        ))
+                        .child(btn_ghost(("tr-nm", i), nm_lbl, true, t, move |_, cx| {
+                            e_nm.update(cx, |this, cx| {
+                                if let Some(row) = this.store.config.tag_rules.get_mut(i) {
+                                    row.nmaster = match row.nmaster {
+                                        None => Some(1),
+                                        Some(n) if n < 8 => Some(n + 1),
+                                        Some(_) => None,
+                                    };
+                                }
+                                cx.notify();
+                            });
+                        }))
+                        .child(btn_ghost(("tr-mf", i), mf_lbl, true, t, move |_, cx| {
+                            e_mf.update(cx, |this, cx| {
+                                if let Some(row) = this.store.config.tag_rules.get_mut(i) {
+                                    row.mfact = match row.mfact {
+                                        None => Some(10),
+                                        Some(m) if m < 90 => Some(((m / 10) + 1) * 10),
+                                        Some(_) => None,
+                                    };
+                                }
+                                cx.notify();
+                            });
+                        }))
+                        .child(btn_ghost(("tr-nim", i), nim_lbl, true, t, move |_, cx| {
+                            e_nim.update(cx, |this, cx| {
+                                if let Some(row) = this.store.config.tag_rules.get_mut(i) {
+                                    row.new_is_master = match row.new_is_master {
+                                        None => Some(true),
+                                        Some(true) => Some(false),
+                                        Some(false) => None,
+                                    };
+                                }
+                                cx.notify();
+                            });
+                        })),
                 )
                 .child(btn_danger(("tr-rm", i), "Remove", true, t, move |_, cx| {
                     e_rm.update(cx, |this, cx| {
@@ -790,13 +934,32 @@ pub fn advanced_tables_drawer(
 
     let mut ws_rows = div().flex().flex_col().gap(px(5.0));
     for (i, ws) in cfg.workspaces.iter().enumerate() {
-        let e_rm = ent.clone();
+        let (e_m, e_nm, e_mf, e_nim, e_rm) = (
+            ent.clone(),
+            ent.clone(),
+            ent.clone(),
+            ent.clone(),
+            ent.clone(),
+        );
+        let nm_lbl = ws
+            .nmaster
+            .map_or_else(|| "Master: auto".to_owned(), |n| format!("Master: {n}"));
+        let mf_lbl = ws
+            .mfact
+            .map_or_else(|| "Split: auto".to_owned(), |m| format!("Split: {m}%"));
+        let nim_lbl = match ws.new_is_master {
+            None => "New: auto",
+            Some(true) => "New: master",
+            Some(false) => "New: stack",
+        };
         ws_rows = ws_rows.child(
             div()
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
+                .gap(px(8.0))
                 .px(px(10.0))
                 .py(px(6.0))
                 .rounded(px(7.0))
@@ -807,14 +970,67 @@ pub fn advanced_tables_drawer(
                     div()
                         .flex()
                         .flex_row()
+                        .flex_wrap()
                         .items_center()
-                        .gap(px(8.0))
+                        .gap(px(6.0))
                         .child(tag_pill(ws.name.clone(), true, t))
-                        .child(div().text_size(px(12.0)).text_color(t.ink_2).child(format!(
-                            "WS {} · {}",
-                            ws.workspace,
-                            layout_mode_label(ws.mode.unwrap_or(default_mode))
-                        ))),
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(t.ink_2)
+                                .child(format!("WS {}", ws.workspace)),
+                        )
+                        .child(btn_ghost(
+                            ("nws-mode", i),
+                            layout_mode_label(ws.mode.unwrap_or(default_mode)),
+                            true,
+                            t,
+                            move |_, cx| {
+                                e_m.update(cx, |this, cx| {
+                                    let def = this.store.config.layout.default_mode;
+                                    if let Some(row) = this.store.config.workspaces.get_mut(i) {
+                                        row.mode = Some(row.mode.unwrap_or(def).cycle(false));
+                                    }
+                                    cx.notify();
+                                });
+                            },
+                        ))
+                        .child(btn_ghost(("nws-nm", i), nm_lbl, true, t, move |_, cx| {
+                            e_nm.update(cx, |this, cx| {
+                                if let Some(row) = this.store.config.workspaces.get_mut(i) {
+                                    row.nmaster = match row.nmaster {
+                                        None => Some(1),
+                                        Some(n) if n < 8 => Some(n + 1),
+                                        Some(_) => None,
+                                    };
+                                }
+                                cx.notify();
+                            });
+                        }))
+                        .child(btn_ghost(("nws-mf", i), mf_lbl, true, t, move |_, cx| {
+                            e_mf.update(cx, |this, cx| {
+                                if let Some(row) = this.store.config.workspaces.get_mut(i) {
+                                    row.mfact = match row.mfact {
+                                        None => Some(10),
+                                        Some(m) if m < 90 => Some(((m / 10) + 1) * 10),
+                                        Some(_) => None,
+                                    };
+                                }
+                                cx.notify();
+                            });
+                        }))
+                        .child(btn_ghost(("nws-nim", i), nim_lbl, true, t, move |_, cx| {
+                            e_nim.update(cx, |this, cx| {
+                                if let Some(row) = this.store.config.workspaces.get_mut(i) {
+                                    row.new_is_master = match row.new_is_master {
+                                        None => Some(true),
+                                        Some(true) => Some(false),
+                                        Some(false) => None,
+                                    };
+                                }
+                                cx.notify();
+                            });
+                        })),
                 )
                 .child(btn_danger(
                     ("nws-rm", i),
@@ -915,6 +1131,9 @@ pub fn advanced_tables_drawer(
                                     scrolling_direction: None,
                                     inner_logical_px: None,
                                     outer_logical_px: None,
+                                    nmaster: None,
+                                    mfact: None,
+                                    new_is_master: None,
                                 });
                                 cx.notify();
                             });
@@ -979,6 +1198,9 @@ pub fn advanced_tables_drawer(
                                     scrolling_direction: None,
                                     inner_logical_px: None,
                                     outer_logical_px: None,
+                                    nmaster: None,
+                                    mfact: None,
+                                    new_is_master: None,
                                 });
                                 cx.notify();
                             });

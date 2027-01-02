@@ -99,6 +99,8 @@ impl ShortcutCat {
         } else if cmd.contains("layout")
             || cmd.contains("column")
             || cmd.contains("swap-master")
+            || cmd.contains("nmaster")
+            || cmd.starts_with("master ")
             || cmd.contains("monocle")
             || cmd.contains("tiling-direction")
         {

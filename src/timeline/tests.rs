@@ -1049,3 +1049,167 @@ fn sync_composed_pose_uses_per_track_duration_without_jumping_finished_sibling()
     assert!(timeline.is_instant(WindowId(1)));
     assert_eq!(timeline.track_pose(WindowId(1)), Some(next_end));
 }
+
+#[test]
+fn bezier_linear_matches_linear_preset() {
+    let curve = Easing::bezier(0.0, 0.0, 1.0, 1.0).unwrap();
+    assert_eq!(curve.sample(-1.0), 0.0);
+    assert_eq!(curve.sample(0.0), 0.0);
+    assert_eq!(curve.sample(1.0), 1.0);
+    assert_eq!(curve.sample(2.0), 1.0);
+    for tick in 0..=1000 {
+        let t = f64::from(tick) / 1000.0;
+        assert!(
+            (curve.sample(t) - Easing::Linear.sample(t)).abs() < 1e-5,
+            "sample mismatch at {t}"
+        );
+        assert!(
+            (curve.derivative(t) - Easing::Linear.derivative(t)).abs() < 1e-5,
+            "derivative mismatch at {t}"
+        );
+    }
+}
+
+#[test]
+fn bezier_glide_matches_glide_preset() {
+    let curve = Easing::bezier(0.28, 0.0, 0.25, 1.0).unwrap();
+    assert_eq!(curve.sample(-1.0), 0.0);
+    assert_eq!(curve.sample(0.0), 0.0);
+    assert_eq!(curve.sample(1.0), 1.0);
+    assert_eq!(curve.sample(2.0), 1.0);
+    assert_eq!(curve.derivative(0.0), 0.0);
+    assert_eq!(curve.derivative(1.0), 0.0);
+    for tick in 0..=1000 {
+        let t = f64::from(tick) / 1000.0;
+        assert!(
+            (curve.sample(t) - Easing::Glide.sample(t)).abs() < 1e-4,
+            "sample mismatch at {t}"
+        );
+        assert!(
+            (curve.derivative(t) - Easing::Glide.derivative(t)).abs() < 1e-4,
+            "derivative mismatch at {t}"
+        );
+    }
+}
+
+#[test]
+fn bezier_smooth_matches_smooth_preset() {
+    let curve = Easing::bezier(1.0 / 3.0, 1.0, 2.0 / 3.0, 1.0).unwrap();
+    assert_eq!(curve.sample(-1.0), 0.0);
+    assert_eq!(curve.sample(0.0), 0.0);
+    assert_eq!(curve.sample(1.0), 1.0);
+    assert_eq!(curve.sample(2.0), 1.0);
+    for tick in 0..=1000 {
+        let t = f64::from(tick) / 1000.0;
+        assert!(
+            (curve.sample(t) - Easing::Smooth.sample(t)).abs() < 1e-3,
+            "sample mismatch at {t}"
+        );
+        assert!(
+            (curve.derivative(t) - Easing::Smooth.derivative(t)).abs() < 1e-3,
+            "derivative mismatch at {t}"
+        );
+    }
+}
+
+#[test]
+fn bezier_overshoot_spring_overshoots_and_matches_finite_differences() {
+    let curve = Easing::bezier(0.34, 1.56, 0.64, 1.0).unwrap();
+    assert_eq!(curve.sample(-0.5), 0.0);
+    assert_eq!(curve.sample(0.0), 0.0);
+    assert_eq!(curve.sample(1.0), 1.0);
+    assert_eq!(curve.sample(1.5), 1.0);
+    assert!(curve.derivative(0.0).is_finite());
+    assert!(curve.derivative(1.0).is_finite());
+
+    let mut max_y = f64::NEG_INFINITY;
+    for tick in 1..1000 {
+        let t = f64::from(tick) / 1000.0;
+        let value = curve.sample(t);
+        let deriv = curve.derivative(t);
+        assert!(value.is_finite(), "non-finite sample at {t}");
+        assert!(deriv.is_finite(), "non-finite derivative at {t}");
+        max_y = max_y.max(value);
+
+        let h = 1e-6;
+        let fd = (curve.sample(t + h) - curve.sample(t - h)) / (2.0 * h);
+        assert!(
+            (deriv - fd).abs() < 1e-4,
+            "derivative {deriv} != fd {fd} at {t}"
+        );
+    }
+    assert!(max_y > 1.0, "expected mid-curve overshoot, got {max_y}");
+}
+
+#[test]
+fn bezier_degenerate_and_steep_curves_stay_finite() {
+    let samples = [
+        -1.0,
+        0.0,
+        1e-6,
+        1e-4,
+        1e-3,
+        1.0 - 1e-3,
+        1.0 - 1e-4,
+        1.0 - 1e-6,
+        1.0,
+        2.0,
+        f64::NAN,
+    ];
+    for (x1, y1, x2, y2) in [
+        (0.0, 0.0, 0.0, 1.0),
+        (1.0, 0.0, 1.0, 1.0),
+        (0.0, 1.0, 1.0, 0.0),
+    ] {
+        let curve = Easing::bezier(x1, y1, x2, y2).unwrap();
+        assert_eq!(curve.sample(0.0), 0.0);
+        assert_eq!(curve.sample(1.0), 1.0);
+        for t in samples
+            .into_iter()
+            .chain((1..1000).map(|tick| f64::from(tick) / 1000.0))
+        {
+            let value = curve.sample(t);
+            let deriv = curve.derivative(t);
+            assert!(
+                value.is_finite(),
+                "non-finite sample for ({x1}, {y1}, {x2}, {y2}) at {t}"
+            );
+            assert!(
+                deriv.is_finite() && (-50.0..=50.0).contains(&deriv),
+                "invalid derivative {deriv} for ({x1}, {y1}, {x2}, {y2}) at {t}"
+            );
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn bezier_reshapes_preserve_custom_curve_and_start_frame_policy() {
+    let spring = Easing::bezier(0.34, 1.56, 0.64, 1.0).unwrap();
+    let glide = Easing::bezier(0.28, 0.0, 0.25, 1.0).unwrap();
+    let track = TrackTarget {
+        window: WindowId(1),
+        start: Pose::opaque(Rect::new(0, 0, 1000, 1200)),
+        end: Pose::opaque(Rect::new(0, 0, 1400, 800)),
+        native_scale: true,
+    };
+    for (curve, expect_start_frame) in [(spring, false), (glide, true)] {
+        let mut timeline = MotionTimeline::with_capacity(1);
+        timeline.set_motion(MotionSection {
+            compositor_slides: true,
+            window_easing: curve,
+            reflow_or_swap_ms: 260,
+            ..Default::default()
+        });
+        timeline.start_or_retarget(1, 0, TransitionKind::ReflowOrSwap, &[track]);
+        assert_eq!(timeline.needs_start_frame(), expect_start_frame);
+        let timing = timeline.resize_timing().unwrap();
+        for shrinking in [false, true] {
+            let axis = timing.with_reshape_axis(shrinking);
+            for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                assert_eq!(axis.sample(t), curve.sample(t));
+                assert_eq!(axis.derivative(t), curve.derivative(t));
+            }
+        }
+    }
+}

@@ -45,6 +45,8 @@ pub(crate) struct Session {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pinned_from_tiling: Vec<WindowId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    fake_fullscreen: Vec<WindowId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     focus_mru: Vec<WindowId>,
 }
 
@@ -148,6 +150,7 @@ impl Session {
             named_scratchpad_names,
             special_monitor_key,
             pinned_from_tiling: model.pinned_from_tiling.clone(),
+            fake_fullscreen: model.fake_fullscreen.iter().copied().collect(),
             focus_mru: model.focus_mru.clone(),
         }
     }
@@ -573,6 +576,7 @@ impl Session {
                 ws.main_ratio_bps = ws
                     .main_ratio_bps
                     .clamp(MIN_SPLIT_RATIO_BPS, MAX_SPLIT_RATIO_BPS);
+                ws.nmaster = ws.nmaster.clamp(1, 8);
                 ws.dwindle.remap(&slots);
                 if ws.equal_tiles.len()
                     + ws.stacks.iter().map(|s| s.len() - 1).sum::<usize>()
@@ -810,6 +814,12 @@ impl Session {
             .into_iter()
             .filter_map(|old| ids.get(&old).copied())
             .filter(|&id| next.has_pinned_state(id))
+            .collect();
+        next.fake_fullscreen = self
+            .fake_fullscreen
+            .into_iter()
+            .filter_map(|old| ids.get(&old).copied())
+            .filter(|id| next.windows.contains_key(id))
             .collect();
         next.focus_mru = self
             .focus_mru

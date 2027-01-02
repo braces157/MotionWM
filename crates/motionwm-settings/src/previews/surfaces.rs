@@ -149,9 +149,9 @@ pub fn surfaces_hero_canvas(
                             size: size(px(ww - 12.0), px(20.0)),
                         },
                         px(5.0),
-                        rgba(0x0f172ad8),
-                        px(0.0),
-                        rgba(0x00000000),
+                        rgba(0x0a0e16ff),
+                        px(1.0),
+                        rgba(0x242f45ff),
                         Default::default(),
                     ));
                     window.paint_quad(quad(
@@ -160,7 +160,7 @@ pub fn surfaces_hero_canvas(
                             size: size(px((ww - 16.0) * 0.45), px(16.0)),
                         },
                         px(4.0),
-                        rgba(0x25354dff),
+                        rgba(0x0e131dff),
                         px(0.0),
                         rgba(0x00000000),
                         Default::default(),

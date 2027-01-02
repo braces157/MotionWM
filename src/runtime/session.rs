@@ -70,13 +70,14 @@ pub fn run_live_session(config_path: Option<PathBuf>) -> Result<(), String> {
     let (compat_tx, compat_rx) = mpsc::channel::<CompatCommand>();
     let (ipc_tx, ipc_rx) = mpsc::channel::<IpcCommand>();
     let (tick_tx, tick_rx) = mpsc::channel::<()>();
+    let (gesture_tx, gesture_rx) = mpsc::channel::<crate::config::GestureTrigger>();
 
     // Install Win32 system window, WinEvent hooks, and low-level keyboard hook.
     let _sys_window = SystemEventWindow::create()?;
     let _win_events = WinEventWatcher::install(sys_tx.clone())?;
     let mut router = crate::input::HotkeyRouter::new(config.input.resize_step_percent);
     router.install_bindings(&config, bindings);
-    let kb_hook = KeyboardHookGuard::start(router, input_tx)?;
+    let kb_hook = KeyboardHookGuard::start(router, input_tx.clone())?;
 
     // Prepare per-monitor click-through renderer and compositor clock pacer.
     let origin = Instant::now();
@@ -114,6 +115,14 @@ pub fn run_live_session(config_path: Option<PathBuf>) -> Result<(), String> {
     let initial_elevated = initial_foreground
         .and_then(Win32Backend::current_pid)
         .is_some_and(Win32Backend::is_out_of_reach);
+    let gesture_bindings = compile_gesture_binding_map(&config);
+    let gesture_wake = Arc::clone(&wake_fn);
+    let gestures_guard = crate::win32::gestures::TouchpadGestureGuard::start(
+        &config.gestures,
+        gesture_tx.clone(),
+        move || gesture_wake(),
+    );
+
     let mut session = LiveSession {
         bars,
         focus: FocusTracker {
@@ -125,8 +134,10 @@ pub fn run_live_session(config_path: Option<PathBuf>) -> Result<(), String> {
         activity: Activity {
             workspace_keys_applied: 0,
             last_wm_tick: unsafe { GetTickCount64() },
+            last_wm_command_tick: 0,
             last_input: last_input_tick_ms(),
             last_key_seq: crate::win32::hooks::passed_app_key_seq(),
+            consumed_enter_seq: 0,
             command_key_seq: crate::win32::hooks::command_key_seq(),
             keys_before_command: crate::win32::hooks::passed_app_key_seq(),
             took_over: false,
@@ -148,6 +159,11 @@ pub fn run_live_session(config_path: Option<PathBuf>) -> Result<(), String> {
         overview: Default::default(),
         jump: Default::default(),
         switcher: Default::default(),
+        gestures_guard,
+        gesture_tx,
+        gesture_bindings,
+        input_tx,
+        wake_fn: Arc::clone(&wake_fn),
         desktop: DesktopState {
             displays: last_displays,
             connected_bar_hosts: Vec::new(),
@@ -176,6 +192,7 @@ pub fn run_live_session(config_path: Option<PathBuf>) -> Result<(), String> {
         system: sys_rx,
         ipc: ipc_rx,
         ticks: tick_rx,
+        gestures: gesture_rx,
     };
     if let Err(err) = session.begin(initial, restored || !routed.is_empty()) {
         let _ = session.taskbar.restore();
@@ -183,6 +200,7 @@ pub fn run_live_session(config_path: Option<PathBuf>) -> Result<(), String> {
         session.bars.stop();
         return Err(format!("initial placement failed: {err}"));
     }
+    spawn_exec_once(&session.config.exec_once);
     println!(
         "MotionWM live session active on {} displays ({} managed windows, renderer={}). Press Alt+Shift+Q or run `motionwm stop` to exit.",
         session.controller.model().monitor_count(),
@@ -256,6 +274,7 @@ impl LiveSession {
             let foreground = self.sync_foreground(now_ns);
             self.cover_for_switcher(now_ns);
             let _ = self.process_switcher_clicks(now_ns);
+            self.drain_gestures(&inbox.gestures);
             let keyboard_reload = self.keyboard(&inbox.input, foreground, now_ns);
             let bar_reload = self.bar_commands(&inbox.bar, now_ns);
             self.system_events(&inbox.system, now_ns);
@@ -368,6 +387,10 @@ impl LiveSession {
         self.cancel_jump();
         self.cancel_switcher();
         self.end_overview();
+        if let Some(guard) = self.gestures_guard.take() {
+            guard.stop();
+        }
+        let _ = self.controller.model_mut().unswallow_all();
         self.edge_drag = None;
         self.carried = None;
         self.pacer.set_active(false);
@@ -396,6 +419,35 @@ impl LiveSession {
             "MotionWM session ended (restored={}, skipped_stale={}, failed={}, unrestored_styles={}).",
             report.restored, report.skipped_stale, report.failed, unrestored_styles
         );
+    }
+}
+
+pub(super) fn compile_gesture_binding_map(
+    config: &MotionConfig,
+) -> HashMap<crate::config::GestureTrigger, crate::input::KeyboardInput> {
+    let mut map = HashMap::new();
+    let Ok(bindings) = crate::input::Bindings::compile(config) else {
+        return map;
+    };
+    for (raw_key, cmd) in &config.gestures.bindings {
+        if let Some(trigger) = crate::config::GestureTrigger::parse(raw_key)
+            && let Some(input) = bindings.compile_action(cmd, config)
+        {
+            map.insert(trigger, input);
+        }
+    }
+    map
+}
+
+fn spawn_exec_once(commands: &[String]) {
+    for raw in commands {
+        let Some((program, args)) = crate::input::parse_launch_command(raw) else {
+            eprintln!("MotionWM skipped invalid exec_once entry {raw:?}");
+            continue;
+        };
+        if let Err(err) = std::process::Command::new(&program).args(&args).spawn() {
+            eprintln!("MotionWM could not launch exec_once {program:?}: {err}");
+        }
     }
 }
 
@@ -543,6 +595,11 @@ pub(super) fn discover_windows(
         }
         let mon_idx = monitor_for_rect(controller.model(), win.rect).unwrap_or(primary_idx);
         let win_id = windows.allocate();
+        let rule_effects = rules.effects(&win.identity);
+        let dpi = controller
+            .model()
+            .monitor_spec(mon_idx)
+            .map_or(96, |s| s.dpi);
         let floating_rect = float_bounds(
             action,
             win.rect,
@@ -550,7 +607,9 @@ pub(super) fn discover_windows(
                 .model()
                 .monitor_usable_rect(mon_idx)
                 .unwrap_or(win.rect),
+            dpi,
             decision.float_options(),
+            rule_effects,
         );
         let already_fullscreen =
             is_managed_window_fullscreen(controller, win.fingerprint.hwnd, mon_idx);
@@ -593,9 +652,16 @@ pub(super) fn discover_windows(
         };
         if opened {
             let float_options = decision.float_options();
-            let rule_effects = rules.effects(&win.identity);
             if let Some(flags) = float_options {
                 controller.model_mut().float_flags(win_id, flags);
+            }
+            if let Some(prop) = rule_effects.scroller_proportion {
+                controller
+                    .model_mut()
+                    .set_initial_column_share(win_id, prop.share());
+            }
+            if rule_effects.start_fake_fullscreen {
+                let _ = controller.model_mut().set_fake_fullscreen(win_id, true);
             }
             controller.set_window_motion_override(
                 win_id,
@@ -1121,12 +1187,18 @@ impl LiveSession {
 
     pub(super) fn execute_and_animate(&mut self, command: ManagerCommand, now_ns: u64) -> bool {
         let command = command.resolved(self.controller.model());
-        let background_route = matches!(
-            command,
+        let background_route = match command {
             ManagerCommand::RouteWindow { handle, .. }
-                | ManagerCommand::RouteWindowTags { handle, .. }
-                if self.controller.backend().foreground_hwnd() != Some(handle.hwnd)
-        );
+            | ManagerCommand::RouteWindowTags { handle, .. } => {
+                let is_silent = self
+                    .windows
+                    .by_hwnd
+                    .get(&handle.hwnd)
+                    .is_some_and(|m| m.rule_effects.silent);
+                is_silent || self.controller.backend().foreground_hwnd() != Some(handle.hwnd)
+            }
+            _ => false,
+        };
         if matches!(command, ManagerCommand::TogglePause) {
             self.end_overview();
             self.cancel_jump();

@@ -258,19 +258,19 @@ fn default_unfocused_border() -> String {
 }
 
 fn default_stack_bar_bg() -> String {
-    "#0f172a".to_owned()
+    "#0a0e16".to_owned()
 }
 
 fn default_stack_bar_active_bg() -> String {
-    "#25354d".to_owned()
+    "#0e131d".to_owned()
 }
 
 fn default_stack_bar_hover_bg() -> String {
-    "#364662".to_owned()
+    "#191d25".to_owned()
 }
 
 fn default_stack_bar_text() -> String {
-    "#ffffff".to_owned()
+    "#a3acbe".to_owned()
 }
 
 const fn default_true() -> bool {
@@ -492,8 +492,14 @@ impl Default for AppearanceSection {
     }
 }
 
-#[derive(Copy, Clone, Eq, PartialEq, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// Default master window count for master-stack / center-tile / deck layouts.
+pub const DEFAULT_NMASTER: u8 = 1;
+/// Default master area percentage (`10..=90`, default `50`).
+pub const DEFAULT_MFACT_PERCENT: u8 = 50;
+/// Quantization scale for custom CSS cubic-bezier control points (`10_000 = 1.0`).
+pub const BEZIER_SCALE: f64 = 10_000.0;
+
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
 pub enum Easing {
     #[default]
     EaseOut,
@@ -502,6 +508,171 @@ pub enum Easing {
     Linear,
     Glide,
     Hyprland,
+    /// Custom CSS `cubic-bezier(x1, y1, x2, y2)` quantized to 1/10,000 units.
+    /// `x1, x2` are in `0..=10_000` (`0.0..=1.0`); `y1, y2` are in `-20_000..=30_000` (`-2.0..=3.0`).
+    Bezier {
+        x1: u16,
+        y1: i32,
+        x2: u16,
+        y2: i32,
+    },
+}
+
+impl Easing {
+    /// Builds a validated custom cubic-bezier easing from floating-point control points.
+    pub fn bezier(x1: f64, y1: f64, x2: f64, y2: f64) -> Result<Self, String> {
+        if ![x1, y1, x2, y2].iter().all(|v| v.is_finite()) {
+            return Err("cubic-bezier control points must be finite numbers".into());
+        }
+        if !(0.0..=1.0).contains(&x1) || !(0.0..=1.0).contains(&x2) {
+            return Err(format!(
+                "cubic-bezier x1 and x2 must be in 0.0..=1.0 (got x1={x1}, x2={x2})"
+            ));
+        }
+        if !(-2.0..=3.0).contains(&y1) || !(-2.0..=3.0).contains(&y2) {
+            return Err(format!(
+                "cubic-bezier y1 and y2 must be in -2.0..=3.0 (got y1={y1}, y2={y2})"
+            ));
+        }
+        Ok(Self::Bezier {
+            x1: (x1 * BEZIER_SCALE).round().clamp(0.0, BEZIER_SCALE) as u16,
+            y1: (y1 * BEZIER_SCALE)
+                .round()
+                .clamp(-2.0 * BEZIER_SCALE, 3.0 * BEZIER_SCALE) as i32,
+            x2: (x2 * BEZIER_SCALE).round().clamp(0.0, BEZIER_SCALE) as u16,
+            y2: (y2 * BEZIER_SCALE)
+                .round()
+                .clamp(-2.0 * BEZIER_SCALE, 3.0 * BEZIER_SCALE) as i32,
+        })
+    }
+
+    /// Returns `(x1, y1, x2, y2)` control points if this is a custom `Bezier` curve.
+    pub fn bezier_points(self) -> Option<(f64, f64, f64, f64)> {
+        match self {
+            Self::Bezier { x1, y1, x2, y2 } => Some((
+                f64::from(x1) / BEZIER_SCALE,
+                f64::from(y1) / BEZIER_SCALE,
+                f64::from(x2) / BEZIER_SCALE,
+                f64::from(y2) / BEZIER_SCALE,
+            )),
+            _ => None,
+        }
+    }
+
+    /// Parses a named preset or CSS `cubic-bezier(x1, y1, x2, y2)` / `bezier(x1, y1, x2, y2)`.
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        match trimmed.to_ascii_lowercase().as_str() {
+            "ease_out" => return Ok(Self::EaseOut),
+            "balanced" => return Ok(Self::Balanced),
+            "smooth" => return Ok(Self::Smooth),
+            "linear" => return Ok(Self::Linear),
+            "glide" => return Ok(Self::Glide),
+            "hyprland" => return Ok(Self::Hyprland),
+            _ => {}
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let inner = lower
+            .strip_prefix("cubic-bezier(")
+            .or_else(|| lower.strip_prefix("cubic_bezier("))
+            .or_else(|| lower.strip_prefix("bezier("))
+            .and_then(|s| s.strip_suffix(')'))
+            .ok_or_else(|| {
+                format!(
+                    "unknown easing {raw:?}; expected ease_out, balanced, smooth, linear, glide, hyprland, or cubic-bezier(x1, y1, x2, y2)"
+                )
+            })?;
+        let parts: Vec<f64> = inner
+            .split(',')
+            .map(|p| {
+                p.trim()
+                    .parse::<f64>()
+                    .map_err(|_| format!("invalid cubic-bezier number {p:?} in {raw:?}"))
+            })
+            .collect::<Result<_, _>>()?;
+        if parts.len() != 4 {
+            return Err(format!(
+                "cubic-bezier requires exactly 4 numbers (got {} in {raw:?})",
+                parts.len()
+            ));
+        }
+        Self::bezier(parts[0], parts[1], parts[2], parts[3])
+    }
+}
+
+fn fmt_bezier_coord(scaled: i32) -> String {
+    let val = f64::from(scaled) / BEZIER_SCALE;
+    let s = format!("{val:.4}");
+    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+    if trimmed == "-0" {
+        "0".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+impl fmt::Display for Easing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::EaseOut => f.write_str("ease_out"),
+            Self::Balanced => f.write_str("balanced"),
+            Self::Smooth => f.write_str("smooth"),
+            Self::Linear => f.write_str("linear"),
+            Self::Glide => f.write_str("glide"),
+            Self::Hyprland => f.write_str("hyprland"),
+            Self::Bezier { x1, y1, x2, y2 } => write!(
+                f,
+                "cubic-bezier({}, {}, {}, {})",
+                fmt_bezier_coord(i32::from(x1)),
+                fmt_bezier_coord(y1),
+                fmt_bezier_coord(i32::from(x2)),
+                fmt_bezier_coord(y2),
+            ),
+        }
+    }
+}
+
+impl Serialize for Easing {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for Easing {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct EasingVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for EasingVisitor {
+            type Value = Easing;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an easing name, \"cubic-bezier(x1, y1, x2, y2)\", or [x1, y1, x2, y2]")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Easing::parse_str(value).map_err(E::custom)
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut vals = Vec::with_capacity(4);
+                while let Some(v) = seq.next_element::<f64>()? {
+                    vals.push(v);
+                }
+                if vals.len() != 4 {
+                    return Err(serde::de::Error::custom(format!(
+                        "cubic-bezier array requires exactly 4 numbers (got {})",
+                        vals.len()
+                    )));
+                }
+                Easing::bezier(vals[0], vals[1], vals[2], vals[3]).map_err(serde::de::Error::custom)
+            }
+        }
+
+        deserializer.deserialize_any(EasingVisitor)
+    }
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
@@ -1129,9 +1300,21 @@ pub struct LayoutSection {
     pub mouse_follows_focus: bool,
     #[serde(default)]
     pub smart_gaps: bool,
-    /// Show clickable stack tabs above the deck stack pane in the `deck` layout.
+    /// Show clickable stack tabs above the deck stack pane in `deck` / `vertical_deck` layouts.
     #[serde(default = "default_true")]
     pub deck_tabs: bool,
+    /// Default number of master windows in master-stack, center-tile, and deck layouts (`1..=8`).
+    #[serde(default = "default_nmaster")]
+    pub default_nmaster: u8,
+    /// Default master pane size percentage (`10..=90`, default `50`).
+    #[serde(default = "default_mfact")]
+    pub default_mfact: u8,
+    /// Insert newly opened tiled windows into the master slot (index 0) instead of after focus.
+    #[serde(default)]
+    pub new_is_master: bool,
+    /// Opt-in terminal swallowing: hide a managed terminal when it spawns a GUI child window.
+    #[serde(default)]
+    pub swallow_enabled: bool,
     /// So many new columns fit on the display.
     #[serde(default = "default_columns")]
     pub scrolling_columns: usize,
@@ -1143,6 +1326,14 @@ pub struct LayoutSection {
     /// The widths that a column takes one after the other, from narrow to wide.
     #[serde(default = "default_widths")]
     pub column_widths: Vec<ColumnPercent>,
+}
+
+const fn default_nmaster() -> u8 {
+    DEFAULT_NMASTER
+}
+
+const fn default_mfact() -> u8 {
+    DEFAULT_MFACT_PERCENT
 }
 
 const fn default_columns() -> usize {
@@ -1167,6 +1358,12 @@ pub struct WorkspaceProfile {
     pub scrolling_direction: Option<ScrollingDirection>,
     pub inner_logical_px: Option<u32>,
     pub outer_logical_px: Option<u32>,
+    #[serde(default)]
+    pub nmaster: Option<u8>,
+    #[serde(default)]
+    pub mfact: Option<u8>,
+    #[serde(default)]
+    pub new_is_master: Option<bool>,
 }
 
 #[derive(Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
@@ -1189,6 +1386,12 @@ pub struct TagRule {
     pub inner_logical_px: Option<u32>,
     #[serde(default)]
     pub outer_logical_px: Option<u32>,
+    #[serde(default)]
+    pub nmaster: Option<u8>,
+    #[serde(default)]
+    pub mfact: Option<u8>,
+    #[serde(default)]
+    pub new_is_master: Option<bool>,
 }
 
 const fn default_workspaces() -> usize {
@@ -1236,6 +1439,10 @@ impl Default for LayoutSection {
             mouse_follows_focus: false,
             smart_gaps: false,
             deck_tabs: true,
+            default_nmaster: DEFAULT_NMASTER,
+            default_mfact: DEFAULT_MFACT_PERCENT,
+            new_is_master: false,
+            swallow_enabled: false,
             scrolling_columns: default_columns(),
             scrolling_direction: ScrollingDirection::Auto,
             center_focused_column: false,
@@ -1405,6 +1612,78 @@ impl ScratchpadRule {
     }
 }
 
+/// Recognized multi-finger touchpad gesture trigger (fingers + direction).
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Ord, PartialOrd, Debug, Serialize, Deserialize)]
+pub struct GestureTrigger {
+    pub fingers: u8,
+    pub kind: GestureKind,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Ord, PartialOrd, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GestureKind {
+    Left,
+    Right,
+    Up,
+    Down,
+    PinchIn,
+    PinchOut,
+}
+
+impl GestureTrigger {
+    /// Parses keys like `"3:left"`, `"4:right"`, `"3:up"`, `"3:down"`, `"3:pinch_in"`, `"4:pinch_out"`.
+    pub fn parse(raw: &str) -> Option<Self> {
+        let (fingers_str, dir_str) = raw.trim().split_once(':')?;
+        let fingers: u8 = fingers_str.trim().parse().ok()?;
+        if !(3..=4).contains(&fingers) {
+            return None;
+        }
+        let kind = match dir_str.trim().to_ascii_lowercase().as_str() {
+            "left" => GestureKind::Left,
+            "right" => GestureKind::Right,
+            "up" => GestureKind::Up,
+            "down" => GestureKind::Down,
+            "pinch_in" | "pinch-in" => GestureKind::PinchIn,
+            "pinch_out" | "pinch-out" => GestureKind::PinchOut,
+            _ => return None,
+        };
+        Some(Self { fingers, kind })
+    }
+}
+
+const fn default_gesture_threshold() -> u8 {
+    18
+}
+
+const fn default_gesture_cooldown_ms() -> u64 {
+    300
+}
+
+/// Precision Touchpad multi-finger gesture bindings (`[gestures]`).
+#[derive(Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GesturesSection {
+    /// Enable Windows Precision Touchpad multi-finger gesture recognition (opt-in).
+    pub enabled: bool,
+    /// Minimum centroid swipe distance as a percentage of touchpad span (`5..=60`, default `18`).
+    pub swipe_threshold_percent: u8,
+    /// Cooldown between recognized gestures in milliseconds (`50..=2000`, default `300`).
+    pub cooldown_ms: u64,
+    /// Mapping from `<3|4>:<left|right|up|down|pinch_in|pinch_out>` to any MotionWM binding command.
+    pub bindings: std::collections::BTreeMap<String, String>,
+}
+
+impl Default for GesturesSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            swipe_threshold_percent: default_gesture_threshold(),
+            cooldown_ms: default_gesture_cooldown_ms(),
+            bindings: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
 /// Top-level immutable MotionWM configuration loaded from TOML outside the frame loop.
 #[derive(Clone, Eq, PartialEq, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1415,6 +1694,9 @@ pub struct MotionConfig {
     /// Optional TOML config files or globs merged before this file (missing paths are skipped).
     #[serde(default)]
     pub optional_imports: Vec<String>,
+    /// Native executable commands launched once when a live MotionWM session starts (never re-run on reload).
+    #[serde(default)]
+    pub exec_once: Vec<String>,
     #[serde(default)]
     pub workspaces: Vec<WorkspaceProfile>,
     #[serde(default)]
@@ -1439,6 +1721,8 @@ pub struct MotionConfig {
     pub motion: MotionSection,
     #[serde(default)]
     pub input: InputSection,
+    #[serde(default)]
+    pub gestures: GesturesSection,
     #[serde(default)]
     pub switcher: SwitcherSection,
     #[serde(default)]
@@ -1710,6 +1994,18 @@ impl MotionConfig {
                 )));
             }
         }
+        if !(1..=8).contains(&self.layout.default_nmaster) {
+            return Err(ConfigError::Validation(format!(
+                "layout.default_nmaster must be in 1..=8 (got {})",
+                self.layout.default_nmaster
+            )));
+        }
+        if !(10..=90).contains(&self.layout.default_mfact) {
+            return Err(ConfigError::Validation(format!(
+                "layout.default_mfact must be in 10..=90 (got {})",
+                self.layout.default_mfact
+            )));
+        }
         if !(1..=8).contains(&self.layout.scrolling_columns) {
             return Err(ConfigError::Validation(
                 "scrolling_columns must be 1..8".into(),
@@ -1733,6 +2029,8 @@ impl MotionConfig {
                 || p.scrolling_columns.is_some_and(|n| !(1..=8).contains(&n))
                 || p.inner_logical_px.unwrap_or(0) > 128
                 || p.outer_logical_px.unwrap_or(0) > 128
+                || p.nmaster.is_some_and(|n| !(1..=8).contains(&n))
+                || p.mfact.is_some_and(|m| !(10..=90).contains(&m))
             {
                 return Err(ConfigError::Validation(format!(
                     "invalid or duplicate workspace {}",
@@ -1747,6 +2045,8 @@ impl MotionConfig {
                 || tr.scrolling_columns.is_some_and(|n| !(1..=8).contains(&n))
                 || tr.inner_logical_px.unwrap_or(0) > 128
                 || tr.outer_logical_px.unwrap_or(0) > 128
+                || tr.nmaster.is_some_and(|n| !(1..=8).contains(&n))
+                || tr.mfact.is_some_and(|m| !(10..=90).contains(&m))
                 || tr.name.as_deref().is_some_and(|n| n.trim().is_empty())
             {
                 return Err(ConfigError::Validation(format!(
@@ -2054,7 +2354,58 @@ impl MotionConfig {
                 )));
             }
         }
+        for cmd in &self.exec_once {
+            if parse_launch_command(cmd).is_none() {
+                return Err(ConfigError::Validation(format!(
+                    "exec_once entry {cmd:?} must be a valid native executable command"
+                )));
+            }
+        }
+        if !(5..=60).contains(&self.gestures.swipe_threshold_percent) {
+            return Err(ConfigError::Validation(format!(
+                "gestures.swipe_threshold_percent must be in 5..=60 (got {})",
+                self.gestures.swipe_threshold_percent
+            )));
+        }
+        if !(50..=2_000).contains(&self.gestures.cooldown_ms) {
+            return Err(ConfigError::Validation(format!(
+                "gestures.cooldown_ms must be in 50..=2000 (got {})",
+                self.gestures.cooldown_ms
+            )));
+        }
+        let mut seen_gestures = std::collections::HashSet::new();
+        for (raw_key, command) in &self.gestures.bindings {
+            let trigger = GestureTrigger::parse(raw_key).ok_or_else(|| {
+                ConfigError::Validation(format!(
+                    "invalid gesture trigger {raw_key:?}; expected <3|4>:<left|right|up|down|pinch_in|pinch_out>"
+                ))
+            })?;
+            if !seen_gestures.insert(trigger) {
+                return Err(ConfigError::Validation(format!(
+                    "duplicate gesture binding for {raw_key:?}"
+                )));
+            }
+            if !bindings.can_parse_action(command, self) {
+                return Err(ConfigError::Validation(format!(
+                    "invalid command {command:?} for gesture {raw_key:?}"
+                )));
+            }
+        }
         for rule in &self.rules {
+            if let Some(opacity) = rule.effects.opacity
+                && !(10..=100).contains(&opacity)
+            {
+                return Err(ConfigError::Validation(format!(
+                    "rule '{}' opacity must be in 10..=100 (got {opacity})",
+                    rule.name
+                )));
+            }
+            if let Some(w) = rule.effects.width {
+                w.validate_step(&format!("rules['{}'].width", rule.name), 10_000)?;
+            }
+            if let Some(h) = rule.effects.height {
+                h.validate_step(&format!("rules['{}'].height", rule.name), 10_000)?;
+            }
             match rule.action {
                 crate::rules::WindowRuleAction::Route { workspace, .. }
                     if !(1..=self.layout.max_workspaces_per_monitor)

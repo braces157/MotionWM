@@ -1,9 +1,9 @@
 //! Window Rules tab: rule presets, live `RuleEngine` tester, reorderable rule list, and inline editor.
 
 use gpui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, div, px};
-use motionwm::config::{AnimationStyle, BackdropStyle};
+use motionwm::config::{AnimationStyle, BackdropStyle, ColumnPercent, SizeAmount};
 use motionwm::model::TagMask;
-use motionwm::rules::{RuleEngine, WindowIdentity, WindowRule, WindowRuleAction};
+use motionwm::rules::{RuleEffects, RuleEngine, WindowIdentity, WindowRule, WindowRuleAction};
 
 use crate::app::SettingsApp;
 use crate::theme::Theme;
@@ -28,6 +28,12 @@ fn action_badge(a: WindowRuleAction) -> String {
     }
 }
 
+fn fmt_col_percent(c: ColumnPercent) -> String {
+    let s = format!("{:.2}", f64::from(c));
+    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+    format!("{trimmed}%")
+}
+
 fn rule_summary(r: &WindowRule) -> String {
     let mut parts = Vec::new();
     if let Some(v) = &r.process_equals {
@@ -45,11 +51,77 @@ fn rule_summary(r: &WindowRule) -> String {
     if let Some(v) = &r.title_contains {
         parts.push(format!("title~{v}"));
     }
+    let ef = &r.effects;
+    if ef.no_border {
+        parts.push("no_border".to_owned());
+    }
+    if let Some(op) = ef.opacity {
+        parts.push(format!("opacity={op}%"));
+    }
+    if let Some(hide) = ef.hide_title_bars {
+        parts.push(if hide {
+            "hide_title=on".to_owned()
+        } else {
+            "hide_title=off".to_owned()
+        });
+    }
+    if let Some(w) = ef.width {
+        parts.push(format!("width={w}"));
+    }
+    if let Some(h) = ef.height {
+        parts.push(format!("height={h}"));
+    }
+    if let Some(cp) = ef.scroller_proportion {
+        parts.push(format!("col={}", fmt_col_percent(cp)));
+    }
+    if ef.start_fullscreen {
+        parts.push("fullscreen".to_owned());
+    }
+    if ef.start_fake_fullscreen {
+        parts.push("fake_fs".to_owned());
+    }
+    if ef.silent {
+        parts.push("silent".to_owned());
+    }
+    if ef.is_terminal {
+        parts.push("terminal".to_owned());
+    }
+    if ef.no_swallow {
+        parts.push("no_swallow".to_owned());
+    }
     if parts.is_empty() {
         "custom matcher".to_owned()
     } else {
         parts.join(" · ")
     }
+}
+
+fn effect_toggle(
+    id: (&'static str, usize),
+    label: &'static str,
+    progress: f32,
+    t: &Theme,
+    ent: gpui::Entity<SettingsApp>,
+    idx: usize,
+    toggle_fn: fn(&mut RuleEffects),
+) -> AnyElement {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .text_size(px(11.5))
+        .text_color(t.ink_2)
+        .child(label)
+        .child(toggle_switch_animated(id, progress, t, move |_, cx| {
+            ent.update(cx, |this, cx| {
+                if let Some(r) = this.store.config.rules.get_mut(idx) {
+                    toggle_fn(&mut r.effects);
+                }
+                cx.notify();
+            });
+        }))
+        .into_any_element()
 }
 
 fn blank_rule(name: &str) -> WindowRule {
@@ -63,7 +135,7 @@ fn blank_rule(name: &str) -> WindowRule {
         class_prefix: None,
         title_equals: None,
         title_contains: None,
-        effects: Default::default(),
+        effects: RuleEffects::default(),
         action: WindowRuleAction::Float {
             centered: true,
             topmost: true,
@@ -88,6 +160,7 @@ pub fn render(
                 .rules
                 .push(blank_rule(&format!("rule-{}", idx + 1)));
             this.rule_edit_idx = Some(idx);
+            this.sync_rule_drafts();
             cx.notify();
         });
     });
@@ -397,6 +470,7 @@ pub fn render(
                                 } else {
                                     Some(idx)
                                 };
+                                this.sync_rule_drafts();
                                 cx.notify();
                             });
                         },
@@ -414,6 +488,7 @@ pub fn render(
                                     Some(e) if e > idx => Some(e - 1),
                                     other => other,
                                 };
+                                this.sync_rule_drafts();
                                 cx.notify();
                             });
                         },
@@ -424,20 +499,43 @@ pub fn render(
         if is_editing {
             let p_na = app.anim_toggle(&format!("re-na-{idx}"), rule.effects.no_anim, cx);
             let p_ns = app.anim_toggle(&format!("re-ns-{idx}"), rule.effects.no_shadow, cx);
+            let p_nb = app.anim_toggle(&format!("re-nb-{idx}"), rule.effects.no_border, cx);
+            let p_si = app.anim_toggle(&format!("re-si-{idx}"), rule.effects.silent, cx);
+            let p_fs = app.anim_toggle(&format!("re-fs-{idx}"), rule.effects.start_fullscreen, cx);
+            let p_ff = app.anim_toggle(
+                &format!("re-ff-{idx}"),
+                rule.effects.start_fake_fullscreen,
+                cx,
+            );
+            let p_tm = app.anim_toggle(&format!("re-tm-{idx}"), rule.effects.is_terminal, cx);
+            let p_nsl = app.anim_toggle(&format!("re-nsl-{idx}"), rule.effects.no_swallow, cx);
             let n_fh = app.focus_for(&format!("re_name_{idx}"), cx);
             let p_fh = app.focus_for(&format!("re_proc_{idx}"), cx);
             let ti_fh = app.focus_for(&format!("re_title_{idx}"), cx);
+            let w_fh = app.focus_for(&format!("re_width_{idx}"), cx);
+            let h_fh = app.focus_for(&format!("re_height_{idx}"), cx);
             let e_n = ent.clone();
             let e_p = ent.clone();
             let e_ti = ent.clone();
             let e_nf = n_fh.clone();
             let e_pf = p_fh.clone();
             let e_tif = ti_fh.clone();
+            let e_wf = w_fh.clone();
+            let e_hf = h_fh.clone();
+            let e_w = ent.clone();
+            let e_h = ent.clone();
             let e_act = ent.clone();
-            let e_na = ent.clone();
-            let e_ns = ent.clone();
             let e_bd = ent.clone();
             let e_an = ent.clone();
+            let e_op_dn = ent.clone();
+            let e_op_up = ent.clone();
+            let e_op_clr = ent.clone();
+            let e_tb = ent.clone();
+            let e_cp_dn = ent.clone();
+            let e_cp_up = ent.clone();
+            let e_cp_clr = ent.clone();
+            let w_draft = app.rule_width_draft.clone();
+            let h_draft = app.rule_height_draft.clone();
             let act_idx = match rule.action {
                 WindowRuleAction::Float { .. } => 0u8,
                 WindowRuleAction::Tile => 1,
@@ -859,58 +957,27 @@ pub fn render(
                             div()
                                 .flex()
                                 .flex_row()
+                                .flex_wrap()
                                 .items_center()
                                 .gap(px(12.0))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .text_size(px(11.5))
-                                        .text_color(t.ink_2)
-                                        .child("No anim")
-                                        .child(toggle_switch_animated(
-                                            ("re-na", idx),
-                                            p_na,
-                                            t,
-                                            move |_, cx| {
-                                                e_na.update(cx, |this, cx| {
-                                                    if let Some(r) =
-                                                        this.store.config.rules.get_mut(idx)
-                                                    {
-                                                        r.effects.no_anim = !r.effects.no_anim;
-                                                    }
-                                                    cx.notify();
-                                                });
-                                            },
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .text_size(px(11.5))
-                                        .text_color(t.ink_2)
-                                        .child("No shadow")
-                                        .child(toggle_switch_animated(
-                                            ("re-ns", idx),
-                                            p_ns,
-                                            t,
-                                            move |_, cx| {
-                                                e_ns.update(cx, |this, cx| {
-                                                    if let Some(r) =
-                                                        this.store.config.rules.get_mut(idx)
-                                                    {
-                                                        r.effects.no_shadow = !r.effects.no_shadow;
-                                                    }
-                                                    cx.notify();
-                                                });
-                                            },
-                                        )),
-                                )
+                                .child(effect_toggle(
+                                    ("re-na", idx),
+                                    "No anim",
+                                    p_na,
+                                    t,
+                                    ent.clone(),
+                                    idx,
+                                    |ef| ef.no_anim = !ef.no_anim,
+                                ))
+                                .child(effect_toggle(
+                                    ("re-ns", idx),
+                                    "No shadow",
+                                    p_ns,
+                                    t,
+                                    ent.clone(),
+                                    idx,
+                                    |ef| ef.no_shadow = !ef.no_shadow,
+                                ))
                                 .child(btn_ghost(
                                     ("re-bd", idx),
                                     format!(
@@ -980,6 +1047,315 @@ pub fn render(
                                         });
                                     },
                                 )),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(12.0))
+                        .child(effect_toggle(
+                            ("re-nb", idx),
+                            "No border",
+                            p_nb,
+                            t,
+                            ent.clone(),
+                            idx,
+                            |ef| ef.no_border = !ef.no_border,
+                        ))
+                        .child(effect_toggle(
+                            ("re-si", idx),
+                            "Silent",
+                            p_si,
+                            t,
+                            ent.clone(),
+                            idx,
+                            |ef| ef.silent = !ef.silent,
+                        ))
+                        .child(effect_toggle(
+                            ("re-fs", idx),
+                            "Fullscreen",
+                            p_fs,
+                            t,
+                            ent.clone(),
+                            idx,
+                            |ef| ef.start_fullscreen = !ef.start_fullscreen,
+                        ))
+                        .child(effect_toggle(
+                            ("re-ff", idx),
+                            "Fake FS",
+                            p_ff,
+                            t,
+                            ent.clone(),
+                            idx,
+                            |ef| ef.start_fake_fullscreen = !ef.start_fake_fullscreen,
+                        ))
+                        .child(effect_toggle(
+                            ("re-tm", idx),
+                            "Terminal",
+                            p_tm,
+                            t,
+                            ent.clone(),
+                            idx,
+                            |ef| ef.is_terminal = !ef.is_terminal,
+                        ))
+                        .child(effect_toggle(
+                            ("re-nsl", idx),
+                            "No swallow",
+                            p_nsl,
+                            t,
+                            ent.clone(),
+                            idx,
+                            |ef| ef.no_swallow = !ef.no_swallow,
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(t.ink_2)
+                                        .child("Opacity:"),
+                                )
+                                .child(btn_ghost(
+                                    ("re-op-dn", idx),
+                                    "−5",
+                                    true,
+                                    t,
+                                    move |_, cx| {
+                                        e_op_dn.update(cx, |this, cx| {
+                                            if let Some(r) = this.store.config.rules.get_mut(idx) {
+                                                let next = r.effects.opacity.map_or(90, |v| {
+                                                    v.saturating_sub(5).clamp(10, 100)
+                                                });
+                                                r.effects.opacity = Some(next);
+                                            }
+                                            cx.notify();
+                                        });
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .min_w(px(50.0))
+                                        .px(px(6.0))
+                                        .py(px(3.0))
+                                        .rounded(px(5.0))
+                                        .bg(t.bg_card)
+                                        .border_1()
+                                        .border_color(t.line)
+                                        .font_family(t.mono_family)
+                                        .text_size(px(11.0))
+                                        .text_color(t.ink)
+                                        .flex()
+                                        .justify_center()
+                                        .child(rule.effects.opacity.map_or_else(
+                                            || "auto".to_owned(),
+                                            |v| format!("{v}%"),
+                                        )),
+                                )
+                                .child(btn_ghost(("re-op-up", idx), "+5", true, t, move |_, cx| {
+                                    e_op_up.update(cx, |this, cx| {
+                                        if let Some(r) = this.store.config.rules.get_mut(idx) {
+                                            let next = r.effects.opacity.map_or(100, |v| {
+                                                v.saturating_add(5).clamp(10, 100)
+                                            });
+                                            r.effects.opacity = Some(next);
+                                        }
+                                        cx.notify();
+                                    });
+                                }))
+                                .child(if rule.effects.opacity.is_some() {
+                                    btn_ghost(("re-op-clr", idx), "Reset", true, t, move |_, cx| {
+                                        e_op_clr.update(cx, |this, cx| {
+                                            if let Some(r) = this.store.config.rules.get_mut(idx) {
+                                                r.effects.opacity = None;
+                                            }
+                                            cx.notify();
+                                        });
+                                    })
+                                    .into_any_element()
+                                } else {
+                                    div().into_any_element()
+                                }),
+                        )
+                        .child(btn_ghost(
+                            ("re-tb", idx),
+                            format!(
+                                "Title bar: {}",
+                                match rule.effects.hide_title_bars {
+                                    None => "default",
+                                    Some(true) => "hide",
+                                    Some(false) => "show",
+                                }
+                            ),
+                            true,
+                            t,
+                            move |_, cx| {
+                                e_tb.update(cx, |this, cx| {
+                                    if let Some(r) = this.store.config.rules.get_mut(idx) {
+                                        r.effects.hide_title_bars = match r.effects.hide_title_bars
+                                        {
+                                            None => Some(true),
+                                            Some(true) => Some(false),
+                                            Some(false) => None,
+                                        };
+                                    }
+                                    cx.notify();
+                                });
+                            },
+                        ))
+                        .child(text_input_box(
+                            ("re-w", idx),
+                            &w_fh,
+                            w_fh.is_focused(window),
+                            &w_draft,
+                            "width (60% / 960px)",
+                            true,
+                            Some(142.0),
+                            t,
+                            move |v, _, cx| {
+                                e_w.update(cx, |this, cx| {
+                                    this.rule_width_draft = v.clone();
+                                    if let Some(r) = this.store.config.rules.get_mut(idx) {
+                                        let trimmed = v.trim();
+                                        if trimmed.is_empty() {
+                                            r.effects.width = None;
+                                        } else if let Ok(amt) = SizeAmount::parse_str(trimmed) {
+                                            r.effects.width = Some(amt);
+                                        }
+                                    }
+                                    cx.notify();
+                                });
+                            },
+                            |_, _, _| {},
+                            move |w, cx| {
+                                e_wf.focus(w, cx);
+                            },
+                        ))
+                        .child(text_input_box(
+                            ("re-h", idx),
+                            &h_fh,
+                            h_fh.is_focused(window),
+                            &h_draft,
+                            "height (70% / 720px)",
+                            true,
+                            Some(146.0),
+                            t,
+                            move |v, _, cx| {
+                                e_h.update(cx, |this, cx| {
+                                    this.rule_height_draft = v.clone();
+                                    if let Some(r) = this.store.config.rules.get_mut(idx) {
+                                        let trimmed = v.trim();
+                                        if trimmed.is_empty() {
+                                            r.effects.height = None;
+                                        } else if let Ok(amt) = SizeAmount::parse_str(trimmed) {
+                                            r.effects.height = Some(amt);
+                                        }
+                                    }
+                                    cx.notify();
+                                });
+                            },
+                            |_, _, _| {},
+                            move |w, cx| {
+                                e_hf.focus(w, cx);
+                            },
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(t.ink_2)
+                                        .child("Column:"),
+                                )
+                                .child(btn_ghost(
+                                    ("re-cp-dn", idx),
+                                    "−5",
+                                    true,
+                                    t,
+                                    move |_, cx| {
+                                        e_cp_dn.update(cx, |this, cx| {
+                                            if let Some(r) = this.store.config.rules.get_mut(idx) {
+                                                let cur = r
+                                                    .effects
+                                                    .scroller_proportion
+                                                    .map_or(55.0, f64::from);
+                                                r.effects.scroller_proportion =
+                                                    ColumnPercent::try_from(
+                                                        (cur - 5.0).clamp(10.0, 100.0),
+                                                    )
+                                                    .ok();
+                                            }
+                                            cx.notify();
+                                        });
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .min_w(px(50.0))
+                                        .px(px(6.0))
+                                        .py(px(3.0))
+                                        .rounded(px(5.0))
+                                        .bg(t.bg_card)
+                                        .border_1()
+                                        .border_color(t.line)
+                                        .font_family(t.mono_family)
+                                        .text_size(px(11.0))
+                                        .text_color(t.ink)
+                                        .flex()
+                                        .justify_center()
+                                        .child(
+                                            rule.effects
+                                                .scroller_proportion
+                                                .map_or_else(|| "auto".to_owned(), fmt_col_percent),
+                                        ),
+                                )
+                                .child(btn_ghost(("re-cp-up", idx), "+5", true, t, move |_, cx| {
+                                    e_cp_up.update(cx, |this, cx| {
+                                        if let Some(r) = this.store.config.rules.get_mut(idx) {
+                                            let cur = r
+                                                .effects
+                                                .scroller_proportion
+                                                .map_or(45.0, f64::from);
+                                            r.effects.scroller_proportion =
+                                                ColumnPercent::try_from(
+                                                    (cur + 5.0).clamp(10.0, 100.0),
+                                                )
+                                                .ok();
+                                        }
+                                        cx.notify();
+                                    });
+                                }))
+                                .child(if rule.effects.scroller_proportion.is_some() {
+                                    btn_ghost(("re-cp-clr", idx), "Reset", true, t, move |_, cx| {
+                                        e_cp_clr.update(cx, |this, cx| {
+                                            if let Some(r) = this.store.config.rules.get_mut(idx) {
+                                                r.effects.scroller_proportion = None;
+                                            }
+                                            cx.notify();
+                                        });
+                                    })
+                                    .into_any_element()
+                                } else {
+                                    div().into_any_element()
+                                }),
                         ),
                 );
             if let Some(opts) = act_opts_row {

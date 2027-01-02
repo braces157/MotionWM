@@ -125,7 +125,11 @@ pub(super) fn drain_requests(
         reset_previews |= resp.ok
             && !matches!(
                 req,
-                IpcRequest::Status | IpcRequest::Explain { .. } | IpcRequest::TogglePause
+                IpcRequest::Status
+                    | IpcRequest::Explain { .. }
+                    | IpcRequest::TogglePause
+                    | IpcRequest::Query { .. }
+                    | IpcRequest::Command { .. }
             );
         if resp.ok && matches!(req, IpcRequest::Reload | IpcRequest::ReloadChecked { .. }) {
             // One accepted revision per placement pass. Leave subsequent requests
@@ -758,6 +762,21 @@ impl LiveSession {
             self.cancel_switcher();
             self.end_drags(now_ns);
             self.desktop.supersede_reload();
+            if previous.layout.swallow_enabled && !self.config.layout.swallow_enabled {
+                let _ = self.controller.unswallow_and_reveal(now_ms);
+            }
+            self.gesture_bindings = compile_gesture_binding_map(&self.config);
+            if previous.gestures != self.config.gestures {
+                if let Some(guard) = self.gestures_guard.take() {
+                    guard.stop();
+                }
+                let wake = Arc::clone(&self.wake_fn);
+                self.gestures_guard = crate::win32::gestures::TouchpadGestureGuard::start(
+                    &self.config.gestures,
+                    self.gesture_tx.clone(),
+                    move || wake(),
+                );
+            }
             if previous.scratchpads != self.config.scratchpads {
                 prune_pending_scratchpads(
                     &mut self.pending_scratchpads,
@@ -886,8 +905,8 @@ impl LiveSession {
         kb_hook: &KeyboardHookGuard,
         now_ns: u64,
     ) -> IpcDrainOutcome {
-        drain_requests(ipc_rx, reload_requested, |req| match *req {
-            IpcRequest::Explain { hwnd } => {
+        drain_requests(ipc_rx, reload_requested, |req| match req {
+            &IpcRequest::Explain { hwnd } => {
                 let handle = hwnd.or_else(|| self.controller.backend().foreground_hwnd());
                 let meta = handle
                     .and_then(|h| self.windows.by_hwnd.get(&h))
@@ -945,7 +964,50 @@ impl LiveSession {
                 generation: Some(self.controller.model().generation()),
                 managed_windows: Some(self.windows.by_hwnd.len()),
                 hidden_windows: Some(self.controller.recovery().hidden_count()),
+                data: None,
             },
+            IpcRequest::Query { target } => {
+                let ((in_resize, _), ref custom_mode) = self.bars.binding_mode;
+                let snapshot = bar_snapshot_for_mode(
+                    self.controller.model(),
+                    in_resize,
+                    custom_mode.clone(),
+                    &self.windows,
+                );
+                match crate::compat_ws::query_snapshot_json(
+                    target,
+                    &snapshot,
+                    &self.config.appearance,
+                ) {
+                    Ok(value) => IpcResponse::ok_data(format!("query:{target}"), value),
+                    Err(err) => IpcResponse::err(err),
+                }
+            }
+            IpcRequest::Command { args } => {
+                let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                let (subject, cmd_args) = match refs.as_slice() {
+                    ["--id" | "--subject-container-id", id, rest @ ..] => (Some(*id), rest),
+                    other => (None, other),
+                };
+                match crate::compat_ws::parse_compat_command(cmd_args) {
+                    Some(cmd) => {
+                        let wrapped = match subject {
+                            Some(id) if cmd.targets_focused_container() => {
+                                crate::compat_ws::CompatCommand::WithSubject {
+                                    subject_id: id.to_owned(),
+                                    command: Box::new(cmd),
+                                }
+                            }
+                            _ => cmd,
+                        };
+                        match self.execute_compat_command(wrapped, now_ns) {
+                            Ok(()) => IpcResponse::ok("ok"),
+                            Err(err) => IpcResponse::err(err),
+                        }
+                    }
+                    None => IpcResponse::err(format!("unsupported command '{}'", args.join(" "))),
+                }
+            }
             IpcRequest::TogglePause => {
                 self.execute_and_animate(ManagerCommand::TogglePause, now_ns);
                 IpcResponse::ok(format!("paused={}", self.controller.model().is_paused()))

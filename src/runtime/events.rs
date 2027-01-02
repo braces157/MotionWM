@@ -159,13 +159,21 @@ impl LiveSession {
                 effects.animation_style,
                 effects.no_anim,
             );
-            let backdrop = effective_backdrop_for_window(
-                self.controller.model(),
-                wid,
-                effects.backdrop,
-                &self.config.appearance,
+            let highlighted = self.focus.hover.highlighted(
+                self.controller.model().focused_window(),
+                self.config.appearance.hover_highlight_active(),
             );
-            self.controller.backend_mut().apply_backdrop(fp, backdrop);
+            if let Some(meta_ref) = self.windows.by_hwnd.get(&hwnd) {
+                decorate(&mut self.controller, meta_ref, highlighted, &self.config);
+            } else {
+                let backdrop = effective_backdrop_for_window(
+                    self.controller.model(),
+                    wid,
+                    effects.backdrop,
+                    &self.config.appearance,
+                );
+                self.controller.backend_mut().apply_backdrop(fp, backdrop);
+            }
             self.sync_border_overlays();
         }
         self.renderer.invalidate_user_content(wid);
@@ -266,8 +274,10 @@ impl LiveSession {
             && let Some(meta) = self.windows.by_hwnd.get(&hwnd)
         {
             let fp = meta.fingerprint;
+            let wid = meta.window_id;
             if !self.controller.backend().is_window_valid(fp)
                 || (matches!(ev, SystemEvent::WindowHidden { .. })
+                    && !self.controller.model().is_swallowed(wid)
                     && self.controller.should_unmanage_hidden(fp))
             {
                 self.unmanage_window(hwnd, false, now_ns);
@@ -389,7 +399,9 @@ impl LiveSession {
                     let Some(managed) = self.controller.model().window(win_id).copied() else {
                         return;
                     };
-                    if matches!(managed.mode, WindowMode::Fullscreen { .. }) {
+                    if matches!(managed.mode, WindowMode::Fullscreen { .. })
+                        || self.controller.model().is_fake_fullscreen(win_id)
+                    {
                         return;
                     }
                     let was_fs = matches!(managed.mode, WindowMode::NativeFullscreen { .. });
@@ -585,6 +597,8 @@ impl LiveSession {
             let resolved_mon = mon_idx.unwrap_or_else(|| self.controller.model().focused_monitor());
             let already_fullscreen = !self.fills_its_tile(&win)
                 && is_managed_window_fullscreen(&self.controller, hwnd, resolved_mon);
+            let prev_focus_win = self.controller.model().focused_window();
+            let prev_fg_hwnd = self.controller.backend().foreground_hwnd();
             let fingerprint = win.fingerprint;
             let identity_for_sp = win.identity.clone();
             let float_options = self.rules.decide(&win.identity).float_options();
@@ -596,6 +610,7 @@ impl LiveSession {
             );
             self.windows
                 .register(hwnd, win_id, win, float_options, rule_effects);
+            let mut matched_slot = None;
             if already_fullscreen {
                 self.renderer.hide_preview(None);
                 self.controller.cancel_preview(None);
@@ -650,6 +665,61 @@ impl LiveSession {
                     }
                 }
             } else {
+                let now_ms = now_ns / 1_000_000;
+                self.pending_scratchpads.retain(|(_, exp)| *exp > now_ms);
+                matched_slot = self
+                    .pending_scratchpads
+                    .iter()
+                    .find_map(|(name, _)| {
+                        self.config
+                            .scratchpads
+                            .iter()
+                            .enumerate()
+                            .find(|(idx, rule)| {
+                                rule.name.eq_ignore_ascii_case(name)
+                                    && self
+                                        .controller
+                                        .model()
+                                        .scratchpad_window(*idx as u16)
+                                        .is_none()
+                                    && rule.matches(&identity_for_sp)
+                            })
+                            .map(|(idx, _)| idx as u16)
+                    })
+                    .or_else(|| {
+                        self.config
+                            .scratchpads
+                            .iter()
+                            .enumerate()
+                            .find(|(idx, rule)| {
+                                self.controller
+                                    .model()
+                                    .scratchpad_window(*idx as u16)
+                                    .is_none()
+                                    && rule.matches(&identity_for_sp)
+                            })
+                            .map(|(idx, _)| idx as u16)
+                    });
+                let early_swallow = self.take_early_swallow(hwnd);
+                let command = if matched_slot.is_none()
+                    && let Some(swallow_match) = self.resolve_swallow_target(
+                        command,
+                        hwnd,
+                        fingerprint.pid,
+                        &identity_for_sp.process_name,
+                        &rule_effects,
+                        prev_focus_win,
+                        prev_fg_hwnd,
+                        early_swallow,
+                    ) {
+                    ManagerCommand::OpenSwallowing {
+                        terminal: swallow_match.terminal(),
+                        window: win_id,
+                        handle: fingerprint,
+                    }
+                } else {
+                    command
+                };
                 self.open_window(hwnd, command, now_ns);
             }
             if self.controller.model().window(win_id).is_none() {
@@ -662,42 +732,9 @@ impl LiveSession {
                     }
                 }
                 if !already_fullscreen {
-                    let now_ms = now_ns / 1_000_000;
-                    self.pending_scratchpads.retain(|(_, exp)| *exp > now_ms);
-                    let matched_slot = self
-                        .pending_scratchpads
-                        .iter()
-                        .find_map(|(name, _)| {
-                            self.config
-                                .scratchpads
-                                .iter()
-                                .enumerate()
-                                .find(|(idx, rule)| {
-                                    rule.name.eq_ignore_ascii_case(name)
-                                        && self
-                                            .controller
-                                            .model()
-                                            .scratchpad_window(*idx as u16)
-                                            .is_none()
-                                        && rule.matches(&identity_for_sp)
-                                })
-                                .map(|(idx, _)| idx as u16)
-                        })
-                        .or_else(|| {
-                            self.config
-                                .scratchpads
-                                .iter()
-                                .enumerate()
-                                .find(|(idx, rule)| {
-                                    self.controller
-                                        .model()
-                                        .scratchpad_window(*idx as u16)
-                                        .is_none()
-                                        && rule.matches(&identity_for_sp)
-                                })
-                                .map(|(idx, _)| idx as u16)
-                        });
+                    let mut bound_scratchpad = false;
                     if let Some(slot) = matched_slot {
+                        bound_scratchpad = true;
                         if let Some(rule) = self.config.scratchpads.get(usize::from(slot)) {
                             self.pending_scratchpads
                                 .retain(|(name, _)| !name.eq_ignore_ascii_case(&rule.name));
@@ -710,6 +747,66 @@ impl LiveSession {
                             },
                             now_ns,
                         );
+                    }
+                    if !bound_scratchpad {
+                        if let Some(prop) = rule_effects.scroller_proportion {
+                            self.controller
+                                .model_mut()
+                                .set_initial_column_share(win_id, prop.share());
+                            let highlighted = self.focus.hover.highlighted(
+                                self.controller.model().focused_window(),
+                                self.config.appearance.hover_highlight_active(),
+                            );
+                            reapply_visible_bounds(
+                                &mut self.controller,
+                                &self.windows.by_hwnd,
+                                highlighted,
+                                &self.config,
+                            );
+                        }
+                        if rule_effects.start_fake_fullscreen {
+                            let _ = self
+                                .controller
+                                .model_mut()
+                                .set_fake_fullscreen(win_id, true);
+                            let highlighted = self.focus.hover.highlighted(
+                                self.controller.model().focused_window(),
+                                self.config.appearance.hover_highlight_active(),
+                            );
+                            if let Some(meta) = self.windows.by_hwnd.get(&hwnd) {
+                                decorate(&mut self.controller, meta, highlighted, &self.config);
+                            }
+                            self.sync_border_overlays();
+                        }
+                        if rule_effects.start_fullscreen
+                            && self.controller.model().focused_window() == Some(win_id)
+                        {
+                            self.execute_and_animate(ManagerCommand::ToggleFullscreen, now_ns);
+                        }
+                        if rule_effects.silent {
+                            let mut visible_now = Vec::new();
+                            self.controller
+                                .model()
+                                .collect_visible_placements(&mut visible_now);
+                            let is_visible_now = visible_now.iter().any(|p| p.window == win_id);
+                            if (!is_visible_now
+                                || self.controller.model().focused_window() != Some(win_id))
+                                && self.controller.backend().foreground_hwnd() == Some(hwnd)
+                            {
+                                let restore_fp = prev_focus_win
+                                    .and_then(|id| self.windows.get(id))
+                                    .map(|m| m.fingerprint)
+                                    .or_else(|| {
+                                        prev_fg_hwnd
+                                            .filter(|&h| h != hwnd)
+                                            .and_then(|h| self.windows.by_hwnd.get(&h))
+                                            .map(|m| m.fingerprint)
+                                    });
+                                if let Some(fp) = restore_fp {
+                                    let _ = self.controller.backend_mut().focus_window(fp);
+                                }
+                            }
+                        }
                     }
                 }
                 if let Some(ws) = self.bars.server.as_ref() {
@@ -977,6 +1074,202 @@ pub(super) fn focused_place(model: &WorkspaceModel, window: Option<WindowId>) ->
 }
 
 impl LiveSession {
+    fn collect_swallow_candidates(
+        &self,
+        command: ManagerCommand,
+        prev_focus_win: Option<WindowId>,
+    ) -> (Vec<crate::win32::swallow::TerminalCandidate>, Option<usize>) {
+        let model = self.controller.model();
+        let Some((target_mon, target_ws)) = (match command {
+            ManagerCommand::OpenWindow {
+                monitor,
+                workspace,
+                floating: None,
+                ..
+            } => {
+                let mon = monitor.unwrap_or_else(|| model.focused_monitor());
+                workspace
+                    .or_else(|| model.active_workspace(mon))
+                    .map(|ws| (mon, ws))
+            }
+            ManagerCommand::RouteWindow {
+                monitor, workspace, ..
+            } => {
+                (model.active_workspace(monitor) == Some(workspace)).then_some((monitor, workspace))
+            }
+            ManagerCommand::RouteWindowTags { monitor, tags, .. } => model
+                .active_workspace(monitor)
+                .filter(|&ws| tags.contains(ws))
+                .map(|ws| (monitor, ws)),
+            _ => None,
+        }) else {
+            return (Vec::new(), None);
+        };
+        let mut candidates: Vec<crate::win32::swallow::TerminalCandidate> = model
+            .all_windows()
+            .filter(|win| {
+                let on_target_ws = if model.is_tag_mode(target_mon) {
+                    model
+                        .window_tags(win.id)
+                        .is_some_and(|tags| tags.contains(target_ws))
+                        || win.workspace == target_ws
+                } else {
+                    win.workspace == target_ws
+                };
+                win.mode == WindowMode::Tiling
+                    && win.monitor == target_mon
+                    && on_target_ws
+                    && !model.is_swallowed(win.id)
+                    && !model.is_in_special_workspace(win.id)
+                    && !model.is_stashed_scratchpad(win.id)
+            })
+            .filter_map(|win| {
+                let meta = self.windows.get(win.id)?;
+                let explicit = meta.rule_effects.is_terminal;
+                if !explicit
+                    && !crate::win32::swallow::is_default_terminal_process(
+                        &meta.bar_meta.process_name,
+                    )
+                {
+                    return None;
+                }
+                Some(crate::win32::swallow::TerminalCandidate {
+                    window: win.id,
+                    pid: meta.fingerprint.pid,
+                    process_name: meta.bar_meta.process_name.clone(),
+                    creation_time: meta.process_creation_time,
+                    explicit_terminal_rule: explicit,
+                })
+            })
+            .collect();
+        let focused_idx =
+            prev_focus_win.and_then(|focused| candidates.iter().position(|c| c.window == focused));
+        if let Some(idx) = focused_idx {
+            candidates.swap(0, idx);
+        }
+        (candidates, focused_idx)
+    }
+
+    /// Probes Tier 1 direct process-tree ancestry early at `EVENT_OBJECT_CREATE` so Windows 11
+    /// App Execution Alias / CLI stubs (e.g. `notepad.exe` stub -> MSIX `Notepad.exe`) are
+    /// matched before the intermediate stub exits.
+    pub(super) fn probe_early_swallow_terminal(
+        &self,
+        command: ManagerCommand,
+        child_pid: u32,
+        child_process_name: &str,
+        rule_effects: &crate::rules::RuleEffects,
+    ) -> Option<WindowId> {
+        if !self.config.layout.swallow_enabled
+            || rule_effects.no_swallow
+            || rule_effects.silent
+            || rule_effects.is_terminal
+            || crate::win32::swallow::is_default_terminal_process(child_process_name)
+        {
+            return None;
+        }
+        let prev_focus_win = self.controller.model().focused_window();
+        let (candidates, _) = self.collect_swallow_candidates(command, prev_focus_win);
+        if candidates.is_empty() {
+            return None;
+        }
+        crate::win32::swallow::find_live_swallow_ancestor(child_pid, &candidates)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_swallow_target(
+        &mut self,
+        command: ManagerCommand,
+        child_hwnd: isize,
+        child_pid: u32,
+        child_process_name: &str,
+        rule_effects: &crate::rules::RuleEffects,
+        prev_focus_win: Option<WindowId>,
+        prev_fg_hwnd: Option<isize>,
+        early_swallow: Option<WindowId>,
+    ) -> Option<crate::win32::swallow::SwallowMatch> {
+        if !self.config.layout.swallow_enabled
+            || rule_effects.no_swallow
+            || rule_effects.silent
+            || rule_effects.is_terminal
+            || crate::win32::swallow::is_default_terminal_process(child_process_name)
+        {
+            return None;
+        }
+        let (candidates, focused_idx) = self.collect_swallow_candidates(command, prev_focus_win);
+        if candidates.is_empty() {
+            return None;
+        }
+        let now_tick_ms = unsafe { GetTickCount64() };
+        let enter = crate::win32::hooks::last_app_enter();
+        let prev_fg_pid = prev_fg_hwnd.and_then(Win32Backend::current_pid);
+        let brokered = focused_idx.and_then(|_| {
+            let focused_terminal = prev_focus_win?;
+            let terminal_hwnd = self.windows.get(focused_terminal)?.fingerprint.hwnd;
+            Some(crate::win32::swallow::BrokeredSwallowContext {
+                focused_terminal,
+                terminal_hwnd,
+                child_hwnd,
+                prev_fg_hwnd,
+                prev_fg_pid,
+                enter,
+                consumed_enter_seq: self.activity.consumed_enter_seq,
+                now_tick_ms,
+                last_wm_tick_ms: self.activity.last_wm_command_tick,
+                launcher_active: self.focus.launcher.is_some(),
+            })
+        });
+        let early_match = early_swallow
+            .filter(|term| candidates.iter().any(|c| c.window == *term))
+            .map(crate::win32::swallow::SwallowMatch::Direct);
+        let swallow_match = early_match.or_else(|| {
+            crate::win32::swallow::find_live_swallow_target(
+                child_pid,
+                &candidates,
+                brokered.as_ref(),
+            )
+        });
+        if !cfg!(test)
+            && (self.config.motion.diagnostics
+                || std::env::var_os("MOTIONWM_DIAGNOSTICS")
+                    .is_some_and(|v| v != "0" && !v.is_empty()))
+            && let Some(data) = std::env::var_os("LOCALAPPDATA")
+        {
+            use std::io::Write;
+            let path = std::path::PathBuf::from(data)
+                .join("MotionWM")
+                .join("motion.log");
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                let _ = writeln!(
+                    file,
+                    "[swallow-diag] child={child_process_name} pid={child_pid} hwnd={child_hwnd} cands={} prev_focus={prev_focus_win:?} prev_fg={prev_fg_hwnd:?} prev_fg_pid={prev_fg_pid:?} enter={enter:?} consumed={} now={now_tick_ms} last_wm_cmd={} launcher={} early={early_swallow:?} matched={swallow_match:?}",
+                    candidates.len(),
+                    self.activity.consumed_enter_seq,
+                    self.activity.last_wm_command_tick,
+                    self.focus.launcher.is_some(),
+                );
+            }
+        }
+        let swallow_match = swallow_match?;
+        if let Some(seq) = swallow_match.consumed_enter_seq() {
+            self.activity.consumed_enter_seq = seq;
+            crate::win32::hooks::clear_app_enter();
+        }
+        Some(swallow_match)
+    }
+
+    pub(super) fn drain_gestures(&mut self, gesture_rx: &Receiver<crate::config::GestureTrigger>) {
+        for trigger in gesture_rx.try_iter() {
+            if let Some(input) = self.gesture_bindings.get(&trigger) {
+                let _ = self.input_tx.send(input.clone());
+            }
+        }
+    }
+
     pub(super) fn keyboard(
         &mut self,
         input_rx: &Receiver<crate::input::KeyboardInput>,
@@ -999,7 +1292,10 @@ impl LiveSession {
                     action,
                     InputAction::PassThrough | InputAction::Consume | InputAction::Release
                 ) {
-                    self.activity.last_wm_tick = unsafe { GetTickCount64() };
+                    let tick = unsafe { GetTickCount64() };
+                    self.activity.last_wm_tick = tick;
+                    self.activity.last_wm_command_tick = tick;
+                    crate::win32::hooks::clear_app_enter();
                 }
                 match action {
                     InputAction::ToggleWincast => {
@@ -1217,6 +1513,259 @@ impl LiveSession {
         reload_requested
     }
 
+    /// Resolves and runs one `CompatCommand` from either WebSocket bars or `motionwm command` CLI.
+    /// Returns `Ok(Some(cmd))` when a `ManagerCommand` should be executed (allowing `bar_commands`
+    /// to coalesce consecutive directional moves), `Ok(None)` when handled directly, or `Err(msg)`.
+    fn resolve_compat_command(
+        &mut self,
+        action: CompatCommand,
+        now_ns: u64,
+        reload_requested: &mut bool,
+    ) -> Result<Option<ManagerCommand>, String> {
+        let tick = unsafe { GetTickCount64() };
+        self.activity.last_wm_tick = tick;
+        self.activity.last_wm_command_tick = tick;
+        crate::win32::hooks::clear_app_enter();
+        let (subject_id, action) = action.into_subject_and_command();
+        if let Some(expected_subject) = subject_id.as_deref()
+            && !matches_live_focused_container(self.controller.model(), expected_subject)
+        {
+            return Err(format!(
+                "subject container '{expected_subject}' is not focused"
+            ));
+        }
+        let monitor = self.controller.model().focused_monitor();
+        let workspace = self
+            .controller
+            .model()
+            .active_workspace(monitor)
+            .expect("focused monitor");
+        let command = match action {
+            CompatCommand::WithSubject { .. } => unreachable!("unwrapped above"),
+            CompatCommand::Direct(command) => command,
+            CompatCommand::SendToWorkspace { ref name }
+            | CompatCommand::FocusWorkspace { ref name }
+            | CompatCommand::MoveToWorkspace { ref name } => {
+                let snap = build_bar_snapshot(self.controller.model(), &self.windows);
+                let Some((mon, workspace)) = self
+                    .config
+                    .workspaces
+                    .iter()
+                    .find(|p| p.name == *name)
+                    .map(|p| (p.monitor.unwrap_or(monitor), p.workspace))
+                    .or_else(|| {
+                        self.config
+                            .tag_rules
+                            .iter()
+                            .find(|t| t.name.as_deref() == Some(name.as_str()))
+                            .map(|t| (t.monitor.unwrap_or(monitor), t.tag))
+                    })
+                    .or_else(|| snap.resolve_workspace_name(name))
+                else {
+                    return Err(format!("unknown workspace '{name}'"));
+                };
+                if matches!(action, CompatCommand::SendToWorkspace { .. }) {
+                    ManagerCommand::SendToWorkspace {
+                        monitor: Some(mon),
+                        workspace,
+                    }
+                } else if matches!(action, CompatCommand::FocusWorkspace { .. }) {
+                    ManagerCommand::SwitchWorkspace {
+                        monitor: Some(mon),
+                        workspace,
+                    }
+                } else {
+                    ManagerCommand::MoveAndFollow {
+                        window: None,
+                        monitor: Some(mon),
+                        workspace,
+                    }
+                }
+            }
+            CompatCommand::SetLayout(mode) => ManagerCommand::SetLayoutMode {
+                monitor,
+                workspace,
+                mode,
+            },
+            CompatCommand::CycleLayout { reverse } => ManagerCommand::CycleLayout { reverse },
+            CompatCommand::MoveDirection(direction) => ManagerCommand::MoveDirection { direction },
+            CompatCommand::FocusDirection(direction) => {
+                ManagerCommand::FocusDirection { direction }
+            }
+            CompatCommand::Resize {
+                axis,
+                delta_percent,
+            } => ManagerCommand::Resize {
+                axis,
+                delta_percent,
+            },
+            CompatCommand::ResizePx { axis, delta_px } => {
+                ManagerCommand::ResizePx { axis, delta_px }
+            }
+            CompatCommand::ResizeStep { axis, grow } => ManagerCommand::ResizeStep { axis, grow },
+            CompatCommand::CycleSize { axis, reverse } => {
+                ManagerCommand::CycleSize { axis, reverse }
+            }
+            CompatCommand::ToggleTilingDirection => ManagerCommand::ToggleSplitAxis,
+            CompatCommand::ToggleFloating => ManagerCommand::ToggleFloating,
+            CompatCommand::TogglePin => ManagerCommand::TogglePin,
+            CompatCommand::ToggleScratchpad { name: None } => {
+                ManagerCommand::ToggleScratchpad { slot: None }
+            }
+            CompatCommand::ToggleScratchpad { name: Some(name) } => {
+                let Some(slot) = self
+                    .config
+                    .scratchpads
+                    .iter()
+                    .position(|s| s.name.eq_ignore_ascii_case(&name))
+                    .map(|i| i as u16)
+                else {
+                    return Err(format!("unknown scratchpad '{name}'"));
+                };
+                let Some(resolved) = self.prepare_scratchpad_toggle(slot, now_ns / 1_000_000)
+                else {
+                    return Ok(None);
+                };
+                resolved
+            }
+            CompatCommand::MoveToScratchpad => ManagerCommand::MoveToScratchpad,
+            CompatCommand::CycleScratchpad { reverse } => {
+                ManagerCommand::CycleScratchpad { reverse }
+            }
+            CompatCommand::ToggleSpecialWorkspace => ManagerCommand::ToggleSpecialWorkspace,
+            CompatCommand::MoveToSpecialWorkspace => ManagerCommand::MoveToSpecialWorkspace,
+            CompatCommand::ToggleFullscreen => ManagerCommand::ToggleFullscreen,
+            CompatCommand::ToggleMinimized => ManagerCommand::ToggleMinimized,
+            CompatCommand::TogglePause => ManagerCommand::TogglePause,
+            CompatCommand::ReloadConfig => {
+                *reload_requested = true;
+                return Ok(None);
+            }
+            CompatCommand::ReloadApp => {
+                request_tray_reload();
+                return Ok(None);
+            }
+            CompatCommand::ToggleOverview => {
+                self.toggle_overview(now_ns);
+                return Ok(None);
+            }
+            CompatCommand::JumpWindow => {
+                self.start_jump_window();
+                return Ok(None);
+            }
+            CompatCommand::Switcher { reverse, scope } => {
+                self.switcher_step(reverse, scope, true, None);
+                return Ok(None);
+            }
+            CompatCommand::ToggleTaskbar => {
+                self.set_taskbar_hidden(!self.taskbar.is_hidden(), now_ns)?;
+                return Ok(None);
+            }
+            CompatCommand::CloseWindow { window } => {
+                if self.controller.model().is_paused() {
+                    return Ok(None);
+                }
+                let target_id = window.or_else(|| self.controller.model().focused_window());
+                let Some(id) = target_id else {
+                    return Err("no target window to close".to_owned());
+                };
+                let Some(fp) = self.windows.get(id).map(|m| m.fingerprint) else {
+                    return Err(format!("unknown window 'win-{}'", id.0));
+                };
+                if self.controller.model().is_swallowed(id) {
+                    return Err(format!(
+                        "window 'win-{}' is swallowed by another window",
+                        id.0
+                    ));
+                }
+                if !self.controller.backend().is_window_valid(fp) {
+                    return Err(format!("window 'win-{}' is no longer valid", id.0));
+                }
+                // Reveal/focus inactive cloaked stack or deck members before WM_CLOSE so any
+                // "Save changes?" confirmation prompt is immediately visible.
+                let mut visible = Vec::new();
+                self.controller
+                    .model()
+                    .collect_visible_placements(&mut visible);
+                if !visible.iter().any(|p| p.window == id) {
+                    self.execute_and_animate(ManagerCommand::FocusWindow { window: id }, now_ns);
+                }
+                unsafe {
+                    PostMessageW(
+                        Some(HWND(fp.hwnd as *mut _)),
+                        WM_CLOSE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    )
+                }
+                .map_err(|err| format!("failed to close window 'win-{}': {err}", id.0))?;
+                if self.overview.is_open() {
+                    self.overview.note_closing();
+                }
+                return Ok(None);
+            }
+            CompatCommand::DisableBindingMode { name } => {
+                if KeyboardHookGuard::disable_binding_mode(&name) {
+                    let binding_mode = KeyboardHookGuard::mode_snapshot();
+                    let ((in_resize, _), _) = binding_mode;
+                    if binding_mode != self.bars.binding_mode {
+                        self.bars.binding_mode = binding_mode;
+                        if let Some(ws) = &self.bars.server {
+                            let snap = bar_snapshot_for_mode(
+                                self.controller.model(),
+                                in_resize,
+                                self.bars.binding_mode.1.clone(),
+                                &self.windows,
+                            );
+                            let modes = snap.binding_modes_event_json();
+                            ws.update_snapshot(snap);
+                            ws.publish_event("binding_modes_changed", modes);
+                        }
+                    }
+                }
+                return Ok(None);
+            }
+            CompatCommand::Redraw => {
+                self.stop_motion();
+                let highlighted = self.focus.hover.highlighted(
+                    self.controller.model().focused_window(),
+                    self.config.appearance.hover_highlight_active(),
+                );
+                reapply_visible_bounds(
+                    &mut self.controller,
+                    &self.windows.by_hwnd,
+                    highlighted,
+                    &self.config,
+                );
+                return Ok(None);
+            }
+            CompatCommand::Exit => {
+                self.shutdown_flag.store(true, Ordering::Release);
+                return Ok(None);
+            }
+        };
+        Ok(Some(command))
+    }
+
+    pub(super) fn execute_compat_command(
+        &mut self,
+        action: CompatCommand,
+        now_ns: u64,
+    ) -> Result<(), String> {
+        let mut reload_requested = false;
+        if let Some(command) = self.resolve_compat_command(action, now_ns, &mut reload_requested)?
+            && let Some(command) = self.in_overview(command)
+        {
+            let command = command.resolved(self.controller.model());
+            let command = self.take_along(command, now_ns);
+            self.execute_and_animate(command, command_start_ns(command, now_ns, self.origin));
+        }
+        if reload_requested {
+            return Err("use `motionwm reload` to reload configuration".into());
+        }
+        Ok(())
+    }
+
     pub(super) fn bar_commands(
         &mut self,
         compat_rx: &Receiver<CompatCommand>,
@@ -1226,183 +1775,20 @@ impl LiveSession {
         // Bar commands and keyboard shortcuts use the same transition path.
         let mut bar_commands = compat_rx.try_iter().peekable();
         while let Some(action) = bar_commands.next() {
-            self.activity.last_wm_tick = unsafe { GetTickCount64() };
-            let (subject_id, action) = action.into_subject_and_command();
-            if let Some(expected_subject) = subject_id.as_deref()
-                && !matches_live_focused_container(self.controller.model(), expected_subject)
-            {
-                continue;
-            }
-            let monitor = self.controller.model().focused_monitor();
-            let workspace = self
-                .controller
-                .model()
-                .active_workspace(monitor)
-                .expect("focused monitor");
-            let command = match action {
-                CompatCommand::WithSubject { .. } => unreachable!("unwrapped above"),
-                CompatCommand::Direct(command) => command,
-                CompatCommand::SendToWorkspace { ref name }
-                | CompatCommand::FocusWorkspace { ref name }
-                | CompatCommand::MoveToWorkspace { ref name } => {
-                    let snap = build_bar_snapshot(self.controller.model(), &self.windows);
-                    let Some((mon, workspace)) = self
-                        .config
-                        .workspaces
-                        .iter()
-                        .find(|p| p.name == *name)
-                        .map(|p| (p.monitor.unwrap_or(monitor), p.workspace))
-                        .or_else(|| {
-                            self.config
-                                .tag_rules
-                                .iter()
-                                .find(|t| t.name.as_deref() == Some(name.as_str()))
-                                .map(|t| (t.monitor.unwrap_or(monitor), t.tag))
-                        })
-                        .or_else(|| snap.resolve_workspace_name(name))
-                    else {
-                        continue;
-                    };
-                    if matches!(action, CompatCommand::SendToWorkspace { .. }) {
-                        ManagerCommand::SendToWorkspace {
-                            monitor: Some(mon),
-                            workspace,
-                        }
-                    } else if matches!(action, CompatCommand::FocusWorkspace { .. }) {
-                        ManagerCommand::SwitchWorkspace {
-                            monitor: Some(mon),
-                            workspace,
-                        }
-                    } else {
-                        ManagerCommand::MoveAndFollow {
-                            window: None,
-                            monitor: Some(mon),
-                            workspace,
-                        }
+            let is_exit = matches!(action, CompatCommand::Exit);
+            let command = match self.resolve_compat_command(action, now_ns, &mut reload_requested) {
+                Ok(Some(command)) => command,
+                Ok(None) => {
+                    if is_exit {
+                        break;
                     }
-                }
-                CompatCommand::SetLayout(mode) => ManagerCommand::SetLayoutMode {
-                    monitor,
-                    workspace,
-                    mode,
-                },
-                CompatCommand::CycleLayout { reverse } => ManagerCommand::CycleLayout { reverse },
-                CompatCommand::MoveDirection(direction) => {
-                    ManagerCommand::MoveDirection { direction }
-                }
-                CompatCommand::FocusDirection(direction) => {
-                    ManagerCommand::FocusDirection { direction }
-                }
-                CompatCommand::Resize {
-                    axis,
-                    delta_percent,
-                } => ManagerCommand::Resize {
-                    axis,
-                    delta_percent,
-                },
-                CompatCommand::ResizePx { axis, delta_px } => {
-                    ManagerCommand::ResizePx { axis, delta_px }
-                }
-                CompatCommand::ResizeStep { axis, grow } => {
-                    ManagerCommand::ResizeStep { axis, grow }
-                }
-                CompatCommand::CycleSize { axis, reverse } => {
-                    ManagerCommand::CycleSize { axis, reverse }
-                }
-                CompatCommand::ToggleTilingDirection => ManagerCommand::ToggleSplitAxis,
-                CompatCommand::ToggleFloating => ManagerCommand::ToggleFloating,
-                CompatCommand::TogglePin => ManagerCommand::TogglePin,
-                CompatCommand::ToggleScratchpad { name: None } => {
-                    ManagerCommand::ToggleScratchpad { slot: None }
-                }
-                CompatCommand::ToggleScratchpad { name: Some(name) } => {
-                    let Some(slot) = self
-                        .config
-                        .scratchpads
-                        .iter()
-                        .position(|s| s.name.eq_ignore_ascii_case(&name))
-                        .map(|i| i as u16)
-                    else {
-                        continue;
-                    };
-                    let Some(resolved) = self.prepare_scratchpad_toggle(slot, now_ns / 1_000_000)
-                    else {
-                        continue;
-                    };
-                    resolved
-                }
-                CompatCommand::MoveToScratchpad => ManagerCommand::MoveToScratchpad,
-                CompatCommand::CycleScratchpad { reverse } => {
-                    ManagerCommand::CycleScratchpad { reverse }
-                }
-                CompatCommand::ToggleSpecialWorkspace => ManagerCommand::ToggleSpecialWorkspace,
-                CompatCommand::MoveToSpecialWorkspace => ManagerCommand::MoveToSpecialWorkspace,
-                CompatCommand::ToggleFullscreen => ManagerCommand::ToggleFullscreen,
-                CompatCommand::ToggleMinimized => ManagerCommand::ToggleMinimized,
-                CompatCommand::TogglePause => ManagerCommand::TogglePause,
-                CompatCommand::ReloadConfig => {
-                    reload_requested = true;
                     continue;
                 }
-                CompatCommand::ReloadApp => {
-                    request_tray_reload();
-                    continue;
-                }
-                CompatCommand::ToggleOverview => {
-                    self.toggle_overview(now_ns);
-                    continue;
-                }
-                CompatCommand::JumpWindow => {
-                    self.start_jump_window();
-                    continue;
-                }
-                CompatCommand::Switcher { reverse, scope } => {
-                    self.switcher_step(reverse, scope, true, None);
-                    continue;
-                }
-                CompatCommand::ToggleTaskbar => {
-                    if let Err(err) = self.set_taskbar_hidden(!self.taskbar.is_hidden(), now_ns) {
+                Err(err) => {
+                    if err.contains("taskbar") {
                         eprintln!("MotionWM taskbar toggle failed: {err}");
                     }
                     continue;
-                }
-                CompatCommand::DisableBindingMode { name } => {
-                    if KeyboardHookGuard::disable_binding_mode(&name) {
-                        let binding_mode = KeyboardHookGuard::mode_snapshot();
-                        let ((in_resize, _), _) = binding_mode;
-                        if binding_mode != self.bars.binding_mode {
-                            self.bars.binding_mode = binding_mode;
-                            if let Some(ws) = &self.bars.server {
-                                let snap = bar_snapshot_for_mode(
-                                    self.controller.model(),
-                                    in_resize,
-                                    self.bars.binding_mode.1.clone(),
-                                    &self.windows,
-                                );
-                                let modes = snap.binding_modes_event_json();
-                                ws.update_snapshot(snap);
-                                ws.publish_event("binding_modes_changed", modes);
-                            }
-                        }
-                    }
-                    continue;
-                }
-                CompatCommand::Redraw => {
-                    let highlighted = self.focus.hover.highlighted(
-                        self.controller.model().focused_window(),
-                        self.config.appearance.hover_highlight_active(),
-                    );
-                    reapply_visible_bounds(
-                        &mut self.controller,
-                        &self.windows.by_hwnd,
-                        highlighted,
-                        &self.config,
-                    );
-                    continue;
-                }
-                CompatCommand::Exit => {
-                    self.shutdown_flag.store(true, Ordering::Release);
-                    break;
                 }
             };
             let command = batch_moves(
@@ -1529,6 +1915,7 @@ pub(super) fn workspaces_affected_before(
         | ManagerCommand::ToggleWindowTag { window, .. } => {
             window.or_else(|| model.focused_window())
         }
+        ManagerCommand::OpenSwallowing { terminal, .. } => Some(terminal),
         ManagerCommand::MinimizeWindow { window }
         | ManagerCommand::SetNativeFullscreen { window, .. }
         | ManagerCommand::LearnMinimum { window, .. }
@@ -1610,6 +1997,7 @@ pub(super) fn affected_workspaces_for(
     let mut out = before_workspaces.to_vec();
     let window_id = match command {
         ManagerCommand::OpenWindow { window, .. }
+        | ManagerCommand::OpenSwallowing { window, .. }
         | ManagerCommand::RouteWindow { window, .. }
         | ManagerCommand::RouteWindowTags { window, .. }
         | ManagerCommand::MinimizeWindow { window }

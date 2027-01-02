@@ -60,6 +60,7 @@ pub mod vk {
     pub const KEY_E: u16 = 0x45;
     pub const KEY_F: u16 = 0x46;
     pub const KEY_H: u16 = 0x48;
+    pub const KEY_I: u16 = 0x49;
     pub const KEY_J: u16 = 0x4A;
     pub const KEY_K: u16 = 0x4B;
     pub const KEY_L: u16 = 0x4C;
@@ -1416,12 +1417,21 @@ impl HotkeyRouter {
                 if key == vk::RETURN {
                     return InputAction::Command(ManagerCommand::SwapMaster);
                 }
+                if key == vk::KEY_I && !niri_style {
+                    return InputAction::Command(ManagerCommand::AdjustMasterCount { delta: 1 });
+                }
                 if matches!(key, vk::PAGE_UP | vk::PAGE_DOWN) {
                     return InputAction::Command(ManagerCommand::SendStepWorkspace {
                         monitor: None,
                         forward: key == vk::PAGE_DOWN,
                     });
                 }
+            }
+            if shift && key == vk::KEY_F {
+                return InputAction::Command(ManagerCommand::ToggleFakeFullscreen);
+            }
+            if shift && key == vk::KEY_I && !niri_style {
+                return InputAction::Command(ManagerCommand::AdjustMasterCount { delta: -1 });
             }
             if shift && key == vk::SPACE {
                 return InputAction::Command(ManagerCommand::MoveToSpecialWorkspace);

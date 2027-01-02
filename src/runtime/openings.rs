@@ -39,6 +39,9 @@ struct Opening {
     monitor: Option<usize>,
     /// How small it can get.
     minimum: Option<Receiver<Option<(i32, i32)>>>,
+    /// Early Tier 1 terminal ancestor captured at `EVENT_OBJECT_CREATE` before short-lived
+    /// App Execution Alias / CLI shim parents exit.
+    early_swallow: Option<WindowId>,
     /// Windows does not zoom it in, because the overlay is there.
     still: bool,
 }
@@ -150,6 +153,10 @@ impl LiveSession {
             });
         }
         let destination = decision.action.destination(source, model.monitor_count());
+        let effects = self.rules.effects(&win.identity);
+        let dpi = monitor
+            .and_then(|i| model.monitor_spec(i))
+            .map_or(96, |s| s.dpi);
         Some(match destination {
             Some((monitor, workspace)) => ManagerCommand::RouteWindow {
                 window,
@@ -168,7 +175,9 @@ impl LiveSession {
                     monitor
                         .and_then(|i| model.monitor_usable_rect(i))
                         .unwrap_or(win.rect),
+                    dpi,
                     decision.float_options(),
+                    effects,
                 ),
             },
         })
@@ -201,10 +210,23 @@ impl LiveSession {
             return;
         };
         let fingerprint = win.fingerprint;
-        let tile = self
-            .controller
-            .tile_for_new(command)
-            .filter(|_| !self.openings.odd.contains(&app_of(&win)));
+        let rule_effects = self.rules.effects(&win.identity);
+        let early_swallow = self.probe_early_swallow_terminal(
+            command,
+            fingerprint.pid,
+            &win.identity.process_name,
+            &rule_effects,
+        );
+        let tile = if let Some(term) = early_swallow {
+            focused_place(self.controller.model(), Some(term))
+        } else {
+            self.controller
+                .tile_for_new(command)
+                .filter(|_| !self.openings.odd.contains(&app_of(&win)))
+        };
+        if tile.is_none() && rule_effects.silent {
+            return;
+        }
         let moved = tile.filter(|&tile| {
             let placed = self.controller.backend_mut().set_bounds(fingerprint, tile);
             placed.is_ok()
@@ -219,6 +241,7 @@ impl LiveSession {
             moved: moved.map(|tile| (win.rect, tile)),
             monitor,
             minimum: tile.and_then(|_| ask_minimum_size(fingerprint)),
+            early_swallow,
             still: false,
         };
         if monitor.is_some_and(|m| self.cover_display(m, now_ns)) {
@@ -376,6 +399,14 @@ impl LiveSession {
         }
     }
 
+    /// Returns and clears any early Tier 1 terminal ancestor captured at `window_created`.
+    pub(super) fn take_early_swallow(&mut self, hwnd: isize) -> Option<WindowId> {
+        self.openings
+            .windows
+            .get_mut(&hwnd)
+            .and_then(|opening| opening.early_swallow.take())
+    }
+
     /// A window has shown up. Returns where it was before it got its tile, if that was a
     /// mistake.
     pub(super) fn opening_shows(&mut self, win: &DiscoveredWindow, now_ns: u64) -> Option<Rect> {
@@ -452,6 +483,12 @@ impl LiveSession {
             ManagerCommand::OpenWindow {
                 window, monitor, ..
             } => (window, monitor),
+            ManagerCommand::OpenSwallowing {
+                terminal, window, ..
+            } => (
+                window,
+                self.controller.model().window(terminal).map(|w| w.monitor),
+            ),
             ManagerCommand::RouteWindow {
                 window, monitor, ..
             }
@@ -1093,6 +1130,7 @@ mod tests {
                 moved: Some((from, tile)),
                 monitor: Some(0),
                 minimum: None,
+                early_swallow: None,
                 still: false,
             };
             let moved = Rect::new(tile.x + 60, tile.y - 20, tile.width, tile.height);

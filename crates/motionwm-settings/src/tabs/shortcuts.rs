@@ -1,4 +1,4 @@
-//! Shortcuts tab: searchable 102-entry catalog, keyboard heatmap, live key capture,
+//! Shortcuts tab: searchable catalog, keyboard heatmap, live key capture,
 //! conflict banner, and custom bind editor.
 
 use std::collections::HashSet;
@@ -589,7 +589,7 @@ pub fn render(
         None
     };
 
-    // ── Shortcut List (all 102 verbatim entries + custom binds) ──
+    // ── Shortcut List (all 105 verbatim entries + custom binds) ──
     let mut rows: Vec<AnyElement> = Vec::new();
     let rec_fh = app.focus_for("sc_rec_capture", cx);
 
@@ -959,7 +959,10 @@ pub fn render(
             div()
                 .text_size(px(11.5))
                 .text_color(t.ink_3)
-                .child("All 102 verbatim entries loaded from desktop/ui/shortcuts.txt. Mouse wheel & modal combos work via + Custom bind."),
+                .child(format!(
+                    "All {} verbatim entries loaded from desktop/ui/shortcuts.txt. Mouse wheel & modal combos work via + Custom bind.",
+                    app.default_shortcuts.len()
+                )),
         )
         .into_any_element()
 }

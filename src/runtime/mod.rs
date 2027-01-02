@@ -148,6 +148,7 @@ pub mod live {
     struct ManagedMeta {
         window_id: WindowId,
         fingerprint: HandleFingerprint,
+        process_creation_time: u64,
         drag_pointer: Option<(i32, i32)>,
         identity_at_open: WindowIdentity,
         float_options: Option<(bool, bool, bool)>,
@@ -207,6 +208,9 @@ pub mod live {
                 ManagedMeta {
                     window_id,
                     fingerprint: win.fingerprint,
+                    process_creation_time: crate::win32::swallow::process_creation_time(
+                        win.fingerprint.pid,
+                    ),
                     drag_pointer: None,
                     identity_at_open: win.identity.clone(),
                     float_options,
@@ -274,8 +278,10 @@ pub mod live {
     struct Activity {
         workspace_keys_applied: u64,
         last_wm_tick: u64,
+        last_wm_command_tick: u64,
         last_input: u32,
         last_key_seq: u64,
+        consumed_enter_seq: u64,
         command_key_seq: u64,
         /// The keys that apps had received when the last command ran.
         keys_before_command: u64,
@@ -316,6 +322,11 @@ pub mod live {
         overview: overview::Overview,
         jump: jump::JumpRuntime,
         switcher: switcher::SwitcherRuntime,
+        gestures_guard: Option<crate::win32::gestures::TouchpadGestureGuard>,
+        gesture_tx: Sender<crate::config::GestureTrigger>,
+        gesture_bindings: HashMap<crate::config::GestureTrigger, crate::input::KeyboardInput>,
+        input_tx: Sender<crate::input::KeyboardInput>,
+        wake_fn: Arc<dyn Fn() + Send + Sync>,
         last_settle_poll: Instant,
         wincast_message: Option<(String, u32)>,
         pacer: CompositorPacer,
@@ -336,6 +347,7 @@ pub mod live {
         system: Receiver<SystemEvent>,
         ipc: Receiver<IpcCommand>,
         ticks: Receiver<()>,
+        gestures: Receiver<crate::config::GestureTrigger>,
     }
 
     // Grace window after a manager-initiated focus change so stale OS foreground
@@ -371,6 +383,8 @@ pub mod live {
             let owner = meta.fingerprint;
             if controller.model().is_paused()
                 || config.appearance.border_width > 0
+                || meta.rule_effects.no_border
+                || controller.model().is_fake_fullscreen(meta.window_id)
                 || controller.model().focused_window() != Some(meta.window_id)
                 || !controller.backend().is_revealed(owner)
             {
@@ -404,6 +418,10 @@ pub mod live {
             let Some(meta) = windows.by_hwnd.get(&self.owner.hwnd) else {
                 return false;
             };
+            if meta.rule_effects.no_border || controller.model().is_fake_fullscreen(meta.window_id)
+            {
+                return false;
+            }
             let stacked = controller.model().tab_members(meta.window_id).len() > 1;
             let Some(hex) = config.appearance.active_border_hex(true, stacked) else {
                 return false;
@@ -971,7 +989,8 @@ pub mod live {
                     .filter(|r| !r.is_empty())
                     .unwrap_or(p.rect);
                 let is_focused = focused_win == Some(p.window);
-                if want_borders && !is_to_edges {
+                let is_fake_fs = model.is_fake_fullscreen(p.window);
+                if want_borders && !is_to_edges && !is_fake_fs && !meta.rule_effects.no_border {
                     let stacked = model.tab_members(p.window).len() > 1;
                     let is_highlighted = highlighted == Some(p.window);
                     let rgb = appearance
@@ -990,7 +1009,7 @@ pub mod live {
                         });
                     }
                 }
-                if want_backdrops {
+                if want_backdrops && !is_fake_fs {
                     let effective_backdrop =
                         meta.rule_effects.backdrop.unwrap_or(appearance.backdrop);
                     // Use actual applied window opacity so app-owned translucent windows get blur
@@ -1009,6 +1028,7 @@ pub mod live {
                 }
                 if want_shadows
                     && !is_to_edges
+                    && !is_fake_fs
                     && !meta.rule_effects.no_shadow
                     && !rect_covers_display(model, p.rect, p.monitor)
                 {
@@ -1119,20 +1139,28 @@ pub mod live {
         action: WindowRuleAction,
         win: Rect,
         area: Rect,
+        dpi: u32,
         options: Option<(bool, bool, bool)>,
+        effects: crate::rules::RuleEffects,
     ) -> Option<Rect> {
         if !matches!(action, WindowRuleAction::Float { .. }) {
             return None;
         }
+        let width = effects.width.map_or(win.width, |w| {
+            w.to_px(area.width, dpi).clamp(1, area.width.max(1))
+        });
+        let height = effects.height.map_or(win.height, |h| {
+            h.to_px(area.height, dpi).clamp(1, area.height.max(1))
+        });
         if let Some((true, _, _)) = options {
             Some(Rect::new(
-                area.x + ((area.width - win.width) / 2).max(0),
-                area.y + ((area.height - win.height) / 2).max(0),
-                win.width,
-                win.height,
+                area.x + ((area.width - width) / 2).max(0),
+                area.y + ((area.height - height) / 2).max(0),
+                width,
+                height,
             ))
         } else {
-            Some(win)
+            Some(Rect::new(win.x, win.y, width, height))
         }
     }
 
@@ -1145,14 +1173,16 @@ pub mod live {
         let Some(managed) = model.window(window) else {
             return crate::config::BackdropStyle::None;
         };
-        if matches!(
-            managed.mode,
-            WindowMode::NativeFullscreen { .. }
-                | WindowMode::Fullscreen {
-                    to_edges: false,
-                    ..
-                }
-        ) {
+        if model.is_fake_fullscreen(window)
+            || matches!(
+                managed.mode,
+                WindowMode::NativeFullscreen { .. }
+                    | WindowMode::Fullscreen {
+                        to_edges: false,
+                        ..
+                    }
+            )
+        {
             return crate::config::BackdropStyle::None;
         }
         rule_backdrop.unwrap_or(appearance.backdrop)
@@ -1181,11 +1211,12 @@ pub mod live {
         }
         let appearance = &config.appearance;
         let focused = controller.model().focused_window() == Some(meta.window_id);
-        let opacity = if focused {
+        let is_fake_fs = controller.model().is_fake_fullscreen(meta.window_id);
+        let opacity = meta.rule_effects.opacity.unwrap_or(if focused {
             appearance.focused_opacity
         } else {
             appearance.unfocused_opacity
-        };
+        });
         let floating = is_floating(controller.model(), meta.window_id);
         if floating
             && !controller.model().is_named_scratchpad(meta.window_id)
@@ -1202,20 +1233,30 @@ pub mod live {
         } else {
             Band::Own
         };
-        controller.backend_mut().apply_style(
-            meta.fingerprint,
-            appearance.hide_title_bars && !floating,
-            opacity,
-            band,
-        );
+        let hide_title = is_fake_fs
+            || meta
+                .rule_effects
+                .hide_title_bars
+                .unwrap_or(appearance.hide_title_bars && !floating);
+        controller
+            .backend_mut()
+            .apply_style(meta.fingerprint, hide_title, opacity, band);
         let stacked = controller.model().tab_members(meta.window_id).len() > 1;
-        let color = appearance.active_border_hex(highlighted == Some(meta.window_id), stacked);
+        let color = if is_fake_fs || meta.rule_effects.no_border {
+            None
+        } else {
+            appearance.active_border_hex(highlighted == Some(meta.window_id), stacked)
+        };
         let _ = controller.backend_mut().apply_decorations(
             meta.fingerprint,
             color,
             config.motion.border_fade(),
-            appearance.border_width == 0,
-            appearance.effective_window_corner_style(),
+            appearance.border_width == 0 && !is_fake_fs && !meta.rule_effects.no_border,
+            if is_fake_fs {
+                crate::config::WindowCornerStyle::Square
+            } else {
+                appearance.effective_window_corner_style()
+            },
         );
         let backdrop = effective_backdrop_for_window(
             controller.model(),
@@ -1305,6 +1346,7 @@ pub mod live {
                         | ManagerCommand::ToggleSpecialWorkspace
                         | ManagerCommand::MoveToSpecialWorkspace
                         | ManagerCommand::ToggleFullscreen
+                        | ManagerCommand::ToggleFakeFullscreen
                         | ManagerCommand::ToggleMaximizeEdges
                         | ManagerCommand::MoveWorkspace { .. }
                         | ManagerCommand::MoveAndFollow { .. }
@@ -1324,6 +1366,7 @@ pub mod live {
                 schedule_decorate(after, &mut self.controller);
             }
             if let ManagerCommand::OpenWindow { window, .. }
+            | ManagerCommand::OpenSwallowing { window, .. }
             | ManagerCommand::RouteWindow { window, .. }
             | ManagerCommand::RouteWindowTags { window, .. } = command
                 && Some(window) != transition.focused_window_after

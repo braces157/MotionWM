@@ -1,14 +1,18 @@
 //! Input & Switcher tab: mouse focus, Win-drag, resize/move steps and presets,
-//! Alt+Tab App Switcher options, launcher routing, and EasyMotion jump labels.
+//! Alt+Tab App Switcher options, launcher routing, EasyMotion jump labels,
+//! Precision Touchpad gestures, and `exec_once` startup commands.
+
+use std::collections::BTreeMap;
 
 use gpui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, div, px};
-use motionwm::config::{SizeAmount, SwitcherScope};
+use motionwm::config::{GestureTrigger, GesturesSection, MotionConfig, SizeAmount, SwitcherScope};
 
 use crate::app::SettingsApp;
 use crate::form::{chip_strip, slider_row, text_row, toggle_row};
 use crate::theme::Theme;
 use crate::widgets::{
-    btn_ghost, page_head, quiet_list, quiet_row, sec_head, sec_note, segmented_bar, text_input_box,
+    btn_danger, btn_ghost, btn_primary, more_drawer, page_head, quiet_list, quiet_row, sec_head,
+    sec_note, segmented_bar, tag_pill, text_input_box,
 };
 
 fn parse_optional_size(raw: &str, slot: &mut Option<SizeAmount>) {
@@ -151,6 +155,407 @@ fn preset_editor_row(
                 })),
         )
         .into_any_element()
+}
+
+fn add_gesture_binding(this: &mut SettingsApp, cx: &mut Context<SettingsApp>) {
+    let trig = this.new_gesture_trigger.trim().to_owned();
+    let cmd = this.new_gesture_cmd.trim().to_owned();
+    let Some(parsed) = GestureTrigger::parse(&trig) else {
+        this.toast(
+            "Invalid trigger — use <3|4>:<left|right|up|down|pinch_in|pinch_out>",
+            true,
+            cx,
+        );
+        return;
+    };
+    if cmd.is_empty() {
+        this.toast("Enter a MotionWM command for this gesture", true, cx);
+        return;
+    }
+    if this
+        .store
+        .config
+        .gestures
+        .bindings
+        .keys()
+        .any(|k| GestureTrigger::parse(k) == Some(parsed))
+    {
+        this.toast(format!("Gesture '{trig}' is already bound"), true, cx);
+        return;
+    }
+    let candidate = MotionConfig {
+        layout: this.store.config.layout.clone(),
+        workspaces: this.store.config.workspaces.clone(),
+        tag_rules: this.store.config.tag_rules.clone(),
+        scratchpads: this.store.config.scratchpads.clone(),
+        modes: this.store.config.modes.clone(),
+        gestures: GesturesSection {
+            bindings: BTreeMap::from([(trig.clone(), cmd.clone())]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    if let Err(err) = candidate.validate() {
+        this.toast(err.to_string(), true, cx);
+        return;
+    }
+    this.store.config.gestures.bindings.insert(trig, cmd);
+    this.new_gesture_trigger.clear();
+    this.new_gesture_cmd.clear();
+    this.toast("Added gesture binding", false, cx);
+}
+
+fn add_exec_once_command(this: &mut SettingsApp, cx: &mut Context<SettingsApp>) {
+    let cmd = this.new_exec_once.trim().to_owned();
+    if cmd.is_empty() {
+        this.toast("Enter a native executable command first", true, cx);
+        return;
+    }
+    // Reuse MotionConfig::validate() so exec_once goes through motionwm's canonical
+    // `parse_launch_command` without duplicating or diverging from runtime validation.
+    let candidate = MotionConfig {
+        exec_once: vec![cmd.clone()],
+        ..Default::default()
+    };
+    if let Err(err) = candidate.validate() {
+        this.toast(err.to_string(), true, cx);
+        return;
+    }
+    this.store.config.exec_once.push(cmd);
+    this.new_exec_once.clear();
+    this.toast("Added startup command", false, cx);
+}
+
+fn gestures_drawer(
+    app: &mut SettingsApp,
+    t: &Theme,
+    window: &Window,
+    cx: &mut Context<SettingsApp>,
+) -> AnyElement {
+    let g = app.store.config.gestures.clone();
+    let ent = cx.entity();
+    let gt_fh = app.focus_for("new_gesture_trigger", cx);
+    let gc_fh = app.focus_for("new_gesture_cmd", cx);
+    let (e_gt, e_gc, e_sub, e_add, e_tog) = (
+        ent.clone(),
+        ent.clone(),
+        ent.clone(),
+        ent.clone(),
+        ent.clone(),
+    );
+    let (gt_f, gc_f) = (gt_fh.clone(), gc_fh.clone());
+
+    let mut bind_rows = div().flex().flex_col().gap(px(6.0));
+    if g.bindings.is_empty() {
+        bind_rows = bind_rows.child(sec_note(
+            "No gesture bindings yet. Add one like 3:left → focus --next-workspace.",
+            t,
+        ));
+    } else {
+        for (idx, (trig, cmd)) in g.bindings.iter().enumerate() {
+            let e_rm = ent.clone();
+            let trig_rm = trig.clone();
+            bind_rows = bind_rows.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .px(px(12.0))
+                    .py(px(7.0))
+                    .rounded(px(8.0))
+                    .bg(t.bg_pill)
+                    .border_1()
+                    .border_color(t.line)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .min_w_0()
+                            .flex_1()
+                            .child(tag_pill(trig.clone(), true, t))
+                            .child(
+                                div()
+                                    .font_family(t.mono_family)
+                                    .text_size(px(11.5))
+                                    .text_color(t.ink_2)
+                                    .child(cmd.clone()),
+                            ),
+                    )
+                    .child(btn_danger(
+                        ("g-rm", idx),
+                        "Remove",
+                        true,
+                        t,
+                        move |_, cx| {
+                            e_rm.update(cx, |this, cx| {
+                                this.store.config.gestures.bindings.remove(&trig_rm);
+                                cx.notify();
+                            });
+                        },
+                    )),
+            );
+        }
+    }
+
+    let core = quiet_list(
+        vec![
+            toggle_row(
+                app,
+                "g-en",
+                "Enable touchpad gestures",
+                "Opt-in Windows Precision Touchpad multi-finger swipes and pinches",
+                g.enabled,
+                t,
+                cx,
+                |this, _| {
+                    this.store.config.gestures.enabled = !this.store.config.gestures.enabled;
+                },
+            ),
+            slider_row(
+                app,
+                "g-thr",
+                "Swipe threshold",
+                "Minimum centroid swipe distance across touchpad span (5–60%)",
+                g.swipe_threshold_percent as f64,
+                5.0,
+                60.0,
+                1.0,
+                "%",
+                152.0,
+                t,
+                cx,
+                |this, v, _| {
+                    this.store.config.gestures.swipe_threshold_percent =
+                        v.round().clamp(5.0, 60.0) as u8;
+                },
+            ),
+            slider_row(
+                app,
+                "g-cd",
+                "Gesture cooldown",
+                "Minimum delay between recognized gestures (50–2000 ms)",
+                g.cooldown_ms as f64,
+                50.0,
+                2000.0,
+                10.0,
+                "ms",
+                152.0,
+                t,
+                cx,
+                |this, v, _| {
+                    this.store.config.gestures.cooldown_ms = v.round().clamp(50.0, 2000.0) as u64;
+                },
+            ),
+        ],
+        t,
+    );
+
+    let body = div()
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        .child(core)
+        .child(sec_head(
+            "Gesture bindings ([gestures.bindings])",
+            Some(sec_note("<3|4>:<left|right|up|down|pinch_in|pinch_out>", t).into_any_element()),
+            t,
+        ))
+        .child(bind_rows)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(8.0))
+                .child(text_input_box(
+                    "g-trig",
+                    &gt_fh,
+                    gt_fh.is_focused(window),
+                    &app.new_gesture_trigger,
+                    "3:left",
+                    true,
+                    Some(120.0),
+                    t,
+                    move |v, _, cx| {
+                        e_gt.update(cx, |this, cx| {
+                            this.new_gesture_trigger = v;
+                            cx.notify();
+                        });
+                    },
+                    |_, _, _| {},
+                    move |w, cx| gt_f.focus(w, cx),
+                ))
+                .child(text_input_box(
+                    "g-cmd",
+                    &gc_fh,
+                    gc_fh.is_focused(window),
+                    &app.new_gesture_cmd,
+                    "MotionWM command (e.g. focus --next-workspace)",
+                    true,
+                    None,
+                    t,
+                    move |v, _, cx| {
+                        e_gc.update(cx, |this, cx| {
+                            this.new_gesture_cmd = v;
+                            cx.notify();
+                        });
+                    },
+                    move |_, _, cx| {
+                        e_sub.update(cx, |this, cx| {
+                            add_gesture_binding(this, cx);
+                            cx.notify();
+                        });
+                    },
+                    move |w, cx| gc_f.focus(w, cx),
+                ))
+                .child(btn_primary("g-add", "+ Add", true, t, move |_, cx| {
+                    e_add.update(cx, |this, cx| {
+                        add_gesture_binding(this, cx);
+                        cx.notify();
+                    });
+                })),
+        );
+
+    more_drawer(
+        "drawer-gestures",
+        "Touchpad gestures ([gestures])",
+        "Multi-finger swipe & pinch triggers mapped to any MotionWM command",
+        format!("{} binds", g.bindings.len()),
+        app.drawer_gestures,
+        body.into_any_element(),
+        t,
+        move |_, cx| {
+            e_tog.update(cx, |this, cx| {
+                this.drawer_gestures = !this.drawer_gestures;
+                cx.notify();
+            });
+        },
+    )
+    .into_any_element()
+}
+
+fn exec_once_drawer(
+    app: &mut SettingsApp,
+    t: &Theme,
+    window: &Window,
+    cx: &mut Context<SettingsApp>,
+) -> AnyElement {
+    let eo = app.store.config.exec_once.clone();
+    let ent = cx.entity();
+    let eo_fh = app.focus_for("new_exec_once", cx);
+    let (e_ed, e_sub, e_add, e_tog) = (ent.clone(), ent.clone(), ent.clone(), ent.clone());
+    let eo_f = eo_fh.clone();
+
+    let mut rows = div().flex().flex_col().gap(px(6.0));
+    if eo.is_empty() {
+        rows = rows.child(sec_note(
+            "No startup commands yet. Add a native executable command below.",
+            t,
+        ));
+    } else {
+        for (idx, cmd) in eo.iter().enumerate() {
+            let e_rm = ent.clone();
+            rows = rows.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .px(px(12.0))
+                    .py(px(7.0))
+                    .rounded(px(8.0))
+                    .bg(t.bg_pill)
+                    .border_1()
+                    .border_color(t.line)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .min_w_0()
+                            .flex_1()
+                            .child(tag_pill(format!("#{}", idx + 1), false, t))
+                            .child(
+                                div()
+                                    .font_family(t.mono_family)
+                                    .text_size(px(11.5))
+                                    .text_color(t.ink_2)
+                                    .child(cmd.clone()),
+                            ),
+                    )
+                    .child(btn_danger(
+                        ("eo-rm", idx),
+                        "Remove",
+                        true,
+                        t,
+                        move |_, cx| {
+                            e_rm.update(cx, |this, cx| {
+                                this.store.config.exec_once.remove(idx);
+                                cx.notify();
+                            });
+                        },
+                    )),
+            );
+        }
+    }
+
+    let body = div().flex().flex_col().gap(px(10.0)).child(rows).child(
+        div()
+            .flex()
+            .flex_row()
+            .gap(px(8.0))
+            .child(text_input_box(
+                "eo-in",
+                &eo_fh,
+                eo_fh.is_focused(window),
+                &app.new_exec_once,
+                r#"wt.exe --maximized or "C:\Tools\app.exe""#,
+                true,
+                None,
+                t,
+                move |v, _, cx| {
+                    e_ed.update(cx, |this, cx| {
+                        this.new_exec_once = v;
+                        cx.notify();
+                    });
+                },
+                move |_, _, cx| {
+                    e_sub.update(cx, |this, cx| {
+                        add_exec_once_command(this, cx);
+                        cx.notify();
+                    });
+                },
+                move |w, cx| eo_f.focus(w, cx),
+            ))
+            .child(btn_primary("eo-add", "+ Add", true, t, move |_, cx| {
+                e_add.update(cx, |this, cx| {
+                    add_exec_once_command(this, cx);
+                    cx.notify();
+                });
+            })),
+    );
+
+    more_drawer(
+        "drawer-exec-once",
+        "Startup commands (exec_once)",
+        "Native executables launched once when MotionWM starts (never re-run on config reload)",
+        format!("{} cmds", eo.len()),
+        app.drawer_exec_once,
+        body.into_any_element(),
+        t,
+        move |_, cx| {
+            e_tog.update(cx, |this, cx| {
+                this.drawer_exec_once = !this.drawer_exec_once;
+                cx.notify();
+            });
+        },
+    )
+    .into_any_element()
 }
 
 pub fn render(
@@ -560,13 +965,16 @@ pub fn render(
         t,
     );
 
+    let d_gestures = gestures_drawer(app, t, window, cx);
+    let d_exec_once = exec_once_drawer(app, t, window, cx);
+
     div()
         .flex()
         .flex_col()
         .gap(px(22.0))
         .child(page_head(
             "Input & Switcher",
-            "Mouse focus, Win-drag, resize speeds, launcher routing, jump labels, and live App Switcher.",
+            "Mouse focus, Win-drag, resize speeds, launcher routing, jump labels, gestures, startup apps, and live App Switcher.",
             None,
             t,
         ))
@@ -614,5 +1022,7 @@ pub fn render(
                 ))
                 .child(launch_card),
         )
+        .child(d_gestures)
+        .child(d_exec_once)
         .into_any_element()
 }

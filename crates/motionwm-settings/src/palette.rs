@@ -36,10 +36,16 @@ pub const PALETTE_INDEX: &[PaletteEntry] = &[
         open_drawer: Some("motion_gpu"),
     },
     PaletteEntry {
-        title: "Layout style & 11 arrangements",
+        title: "Layout style & 16 arrangements",
         sub: "Hyprland, Niri Strip, Tags, gaps",
         tab: Tab::Layout,
         open_drawer: None,
+    },
+    PaletteEntry {
+        title: "Master-stack & swallowing",
+        sub: "default_nmaster, default_mfact, new_is_master, swallow_enabled",
+        tab: Tab::Layout,
+        open_drawer: Some("layout_master"),
     },
     PaletteEntry {
         title: "Scrolling strip & column widths",
@@ -114,7 +120,19 @@ pub const PALETTE_INDEX: &[PaletteEntry] = &[
         open_drawer: None,
     },
     PaletteEntry {
-        title: "Shortcuts — 102 bindings & heat-map",
+        title: "Touchpad gestures",
+        sub: "[gestures] multi-finger swipe & pinch bindings",
+        tab: Tab::Input,
+        open_drawer: Some("gestures"),
+    },
+    PaletteEntry {
+        title: "Startup commands (exec_once)",
+        sub: "Native executables launched once on session start",
+        tab: Tab::Input,
+        open_drawer: Some("exec_once"),
+    },
+    PaletteEntry {
+        title: "Shortcuts — bindings & heat-map",
         sub: "Click to rebind, conflict detection, custom binds",
         tab: Tab::Shortcuts,
         open_drawer: None,

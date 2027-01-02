@@ -213,6 +213,20 @@ impl Bindings {
         Ok(entries)
     }
 
+    /// Validates whether `text` parses as a valid single or chained binding command.
+    pub fn can_parse_action(&self, text: &str, cfg: &MotionConfig) -> bool {
+        self.parse(text, cfg).is_some()
+    }
+
+    /// Compiles a binding command string into an executable `KeyboardInput` (used by touchpad gestures).
+    pub fn compile_action(&self, text: &str, cfg: &MotionConfig) -> Option<KeyboardInput> {
+        let binding = self.parse(text, cfg)?;
+        match binding.action {
+            Action::Send(action) => Some(KeyboardInput::single(action)),
+            Action::Sequence(seq) => Some(seq),
+        }
+    }
+
     fn parse(&self, text: &str, cfg: &MotionConfig) -> Option<Binding> {
         let commands = tokenize(text)?;
         let mut steps = Vec::new();

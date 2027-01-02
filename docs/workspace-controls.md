@@ -26,7 +26,7 @@ The overview closes when you tap Win for Start, and when an app opens or comes t
 
 ## Use the whole display
 
-**Alt + Shift + F** lets the focused app fill the display, and puts it back into its own tile. Its place and size in the layout stay reserved. A window that opens or moves there with the focus ends the fullscreen, so you see both. A dialog that opens stays above the app instead. A window you send there in the background waits behind it.
+**Alt + Shift + F** lets the focused app fill the display, and puts it back into its own tile. Its place and size in the layout stay reserved. A window that opens or moves there with the focus ends the fullscreen, so you see both. A dialog that opens stays above the app instead. A window you send there in the background waits behind it. Bind `toggle-fake-fullscreen` for borderless-in-tile fake fullscreen (or set `start_fake_fullscreen = true` in a rule).
 
 ## Share one tile
 
@@ -102,7 +102,12 @@ scrolling_columns = 2
 smart_gaps = true
 inner_logical_px = 10
 outer_logical_px = 8
+nmaster = 1
+mfact = 55
+new_is_master = false
 ```
+
+Both `[[workspaces]]` and `[[tag_rules]]` also accept optional `nmaster` (`1`–`8`), `mfact` (`10`–`90`), and `new_is_master` overrides, falling back to `[layout]` defaults when omitted.
 
 The profile supplies defaults. A manual layout takes priority until `layout auto`. The bar keeps its numbered workspace IDs and uses the name as the display label. Commands can target the name even before the workspace has opened.
 
@@ -129,7 +134,8 @@ Use the TOML editor for multiline strings, quoted table names and quoted or dott
 - **Pointer focus** follows the cursor over managed windows when `focus_follows_cursor = true` in `[layout]`. It is off by default. **Empty workspaces** keep the configured starting count by default. With `persistent_empty_workspaces = false`, trailing unused workspaces collapse down to the active or highest occupied number, with a minimum of one. With the [style of Niri](scrolling.md#workspaces), there is always one empty workspace at the end instead.
 - **Shortcuts** can differ between the three styles. **Settings → Shortcuts** shows those of the style that you choose at the top. Click one and press the new keys. Backspace takes the shortcut away, and Escape leaves it as it was. If the keys already do something else, that loses them. The file has a list for each style, `[hyprland.bindings]`, `[niri.bindings]`, and `[tags.bindings]`. They count more than `[bindings]`, which is for all styles.
 - **Bindings** use chords such as `"Win+Alt+D" = "mode panes"` under one of these. Use `unbind` to pass a shortcut to Windows. Global bindings require at least one of Win, Ctrl or Alt. Shift is optional. Keys include letters, digits, `Numpad0`–`Numpad9`, arrows, `F1`–`F24`, `Grave` (`` ` `` / `~`), brackets, punctuation (`Comma`, `Period`, `Slash`, `Semicolon`, `Quote`, `Backslash`), `Plus`/`Equal`, `Minus`, `Enter`, `Tab`, `Space`, `Backspace`, `Insert`, `Delete`, `Home`, `End`, `PageUp`, `PageDown`, mouse buttons (`MouseLeft`, `MouseRight`, `MouseMiddle`, `MouseBack`/`XButton1`, `MouseForward`/`XButton2`), and wheel directions (`WheelUp`, `WheelDown`, `WheelLeft`, `WheelRight`).
-- **Modular imports** let you split `config.toml` across files using top-level `imports = ["theme.toml", "rules/*.toml"]` (errors on missing literal files, warns on empty globs) and `optional_imports = ["local.toml"]` (skips missing files silently). Tables deep-merge and scalar keys/arrays in the root `config.toml` override imported values; `[[rules]]`/`[[workspaces]]`/`[[scratchpads]]`/`[[auto_layouts]]` concatenate in import order (imported entries before root entries — because app routing is first-match-wins, a root rule comes after matching imported rules unless you clear them with `rules = []`). `[app]` and `[updates]` must remain in the root `config.toml`. Validate everything with `motionwm check-config [--path <file>]`.
+- **Modular imports** let you split `config.toml` across files using top-level `imports = ["theme.toml", "rules/*.toml"]` (errors on missing literal files, warns on empty globs) and `optional_imports = ["local.toml"]` (skips missing files silently). Tables deep-merge and scalar keys/arrays in the root `config.toml` override imported values; `[[rules]]`/`[[workspaces]]`/`[[scratchpads]]`/`[[auto_layouts]]` and top-level `exec_once` concatenate in import order (imported entries before root entries — because app routing is first-match-wins, a root rule comes after matching imported rules unless you clear them with `rules = []`, and an explicit `exec_once = []` clears inherited startup commands). `[app]` and `[updates]` must remain in the root `config.toml`. Validate everything with `motionwm check-config [--path <file>]`.
+- **Startup commands and touchpad gestures** support top-level `exec_once = [...]` (native executables launched once at session start, never re-run on reload) and opt-in `[gestures]` (`enabled = false`, `swipe_threshold_percent = 18` in `5`–`60`, `cooldown_ms = 300` in `50`–`2000`, with `[gestures.bindings]` mapping `<3|4>:<left|right|up|down|pinch_in|pinch_out>` to binding commands).
 - **Modes** use tables such as `[modes.panes]`. Single keys are allowed here. Escape and Alt + Tab leave the mode. Unmapped plain keys are consumed while in a mode. Use `mode default` to exit or `mode resize` for built-in resizing. Alt + Tab and the emergency exit **Alt + Shift + Q** are reserved.
 
 ## Appearance and window compatibility
@@ -155,6 +161,8 @@ topmost = true
 
 A floating window stays above all tiles, also when you click on one of them. That is the default for windows that you float with a shortcut as well. With `topmost = false`, a tile that you click on comes to the front.
 
+Rules also accept optional per-window effect overrides: `animation_style`, `no_anim`, `no_shadow`, `no_border`, `backdrop`, `opacity` (`10`–`100`), `hide_title_bars` (`true`/`false`), `width` and `height` (initial floating size in `%` or logical `px`), `scroller_proportion` (`10`–`100`% initial scrolling column width), `start_fullscreen`, `start_fake_fullscreen`, `silent` (route without switching view or stealing focus), `is_terminal`, and `no_swallow` (used with `swallow_enabled = true` in `[layout]`).
+
 ## Launch and chain commands
 
 Add these entries to your `[bindings]` table with the `dev` profile above.
@@ -170,9 +178,11 @@ Add these entries to your `[bindings]` table with the `dev` profile above.
 
 Separate up to 16 commands with semicolons. Use double quotes around paths with spaces. `launch` starts a native executable directly, without waiting for its window. Mode changes and config reload belong at the end. `unbind` stands alone. Launching programs and chaining are local hotkey features. Only load bindings from sources you trust.
 
-## Inspect a window
+## Inspect and control from the CLI
 
 Run `motionwm explain` for the foreground window or `motionwm explain 0x12345` for a specific native handle. Decimal handles work too. The response includes process, class, resizability, matched rule, current mode, monitor and local workspace when managed. Window titles are omitted. An unmanaged hidden or owned window may be excluded before rule matching.
+
+You can also script a live session directly with `motionwm query [--compact] <target>`, `motionwm command <args...>` (alias `c`), and the `mmsg`-style alias `motionwm msg <query|get|command|c|-d|status|reload|reload-app|pause|taskbar|stop|recover|explain>`.
 
 ## Bar and binding commands
 
@@ -194,6 +204,8 @@ Use the commands below as binding values. On the bar WebSocket, prefix them with
 | `move --monitor 0`, `move --next-monitor`, `move --prev-monitor`, `move --monitor-direction right` | Move the focused window directly to another monitor's active workspace and follow |
 | `send --monitor 0`, `send --next-monitor`, `send --prev-monitor`, `send --monitor-direction right` | Send the focused window directly to another monitor's active workspace without following |
 | `swap-master` | Swap the focused tiled window with the master (first) slot |
+| `inc-nmaster`, `dec-nmaster`, `master --count +1|-1|N` | Increase, decrease, or set the active workspace's master window count (`1`–`8`) |
+| `toggle-fake-fullscreen` | Toggle borderless-in-tile fake fullscreen for the focused window |
 | `stack --direction left`, `cycle-stack next`, `cycle-stack previous`, `unstack` | Manage a group |
 | `preselect up`, `preselect cancel` | Choose or cancel the next split |
 | `layout grid`, `layout next`, `layout previous`, `layout auto` | Select a layout or resume automatic selection |

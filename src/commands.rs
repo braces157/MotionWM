@@ -94,6 +94,28 @@ pub enum ManagerCommand {
     },
     /// Swap the focused tiled window with the master (first) slot.
     SwapMaster,
+    /// Increase or decrease master window count (`nmaster`) on the active workspace.
+    AdjustMasterCount {
+        delta: i8,
+    },
+    /// Set master window count (`nmaster`, clamped `1..=8`) on the active workspace.
+    SetMasterCount {
+        count: u8,
+    },
+    /// Toggle borderless-in-tile fake fullscreen on the focused window.
+    ToggleFakeFullscreen,
+    /// Swallow `terminal` into `child`'s slot until `child` closes.
+    SwallowWindow {
+        terminal: WindowId,
+        child: WindowId,
+    },
+    /// Open `window` directly into `terminal`'s slot in one atomic transition, hiding `terminal`
+    /// until `window` closes.
+    OpenSwallowing {
+        terminal: WindowId,
+        window: WindowId,
+        handle: HandleFingerprint,
+    },
     /// Focus another monitor's active workspace, or move/send the focused window there directly.
     TargetMonitor {
         target: MonitorTarget,
@@ -522,6 +544,8 @@ impl CommandDispatcher {
             | ManagerCommand::Layout(_)
             | ManagerCommand::CycleLayout { .. }
             | ManagerCommand::SetLayoutMode { .. }
+            | ManagerCommand::AdjustMasterCount { .. }
+            | ManagerCommand::SetMasterCount { .. }
             | ManagerCommand::ToggleSplitAxis
             | ManagerCommand::ToggleMonocle
                 if model.dragging_window().is_some() =>
@@ -606,6 +630,25 @@ impl CommandDispatcher {
                 } else {
                     model.swap_master()?;
                 }
+            }
+            ManagerCommand::AdjustMasterCount { delta } => {
+                model.adjust_master_count(delta)?;
+            }
+            ManagerCommand::SetMasterCount { count } => {
+                model.set_master_count(count)?;
+            }
+            ManagerCommand::ToggleFakeFullscreen => {
+                model.toggle_fake_fullscreen()?;
+            }
+            ManagerCommand::SwallowWindow { terminal, child } => {
+                model.swallow_window(terminal, child)?;
+            }
+            ManagerCommand::OpenSwallowing {
+                terminal,
+                window,
+                handle,
+            } => {
+                model.open_swallowing(terminal, window, Some(handle))?;
             }
             ManagerCommand::Resize {
                 axis,

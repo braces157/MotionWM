@@ -9,6 +9,9 @@
 # Note: app and updates sections must stay in the root config.toml (MotionWMTray reads them before startup).
 # imports = ["theme.toml", "rules/*.toml"]
 # optional_imports = ["local.toml"]
+# Commands launched once when a live MotionWM session starts (never re-run on reload).
+# Each entry must be a single native executable command line.
+# exec_once = ['wt.exe -w new', 'C:\Tools\my-helper.exe --background']
 
 [layout]
 # How the desktop as a whole behaves:
@@ -22,7 +25,8 @@
 style = "hyprland"
 # Left Win + [ or ] cycles profiles for the current workspace.
 # Choose equal_columns, rows, grid, vertical_stack, horizontal_stack,
-# right_main_vertical_stack, bottom_main_horizontal_stack, dwindle, scrolling, deck or monocle.
+# right_main_vertical_stack, bottom_main_horizontal_stack, dwindle, scrolling, deck,
+# center_tile, spiral, vertical_deck, vertical_grid, tgmix or monocle.
 default_mode = "equal_columns"
 # Optional starting profiles for local workspaces (length between local and max workspaces).
 # workspace_modes = ["equal_columns", "grid", "vertical_stack", "dwindle"]
@@ -32,8 +36,16 @@ persistent_empty_workspaces = true
 focus_follows_cursor = false
 mouse_follows_focus = false
 smart_gaps = false
-# Show clickable stack tabs above the right-hand card stack in the "deck" layout.
+# Show clickable stack tabs above the card stack in "deck" and "vertical_deck" layouts.
 deck_tabs = true
+# Default master window count (1..=8) and master pane size percentage (10..=90)
+# for master-stack, center_tile, spiral, and deck/vertical_deck layouts.
+default_nmaster = 1
+default_mfact = 50
+# Insert newly opened tiled windows into the master slot instead of after focus.
+new_is_master = false
+# Opt-in terminal swallowing: hide a managed terminal while it spawns a GUI child window.
+swallow_enabled = false
 # Strips of columns, in the "scrolling" layout and with the style of Niri:
 # so many new columns fit on the display.
 scrolling_columns = 2
@@ -79,10 +91,10 @@ hover_highlight = true
 stack_tabs = true
 stack_bar_height = 26
 stack_bar_rounded = true
-stack_bar_bg_hex = "#0f172a"
-stack_bar_active_bg_hex = "#25354d"
-stack_bar_hover_bg_hex = "#364662"
-stack_bar_text_hex = "#ffffff"
+stack_bar_bg_hex = "#0a0e16"
+stack_bar_active_bg_hex = "#0e131d"
+stack_bar_hover_bg_hex = "#191d25"
+stack_bar_text_hex = "#a3acbe"
 # Optional active tab text/indicator and Windows Light mode stacked bar overrides:
 # stack_bar_active_text_hex = "#ffffff"
 # stack_bar_indicator_hex = "#ceb8f8"
@@ -147,6 +159,8 @@ gpu_surface_cache = true
 # gentler start, "ease_out" for the original curve, "smooth" for cubic Bézier
 # easing, or "linear" for constant speed. "glide" crosses tiles directly and
 # fades workspaces in place.
+# Custom curves are also supported as CSS "cubic-bezier(0.34, 1.56, 0.64, 1)"
+# or TOML array [0.25, 0.1, 0.25, 1.0] (x1/x2 in 0.0..=1.0, y1/y2 in -2.0..=3.0).
 # Set each option independently to keep sliding workspaces or wrapping swaps.
 workspace_easing = "hyprland"
 window_easing = "hyprland"
@@ -197,6 +211,22 @@ drag_with_win = true
 jump_labels = "asdfghjklqwertyuiop"
 overview_jump_labels = true
 jump_active_monitor_only = false
+
+[gestures]
+# Opt-in Windows Precision Touchpad multi-finger gesture recognition.
+enabled = false
+# Minimum centroid swipe distance as a percentage of touchpad span (5..=60).
+swipe_threshold_percent = 18
+# Cooldown between recognized gestures in milliseconds (50..=2000).
+cooldown_ms = 300
+
+# Map "<3|4>:<left|right|up|down|pinch_in|pinch_out>" to any binding command.
+# [gestures.bindings]
+# "3:left" = "focus --next-workspace"
+# "3:right" = "focus --prev-workspace"
+# "3:up" = "toggle-overview"
+# "3:down" = "toggle-floating"
+# "4:pinch_in" = "toggle-overview"
 
 [switcher]
 # Live GNOME-style App Switcher (Alt+W / Alt+Shift+W).
@@ -266,11 +296,22 @@ auto_install = true
 # centered = false
 # topmost = true # Above all tiles, also when you click on one.
 # pinned = true  # Stay visible across all workspaces on this display.
-# Optional per-window visual/motion overrides (can be combined with any rule action):
-# animation_style = "fade"  # "slide", "zoom", "fade", "popin", or "none"
-# no_anim = true            # Skip animations for this window
-# no_shadow = true          # Suppress custom drop shadows for this window
-# backdrop = "mica"         # "none", "mica", "mica_alt", "acrylic", or "legacy_blur"
+# Optional per-window visual/motion/geometry/behavior overrides (can be combined with any rule action):
+# animation_style = "fade"      # "slide", "zoom", "fade", "popin", or "none"
+# no_anim = true                # Skip animations for this window
+# no_shadow = true              # Suppress custom drop shadows for this window
+# no_border = true              # Suppress custom border overlays for this window
+# backdrop = "mica"             # "none", "mica", "mica_alt", "acrylic", or "legacy_blur"
+# opacity = 90                  # Per-window opacity percentage (10..=100)
+# hide_title_bars = true        # Per-window title bar override (true hides, false keeps visible)
+# width = "60%"                 # Initial floating width (% of usable display or logical px)
+# height = "70%"                # Initial floating height (% of usable display or logical px)
+# scroller_proportion = 66.67   # Initial scrolling/Niri column width percentage (10..=100)
+# start_fullscreen = true       # Start in MotionWM fullscreen on open
+# start_fake_fullscreen = true  # Start in borderless-in-tile fake fullscreen on open
+# silent = true                 # Route without switching view or stealing focus
+# is_terminal = true            # Mark window as a terminal eligible to swallow GUI children
+# no_swallow = true             # Prevent window from swallowing its parent terminal
 
 [[rules]]
 name = "float-task-manager"
@@ -307,7 +348,8 @@ action = "ignore"
 # Optional fields fall back to [layout] / [gaps] defaults when omitted:
 #   monitor (omit to apply on all displays), name, mode, smart_gaps,
 #   scrolling_columns (1..=8), scrolling_direction ("auto", "right", "down"),
-#   inner_logical_px (0..=128), outer_logical_px (0..=128).
+#   inner_logical_px (0..=128), outer_logical_px (0..=128),
+#   nmaster (1..=8), mfact (10..=90), new_is_master (true/false).
 # [[tag_rules]]
 # tag = 1
 # monitor = 0
@@ -315,6 +357,9 @@ action = "ignore"
 # mode = "scrolling"
 # scrolling_columns = 2
 # scrolling_direction = "auto"
+# nmaster = 1
+# mfact = 55
+# new_is_master = false
 
 # [[tag_rules]]
 # tag = 2
@@ -338,6 +383,9 @@ action = "ignore"
 # smart_gaps = true
 # inner_logical_px = 10
 # outer_logical_px = 8
+# nmaster = 1
+# mfact = 55
+# new_is_master = false
 
 # [[auto_layouts]]
 # workspace = 3
@@ -354,6 +402,10 @@ action = "ignore"
 # "Win+Alt+T" = "focus --workspace dev ; launch wt.exe -w new"
 # "Win+Grave" = "toggle-overview"
 # "Win+Alt+Enter" = "swap-master"
+# "Win+Ctrl+Alt+F" = "toggle-fake-fullscreen"
+# "Win+Alt+I" = "inc-nmaster"
+# "Win+Alt+Shift+I" = "dec-nmaster"
+# "Win+Alt+N" = "master --count +1"
 # "Win+Alt+PageDown" = "send --next-workspace"
 # "Win+Alt+PageUp" = "send --prev-workspace"
 # "Win+Alt+E" = "column --expand"

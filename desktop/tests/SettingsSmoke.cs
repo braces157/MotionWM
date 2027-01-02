@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Imaging;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -137,6 +138,123 @@ static class SettingsSmoke
             document.Get("niri.bindings", "Win+F1", "") == "toggle-minimized", "F01 and F1 are the same key");
     }
 
+    static void StackBarsSmoke()
+    {
+        Check(Bars.SanitizeTitle("\uF17A PC", "WindowsTerminal") == "PC",
+            "SanitizeTitle strips BMP PUA icon prefix");
+        Check(Bars.SanitizeTitle("\uDB80\uDC01 \uE0B0 - ", "WindowsTerminal") == "Windows Terminal",
+            "SanitizeTitle strips supplementary PUA and falls back to humanized process name");
+        Check(Bars.SanitizeTitle("MotionWM / Are have enough...", "T3 Code (Nightly)") == "MotionWM / Are have enough...",
+            "SanitizeTitle preserves normal title separators");
+
+        string primary, secondary;
+        Bars.SplitTitle("New Tab - Google Chrome", "chrome", out primary, out secondary);
+        Check(primary == "New Tab" && secondary == "",
+            "SplitTitle strips trailing browser suffix");
+        Bars.SplitTitle("MotionWM / PR #98", "T3 Code (Nightly)", out primary, out secondary);
+        Check(primary == "MotionWM" && secondary == "PR #98",
+            "SplitTitle splits slash separator into primary and secondary");
+        Bars.SplitTitle("config.toml - MotionWM - Visual Studio Code", "code", out primary, out secondary);
+        Check(primary == "config.toml" && secondary == "MotionWM",
+            "SplitTitle strips editor suffix before splitting primary and secondary");
+        Bars.SplitTitle("\uF17A PC", "WindowsTerminal", out primary, out secondary);
+        Check(primary == "PC" && secondary == "",
+            "SplitTitle sanitizes PUA icon prefix without inventing secondary");
+        Bars.SplitTitle("Docs \u2014 MotionWM", "firefox", out primary, out secondary);
+        Check(primary == "Docs" && secondary == "MotionWM",
+            "SplitTitle splits em-dash separator");
+        Bars.SplitTitle("Spec \u2013 Draft", "notepad", out primary, out secondary);
+        Check(primary == "Spec" && secondary == "Draft",
+            "SplitTitle splits en-dash separator");
+        Bars.SplitTitle("Repo | PR #99", "chrome", out primary, out secondary);
+        Check(primary == "Repo" && secondary == "PR #99",
+            "SplitTitle splits pipe separator");
+        Bars.SplitTitle("Administrator: pwsh.exe", "WindowsTerminal", out primary, out secondary);
+        Check(primary == "Administrator" && secondary == "pwsh.exe",
+            "SplitTitle splits colon separator");
+        Bars.SplitTitle(null, "WindowsTerminal", out primary, out secondary);
+        Check(primary == "Windows Terminal" && secondary == "",
+            "SplitTitle falls back cleanly on null title");
+
+        Check(Bars.ParseWinId("win-2") < Bars.ParseWinId("win-10") &&
+              Bars.ParseWinId("win--5") == Int64.MaxValue &&
+              Bars.ParseWinId("win- 2") == Int64.MaxValue &&
+              Bars.ParseWinId("bad") == Int64.MaxValue,
+            "ParseWinId orders numerically and rejects signed/whitespace/malformed IDs");
+
+        double e25 = Bars.CubicBezierEase(0.25);
+        double e50 = Bars.CubicBezierEase(0.50);
+        double e75 = Bars.CubicBezierEase(0.75);
+        Check(Bars.CubicBezierEase(0.0) == 0.0 &&
+              Bars.CubicBezierEase(1.0) == 1.0 &&
+              Bars.CubicBezierEase(-0.5) == 0.0 &&
+              Bars.CubicBezierEase(1.5) == 1.0 &&
+              Bars.CubicBezierEase(Double.NaN) == 0.0 &&
+              Math.Abs(e25 - 0.84947) < 0.005 &&
+              Math.Abs(e50 - 0.96624) < 0.005 &&
+              Math.Abs(e75 - 0.99493) < 0.005 &&
+              e50 > e25 && e75 > e50 && e75 < 1.0,
+            "CubicBezierEase matches cubic-bezier(0.1, 0.9, 0.2, 1.0) accuracy, monotonicity, and clamping");
+
+        var items = new[] {
+            new Bars.Window { id = "win-1", handle = 0, title = "\uF17A PC", processName = "WindowsTerminal", isStackActive = false },
+            new Bars.Window { id = "win-2", handle = 0, title = "MotionWM / Are have enough...", processName = "T3 Code (Nightly)", isStackActive = true, hasFocus = true },
+            new Bars.Window { id = "win-3", handle = 0, title = "\uDB80\uDC01 \uE0B0 - ", processName = "code", isStackActive = false }
+        };
+        var roundedStyle = new Bars.BarStyle {
+            Bg = Color.FromArgb(0x0a, 0x0e, 0x16),
+            ActiveBg = Color.FromArgb(0x0e, 0x13, 0x1d),
+            HoverBg = Color.FromArgb(0x19, 0x1d, 0x25),
+            Text = Color.FromArgb(0xa3, 0xac, 0xbe),
+            ActiveText = Color.FromArgb(0xa3, 0xac, 0xbe),
+            Indicator = Color.FromArgb(206, 184, 248),
+            CornerRadius = 8,
+            HasExplicitActiveText = false
+        };
+        foreach (var spec in new[] {
+            new { W = 1200, H = 34, S = 1.0 },
+            new { W = 1200, H = 26, S = 1.25 },
+            new { W = 1200, H = 20, S = 1.0 }
+        })
+        {
+            int rawGap = spec.H >= 28
+                ? Math.Max(3, (int)Math.Round(4.0 * spec.S))
+                : Math.Max(2, (int)Math.Round(2.5 * spec.S));
+            int barH = Math.Max(Math.Min(spec.H, 16), spec.H - rawGap);
+            var activeTabRect = new RectangleF(1f + (spec.W - 2) / 3f, 1f, (spec.W - 2) / 3f, barH - 2f);
+            RectangleF closeRect = Bars.CloseButtonRect(activeTabRect, spec.S);
+            Check(!closeRect.IsEmpty &&
+                  closeRect.Left > activeTabRect.Left &&
+                  closeRect.Right < activeTabRect.Right &&
+                  closeRect.Top > activeTabRect.Top &&
+                  closeRect.Bottom < activeTabRect.Bottom,
+                "CloseButtonRect lies strictly inside tab rect for " + spec.W + "x" + spec.H);
+
+            using (var bmp = Bars.RenderBarBitmap(spec.W, spec.H, spec.S, roundedStyle, items, -1, true))
+            {
+                Check(bmp.PixelFormat == PixelFormat.Format32bppPArgb,
+                    "RenderBarBitmap returns Format32bppPArgb for " + spec.W + "x" + spec.H);
+                Check(bmp.GetPixel(0, 0).A == 0,
+                    "rounded bar corner (0,0) is transparent for " + spec.W + "x" + spec.H);
+                Check(bmp.GetPixel(600, spec.H - 1).A == 0,
+                    "rounded bar bottom gap is transparent for " + spec.W + "x" + spec.H);
+                Color interior = bmp.GetPixel(412, 3);
+                Check(interior.A == 255 && interior.R == 0x0e && interior.G == 0x13 && interior.B == 0x1d,
+                    "active tab interior is solid ActiveBg for " + spec.W + "x" + spec.H);
+                Color nearBottom = bmp.GetPixel(412, barH - 3);
+                Check(nearBottom.A == 255 && nearBottom.R == 0x0e && nearBottom.G == 0x13 && nearBottom.B == 0x1d,
+                    "active tab has no bottom accent bar or glow for " + spec.W + "x" + spec.H);
+            }
+        }
+        var squareStyle = roundedStyle;
+        squareStyle.CornerRadius = 0;
+        using (var bmp = Bars.RenderBarBitmap(1200, 34, 1.0, squareStyle, items, -1, true))
+        {
+            Check(bmp.PixelFormat == PixelFormat.Format32bppPArgb && bmp.GetPixel(0, 0).A == 255,
+                "unrounded bar corner (0,0) is opaque");
+        }
+    }
+
     [STAThread]
     public static void Main(string[] args)
     {
@@ -213,6 +331,7 @@ static class SettingsSmoke
         Check(tripleQuoteDoc.CanEdit && tripleQuoteDoc.GetStringArray("bar_compat", "trusted_clients").Length == 0,
             "remove path with triple apostrophes without breaking CanEdit");
         ShortcutLists();
+        StackBarsSmoke();
         using (var f = new Settings(path))
         {
             var field = typeof(Settings).GetField("document", BindingFlags.Instance | BindingFlags.NonPublic);

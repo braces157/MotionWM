@@ -294,6 +294,7 @@ fn phase3_rule_effects_merge_and_respect_ignore_and_out_of_reach() {
             no_anim: false,
             no_shadow: false,
             backdrop: Some(BackdropStyle::Acrylic),
+            ..RuleEffects::default()
         }
     );
 
@@ -310,6 +311,7 @@ fn phase3_rule_effects_merge_and_respect_ignore_and_out_of_reach() {
             no_anim: true,
             no_shadow: true,
             backdrop: Some(BackdropStyle::Acrylic),
+            ..RuleEffects::default()
         }
     );
 
@@ -870,6 +872,7 @@ fn review_regressions_workspace_scratchpad_close_ms_retarget_and_rule_precedence
             no_anim: true,
             no_shadow: false,
             backdrop: Some(BackdropStyle::Mica),
+            ..RuleEffects::default()
         }
     );
 

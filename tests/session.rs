@@ -418,6 +418,7 @@ fn local_named_pipe_ipc_roundtrip_status_and_stop() {
                 generation: Some(42),
                 managed_windows: Some(4),
                 hidden_windows: Some(1),
+                data: None,
             },
             _ => IpcResponse::err("unexpected"),
         })

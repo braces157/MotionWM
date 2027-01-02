@@ -51,11 +51,16 @@ pub enum LayoutMode {
     Dwindle,
     Scrolling,
     Deck,
+    CenterTile,
+    Spiral,
+    VerticalDeck,
+    VerticalGrid,
+    Tgmix,
     Monocle,
 }
 
 impl LayoutMode {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 16] = [
         Self::EqualColumns,
         Self::Rows,
         Self::Grid,
@@ -66,6 +71,11 @@ impl LayoutMode {
         Self::Dwindle,
         Self::Scrolling,
         Self::Deck,
+        Self::CenterTile,
+        Self::Spiral,
+        Self::VerticalDeck,
+        Self::VerticalGrid,
+        Self::Tgmix,
         Self::Monocle,
     ];
 
@@ -87,16 +97,38 @@ impl LayoutMode {
             Self::Dwindle => "dwindle",
             Self::Scrolling => "scrolling",
             Self::Deck => "deck",
+            Self::CenterTile => "center_tile",
+            Self::Spiral => "spiral",
+            Self::VerticalDeck => "vertical_deck",
+            Self::VerticalGrid => "vertical_grid",
+            Self::Tgmix => "tgmix",
             Self::Monocle => "monocle",
         }
+    }
+
+    /// True for horizontal or vertical master+deck card layouts.
+    pub const fn is_deck(self) -> bool {
+        matches!(self, Self::Deck | Self::VerticalDeck)
+    }
+
+    /// True for classic 2-zone master-and-stack layouts.
+    pub const fn is_master_stack(self) -> bool {
+        matches!(
+            self,
+            Self::VerticalStack
+                | Self::HorizontalStack
+                | Self::RightMainVerticalStack
+                | Self::BottomMainHorizontalStack
+        )
     }
 
     /// Axis dividing the main pane from its siblings.
     pub const fn axis(self) -> SplitAxis {
         match self {
-            Self::Rows | Self::HorizontalStack | Self::BottomMainHorizontalStack => {
-                SplitAxis::Vertical
-            }
+            Self::Rows
+            | Self::HorizontalStack
+            | Self::BottomMainHorizontalStack
+            | Self::VerticalDeck => SplitAxis::Vertical,
             _ => SplitAxis::Horizontal,
         }
     }
@@ -104,12 +136,17 @@ impl LayoutMode {
     fn toggled(self) -> Self {
         match self {
             Self::EqualColumns
-            | Self::Grid
             | Self::Dwindle
             | Self::Scrolling
-            | Self::Deck
+            | Self::CenterTile
+            | Self::Spiral
+            | Self::Tgmix
             | Self::Monocle => Self::Rows,
             Self::Rows => Self::EqualColumns,
+            Self::Grid => Self::VerticalGrid,
+            Self::VerticalGrid => Self::Grid,
+            Self::Deck => Self::VerticalDeck,
+            Self::VerticalDeck => Self::Deck,
             Self::VerticalStack => Self::HorizontalStack,
             Self::HorizontalStack => Self::VerticalStack,
             Self::RightMainVerticalStack => Self::BottomMainHorizontalStack,
@@ -198,6 +235,14 @@ struct EqualTile {
 
 type Windows = HashMap<WindowId, ManagedWindow>;
 
+const fn default_nmaster() -> u8 {
+    crate::config::DEFAULT_NMASTER
+}
+
+fn is_default_nmaster(n: &u8) -> bool {
+    *n == crate::config::DEFAULT_NMASTER
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct AuthoritativeWorkspace {
     #[serde(default)]
@@ -214,6 +259,11 @@ struct AuthoritativeWorkspace {
     recent_focus: Vec<WindowId>,
     mode: LayoutMode,
     main_ratio_bps: u16,
+    #[serde(
+        default = "default_nmaster",
+        skip_serializing_if = "is_default_nmaster"
+    )]
+    nmaster: u8,
     #[serde(default)]
     stacks: Vec<Vec<WindowId>>,
     #[serde(skip)]
@@ -243,6 +293,7 @@ impl Default for AuthoritativeWorkspace {
             recent_focus: Vec::new(),
             mode: LayoutMode::EqualColumns,
             main_ratio_bps: DEFAULT_SPLIT_RATIO_BPS,
+            nmaster: default_nmaster(),
             stacks: Vec::new(),
             preselect: None,
             pre_monocle: None,
@@ -298,9 +349,15 @@ impl AuthoritativeWorkspace {
             .or_else(|| self.equal_tiles.first().map(|t| t.id))
     }
 
-    /// Active card in the secondary pane of a `Deck` layout (indices `1..`).
+    /// Effective number of master slots (`1..=8`, clamped to at least 1).
+    pub(super) fn master_count(&self) -> usize {
+        usize::from(self.nmaster.clamp(1, 8))
+    }
+
+    /// Active card in the secondary pane of a `Deck` / `VerticalDeck` layout (indices `nmaster..`).
     pub(super) fn deck_active(&self) -> Option<WindowId> {
-        let deck = self.equal_tiles.get(1..)?;
+        let m = self.master_count();
+        let deck = self.equal_tiles.get(m..)?;
         if deck.is_empty() {
             return None;
         }
@@ -319,13 +376,14 @@ impl AuthoritativeWorkspace {
 
     /// Deck stack members ordered with the active card first (for tab bars), when 2+ cards exist.
     pub(super) fn deck_members(&self) -> Option<Vec<WindowId>> {
-        if self.mode != LayoutMode::Deck || self.equal_tiles.len() < 3 {
+        let m = self.master_count();
+        if !self.mode.is_deck() || self.equal_tiles.len() < m + 2 {
             return None;
         }
         let active = self.deck_active()?;
-        let mut out = Vec::with_capacity(self.equal_tiles.len() - 1);
+        let mut out = Vec::with_capacity(self.equal_tiles.len() - m);
         out.push(active);
-        for tile in &self.equal_tiles[1..] {
+        for tile in &self.equal_tiles[m..] {
             if tile.id != active {
                 out.push(tile.id);
             }
@@ -339,10 +397,22 @@ impl AuthoritativeWorkspace {
         usable: Rect,
         inner_gap: i32,
     ) -> Result<(), ModelError> {
+        self.insert_tiled_with_master(id, usable, inner_gap, false)
+    }
+
+    fn insert_tiled_with_master(
+        &mut self,
+        id: WindowId,
+        usable: Rect,
+        inner_gap: i32,
+        at_master: bool,
+    ) -> Result<(), ModelError> {
         if self.tiling_contains(id) || self.stacks.iter().any(|s| s.contains(&id)) {
             return Err(ModelError::Layout(LayoutError::DuplicateWindow(id)));
         }
-        let insert_idx = if self.scrolls() {
+        let insert_idx = if at_master && !self.scrolls() {
+            0
+        } else if self.scrolls() {
             self.slot_for_new()
         } else {
             self.focused_window
@@ -365,7 +435,7 @@ impl AuthoritativeWorkspace {
             None
         };
         let _ = self.dwindle.open_directed(id, usable, inner_gap, direction);
-        if self.scrolls() {
+        if self.scrolls() || at_master {
             self.dwindle.reorder(self.equal_tiles.iter().map(|t| t.id));
         }
         self.set_focus(Some(id));
@@ -573,6 +643,10 @@ pub struct WorkspaceModel {
     /// Windows that were automatically floated by `toggle_pin()` from tiling so unpinning
     /// returns them cleanly back into the tiled layout on the current workspace.
     pinned_from_tiling: Vec<WindowId>,
+    /// Windows in borderless-in-tile fake fullscreen (keep tile/float rect, hide caption/chrome).
+    fake_fullscreen: HashSet<WindowId>,
+    /// Terminal swallowing map: `child_window -> swallowed_terminal_window`.
+    swallowed: HashMap<WindowId, WindowId>,
     /// Global most-recently-used focus order across all managed windows (index 0 = most recent).
     focus_mru: Vec<WindowId>,
     generation: u64,
@@ -632,6 +706,8 @@ impl WorkspaceModel {
             scratchpad_rules: Vec::new(),
             scratchpad: scratchpad::ScratchpadState::default(),
             pinned_from_tiling: Vec::new(),
+            fake_fullscreen: HashSet::new(),
+            swallowed: HashMap::new(),
             focus_mru: Vec::new(),
             generation: 0,
         };
@@ -691,8 +767,8 @@ impl WorkspaceModel {
         let needs_tabs = |mon: &AuthoritativeMonitor, ws: &AuthoritativeWorkspace| {
             ws.stacks.iter().any(|group| group.len() >= 2)
                 || (mon.options.deck_tabs()
-                    && ws.mode == LayoutMode::Deck
-                    && ws.equal_tiles.len() >= 3)
+                    && ws.mode.is_deck()
+                    && ws.equal_tiles.len() >= ws.master_count() + 2)
         };
         let special_needs = self
             .scratchpad
@@ -1013,7 +1089,9 @@ impl WorkspaceModel {
             Some(rect) => {
                 let ws = &mut mon.workspaces[ws_idx];
                 ws.push_float(window, follow);
-                ws.set_focus(Some(window));
+                if follow || ws.focused_window.is_none() {
+                    ws.set_focus(Some(window));
+                }
                 WindowMode::Floating {
                     rect,
                     centered: true,
@@ -1022,7 +1100,12 @@ impl WorkspaceModel {
                 }
             }
             None => {
-                mon.workspaces[ws_idx].insert_tiled(window, usable, gap)?;
+                let at_master = mon.options.new_is_master_for(ws_idx);
+                let prev_focus = mon.workspaces[ws_idx].focused_window;
+                mon.workspaces[ws_idx].insert_tiled_with_master(window, usable, gap, at_master)?;
+                if !follow && prev_focus.is_some() {
+                    mon.workspaces[ws_idx].focused_window = prev_focus;
+                }
                 WindowMode::Tiling
             }
         };
@@ -1086,6 +1169,11 @@ impl WorkspaceModel {
             Some(w) => w,
             None => self.focused_window().ok_or(LayoutError::NoFocusedWindow)?,
         };
+        // If this closing window swallowed a parent terminal, restore that terminal into its slot.
+        let _ = self.unswallow_for_child(id);
+        // If a swallowed terminal itself exits while hidden, drop any mapping referencing it.
+        self.swallowed.retain(|_, &mut term| term != id);
+        self.fake_fullscreen.remove(&id);
         let managed = self
             .windows
             .remove(&id)
@@ -1116,6 +1204,406 @@ impl WorkspaceModel {
         self.collapse_trailing_empty(managed.monitor);
         self.sync_focus_mru();
         Ok(id)
+    }
+
+    pub fn is_fake_fullscreen(&self, id: WindowId) -> bool {
+        self.fake_fullscreen.contains(&id)
+    }
+
+    pub fn set_fake_fullscreen(&mut self, id: WindowId, active: bool) -> Result<(), ModelError> {
+        if !self.windows.contains_key(&id) {
+            return Err(LayoutError::WindowNotFound(id).into());
+        }
+        if active {
+            self.fake_fullscreen.insert(id);
+        } else {
+            self.fake_fullscreen.remove(&id);
+        }
+        Ok(())
+    }
+
+    pub fn toggle_fake_fullscreen(&mut self) -> Result<(), ModelError> {
+        let id = self.focused_window().ok_or(LayoutError::NoFocusedWindow)?;
+        let active = !self.fake_fullscreen.contains(&id);
+        self.set_fake_fullscreen(id, active)
+    }
+
+    pub fn master_count(&self, monitor: usize) -> u8 {
+        self.monitors
+            .get(monitor)
+            .and_then(|m| m.workspaces.get(m.active_workspace))
+            .map_or(crate::config::DEFAULT_NMASTER, |ws| ws.nmaster.clamp(1, 8))
+    }
+
+    pub fn adjust_master_count(&mut self, delta: i8) -> Result<(), ModelError> {
+        let ws = if self.is_special_focused() {
+            &mut self.scratchpad.special.workspace
+        } else {
+            let mon = &mut self.monitors[self.focused_monitor];
+            &mut mon.workspaces[mon.active_workspace]
+        };
+        let next = (i16::from(ws.nmaster.clamp(1, 8)) + i16::from(delta)).clamp(1, 8) as u8;
+        ws.nmaster = next;
+        Ok(())
+    }
+
+    pub fn set_master_count(&mut self, count: u8) -> Result<(), ModelError> {
+        let ws = if self.is_special_focused() {
+            &mut self.scratchpad.special.workspace
+        } else {
+            let mon = &mut self.monitors[self.focused_monitor];
+            &mut mon.workspaces[mon.active_workspace]
+        };
+        ws.nmaster = count.clamp(1, 8);
+        Ok(())
+    }
+
+    /// Applies an initial scrolling column width share (e.g. from a rule's `scroller_proportion`).
+    pub fn set_initial_column_share(&mut self, id: WindowId, share: u16) {
+        let Some(managed) = self.windows.get(&id).copied() else {
+            return;
+        };
+        if managed.mode != WindowMode::Tiling {
+            return;
+        }
+        let Some(mon) = self.monitors.get_mut(managed.monitor) else {
+            return;
+        };
+        let ws_idx = usize::from(managed.workspace.saturating_sub(1));
+        let Some(ws) = mon.workspaces.get_mut(ws_idx) else {
+            return;
+        };
+        ws.set_tile_column_share(id, share);
+    }
+
+    /// True if `id` is currently hidden because a child GUI window swallowed it.
+    pub fn is_swallowed(&self, id: WindowId) -> bool {
+        self.swallowed.values().any(|&term| term == id)
+    }
+
+    /// Returns the swallowed terminal window owned by `child`, if any.
+    pub fn swallow_parent_of(&self, child: WindowId) -> Option<WindowId> {
+        self.swallowed.get(&child).copied()
+    }
+
+    fn replace_terminal_with_child(
+        &mut self,
+        terminal: WindowId,
+        child: WindowId,
+        term_win: ManagedWindow,
+    ) {
+        let term_mon = term_win.monitor;
+        let term_ws_idx = usize::from(term_win.workspace.saturating_sub(1));
+        let Some(ws) = self
+            .monitors
+            .get_mut(term_mon)
+            .and_then(|m| m.workspaces.get_mut(term_ws_idx))
+        else {
+            return;
+        };
+        if !ws.tiling_contains(terminal) {
+            return;
+        }
+        ws.replace_slot(terminal, child);
+        if let Some(stack) = ws.stacks.iter_mut().find(|s| s.contains(&terminal)) {
+            for member in stack.iter_mut() {
+                if *member == terminal {
+                    *member = child;
+                }
+            }
+        }
+        ws.set_focus(Some(child));
+        if let Some(entry) = self.windows.get_mut(&child) {
+            entry.monitor = term_mon;
+            entry.workspace = term_win.workspace;
+            entry.mode = WindowMode::Tiling;
+        }
+        self.swallowed.insert(child, terminal);
+        if self.is_tag_mode(term_mon) {
+            let term_tags = self.monitors[term_mon]
+                .tag_state
+                .as_ref()
+                .and_then(|ts| ts.window_tags.get(&terminal).copied())
+                .or_else(|| TagMask::single(term_win.workspace));
+            if let Some(mask) = term_tags
+                && let Some(ts) = self.monitors[term_mon].tag_state.as_mut()
+            {
+                ts.window_tags.insert(child, mask);
+            }
+            self.sync_window_across_tags(term_mon, terminal);
+            self.sync_window_across_tags(term_mon, child);
+            self.sync_managed_workspaces(term_mon);
+        }
+        self.sync_focus_mru();
+    }
+
+    /// Opens a brand-new `child` window directly into `terminal`'s exact tile slot in one atomic
+    /// model transition (avoiding transient strip scrolling or sibling reflows) and hides
+    /// `terminal` until `child` closes or `unswallow_all` runs.
+    pub fn open_swallowing(
+        &mut self,
+        terminal: WindowId,
+        child: WindowId,
+        handle: Option<HandleFingerprint>,
+    ) -> Result<(), ModelError> {
+        if terminal == child {
+            return Err(LayoutError::WindowNotFound(terminal).into());
+        }
+        if self.windows.contains_key(&child) {
+            return self.swallow_window(terminal, child);
+        }
+        let term_win = *self
+            .windows
+            .get(&terminal)
+            .ok_or(LayoutError::WindowNotFound(terminal))?;
+        let mut target_ws_idx = usize::from(term_win.workspace.saturating_sub(1));
+        let mut target_ws_num = term_win.workspace;
+        let is_tag_mode = self.is_tag_mode(term_win.monitor);
+        if is_tag_mode
+            && let Some(mon) = self.monitors.get(term_win.monitor)
+            && mon
+                .workspaces
+                .get(mon.active_workspace)
+                .is_some_and(|ws| ws.tiling_contains(terminal))
+        {
+            target_ws_idx = mon.active_workspace;
+            target_ws_num = (mon.active_workspace + 1) as u8;
+        }
+        let slot_owned = self
+            .monitors
+            .get(term_win.monitor)
+            .and_then(|m| m.workspaces.get(target_ws_idx))
+            .is_some_and(|ws| ws.tiling_contains(terminal));
+        if term_win.mode != WindowMode::Tiling
+            || !slot_owned
+            || self.is_swallowed(terminal)
+            || self.is_in_special_workspace(terminal)
+            || self.is_stashed_scratchpad(terminal)
+        {
+            return self.open_window(
+                child,
+                handle,
+                Some(term_win.monitor),
+                Some(term_win.workspace),
+                None,
+            );
+        }
+        self.windows.insert(
+            child,
+            ManagedWindow {
+                id: child,
+                handle,
+                monitor: term_win.monitor,
+                workspace: target_ws_num,
+                mode: WindowMode::Tiling,
+                min_size: None,
+            },
+        );
+        self.focused_monitor = term_win.monitor;
+        if is_tag_mode {
+            if self.monitors[term_win.monitor].active_workspace != target_ws_idx
+                && let Some(mask) = TagMask::single(target_ws_num)
+            {
+                let _ = self.apply_tag_view(term_win.monitor, mask, target_ws_num, true);
+            }
+        } else {
+            self.activate_workspace(term_win.monitor, target_ws_idx);
+        }
+        let effective_term = ManagedWindow {
+            workspace: target_ws_num,
+            ..term_win
+        };
+        self.replace_terminal_with_child(terminal, child, effective_term);
+        Ok(())
+    }
+
+    /// Swallows `terminal` in favor of `child`, placing `child` into `terminal`'s exact tile slot
+    /// and hiding `terminal` until `child` closes (or `unswallow_all` runs).
+    pub fn swallow_window(
+        &mut self,
+        terminal: WindowId,
+        child: WindowId,
+    ) -> Result<(), ModelError> {
+        if terminal == child {
+            return Ok(());
+        }
+        let term_win = *self
+            .windows
+            .get(&terminal)
+            .ok_or(LayoutError::WindowNotFound(terminal))?;
+        let child_win = *self
+            .windows
+            .get(&child)
+            .ok_or(LayoutError::WindowNotFound(child))?;
+        if term_win.mode != WindowMode::Tiling
+            || child_win.mode != WindowMode::Tiling
+            || self.is_swallowed(terminal)
+            || self.swallowed.contains_key(&child)
+            || self.is_in_special_workspace(terminal)
+            || self.is_in_special_workspace(child)
+            || self.is_stashed_scratchpad(terminal)
+            || self.is_stashed_scratchpad(child)
+        {
+            return Ok(());
+        }
+        let term_ws_idx = usize::from(term_win.workspace.saturating_sub(1));
+        if !self
+            .monitors
+            .get(term_win.monitor)
+            .and_then(|m| m.workspaces.get(term_ws_idx))
+            .is_some_and(|ws| ws.tiling_contains(terminal))
+        {
+            return Ok(());
+        }
+        // Remove child from wherever it was opened first, then put it directly into terminal's slot.
+        let child_mon = child_win.monitor;
+        let child_ws_idx = usize::from(child_win.workspace.saturating_sub(1));
+        if self.is_tag_mode(child_mon) {
+            self.remove_window_from_all_tags(child_mon, child);
+        } else if let Some(ws) = self
+            .monitors
+            .get_mut(child_mon)
+            .and_then(|m| m.workspaces.get_mut(child_ws_idx))
+        {
+            ws.remove_tiled(child);
+            ws.floating.retain(|&w| w != child);
+            ws.forget_fullscreen(child);
+        }
+
+        self.replace_terminal_with_child(terminal, child, term_win);
+        Ok(())
+    }
+
+    /// Restores the terminal swallowed by `child` back into `child`'s tile slot (if still tiled)
+    /// or re-inserts it onto `child`'s monitor/workspace. Returns the restored terminal `WindowId`.
+    pub fn unswallow_for_child(&mut self, child: WindowId) -> Option<WindowId> {
+        let terminal = self.swallowed.remove(&child)?;
+        let term_win = self.windows.get(&terminal).copied()?;
+        let old_mon = term_win.monitor;
+        let child_win = self.windows.get(&child).copied();
+        let (target_mon, target_ws) = child_win
+            .map(|w| (w.monitor, w.workspace))
+            .unwrap_or((term_win.monitor, term_win.workspace));
+        let target_mon = target_mon.min(self.monitors.len().saturating_sub(1));
+        let ws_idx = usize::from(target_ws.saturating_sub(1))
+            .min(self.monitors[target_mon].workspaces.len().saturating_sub(1));
+        let final_ws = (ws_idx + 1) as u8;
+        let child_tag_mask = if self.is_tag_mode(target_mon) {
+            child_win
+                .filter(|w| w.monitor == target_mon)
+                .and_then(|_| self.window_tags(child))
+                .or_else(|| TagMask::single(final_ws))
+        } else {
+            None
+        };
+        if old_mon != target_mon && self.is_tag_mode(old_mon) {
+            self.remove_window_from_all_tags(old_mon, terminal);
+        }
+        let usable = self.monitors[target_mon].usable_rect;
+        let gap = self.monitors[target_mon].inner_gap_px;
+
+        let replaced = if let Some(ws) = self.monitors[target_mon].workspaces.get_mut(ws_idx) {
+            if ws.tiling_contains(child) {
+                ws.replace_slot(child, terminal);
+                if let Some(stack) = ws.stacks.iter_mut().find(|s| s.contains(&child)) {
+                    for member in stack.iter_mut() {
+                        if *member == child {
+                            *member = terminal;
+                        }
+                    }
+                }
+                ws.set_focus(Some(terminal));
+                true
+            } else if let Some(stack) = ws.stacks.iter_mut().find(|s| s.contains(&child)) {
+                for member in stack.iter_mut() {
+                    if *member == child {
+                        *member = terminal;
+                    }
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !replaced && let Some(ws) = self.monitors[target_mon].workspaces.get_mut(ws_idx) {
+            let _ = ws.insert_tiled(terminal, usable, gap);
+            ws.set_focus(Some(terminal));
+        }
+        if let Some(entry) = self.windows.get_mut(&terminal) {
+            entry.monitor = target_mon;
+            entry.workspace = final_ws;
+            entry.mode = WindowMode::Tiling;
+        }
+        if self.is_tag_mode(target_mon) {
+            if let Some(mask) = child_tag_mask
+                && let Some(ts) = self.monitors[target_mon].tag_state.as_mut()
+            {
+                ts.window_tags.insert(terminal, mask);
+            }
+            self.sync_window_across_tags(target_mon, terminal);
+            self.sync_managed_workspaces(target_mon);
+        }
+        self.sync_focus_mru();
+        Some(terminal)
+    }
+
+    /// Releases every swallowed terminal back into its workspace alongside its child window
+    /// in deterministic order (used on clean shutdown/pause so neither terminal nor child is lost).
+    pub fn unswallow_all(&mut self) -> Vec<WindowId> {
+        let mut pairs: Vec<(WindowId, WindowId)> = self.swallowed.drain().collect();
+        pairs.sort_by_key(|&(child, term)| (child.0, term.0));
+        let mut restored = Vec::new();
+        for (child, terminal) in pairs {
+            let Some(term_win) = self.windows.get(&terminal).copied() else {
+                continue;
+            };
+            let old_mon = term_win.monitor;
+            let child_win = self.windows.get(&child).copied();
+            let (target_mon, target_ws) = child_win
+                .map(|w| (w.monitor, w.workspace))
+                .unwrap_or((term_win.monitor, term_win.workspace));
+            let target_mon = target_mon.min(self.monitors.len().saturating_sub(1));
+            let ws_idx = usize::from(target_ws.saturating_sub(1))
+                .min(self.monitors[target_mon].workspaces.len().saturating_sub(1));
+            let final_ws = (ws_idx + 1) as u8;
+            let child_tag_mask = if self.is_tag_mode(target_mon) {
+                child_win
+                    .filter(|w| w.monitor == target_mon)
+                    .and_then(|_| self.window_tags(child))
+                    .or_else(|| TagMask::single(final_ws))
+            } else {
+                None
+            };
+            if old_mon != target_mon && self.is_tag_mode(old_mon) {
+                self.remove_window_from_all_tags(old_mon, terminal);
+            }
+            let usable = self.monitors[target_mon].usable_rect;
+            let gap = self.monitors[target_mon].inner_gap_px;
+            if let Some(ws) = self.monitors[target_mon].workspaces.get_mut(ws_idx)
+                && !ws.owns_slot(terminal)
+            {
+                let _ = ws.insert_tiled(terminal, usable, gap);
+            }
+            if let Some(entry) = self.windows.get_mut(&terminal) {
+                entry.monitor = target_mon;
+                entry.workspace = final_ws;
+                entry.mode = WindowMode::Tiling;
+            }
+            if self.is_tag_mode(target_mon) {
+                if let Some(mask) = child_tag_mask
+                    && let Some(ts) = self.monitors[target_mon].tag_state.as_mut()
+                {
+                    ts.window_tags.insert(terminal, mask);
+                }
+                self.sync_window_across_tags(target_mon, terminal);
+                self.sync_managed_workspaces(target_mon);
+            }
+            restored.push(terminal);
+        }
+        self.sync_focus_mru();
+        restored
     }
 
     pub fn focus_mru(&self) -> &[WindowId] {

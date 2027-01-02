@@ -28,7 +28,8 @@ namespace MotionWM.Desktop
             "View version details, startup behavior, administrator launch, and automatic updates."
         };
         static readonly string[] Layouts = { "equal_columns", "rows", "grid", "vertical_stack", "horizontal_stack",
-            "right_main_vertical_stack", "bottom_main_horizontal_stack", "dwindle", "scrolling", "deck", "monocle" };
+            "right_main_vertical_stack", "bottom_main_horizontal_stack", "dwindle", "scrolling", "deck",
+            "center_tile", "spiral", "vertical_deck", "vertical_grid", "tgmix", "monocle" };
         static readonly string[] Styles = { "hyprland", "niri", "tags" };
         static readonly string[] Directions = { "auto", "right", "down" };
         static readonly string[] Curves = { "hyprland", "glide", "ease_out", "balanced", "smooth", "linear" };
@@ -54,7 +55,11 @@ namespace MotionWM.Desktop
             { "layout.max_workspaces_per_monitor", "Maximum number of workspaces allowed on each display (1\u201310)." },
             { "layout.persistent_empty_workspaces", "Keep empty workspaces open instead of closing them when their last window leaves." },
             { "layout.smart_gaps", "Hide inner and outer gaps when only a single tiled window is open on a workspace." },
-            { "layout.deck_tabs", "Show clickable stack tabs above the right-hand card stack in the Deck layout." },
+            { "layout.deck_tabs", "Show clickable stack tabs above the card stack in Deck and Vertical Deck layouts." },
+            { "layout.default_nmaster", "Default number of master windows in master-stack, center tile, and deck layouts (1\u20138)." },
+            { "layout.default_mfact", "Default master pane size percentage in master-stack, center tile, spiral, and deck layouts (10\u201390%)." },
+            { "layout.new_is_master", "Insert newly opened tiled windows into the master slot instead of after the focused window." },
+            { "layout.swallow_enabled", "Opt-in terminal swallowing: hide a managed terminal while it spawns a GUI child window." },
             { "scratchpad.special_mode", "Tiling layout used inside the special overlay workspace." },
             { "scratchpad.special_width", "Width of the centered special overlay workspace (% or px; default 88%)." },
             { "scratchpad.special_height", "Height of the centered special overlay workspace (% or px; default 88%)." },
@@ -616,6 +621,13 @@ namespace MotionWM.Desktop
                     }
                     Toggle("layout", "smart_gaps", "Remove gaps around a single tile", false);
                     Toggle("layout", "deck_tabs", "Show stack tabs in Deck layout", true);
+                    if (!Scrolls)
+                    {
+                        Number("layout", "default_nmaster", "Master window count", 1, 8, 1);
+                        Number("layout", "default_mfact", "Master pane size (%)", 10, 90, 50);
+                        Toggle("layout", "new_is_master", "Open new windows in master slot", false);
+                    }
+                    Toggle("layout", "swallow_enabled", "Swallow parent terminal on child launch", false);
                     Choice("scratchpad", "special_mode", "Special workspace layout", Layouts, "equal_columns");
                     OptionalSizeAmount("scratchpad", "special_width", "Special workspace width (% or px)", () => "88%");
                     OptionalSizeAmount("scratchpad", "special_height", "Special workspace height (% or px)", () => "88%");
@@ -731,10 +743,10 @@ namespace MotionWM.Desktop
                     {
                         Number("appearance", "stack_bar_height", "Stacked bar height (px)", 18, 48, 26);
                         Toggle("appearance", "stack_bar_rounded", "Round stacked bar corners", true);
-                        Swatch("appearance", "stack_bar_bg_hex", "Stacked bar background", "#0f172a");
-                        Swatch("appearance", "stack_bar_active_bg_hex", "Active tab background", "#25354d");
-                        Swatch("appearance", "stack_bar_hover_bg_hex", "Hover tab background", "#364662");
-                        Swatch("appearance", "stack_bar_text_hex", "Stacked bar text", "#ffffff");
+                        Swatch("appearance", "stack_bar_bg_hex", "Stacked bar background", "#0a0e16");
+                        Swatch("appearance", "stack_bar_active_bg_hex", "Active tab background", "#0e131d");
+                        Swatch("appearance", "stack_bar_hover_bg_hex", "Hover tab background", "#191d25");
+                        Swatch("appearance", "stack_bar_text_hex", "Stacked bar text", "#a3acbe");
                     }
                     ToggleRefresh("appearance", "shadows_enabled", "Show drop shadows beneath windows", false);
                     if (shadowsOn)
@@ -1100,11 +1112,22 @@ namespace MotionWM.Desktop
             string value = document.Get(section, key, fallback);
             if ((key == "default_mode" || key == "special_mode") && value == "columns") value = "equal_columns";
             if (Array.IndexOf(values, value) < 0 && value == "pop_in") value = "popin";
+            string[] options = values;
+            bool isEasing = key == "workspace_easing" || key == "window_easing";
+            if (isEasing && !String.IsNullOrEmpty(value) && Array.IndexOf(values, value) < 0)
+            {
+                options = new string[values.Length + 1];
+                Array.Copy(values, options, values.Length);
+                options[values.Length] = value;
+            }
             var field = new ComboBox { Name = key, DropDownStyle = ComboBoxStyle.DropDownList,
                 DrawMode = DrawMode.OwnerDrawFixed, ItemHeight = Px(23) };
-            foreach (var v in values)
-                field.Items.Add(v == "popin" ? "Pop-in" : Char.ToUpperInvariant(v[0]) + v.Substring(1).Replace('_', ' '));
-            field.SelectedIndex = Array.IndexOf(values, value);
+            foreach (var v in options)
+            {
+                bool customCurve = isEasing && Array.IndexOf(values, v) < 0;
+                field.Items.Add(customCurve ? v : (v == "popin" ? "Pop-in" : Char.ToUpperInvariant(v[0]) + v.Substring(1).Replace('_', ' ')));
+            }
+            field.SelectedIndex = Array.IndexOf(options, value);
             field.DrawItem += delegate(object sender, DrawItemEventArgs e)
             {
                 e.DrawBackground();
@@ -1115,7 +1138,7 @@ namespace MotionWM.Desktop
             };
             field.SelectedIndexChanged += delegate
             {
-                if (field.SelectedIndex >= 0) Set(section, key, Document.Quote(values[field.SelectedIndex]));
+                if (field.SelectedIndex >= 0) Set(section, key, Document.Quote(options[field.SelectedIndex]));
             };
             Row(label, field, 205, TipFor(section, key));
         }
@@ -1685,8 +1708,21 @@ namespace MotionWM.Desktop
             }
             else if (mode == "rows")
                 for (int i = 0; i < 3; i++) tile(0, i/3f, 1, 1/3f, i == 0);
-            else if (mode == "grid")
+            else if (mode == "grid" || mode == "vertical_grid" || mode == "tgmix")
                 for (int i = 0; i < 4; i++) tile((i%2)/2f, (i/2)/2f, .5f, .5f, i == 0);
+            else if (mode == "center_tile")
+            {
+                tile(0, 0, .25f, 1, false);
+                tile(.25f, 0, .5f, 1, true);
+                tile(.75f, 0, .25f, 1, false);
+            }
+            else if (mode == "spiral")
+            {
+                tile(0, 0, .5f, 1, true);
+                tile(.5f, 0, .5f, .5f, false);
+                tile(.75f, .5f, .25f, .5f, false);
+                tile(.5f, .5f, .25f, .5f, false);
+            }
             else if (mode == "deck")
             {
                 tile(0, 0, .5f, 1, true);
@@ -1703,6 +1739,24 @@ namespace MotionWM.Desktop
                     e.Graphics.DrawRectangle(edge, dx + peek, a.Y + peek, dw, dh);
                     e.Graphics.FillRectangle(mid, dx, a.Y + peek * 2, dw, dh);
                     e.Graphics.DrawRectangle(edge, dx, a.Y + peek * 2, dw, dh);
+                }
+            }
+            else if (mode == "vertical_deck")
+            {
+                tile(0, 0, 1, .5f, true);
+                int peek = Math.Max(3, Px(4));
+                float dy = a.Y + a.Height * .5f + gap / 2f;
+                float dw = a.Width - gap - peek * 2;
+                float dh = a.Height * .5f - gap - peek * 2;
+                using (var back = new SolidBrush(Color.FromArgb(45, 58, 80)))
+                using (var mid = new SolidBrush(Color.FromArgb(91, 115, 149)))
+                using (var edge = new Pen(Ink, Math.Max(1, Px(1))))
+                {
+                    e.Graphics.FillRectangle(back, a.X + peek * 2, dy, dw, dh);
+                    e.Graphics.FillRectangle(mid, a.X + peek, dy + peek, dw, dh);
+                    e.Graphics.DrawRectangle(edge, a.X + peek, dy + peek, dw, dh);
+                    e.Graphics.FillRectangle(mid, a.X, dy + peek * 2, dw, dh);
+                    e.Graphics.DrawRectangle(edge, a.X, dy + peek * 2, dw, dh);
                 }
             }
             else if (mode == "monocle")

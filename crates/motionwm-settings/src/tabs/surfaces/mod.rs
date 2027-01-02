@@ -472,6 +472,7 @@ pub fn render(
     let d_stack = drawers::stack_bars_drawer(app, t, window, cx);
     let d_alt = drawers::alt_borders_drawer(app, t, window, cx);
     let d_bars = drawers::bar_compat_drawer(app, t, window, cx);
+    let d_overview = drawers::overview_drawer(app, t, window, cx);
 
     let mut page = div()
         .flex()
@@ -503,5 +504,6 @@ pub fn render(
         .child(d_stack)
         .child(d_alt)
         .child(d_bars)
+        .child(d_overview)
         .into_any_element()
 }

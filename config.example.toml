@@ -208,6 +208,26 @@ show_minimized = true
 show_thumbnails = true
 max_visible_cards = 7
 
+[overview]
+# Live workspace overview (Win+O).
+# Optional focused window border thickness in screen logical px (0..=12).
+# When omitted, follows [appearance].border_width (1 px when border_width = 0). Set 0 to hide.
+# focused_border_width = 1
+# Padding around each workspace's visible screen area in screen logical px (0..=48).
+workspace_padding = 6
+# Border thickness around each workspace frame in screen logical px (0..=8). Set 0 to hide.
+workspace_border_width = 1
+# Color of the workspace frame border (#RRGGBB or "none").
+workspace_border_hex = "#ffffff"
+# Opacity percentage of the active workspace frame border (0..=100).
+workspace_border_opacity = 28
+# Blur the dimmed desktop wallpaper behind workspace cards.
+background_blur = true
+# Gaussian blur radius in logical px for the overview background (0..=64).
+background_blur_radius = 20
+# Show configured workspace or tag names beneath each workspace card when set.
+show_workspace_names = true
+
 [scratchpad]
 # Special overlay workspace size (% of usable display or logical px, e.g. "1200px").
 special_width = "88%"

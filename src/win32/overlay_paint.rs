@@ -22,6 +22,14 @@ pub struct JumpBadgeSprite {
     pub bgra: Vec<u8>,
 }
 
+/// Rendered workspace-name label sprite (premultiplied BGRA) for the workspace overview.
+#[derive(Clone, Debug)]
+pub struct WorkspaceLabelSprite {
+    pub width: i32,
+    pub height: i32,
+    pub bgra: Vec<u8>,
+}
+
 /// Chooses the label shown under a compact App Switcher card: app name in `Grouped` scope,
 /// or the window's individual title in flat scopes (`All`, `Monitor`, `Workspace`) so multiple
 /// windows of the same application stay distinguishable.
@@ -1882,12 +1890,138 @@ mod win_paint {
 
         panel_px
     }
+
+    /// Renders a crisp high-DPI workspace name label (with subtle readability shadow) at 1:1
+    /// screen pixels into a premultiplied BGRA sprite, clamped to `max_width_px` with ellipsis.
+    pub fn paint_workspace_label(
+        text: &str,
+        max_width_px: i32,
+        dpi: u32,
+        active: bool,
+    ) -> WorkspaceLabelSprite {
+        const MAX_LABEL_CHARS: usize = 128;
+        let sanitized: String = text
+            .chars()
+            .filter_map(|c| match c {
+                '\r' | '\n' | '\t' => Some(' '),
+                c if c.is_control() => None,
+                c => Some(c),
+            })
+            .take(MAX_LABEL_CHARS)
+            .collect();
+        let trimmed = sanitized.trim();
+        if trimmed.is_empty() || max_width_px <= 0 {
+            return WorkspaceLabelSprite {
+                width: 0,
+                height: 0,
+                bgra: Vec::new(),
+            };
+        }
+
+        let scale = dpi.max(96) as f32 / 96.0;
+        let font_px = (16.0 * scale).round().max(10.0) as i32;
+        let weight = if active {
+            FW_BOLD.0 as i32
+        } else {
+            FW_SEMIBOLD.0 as i32
+        };
+
+        let measured_w = measure_text_width_aa(trimmed, font_px, weight, FontFamily::Display);
+        let pad_x = (3.0 * scale).round() as i32;
+        let total_w = (measured_w.saturating_add(pad_x.saturating_mul(2))).clamp(1, max_width_px);
+        let total_h = ((font_px as f32 * 1.45).ceil() as i32 + (4.0 * scale).round() as i32).max(1);
+
+        let eff_pad_x = pad_x.min((total_w - 1) / 2);
+        let text_w = (total_w - eff_pad_x * 2).max(1);
+
+        let spread = (1.0 * scale).round().max(1.0) as i32;
+        let shadow_y = (1.5 * scale).round().max(1.0) as i32;
+        let top_pad = spread;
+        let bottom_pad = shadow_y.max(spread);
+        let text_h = (total_h - top_pad - bottom_pad).max(1);
+        let text_rect = Rect::new(eff_pad_x, top_pad, text_w, text_h);
+
+        let (fg_rgb, fg_opacity, shadow_alpha, halo_alpha) = if active {
+            ([248, 250, 252], 0.98, 0.48, 0.14)
+        } else {
+            ([203, 213, 225], 0.72, 0.35, 0.10)
+        };
+
+        let Some(byte_len) = (total_w as usize)
+            .checked_mul(total_h as usize)
+            .and_then(|n| n.checked_mul(4))
+        else {
+            return WorkspaceLabelSprite {
+                width: 0,
+                height: 0,
+                bgra: Vec::new(),
+            };
+        };
+        let mut bgra = vec![0u8; byte_len];
+
+        // Subtle soft halo around the glyphs keeps white text legible over bright wallpapers,
+        // paired with a slightly stronger downward drop shadow for natural depth.
+        for (ox, oy, alpha) in [
+            (-spread, 0, halo_alpha),
+            (spread, 0, halo_alpha),
+            (0, -spread, halo_alpha),
+            (0, shadow_y, shadow_alpha),
+        ] {
+            let sr = Rect::new(
+                text_rect.x + ox,
+                text_rect.y + oy,
+                text_rect.width,
+                text_rect.height,
+            );
+            draw_text_aa(
+                &mut bgra,
+                (total_w, total_h),
+                sr,
+                trimmed,
+                font_px,
+                weight,
+                FontFamily::Display,
+                [0, 0, 0],
+                alpha,
+                false,
+                true,
+            );
+        }
+
+        draw_text_aa(
+            &mut bgra,
+            (total_w, total_h),
+            text_rect,
+            trimmed,
+            font_px,
+            weight,
+            FontFamily::Display,
+            fg_rgb,
+            fg_opacity,
+            false,
+            true,
+        );
+
+        // Enforce strict premultiplied BGRA invariant (b, g, r <= a) against rounding edge cases.
+        for px in bgra.as_chunks_mut::<4>().0 {
+            let a = px[3];
+            px[0] = px[0].min(a);
+            px[1] = px[1].min(a);
+            px[2] = px[2].min(a);
+        }
+
+        WorkspaceLabelSprite {
+            width: total_w,
+            height: total_h,
+            bgra,
+        }
+    }
 }
 
 #[cfg(windows)]
 pub use win_paint::{
     paint_jump_badge, paint_switcher_backdrop, paint_switcher_selection_frame,
-    paint_switcher_surface,
+    paint_switcher_surface, paint_workspace_label,
 };
 
 #[cfg(test)]
@@ -2029,6 +2163,122 @@ mod tests {
         assert!(
             cache.revision() >= 1,
             "background icon worker should finish and bump cache revision"
+        );
+    }
+
+    #[cfg(windows)]
+    fn assert_premul_bgra(sprite: &WorkspaceLabelSprite) {
+        assert_eq!(
+            sprite.bgra.len(),
+            (sprite.width as usize) * (sprite.height as usize) * 4
+        );
+        for px in sprite.bgra.as_chunks::<4>().0 {
+            assert!(
+                px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3],
+                "non-premultiplied pixel {px:?}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn workspace_label_empty_and_invalid_max_width_return_empty_sprite() {
+        for (text, max_w) in [("", 200), ("   \t\n ", 200), ("Web", 0), ("Web", -24)] {
+            let sprite = paint_workspace_label(text, max_w, 96, true);
+            assert_eq!(sprite.width, 0, "text={text:?} max_w={max_w}");
+            assert_eq!(sprite.height, 0, "text={text:?} max_w={max_w}");
+            assert!(sprite.bgra.is_empty(), "text={text:?} max_w={max_w}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn workspace_label_renders_premultiplied_pixels_and_trims_text() {
+        let sprite = paint_workspace_label("Web", 300, 96, true);
+        let padded = paint_workspace_label("  Web  ", 300, 96, true);
+        assert!(sprite.width > 0 && sprite.width <= 300);
+        assert!(sprite.height > 0);
+        assert_premul_bgra(&sprite);
+        assert_eq!(sprite.width, padded.width);
+        assert_eq!(sprite.height, padded.height);
+        assert_eq!(sprite.bgra, padded.bgra);
+
+        let max_alpha = sprite
+            .bgra
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|px| px[3])
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_alpha >= 200,
+            "expected crisp visible glyph pixels, got max_alpha={max_alpha}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn workspace_label_clamps_long_text_to_max_width() {
+        let max_w = 88;
+        let sprite = paint_workspace_label(
+            "Extremely Long Workspace Name That Must Be Ellipsized",
+            max_w,
+            96,
+            true,
+        );
+        assert!(sprite.width > 0 && sprite.width <= max_w);
+        assert!(sprite.height > 0);
+        assert_premul_bgra(&sprite);
+        assert!(sprite.bgra.as_chunks::<4>().0.iter().any(|px| px[3] > 180));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn workspace_label_active_is_brighter_and_more_opaque_than_inactive() {
+        let active = paint_workspace_label("Web", 300, 96, true);
+        let inactive = paint_workspace_label("Web", 300, 96, false);
+        assert_premul_bgra(&active);
+        assert_premul_bgra(&inactive);
+
+        let stats = |s: &WorkspaceLabelSprite| -> (u64, u64) {
+            s.bgra
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .fold((0, 0), |(a, lum), px| {
+                    (
+                        a + u64::from(px[3]),
+                        lum + u64::from(px[0]) + u64::from(px[1]) + u64::from(px[2]),
+                    )
+                })
+        };
+        let (active_alpha, active_rgb) = stats(&active);
+        let (inactive_alpha, inactive_rgb) = stats(&inactive);
+        assert!(
+            active_alpha > inactive_alpha,
+            "active alpha ({active_alpha}) should exceed inactive ({inactive_alpha})"
+        );
+        assert!(
+            active_rgb > inactive_rgb,
+            "active brightness ({active_rgb}) should exceed inactive ({inactive_rgb})"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn workspace_label_scales_larger_at_higher_dpi() {
+        let lo = paint_workspace_label("Web", 600, 96, true);
+        let hi = paint_workspace_label("Web", 600, 192, true);
+        assert_premul_bgra(&lo);
+        assert_premul_bgra(&hi);
+        assert!(
+            hi.width > lo.width && hi.height > lo.height,
+            "expected 192 DPI ({}x{}) > 96 DPI ({}x{})",
+            hi.width,
+            hi.height,
+            lo.width,
+            lo.height
         );
     }
 }

@@ -1244,7 +1244,9 @@ impl ConfigStore {
             || a.tag_rules != b.tag_rules
             || a.workspaces != b.workspaces
             || a.auto_layouts != b.auto_layouts;
-        let surfaces = a.appearance != b.appearance || a.bar_compat != b.bar_compat;
+        let surfaces = a.appearance != b.appearance
+            || a.overview != b.overview
+            || a.bar_compat != b.bar_compat;
         let input = a.input != b.input
             || a.switcher != b.switcher
             || a.layout.focus_follows_cursor != b.layout.focus_follows_cursor
@@ -2685,5 +2687,127 @@ mode = \"columns\"
             WindowRuleAction::Tile
         ));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overview_mutations_only_mark_surfaces_dirty() {
+        let mut store = ConfigStore {
+            path: PathBuf::from("test.toml"),
+            existed_on_disk: false,
+            parse_error: None,
+            raw_original: String::new(),
+            baseline: starter_config(),
+            config: starter_config(),
+            baseline_toml: serialize_config(&starter_config()).unwrap(),
+            cached_imports: Vec::new(),
+            reset_pending: false,
+        };
+        assert_eq!(
+            store.dirty_sections(),
+            (false, false, false, false, false, false, false)
+        );
+
+        let mutations: Vec<fn(&mut MotionConfig)> = vec![
+            |c| c.overview.focused_border_width = Some(3),
+            |c| c.overview.workspace_padding = 24,
+            |c| c.overview.workspace_border_width = 2,
+            |c| c.overview.workspace_border_hex = "#4cc2ff".to_owned(),
+            |c| c.overview.workspace_border_opacity = 60,
+            |c| c.overview.background_blur = false,
+            |c| c.overview.background_blur_radius = 32,
+            |c| c.overview.show_workspace_names = false,
+        ];
+        for mutate in mutations {
+            store.revert();
+            mutate(&mut store.config);
+            assert_eq!(
+                store.dirty_sections(),
+                (false, false, true, false, false, false, false)
+            );
+        }
+    }
+
+    #[test]
+    fn patch_overview_preserves_comments_and_omits_unset_focused_border_width() {
+        let raw = "\
+# Top comment
+[overview]
+# Keep padding comment
+workspace_padding = 6 # inline pad comment
+background_blur = true
+";
+        let base: MotionConfig = toml::from_str(raw).expect("base overview config parses");
+        let empty = toml::Table::new();
+
+        let mut next = base.clone();
+        next.overview.workspace_padding = 20;
+        next.overview.workspace_border_hex = "#4cc2ff".to_owned();
+        next.overview.background_blur_radius = 28;
+        next.overview.show_workspace_names = false;
+        let patched =
+            patch_toml_with_guard(raw, &base, &next, ImportGuard::Known(&empty), true).unwrap();
+        assert!(patched.contains("# Top comment"), "patched:\n{patched}");
+        assert!(
+            patched.contains("# Keep padding comment"),
+            "patched:\n{patched}"
+        );
+        assert!(
+            patched.contains("workspace_padding = 20 # inline pad comment"),
+            "patched:\n{patched}"
+        );
+        assert!(
+            !patched.contains("focused_border_width"),
+            "focused_border_width must stay omitted while None:\n{patched}"
+        );
+        let parsed = MotionConfig::from_toml_str(&patched).expect("patched overview validates");
+        assert_eq!(parsed.overview.focused_border_width, None);
+        assert_eq!(parsed.overview.workspace_padding, 20);
+        assert_eq!(parsed.overview.workspace_border_hex, "#4cc2ff");
+        assert_eq!(parsed.overview.background_blur_radius, 28);
+        assert!(!parsed.overview.show_workspace_names);
+
+        let mut with_custom_border = next.clone();
+        with_custom_border.overview.focused_border_width = Some(4);
+        let patched2 = patch_toml_with_guard(
+            &patched,
+            &next,
+            &with_custom_border,
+            ImportGuard::Known(&empty),
+            true,
+        )
+        .unwrap();
+        assert!(
+            patched2.contains("focused_border_width = 4"),
+            "patched2:\n{patched2}"
+        );
+        assert!(
+            patched2.contains("workspace_padding = 20 # inline pad comment"),
+            "patched2:\n{patched2}"
+        );
+        let parsed2 =
+            MotionConfig::from_toml_str(&patched2).expect("custom focused border validates");
+        assert_eq!(parsed2.overview.focused_border_width, Some(4));
+
+        // Toggling custom focused border back off removes the key cleanly while preserving comments.
+        let mut back_to_auto = with_custom_border.clone();
+        back_to_auto.overview.focused_border_width = None;
+        let patched3 = patch_toml_with_guard(
+            &patched2,
+            &with_custom_border,
+            &back_to_auto,
+            ImportGuard::Known(&empty),
+            true,
+        )
+        .unwrap();
+        assert!(
+            !patched3.contains("focused_border_width"),
+            "patched3 must remove focused_border_width when reset to None:\n{patched3}"
+        );
+        assert!(
+            patched3.contains("workspace_padding = 20 # inline pad comment"),
+            "patched3:\n{patched3}"
+        );
+        let parsed3 = MotionConfig::from_toml_str(&patched3).expect("reset overview validates");
+        assert_eq!(parsed3.overview.focused_border_width, None);
     }
 }

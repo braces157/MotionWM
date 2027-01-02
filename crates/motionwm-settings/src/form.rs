@@ -168,6 +168,61 @@ pub fn hex_color_row(
     cx: &mut Context<SettingsApp>,
     on_edit: fn(&mut motionwm::config::AppearanceSection, String),
 ) -> AnyElement {
+    hex_color_row_inner(
+        app,
+        id,
+        title,
+        sub,
+        value,
+        placeholder,
+        t,
+        window,
+        cx,
+        move |this, next| on_edit(&mut this.store.config.appearance, next),
+    )
+}
+
+/// Hex color row targeting any field on `MotionConfig` (live swatch + monospace input).
+#[allow(clippy::too_many_arguments)]
+pub fn config_hex_color_row(
+    app: &mut SettingsApp,
+    id: &'static str,
+    title: &'static str,
+    sub: &'static str,
+    value: String,
+    placeholder: &'static str,
+    t: &Theme,
+    window: &Window,
+    cx: &mut Context<SettingsApp>,
+    on_edit: fn(&mut motionwm::config::MotionConfig, String),
+) -> AnyElement {
+    hex_color_row_inner(
+        app,
+        id,
+        title,
+        sub,
+        value,
+        placeholder,
+        t,
+        window,
+        cx,
+        move |this, next| on_edit(&mut this.store.config, next),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hex_color_row_inner(
+    app: &mut SettingsApp,
+    id: &'static str,
+    title: &'static str,
+    sub: &'static str,
+    value: String,
+    placeholder: &'static str,
+    t: &Theme,
+    window: &Window,
+    cx: &mut Context<SettingsApp>,
+    on_edit: impl Fn(&mut SettingsApp, String) + Clone + 'static,
+) -> AnyElement {
     let fh = app.focus_for(id, cx);
     let focused = fh.is_focused(window);
     let e_ed = cx.entity();
@@ -192,7 +247,7 @@ pub fn hex_color_row(
                 t,
                 move |next, _, cx| {
                     e_ed.update(cx, |this, cx| {
-                        on_edit(&mut this.store.config.appearance, next);
+                        on_edit(this, next);
                         cx.notify();
                     });
                 },

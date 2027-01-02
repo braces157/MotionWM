@@ -20,7 +20,7 @@ Thanks for your interest in contributing to MotionWM! Follow these rules so chan
 
 - **Always restore OS state:** Any mutation to windows, styles, borders, hooks, overlays, or Windows shell surfaces (such as the taskbar) must be cleanly reversed on normal exit (`Alt + Shift + Q` / `motionwm stop`), emergency stop, and crash recovery (`motionwm recover` via `RecoveryJournal`). Never leave user windows or shell UI stuck hidden.
 - **Keep config, Settings UI, and shortcuts in sync:**
-  - New TOML options in [src/config.rs](src/config.rs) must preserve backward compatibility (`#[serde(default)]`), be documented in [config.example.toml](config.example.toml), and use matching defaults in [desktop/ui/Settings.cs](desktop/ui/Settings.cs) (verified by `tests/settings.rs`).
+  - New TOML options in [src/config.rs](src/config.rs) must preserve backward compatibility (`#[serde(default)]`), be documented in [config.example.toml](config.example.toml), and be exposed in the GPUI Settings studio under [crates/motionwm-settings](crates/motionwm-settings). The legacy WinForms [desktop/ui/Settings.cs](desktop/ui/Settings.cs) fallback is frozen for new options; only update it when changing defaults of options it already exposes (verified by `tests/settings.rs`).
   - New default shortcuts in [src/input.rs](src/input.rs) and [src/input/bindings.rs](src/input/bindings.rs) must be added to [desktop/ui/shortcuts.txt](desktop/ui/shortcuts.txt) (verified by `the_settings_show_what_the_shortcuts_do`).
 - **Keep the animation path fast:** Do not put config parsing, file I/O, or blocking Win32 calls inside the animation frame loop.
 - **Follow Rust lints:** `unsafe_op_in_unsafe_fn` and `unused_must_use` are denied in [Cargo.toml](Cargo.toml). Keep `unsafe` blocks narrow and documented, and avoid `dbg!`, `todo!`, or `unimplemented!`.
@@ -37,6 +37,13 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 ```
 
 Note that `cargo test --locked` runs live Win32 and compositor tests that briefly spawn real windows on the active desktop; interactive capture/foreground tests skipped in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) can fail locally if elevated or overlapping windows interfere with them.
+
+If you changed anything under `crates/motionwm-settings/`, `src/config.rs`, or `desktop/ui/shortcuts.txt`, also check the GPUI Settings crate:
+
+```powershell
+cargo clippy --locked -p motionwm-settings --all-targets -- -D warnings
+cargo test --locked -p motionwm-settings
+```
 
 If you changed anything under `desktop/`, `config.example.toml`, config defaults, or shortcuts, also build and test the desktop helpers:
 

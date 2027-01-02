@@ -854,7 +854,10 @@ impl LiveSession {
         {
             self.stop_motion();
         }
-        if previous.motion != self.config.motion || previous.appearance != self.config.appearance {
+        if previous.motion != self.config.motion
+            || previous.appearance != self.config.appearance
+            || previous.overview != self.config.overview
+        {
             self.renderer
                 .reconfigure_or_switch(&self.desktop.displays, &self.config);
             sync_visible_windows(self.controller.model(), &mut self.renderer);

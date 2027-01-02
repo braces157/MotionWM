@@ -24,6 +24,19 @@ All other shortcuts work as usual, and you see what they do. **Win + Shift + 2**
 
 The overview closes when you tap Win for Start, and when an app opens or comes to the front. It needs the animations and the `hybrid` renderer. A bar can open and close it with the command `toggle-overview`. It does not open while an app that runs as administrator has the focus, unless MotionWM does too.
 
+Customize the overview appearance under `[overview]` in `config.toml` (defaults shown):
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `focused_border_width` | unset | Focused window border thickness in screen logical px (`0..=12`); follows `[appearance].border_width` (or `1` when native `0`), set `0` to hide |
+| `workspace_padding` | `6` | Visual padding around each workspace's visible screen area in screen logical px (`0..=48`) |
+| `workspace_border_width` | `1` | Frame border thickness around each workspace card in screen logical px (`0..=8`; `0` hides it) |
+| `workspace_border_hex` | `"#ffffff"` | Workspace frame border color (`#RRGGBB` or `"none"`) |
+| `workspace_border_opacity` | `28` | Active workspace frame border opacity percentage (`0..=100`) |
+| `background_blur` | `true` | Blur the dimmed desktop wallpaper behind workspace cards |
+| `background_blur_radius` | `20` | Gaussian blur standard deviation in logical px (`0..=64`) |
+| `show_workspace_names` | `true` | Show the configured workspace (`[[workspaces]]`) or tag (`[[tag_rules]]`) name beneath each card when set |
+
 ## Use the whole display
 
 **Alt + Shift + F** lets the focused app fill the display, and puts it back into its own tile. Its place and size in the layout stay reserved. A window that opens or moves there with the focus ends the fullscreen, so you see both. A dialog that opens stays above the app instead. A window you send there in the background waits behind it. Bind `toggle-fake-fullscreen` for borderless-in-tile fake fullscreen (or set `start_fake_fullscreen = true` in a rule).

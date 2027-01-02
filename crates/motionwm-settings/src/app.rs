@@ -131,6 +131,7 @@ pub struct SettingsApp {
     pub drawer_stack_bars: bool,
     pub drawer_alt_borders: bool,
     pub drawer_bar_compat: bool,
+    pub drawer_overview: bool,
     pub new_trusted_client: String,
 
     // Displays tab
@@ -333,6 +334,7 @@ impl SettingsApp {
             drawer_stack_bars: false,
             drawer_alt_borders: false,
             drawer_bar_compat: false,
+            drawer_overview: false,
             new_trusted_client: String::new(),
             displays,
             displays_live,
@@ -883,6 +885,7 @@ impl SettingsApp {
             Some("stack_bars") => self.drawer_stack_bars = true,
             Some("alt_borders") => self.drawer_alt_borders = true,
             Some("bar_compat") => self.drawer_bar_compat = true,
+            Some("overview") => self.drawer_overview = true,
             Some("gestures") => self.drawer_gestures = true,
             Some("exec_once") => self.drawer_exec_once = true,
             Some("imports") => self.drawer_imports = true,

@@ -20,6 +20,8 @@ pub(crate) mod film;
 mod launch;
 mod others;
 mod overview;
+#[cfg(test)]
+mod overview_tests;
 mod pace;
 mod planning;
 mod prepare;
@@ -34,6 +36,7 @@ mod workspace;
 pub use cache::Occasion;
 pub use cut_off::CutOff;
 pub use overview::{Board, Held, Hit, Pane};
+pub(crate) use overview::{overview_card_pad_world, overview_label_gap_world};
 
 use stage::SharedCompositorDevice;
 use std::collections::HashMap;
@@ -277,10 +280,23 @@ pub(crate) fn classify_transition_category(
 pub struct HybridCompositorConfig {
     pub gpu_surface_cache: bool,
     pub rounded_corners: bool,
+    pub border_radius_logical_px: u8,
     pub focused_border_bgra: [u8; 4],
     pub unfocused_border_bgra: [u8; 4],
     pub stacked_focused_border_bgra: [u8; 4],
     pub stacked_unfocused_border_bgra: [u8; 4],
+    /// Effective focused border width in overview in screen logical pixels (`0` = disabled).
+    pub overview_focused_border_width: u8,
+    /// Border thickness around each workspace's visible screen area in screen logical pixels.
+    pub overview_workspace_border_width: u8,
+    /// Straight BGRA color `[B, G, R, A]` for the active workspace frame border (`A == 0` disables).
+    pub overview_workspace_border_bgra: [u8; 4],
+    /// Whether to apply Gaussian blur to the overview background wallpaper.
+    pub overview_background_blur: bool,
+    /// Overview background Gaussian blur radius (standard deviation) in logical pixels.
+    pub overview_background_blur_radius: u8,
+    /// Whether to display configured workspace/tag names beneath workspace cards in overview.
+    pub overview_show_workspace_names: bool,
     /// Percent, as in the configuration.
     pub focused_opacity: u8,
     pub unfocused_opacity: u8,
@@ -294,10 +310,17 @@ impl Default for HybridCompositorConfig {
         Self {
             gpu_surface_cache: true,
             rounded_corners: true,
+            border_radius_logical_px: 8,
             focused_border_bgra: [0xF8, 0xB8, 0xCE, 0xFF], // #ceb8f8 in BGRA
             unfocused_border_bgra: [0x4F, 0x43, 0x47, 0xFF], // #47434f in BGRA
             stacked_focused_border_bgra: [0xF8, 0xB8, 0xCE, 0xFF],
             stacked_unfocused_border_bgra: [0x4F, 0x43, 0x47, 0xFF],
+            overview_focused_border_width: 1,
+            overview_workspace_border_width: 1,
+            overview_workspace_border_bgra: [0xFF, 0xFF, 0xFF, 71], // #ffffff @ 28%
+            overview_background_blur: true,
+            overview_background_blur_radius: 20,
+            overview_show_workspace_names: true,
             focused_opacity: 100,
             unfocused_opacity: 100,
             adaptive_repaint_protection: true,

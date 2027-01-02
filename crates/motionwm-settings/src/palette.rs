@@ -108,6 +108,12 @@ pub const PALETTE_INDEX: &[PaletteEntry] = &[
         open_drawer: Some("bar_compat"),
     },
     PaletteEntry {
+        title: "Workspace overview",
+        sub: "Focused border, visible screen padding, background blur, workspace names",
+        tab: Tab::Surfaces,
+        open_drawer: Some("overview"),
+    },
+    PaletteEntry {
         title: "Displays — Monitors & DPI",
         sub: "Live geometry, scaling, effective gaps",
         tab: Tab::Displays,

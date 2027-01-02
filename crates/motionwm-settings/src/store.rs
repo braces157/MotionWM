@@ -697,6 +697,11 @@ fn patch_table(
                 .filter_map(Value::as_str)
                 .map(str::to_owned)
                 .collect();
+            let orig_clears_imports = orig
+                .get(key)
+                .and_then(Item::as_value)
+                .and_then(Value::as_array)
+                .is_some_and(Array::is_empty);
             if cur_list.is_empty() {
                 let empty_val = Value::Array(Array::new());
                 if let Some(orig_val) = orig.get_mut(key).and_then(Item::as_value_mut) {
@@ -706,17 +711,20 @@ fn patch_table(
                 }
                 continue;
             }
-            if !cur_list.starts_with(&imported) {
+            let write_entries: &[String] = if cur_list.starts_with(&imported) {
+                &cur_list[imported.len()..]
+            } else if orig_clears_imports {
+                &cur_list
+            } else {
                 return Err(
                     "Entries in 'exec_once' from an imported config file must be edited or removed in that file (or clear all entries to override with exec_once = []).".to_owned(),
                 );
-            }
-            let root_only = &cur_list[imported.len()..];
-            if root_only.is_empty() {
+            };
+            if write_entries.is_empty() {
                 orig.remove(key);
             } else {
                 let mut next_arr = Array::new();
-                for entry in root_only {
+                for entry in write_entries {
                     next_arr.push(entry.as_str());
                 }
                 let next_val = Value::Array(next_arr);
@@ -1469,14 +1477,16 @@ impl ConfigStore {
         let sha256 = sha256_hex(text.as_bytes());
         let imports_changed = self.baseline.imports != self.config.imports
             || self.baseline.optional_imports != self.config.optional_imports;
-        if imports_changed {
+        if imports_changed || self.config.exec_once != report.config.exec_once {
             self.baseline = (*report.config).clone();
             self.config = (*report.config).clone();
-            self.cached_imports = load_cached_imports(
-                &self.path,
-                &self.config.imports,
-                &self.config.optional_imports,
-            );
+            if imports_changed {
+                self.cached_imports = load_cached_imports(
+                    &self.path,
+                    &self.config.imports,
+                    &self.config.optional_imports,
+                );
+            }
         } else {
             self.baseline = self.config.clone();
         }
@@ -3017,6 +3027,29 @@ mode = \"vertical_deck\"
             cleared_doc["exec_once"]
                 .as_array()
                 .is_some_and(Vec::is_empty)
+        );
+
+        // Saving a new entry after an explicit `exec_once = []` override lifts the override
+        // cleanly and reconciles the store back to the effective merged list.
+        fs::write(&root_path, &cleared).unwrap();
+        let mut cleared_store = ConfigStore::load(root_path.clone());
+        assert!(cleared_store.config.exec_once.is_empty());
+        cleared_store.config.exec_once.push("d.exe".to_owned());
+        cleared_store
+            .write_validated()
+            .expect("adding exec_once after empty override must save");
+        let saved_root: toml::Table =
+            toml::from_str(&fs::read_to_string(&root_path).unwrap()).unwrap();
+        let saved_entries: Vec<&str> = saved_root["exec_once"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(toml::Value::as_str)
+            .collect();
+        assert_eq!(saved_entries, vec!["d.exe"]);
+        assert_eq!(
+            cleared_store.config.exec_once,
+            vec!["a.exe".to_owned(), "b.exe".to_owned(), "d.exe".to_owned()]
         );
         let _ = fs::remove_dir_all(&dir);
     }

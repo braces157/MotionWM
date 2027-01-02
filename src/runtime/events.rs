@@ -399,14 +399,17 @@ impl LiveSession {
                     let Some(managed) = self.controller.model().window(win_id).copied() else {
                         return;
                     };
-                    if matches!(managed.mode, WindowMode::Fullscreen { .. })
-                        || self.controller.model().is_fake_fullscreen(win_id)
-                    {
+                    if matches!(managed.mode, WindowMode::Fullscreen { .. }) {
                         return;
                     }
+                    let is_fake_fs = self.controller.model().is_fake_fullscreen(win_id);
                     let was_fs = matches!(managed.mode, WindowMode::NativeFullscreen { .. });
                     let mon_idx = managed.monitor;
-                    let mut is_fs = is_managed_window_fullscreen(&self.controller, hwnd, mon_idx);
+                    let mut is_fs = if is_fake_fs {
+                        false
+                    } else {
+                        is_managed_window_fullscreen(&self.controller, hwnd, mon_idx)
+                    };
                     let suppressed_exit =
                         is_fs && !was_fs && self.controller.is_exiting_fullscreen(win_id);
                     if !is_fs {

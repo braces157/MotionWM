@@ -253,6 +253,61 @@ static class SettingsSmoke
             Check(bmp.PixelFormat == PixelFormat.Format32bppPArgb && bmp.GetPixel(0, 0).A == 255,
                 "unrounded bar corner (0,0) is opaque");
         }
+
+        var defaultSentinel = roundedStyle;
+        defaultSentinel.Indicator = Color.FromArgb(255, 0, 255);
+        defaultSentinel.HasExplicitIndicator = false;
+        Check(defaultSentinel.Equals(roundedStyle),
+            "BarStyle.Equals ignores Indicator when HasExplicitIndicator is false");
+
+        var explicitIndicator = defaultSentinel;
+        explicitIndicator.HasExplicitIndicator = true;
+        var differentExplicitIndicator = explicitIndicator;
+        differentExplicitIndicator.Indicator = Color.FromArgb(0, 255, 255);
+        Check(!explicitIndicator.Equals(defaultSentinel) && !explicitIndicator.Equals(differentExplicitIndicator),
+            "BarStyle.Equals compares HasExplicitIndicator and explicit Indicator ARGB");
+
+        Func<Color, bool> isMagenta = delegate(Color c)
+        {
+            return c.A > 0 && c.R > 180 && c.G < 80 && c.B > 180;
+        };
+        using (var bmp = Bars.RenderBarBitmap(1200, 34, 1.0, defaultSentinel, items, -1, true))
+        {
+            int magentaCount = 0;
+            for (int y = 0; y < bmp.Height; ++y)
+            for (int x = 0; x < bmp.Width; ++x)
+            {
+                if (isMagenta(bmp.GetPixel(x, y))) magentaCount++;
+            }
+            Check(magentaCount == 0,
+                "default bar with HasExplicitIndicator = false draws no indicator accent pixels");
+        }
+        using (var bmp = Bars.RenderBarBitmap(1200, 34, 1.0, explicitIndicator, items, -1, true))
+        {
+            int innerW = 1200 - 2;
+            int activeLeft = 1 + innerW / 3;
+            int activeRight = 1 + (2 * innerW) / 3;
+            int barH = 34 - Math.Max(3, (int)Math.Round(4.0 * 1.0));
+            int activeBottomMagenta = 0;
+            int activeUpperMagenta = 0;
+            int inactiveMagenta = 0;
+            for (int y = 0; y < bmp.Height; ++y)
+            for (int x = 0; x < bmp.Width; ++x)
+            {
+                if (!isMagenta(bmp.GetPixel(x, y))) continue;
+                if (x >= activeLeft && x < activeRight)
+                {
+                    if (y >= barH - 4 && y < barH) activeBottomMagenta++;
+                    else activeUpperMagenta++;
+                }
+                else
+                {
+                    inactiveMagenta++;
+                }
+            }
+            Check(activeBottomMagenta > 0 && activeUpperMagenta == 0 && inactiveMagenta == 0,
+                "explicit indicator draws accent pixels only along the bottom of the active tab");
+        }
     }
 
     [STAThread]

@@ -1480,13 +1480,11 @@ impl ConfigStore {
         if imports_changed || self.config.exec_once != report.config.exec_once {
             self.baseline = (*report.config).clone();
             self.config = (*report.config).clone();
-            if imports_changed {
-                self.cached_imports = load_cached_imports(
-                    &self.path,
-                    &self.config.imports,
-                    &self.config.optional_imports,
-                );
-            }
+            self.cached_imports = load_cached_imports(
+                &self.path,
+                &self.config.imports,
+                &self.config.optional_imports,
+            );
         } else {
             self.baseline = self.config.clone();
         }
@@ -3051,6 +3049,53 @@ mode = \"vertical_deck\"
             cleared_store.config.exec_once,
             vec!["a.exe".to_owned(), "b.exe".to_owned(), "d.exe".to_owned()]
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exec_once_save_refreshes_cached_imports_when_import_changed_on_disk() {
+        let dir = temp_dir("exec-once-import-refresh");
+        let extra = dir.join("extra.toml");
+        let root_path = dir.join("config.toml");
+        fs::write(&extra, "exec_once = [\"a.exe\"]\n").unwrap();
+        fs::write(&root_path, "imports = [\"extra.toml\"]\n").unwrap();
+
+        let mut store = ConfigStore::load(root_path.clone());
+        assert_eq!(store.config.exec_once, vec!["a.exe".to_owned()]);
+
+        // External edit updates extra.toml before saving a root exec_once append.
+        fs::write(&extra, "exec_once = [\"b.exe\"]\n").unwrap();
+
+        // First save adopts ["b.exe", "c.exe"] and must refresh cached_imports to ["b.exe"].
+        store.config.exec_once.push("c.exe".to_owned());
+        store
+            .write_validated()
+            .expect("first save after external import edit must succeed");
+        assert_eq!(
+            store.config.exec_once,
+            vec!["b.exe".to_owned(), "c.exe".to_owned()]
+        );
+
+        // Second save appends "d.exe" and must succeed without an imported-prefix error
+        // or duplicating "b.exe" into root config.toml.
+        store.config.exec_once.push("d.exe".to_owned());
+        store
+            .write_validated()
+            .expect("second save after cached import refresh must succeed");
+        assert_eq!(
+            store.config.exec_once,
+            vec!["b.exe".to_owned(), "c.exe".to_owned(), "d.exe".to_owned()]
+        );
+
+        let saved_root: toml::Table =
+            toml::from_str(&fs::read_to_string(&root_path).unwrap()).unwrap();
+        let saved_entries: Vec<&str> = saved_root["exec_once"]
+            .as_array()
+            .expect("exec_once array")
+            .iter()
+            .filter_map(toml::Value::as_str)
+            .collect();
+        assert_eq!(saved_entries, vec!["c.exe", "d.exe"]);
         let _ = fs::remove_dir_all(&dir);
     }
 

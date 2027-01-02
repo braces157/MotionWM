@@ -424,8 +424,10 @@ impl<B: PlatformBackend> Controller<B> {
     }
 
     pub fn has_pending_settle(&self) -> bool {
+        if self.model.is_paused() {
+            return self.misplaced.has_urgent_reveal();
+        }
         (!self.settle_queue.is_empty() || self.misplaced.is_urgent())
-            && !self.model.is_paused()
             && self.model.dragging_window().is_none()
     }
 
@@ -1325,7 +1327,7 @@ impl<B: PlatformBackend> Controller<B> {
         if !self.backend.is_window_valid(fp) || self.backend.set_cloaked(fp, false).is_ok() {
             self.recovery.record_visible(fp);
         } else {
-            self.misplaced.note(window, fp, now_ms);
+            self.misplaced.note_reveal(window, fp, now_ms);
         }
     }
 
@@ -2398,7 +2400,11 @@ impl<B: PlatformBackend> Controller<B> {
     /// Runs bounded settle verification after placement/transfer settles.
     /// Allows at most ONE correction per unchanged target (never causes a redraw loop).
     pub fn poll_settle_checks(&mut self, now_ms: u64) -> Vec<SettleAction> {
-        if self.model.is_paused() || self.model.dragging_window().is_some() {
+        if self.model.is_paused() {
+            self.poll_misplaced_reveals(now_ms);
+            return Vec::new();
+        }
+        if self.model.dragging_window().is_some() {
             return Vec::new();
         }
         self.poll_misplaced(now_ms);

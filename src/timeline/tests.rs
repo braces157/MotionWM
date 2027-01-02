@@ -1213,3 +1213,64 @@ fn bezier_reshapes_preserve_custom_curve_and_start_frame_policy() {
         }
     }
 }
+
+#[test]
+fn pose_interpolate_preserves_bezier_overshoot() {
+    let curve = Easing::bezier(0.34, 1.56, 0.64, 1.0).unwrap();
+    let y = curve.sample(0.5);
+    assert!(y > 1.0, "expected overshoot at t=0.5, got {y}");
+    let start = Pose::opaque(Rect::new(0, 0, 500, 400));
+    let end = Pose::opaque(Rect::new(1000, 0, 500, 400));
+    let pose = Pose::interpolate(start, end, y);
+    let expected_x = (1000.0 * y).round() as i32;
+    assert_eq!(pose.rect.x, expected_x);
+    assert!(pose.rect.x > 1000);
+    assert_eq!(pose.rect.width, 500);
+    assert_eq!(pose.rect.height, 400);
+    assert_eq!(pose.alpha, 255);
+}
+
+#[test]
+fn pose_interpolate_anticipation_stays_finite_and_non_empty() {
+    let start = Pose::new(Rect::new(100, 100, 400, 300), 0);
+    let end = Pose::new(Rect::new(300, 200, 800, 600), 255);
+    let pose = Pose::interpolate(start, end, -0.35);
+    assert!(pose.rect.x < start.rect.x);
+    assert!(pose.rect.y < start.rect.y);
+    assert!(pose.rect.width >= 1 && pose.rect.height >= 1);
+    assert_eq!(pose.alpha, 0);
+
+    let extreme = Pose::interpolate(start, end, -10.0);
+    assert!(extreme.rect.width >= 1 && extreme.rect.height >= 1);
+    assert_eq!(extreme.alpha, 0);
+}
+
+#[test]
+fn pose_interpolate_shrinking_overshoot_clamps_size_and_alpha() {
+    let start = Pose::new(Rect::new(0, 0, 1000, 800), 255);
+    let end = Pose::new(Rect::new(450, 350, 100, 100), 0);
+    let pose = Pose::interpolate(start, end, 2.0);
+    assert!(pose.rect.width >= 1 && pose.rect.height >= 1);
+    assert_eq!(pose.alpha, 0);
+
+    let fade_in = Pose::interpolate(end, start, 2.0);
+    assert!(fade_in.rect.width >= 1 && fade_in.rect.height >= 1);
+    assert_eq!(fade_in.alpha, 255);
+
+    let huge_pos = Pose::interpolate(start, end, 1e20);
+    assert!(huge_pos.rect.width >= 1 && huge_pos.rect.height >= 1);
+    let huge_neg = Pose::interpolate(start, end, -1e20);
+    assert!(huge_neg.rect.width >= 1 && huge_neg.rect.height >= 1);
+}
+
+#[test]
+fn pose_interpolate_boundary_and_non_finite_progress() {
+    let start = Pose::new(Rect::new(10, 20, 300, 200), 32);
+    let end = Pose::new(Rect::new(400, 500, 600, 400), 220);
+    assert_eq!(Pose::interpolate(start, end, 0.0), start);
+    assert_eq!(Pose::interpolate(start, end, -0.0), start);
+    assert_eq!(Pose::interpolate(start, end, 1.0), end);
+    assert_eq!(Pose::interpolate(start, end, f64::NAN), end);
+    assert_eq!(Pose::interpolate(start, end, f64::INFINITY), end);
+    assert_eq!(Pose::interpolate(start, end, f64::NEG_INFINITY), end);
+}

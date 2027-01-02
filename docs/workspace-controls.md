@@ -217,7 +217,7 @@ Use the commands below as binding values. On the bar WebSocket, prefix them with
 | `move --monitor 0`, `move --next-monitor`, `move --prev-monitor`, `move --monitor-direction right` | Move the focused window directly to another monitor's active workspace and follow |
 | `send --monitor 0`, `send --next-monitor`, `send --prev-monitor`, `send --monitor-direction right` | Send the focused window directly to another monitor's active workspace without following |
 | `swap-master` | Swap the focused tiled window with the master (first) slot |
-| `inc-nmaster`, `dec-nmaster`, `master --count +1|-1|N` | Increase, decrease, or set the active workspace's master window count (`1`–`8`) |
+| `inc-nmaster`, `dec-nmaster`, `master --count +1\|-1\|N` | Increase, decrease, or set the active workspace's master window count (`1`–`8`) |
 | `toggle-fake-fullscreen` | Toggle borderless-in-tile fake fullscreen for the focused window |
 | `stack --direction left`, `cycle-stack next`, `cycle-stack previous`, `unstack` | Manage a group |
 | `preselect up`, `preselect cancel` | Choose or cancel the next split |

@@ -267,6 +267,11 @@ impl Session {
             .map(|(&slot, &state)| (slot, self.named_scratchpad_names.get(&slot).cloned(), state))
             .collect();
         let fallback_pinned_from_tiling = self.pinned_from_tiling.clone();
+        let fallback_fake_fullscreen: Vec<WindowId> = self
+            .fake_fullscreen
+            .iter()
+            .filter_map(|old| ids.get(old).copied())
+            .collect();
         let fallback_focus_mru: Vec<WindowId> = self
             .focus_mru
             .iter()
@@ -361,6 +366,10 @@ impl Session {
             &fallback_named,
             &fallback_pinned_from_tiling,
         );
+        next.fake_fullscreen = fallback_fake_fullscreen
+            .into_iter()
+            .filter(|id| next.windows.contains_key(id))
+            .collect();
         next.focus_mru = fallback_focus_mru
             .into_iter()
             .filter(|id| next.windows.contains_key(id))
@@ -829,13 +838,13 @@ impl Session {
             .filter_map(|old| ids.get(&old).copied())
             .filter(|&id| next.has_pinned_state(id))
             .collect();
+        restore_swallowed_pairs(next, &self.swallowed, ids, live);
         next.fake_fullscreen = self
             .fake_fullscreen
             .into_iter()
             .filter_map(|old| ids.get(&old).copied())
             .filter(|id| next.windows.contains_key(id))
             .collect();
-        restore_swallowed_pairs(next, &self.swallowed, ids, live);
         next.focus_mru = self
             .focus_mru
             .into_iter()
@@ -918,7 +927,10 @@ impl Disconnected {
                 let Some(w) = old.window(*id) else {
                     return false;
                 };
-                if old.is_stashed_scratchpad(*id) || old.is_in_special_workspace(*id) {
+                if old.is_stashed_scratchpad(*id)
+                    || old.is_in_special_workspace(*id)
+                    || old.is_swallowed(*id)
+                {
                     return false;
                 }
                 self.fallback.get(id).is_some_and(|(key, workspace, mode)| {
@@ -1071,6 +1083,12 @@ impl Disconnected {
             &fallback_named,
             &old.pinned_from_tiling,
         );
+        next.fake_fullscreen = old
+            .fake_fullscreen
+            .iter()
+            .copied()
+            .filter(|id| next.windows.contains_key(id))
+            .collect();
         next.focus_mru = old
             .focus_mru
             .iter()
@@ -3285,5 +3303,186 @@ mod tests {
         };
         assert_eq!(width_of(WindowId(1)), custom);
         assert_eq!(width_of(WindowId(2)), custom);
+    }
+
+    #[test]
+    fn display_rebuild_and_disconnect_preserve_fake_fullscreen_for_swallowed_and_fallback_windows()
+    {
+        let mut old = WorkspaceModel::new(
+            vec![
+                spec("main", 0, 1920, 1080, 96),
+                spec("side", 1920, 1920, 1080, 96),
+            ],
+            0,
+        )
+        .unwrap();
+        let term = WindowId(1);
+        let child = WindowId(2);
+        let fallback_win = WindowId(3);
+        let main_win = WindowId(4);
+        let term_fp = HandleFingerprint { hwnd: 921, pid: 93 };
+        let child_fp = HandleFingerprint { hwnd: 922, pid: 94 };
+        let fallback_fp = HandleFingerprint { hwnd: 923, pid: 95 };
+        let main_fp = HandleFingerprint { hwnd: 924, pid: 96 };
+        old.open_window(main_win, Some(main_fp), Some(0), Some(1), None)
+            .unwrap();
+        old.open_window(term, Some(term_fp), Some(1), Some(1), None)
+            .unwrap();
+        old.open_swallowing(term, child, Some(child_fp)).unwrap();
+        old.open_window(fallback_win, Some(fallback_fp), Some(1), Some(1), None)
+            .unwrap();
+        old.set_fake_fullscreen(term, true).unwrap();
+        old.set_fake_fullscreen(fallback_win, true).unwrap();
+        assert!(old.is_fake_fullscreen(term));
+        assert!(old.is_fake_fullscreen(fallback_win));
+
+        // 1. DPI/work-area rebuild preserves fake-fullscreen on the swallowed terminal and sibling.
+        let dpi_next = WorkspaceModel::new(
+            vec![
+                spec("main", 0, 1920, 1080, 144),
+                spec("side", 1920, 1920, 1080, 144),
+            ],
+            0,
+        )
+        .unwrap();
+        let mut disc = Disconnected::default();
+        let after_dpi = disc
+            .reconcile(
+                &old,
+                &["main".to_owned(), "side".to_owned()],
+                dpi_next,
+                &["main".to_owned(), "side".to_owned()],
+            )
+            .unwrap();
+        assert!(after_dpi.is_swallowed(term));
+        assert!(after_dpi.is_fake_fullscreen(term));
+        assert!(after_dpi.is_fake_fullscreen(fallback_win));
+
+        // 2. Disconnecting the side monitor preserves fake-fullscreen for swallowed and fallback windows.
+        let single_next = WorkspaceModel::new(vec![spec("main", 0, 1920, 1080, 144)], 0).unwrap();
+        let mut after_disc = disc
+            .reconcile(
+                &after_dpi,
+                &["main".to_owned(), "side".to_owned()],
+                single_next,
+                &["main".to_owned()],
+            )
+            .unwrap();
+        assert!(after_disc.is_swallowed(term));
+        assert!(after_disc.is_fake_fullscreen(term));
+        assert!(after_disc.is_fake_fullscreen(fallback_win));
+        after_disc.close_window(Some(child)).unwrap();
+        assert!(!after_disc.is_swallowed(term));
+        assert!(after_disc.is_fake_fullscreen(term));
+
+        // 3. Session::restore preserves fake-fullscreen for windows placed via fallback when side is absent.
+        let snap = Session::capture(&old, &["main".to_owned(), "side".to_owned()], ids(&old));
+        let mut restored = WorkspaceModel::new(vec![spec("main", 0, 1920, 1080, 96)], 0).unwrap();
+        restored
+            .open_window(main_win, Some(main_fp), Some(0), Some(1), None)
+            .unwrap();
+        restored
+            .open_window(term, Some(term_fp), Some(0), Some(1), None)
+            .unwrap();
+        restored
+            .open_window(child, Some(child_fp), Some(0), Some(1), None)
+            .unwrap();
+        restored
+            .open_window(fallback_win, Some(fallback_fp), Some(0), Some(1), None)
+            .unwrap();
+        let restored_ids = ids(&restored);
+        assert!(snap.restore(
+            &mut restored,
+            &["main".to_owned()],
+            restored_ids,
+            &[],
+            &mut Disconnected::default(),
+        ));
+        assert!(restored.is_fake_fullscreen(term));
+        assert!(restored.is_fake_fullscreen(fallback_win));
+    }
+
+    #[test]
+    fn monitor_reconnect_keeps_terminal_swallowed_when_swallowed_while_disconnected() {
+        let mut old = WorkspaceModel::new(
+            vec![
+                spec("main", 0, 1920, 1080, 96),
+                spec("side", 1920, 1920, 1080, 96),
+            ],
+            0,
+        )
+        .unwrap();
+        let term = WindowId(1);
+        let mid = WindowId(2);
+        let child = WindowId(3);
+        let term_fp = HandleFingerprint { hwnd: 931, pid: 96 };
+        let mid_fp = HandleFingerprint { hwnd: 932, pid: 97 };
+        let child_fp = HandleFingerprint { hwnd: 933, pid: 98 };
+        old.open_window(term, Some(term_fp), Some(1), Some(1), None)
+            .unwrap();
+
+        let single_next = WorkspaceModel::new(vec![spec("main", 0, 1920, 1080, 96)], 0).unwrap();
+        let mut disc = Disconnected::default();
+        let mut after_disc = disc
+            .reconcile(
+                &old,
+                &["main".to_owned(), "side".to_owned()],
+                single_next,
+                &["main".to_owned()],
+            )
+            .unwrap();
+        assert_eq!(after_disc.window(term).map(|w| w.monitor), Some(0));
+
+        // Chained swallow on main while side is disconnected: child -> mid -> term.
+        after_disc.open_swallowing(term, mid, Some(mid_fp)).unwrap();
+        after_disc
+            .open_swallowing(mid, child, Some(child_fp))
+            .unwrap();
+        assert!(after_disc.is_swallowed(term));
+        assert!(after_disc.is_swallowed(mid));
+
+        // Reconnecting side must not restore term from cached screen placement or break the chain.
+        let both_next = WorkspaceModel::new(
+            vec![
+                spec("main", 0, 1920, 1080, 96),
+                spec("side", 1920, 1920, 1080, 96),
+            ],
+            0,
+        )
+        .unwrap();
+        let mut reconnected = disc
+            .reconcile(
+                &after_disc,
+                &["main".to_owned()],
+                both_next,
+                &["main".to_owned(), "side".to_owned()],
+            )
+            .unwrap();
+        assert!(reconnected.is_swallowed(term));
+        assert!(reconnected.is_swallowed(mid));
+        assert_eq!(reconnected.swallow_parent_of(child), Some(mid));
+        assert_eq!(reconnected.swallow_parent_of(mid), Some(term));
+        let vis_ids: Vec<WindowId> = visible(&reconnected)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(vis_ids, vec![child]);
+
+        reconnected.close_window(Some(child)).unwrap();
+        assert!(!reconnected.is_swallowed(mid));
+        assert!(reconnected.is_swallowed(term));
+        let vis_mid: Vec<WindowId> = visible(&reconnected)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(vis_mid, vec![mid]);
+
+        reconnected.close_window(Some(mid)).unwrap();
+        assert!(!reconnected.is_swallowed(term));
+        let vis_term: Vec<WindowId> = visible(&reconnected)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(vis_term, vec![term]);
     }
 }

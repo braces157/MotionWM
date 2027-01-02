@@ -1393,6 +1393,12 @@ impl KeyboardHookGuard {
         changed
     }
 
+    pub fn mode_epoch() -> Option<u64> {
+        let guard = KEYBOARD_STATE.lock().ok()?;
+        let state = guard.as_ref()?;
+        Some(state.router.mode_epoch())
+    }
+
     pub fn mode_snapshot() -> ((bool, Option<usize>), Option<String>) {
         let Ok(guard) = KEYBOARD_STATE.lock() else {
             return Default::default();

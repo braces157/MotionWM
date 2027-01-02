@@ -300,20 +300,28 @@ impl Pose {
 
     #[inline]
     pub fn interpolate(start: Self, end: Self, progress: f64) -> Self {
-        let p = progress.clamp(0.0, 1.0);
-        if p <= 0.0 {
-            return start;
-        }
-        if p >= 1.0 {
+        if !progress.is_finite() {
             return end;
         }
-        let lerp_i32 =
-            |a: i32, b: i32| -> i32 { (a as f64 + (b as f64 - a as f64) * p).round() as i32 };
-        let left = lerp_i32(start.rect.left(), end.rect.left());
-        let top = lerp_i32(start.rect.top(), end.rect.top());
-        let right = lerp_i32(start.rect.right(), end.rect.right());
-        let bottom = lerp_i32(start.rect.bottom(), end.rect.bottom());
-        let alpha = lerp_i32(start.alpha as i32, end.alpha as i32).clamp(0, 255) as u8;
+        if progress == 0.0 {
+            return start;
+        }
+        if progress == 1.0 {
+            return end;
+        }
+        let lerp_f64 =
+            |a: i32, b: i32| -> f64 { (a as f64 + (b as f64 - a as f64) * progress).round() };
+        let left = lerp_f64(start.rect.left(), end.rect.left())
+            .clamp(i32::MIN as f64, (i32::MAX - 1) as f64) as i32;
+        let top = lerp_f64(start.rect.top(), end.rect.top())
+            .clamp(i32::MIN as f64, (i32::MAX - 1) as f64) as i32;
+        let right = lerp_f64(start.rect.right(), end.rect.right())
+            .clamp(i32::MIN as f64, i32::MAX as f64) as i32;
+        let bottom = lerp_f64(start.rect.bottom(), end.rect.bottom())
+            .clamp(i32::MIN as f64, i32::MAX as f64) as i32;
+        let right = right.max(left.saturating_add(1));
+        let bottom = bottom.max(top.saturating_add(1));
+        let alpha = lerp_f64(start.alpha as i32, end.alpha as i32).clamp(0.0, 255.0) as u8;
         Self {
             rect: Rect::from_ltrb(left, top, right, bottom),
             alpha,

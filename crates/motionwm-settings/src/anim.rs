@@ -186,7 +186,7 @@ impl LayoutAnimState {
                 .clamp(0.0, 1.0)
         };
         let p = easing.sample(t as f64) as f32;
-        if p >= 0.999 || self.from_rects.is_empty() {
+        if t >= 1.0 || self.from_rects.is_empty() {
             return self.to_rects.clone();
         }
         let n = self.from_rects.len().max(self.to_rects.len());
@@ -205,8 +205,8 @@ impl LayoutAnimState {
             out.push((
                 lerp_f32(a.0, b.0, p),
                 lerp_f32(a.1, b.1, p),
-                lerp_f32(a.2, b.2, p),
-                lerp_f32(a.3, b.3, p),
+                lerp_f32(a.2, b.2, p).max(1.0),
+                lerp_f32(a.3, b.3, p).max(1.0),
             ));
         }
         out

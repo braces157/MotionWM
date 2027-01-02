@@ -2313,6 +2313,401 @@ fn routed_window_set_fullscreen_applies_without_taking_focus() {
         model.window(WindowId(3)).map(|w| w.mode),
         Some(motionwm::model::WindowMode::Fullscreen { .. })
     ));
+    assert_eq!(
+        model.focused_window(),
+        Some(WindowId(3)),
+        "active-workspace fullscreen must own focus so an occluded tile is never left focused"
+    );
+}
+
+#[test]
+fn active_workspace_set_fullscreen_preserves_focused_pinned_float() {
+    let mut model = WorkspaceModel::new(vec![monitor("main", 1200, 800, 10, 10)], 0).unwrap();
+    let w1 = WindowId(1);
+    let w2 = WindowId(2);
+    let w3 = WindowId(3);
+
+    model.open_window(w1, None, Some(0), Some(1), None).unwrap();
+    model
+        .open_window(
+            w2,
+            None,
+            Some(0),
+            Some(1),
+            Some(Rect::new(100, 100, 300, 200)),
+        )
+        .unwrap();
+    CommandDispatcher::dispatch(&mut model, ManagerCommand::TogglePin, 1).unwrap();
+    assert!(model.is_pinned(w2));
+    assert_eq!(model.focused_window(), Some(w2));
+
+    model.open_window(w3, None, Some(0), Some(1), None).unwrap();
+    model.focus_window(w2).unwrap();
+    assert_eq!(model.focused_window(), Some(w2));
+
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::SetFullscreen {
+            window: w3,
+            active: true,
+        },
+        2,
+    )
+    .unwrap();
+
+    assert!(matches!(
+        model.window(w3).map(|w| w.mode),
+        Some(motionwm::model::WindowMode::Fullscreen { .. })
+    ));
+    assert_eq!(
+        model.focused_window(),
+        Some(w2),
+        "pinned float visible above fullscreen must keep focus"
+    );
+    let visible: Vec<WindowId> = placements(&model).into_iter().map(|p| p.window).collect();
+    assert!(visible.contains(&w2));
+    assert!(visible.contains(&w3));
+    assert!(!visible.contains(&w1));
+}
+
+#[test]
+fn open_swallowing_clears_special_workspace_focus() {
+    let mut model = single_monitor_mode(LayoutMode::EqualColumns, 0);
+    let terminal = WindowId(1);
+    let special = WindowId(2);
+    let child = WindowId(3);
+
+    model
+        .open_window(terminal, None, Some(0), Some(1), None)
+        .unwrap();
+    model
+        .open_window(special, None, Some(0), Some(1), None)
+        .unwrap();
+    CommandDispatcher::dispatch(&mut model, ManagerCommand::MoveToSpecialWorkspace, 1).unwrap();
+    CommandDispatcher::dispatch(&mut model, ManagerCommand::ToggleSpecialWorkspace, 2).unwrap();
+    assert!(model.is_special_focused());
+    assert_eq!(model.focused_window(), Some(special));
+
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::OpenSwallowing {
+            terminal,
+            window: child,
+            handle: HandleFingerprint { hwnd: 303, pid: 33 },
+        },
+        3,
+    )
+    .unwrap();
+
+    assert!(!model.is_special_focused());
+    assert_eq!(model.focused_window(), Some(child));
+    assert_eq!(model.focus_mru().first(), Some(&child));
+    assert!(model.is_swallowed(terminal));
+    assert_eq!(model.swallow_parent_of(child), Some(terminal));
+    assert!(placements(&model).iter().any(|p| p.window == child));
+}
+
+#[test]
+fn open_swallowing_exits_existing_fullscreen_on_target_workspace() {
+    let mut model = single_monitor_mode(LayoutMode::EqualColumns, 0);
+    let terminal = WindowId(1);
+    let fs_win = WindowId(2);
+    let child = WindowId(3);
+
+    model
+        .open_window(terminal, None, Some(0), Some(1), None)
+        .unwrap();
+    model
+        .open_window(fs_win, None, Some(0), Some(1), None)
+        .unwrap();
+    CommandDispatcher::dispatch(&mut model, ManagerCommand::ToggleFullscreen, 1).unwrap();
+    assert!(matches!(
+        model.window(fs_win).map(|w| w.mode),
+        Some(motionwm::model::WindowMode::Fullscreen { .. })
+    ));
+    assert_eq!(
+        placements(&model)
+            .into_iter()
+            .map(|p| p.window)
+            .collect::<Vec<_>>(),
+        vec![fs_win]
+    );
+
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::OpenSwallowing {
+            terminal,
+            window: child,
+            handle: HandleFingerprint { hwnd: 303, pid: 33 },
+        },
+        2,
+    )
+    .unwrap();
+
+    assert_eq!(
+        model.window(fs_win).map(|w| w.mode),
+        Some(motionwm::model::WindowMode::Tiling)
+    );
+    assert!(model.is_swallowed(terminal));
+    assert_eq!(model.swallow_parent_of(child), Some(terminal));
+    assert_eq!(model.focused_window(), Some(child));
+    let visible: Vec<WindowId> = placements(&model).into_iter().map(|p| p.window).collect();
+    assert!(visible.contains(&child));
+    assert!(visible.contains(&fs_win));
+    assert!(!visible.contains(&terminal));
+}
+
+#[test]
+fn unswallow_restores_terminal_into_special_workspace_when_child_moved_there() {
+    // 1. Standard workspace mode.
+    let mut model = single_monitor_mode(LayoutMode::EqualColumns, 0);
+    let terminal = WindowId(1);
+    let child = WindowId(2);
+
+    model
+        .open_window(terminal, None, Some(0), Some(1), None)
+        .unwrap();
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::OpenSwallowing {
+            terminal,
+            window: child,
+            handle: HandleFingerprint { hwnd: 202, pid: 22 },
+        },
+        1,
+    )
+    .unwrap();
+    CommandDispatcher::dispatch(&mut model, ManagerCommand::MoveToSpecialWorkspace, 2).unwrap();
+    CommandDispatcher::dispatch(&mut model, ManagerCommand::ToggleSpecialWorkspace, 3).unwrap();
+    assert!(model.is_in_special_workspace(child));
+    assert!(model.is_special_focused());
+    assert!(placements(&model).iter().any(|p| p.window == child));
+
+    CommandDispatcher::dispatch(
+        &mut model,
+        ManagerCommand::CloseWindow {
+            window: Some(child),
+        },
+        4,
+    )
+    .unwrap();
+
+    assert!(!model.is_swallowed(terminal));
+    assert!(model.is_in_special_workspace(terminal));
+    assert!(model.is_special_focused());
+    assert_eq!(model.focused_window(), Some(terminal));
+    assert_eq!(
+        placements(&model)
+            .iter()
+            .filter(|p| p.window == terminal)
+            .count(),
+        1
+    );
+    let area = model.special_area(0);
+    let term_rect = tile(&model, terminal.0);
+    assert!(
+        term_rect.left() >= area.left()
+            && term_rect.top() >= area.top()
+            && term_rect.right() <= area.right()
+            && term_rect.bottom() <= area.bottom(),
+        "restored terminal should be placed inside special area {area:?}, got {term_rect:?}"
+    );
+    CommandDispatcher::dispatch(&mut model, ManagerCommand::ToggleSpecialWorkspace, 5).unwrap();
+    assert!(
+        !placements(&model).iter().any(|p| p.window == terminal),
+        "terminal must not be duplicated onto the normal workspace"
+    );
+
+    // 2. Tag-mode variant: no stale normal-tag entry may leak onto the restored terminal.
+    let cfg = MotionConfig::from_toml_str(
+        r#"
+        [layout]
+        style = "tags"
+        default_mode = "equal_columns"
+        "#,
+    )
+    .unwrap();
+    let mut tag_model = WorkspaceModel::new(vec![monitor("m0", 1200, 800, 0, 0)], 0).unwrap();
+    tag_model.follow_config(None, &cfg, false);
+
+    tag_model
+        .open_window(terminal, None, Some(0), Some(1), None)
+        .unwrap();
+    assert_eq!(
+        tag_model.window_tags(terminal).map(|m| m.to_vec()),
+        Some(vec![1])
+    );
+    CommandDispatcher::dispatch(
+        &mut tag_model,
+        ManagerCommand::OpenSwallowing {
+            terminal,
+            window: child,
+            handle: HandleFingerprint { hwnd: 203, pid: 23 },
+        },
+        1,
+    )
+    .unwrap();
+    CommandDispatcher::dispatch(&mut tag_model, ManagerCommand::MoveToSpecialWorkspace, 2).unwrap();
+    CommandDispatcher::dispatch(&mut tag_model, ManagerCommand::ToggleSpecialWorkspace, 3).unwrap();
+    assert!(tag_model.is_in_special_workspace(child));
+    assert!(tag_model.is_special_focused());
+
+    CommandDispatcher::dispatch(
+        &mut tag_model,
+        ManagerCommand::CloseWindow {
+            window: Some(child),
+        },
+        4,
+    )
+    .unwrap();
+
+    assert!(!tag_model.is_swallowed(terminal));
+    assert!(tag_model.is_in_special_workspace(terminal));
+    assert_eq!(
+        tag_model.window_tags(terminal),
+        None,
+        "terminal restored into special workspace must not retain stale normal tags"
+    );
+    assert_eq!(
+        placements(&tag_model)
+            .iter()
+            .filter(|p| p.window == terminal)
+            .count(),
+        1
+    );
+    CommandDispatcher::dispatch(&mut tag_model, ManagerCommand::ToggleSpecialWorkspace, 5).unwrap();
+    assert!(
+        !placements(&tag_model).iter().any(|p| p.window == terminal),
+        "tag-mode terminal must not be duplicated onto normal tag 1"
+    );
+}
+
+#[test]
+fn scroller_proportion_and_unswallow_fallback_preserve_tiled_width() {
+    // (a) set_initial_column_share in a non-scrolling layout uses basis points (3_500 = 35%)
+    // and must survive both moving to a scrolling workspace and switching to Scrolling.
+    let mut model = WorkspaceModel::new(vec![monitor("m0", 1000, 800, 0, 0)], 0).unwrap();
+    model
+        .set_workspace_layout_mode(0, 1, LayoutMode::VerticalStack)
+        .unwrap();
+    model
+        .open_window(WindowId(1), None, Some(0), Some(1), None)
+        .unwrap();
+    model.set_initial_column_share(WindowId(1), 3_500);
+
+    model
+        .set_workspace_layout_mode(0, 2, LayoutMode::Scrolling)
+        .unwrap();
+    model
+        .open_window(WindowId(2), None, Some(0), Some(2), None)
+        .unwrap();
+    model
+        .move_and_follow(Some(WindowId(1)), Some(0), 2)
+        .unwrap();
+    assert_eq!(
+        tile(&model, 1).width,
+        350,
+        "moving from VerticalStack to Scrolling must preserve set_initial_column_share"
+    );
+
+    model
+        .set_workspace_layout_mode(0, 3, LayoutMode::VerticalStack)
+        .unwrap();
+    model
+        .open_window(WindowId(3), None, Some(0), Some(3), None)
+        .unwrap();
+    model.set_initial_column_share(WindowId(3), 3_500);
+    model
+        .open_window(WindowId(4), None, Some(0), Some(3), None)
+        .unwrap();
+    model
+        .set_workspace_layout_mode(0, 3, LayoutMode::Scrolling)
+        .unwrap();
+    model.focus_window(WindowId(3)).unwrap();
+    assert_eq!(
+        tile(&model, 3).width,
+        350,
+        "switching VerticalStack to Scrolling must reflect set_initial_column_share"
+    );
+
+    // (b) unswallow_for_child's !replaced fallback (child floated before close) and unswallow_all
+    // must preserve a terminal's resized 70% column width in Scrolling mode.
+    let mut scroll = WorkspaceModel::new(vec![monitor("m0", 1000, 800, 0, 0)], 0).unwrap();
+    scroll
+        .set_workspace_layout_mode(0, 1, LayoutMode::Scrolling)
+        .unwrap();
+    let terminal = WindowId(10);
+    let neighbor = WindowId(11);
+    let child1 = WindowId(12);
+    let child2 = WindowId(13);
+
+    scroll
+        .open_window(terminal, None, Some(0), Some(1), None)
+        .unwrap();
+    scroll
+        .open_window(neighbor, None, Some(0), Some(1), None)
+        .unwrap();
+    scroll.focus_window(terminal).unwrap();
+    CommandDispatcher::dispatch(
+        &mut scroll,
+        ManagerCommand::Column(motionwm::model::ColumnChange::Width(70)),
+        1,
+    )
+    .unwrap();
+    assert_eq!(tile(&scroll, terminal.0).width, 700);
+
+    CommandDispatcher::dispatch(
+        &mut scroll,
+        ManagerCommand::OpenSwallowing {
+            terminal,
+            window: child1,
+            handle: HandleFingerprint { hwnd: 120, pid: 12 },
+        },
+        2,
+    )
+    .unwrap();
+    assert!(scroll.is_swallowed(terminal));
+    assert_eq!(tile(&scroll, child1.0).width, 700);
+
+    CommandDispatcher::dispatch(&mut scroll, ManagerCommand::ToggleFloating, 3).unwrap();
+    CommandDispatcher::dispatch(
+        &mut scroll,
+        ManagerCommand::CloseWindow {
+            window: Some(child1),
+        },
+        4,
+    )
+    .unwrap();
+    assert!(!scroll.is_swallowed(terminal));
+    scroll.focus_window(terminal).unwrap();
+    assert_eq!(
+        tile(&scroll, terminal.0).width,
+        700,
+        "unswallow_for_child fallback must preserve terminal tiled_width"
+    );
+
+    CommandDispatcher::dispatch(
+        &mut scroll,
+        ManagerCommand::OpenSwallowing {
+            terminal,
+            window: child2,
+            handle: HandleFingerprint { hwnd: 130, pid: 13 },
+        },
+        5,
+    )
+    .unwrap();
+    assert!(scroll.is_swallowed(terminal));
+    assert_eq!(tile(&scroll, child2.0).width, 700);
+
+    let restored = scroll.unswallow_all();
+    assert_eq!(restored, vec![terminal]);
+    assert!(!scroll.is_swallowed(terminal));
+    scroll.focus_window(terminal).unwrap();
+    assert_eq!(
+        tile(&scroll, terminal.0).width,
+        700,
+        "unswallow_all must preserve terminal tiled_width"
+    );
 }
 
 #[cfg(windows)]

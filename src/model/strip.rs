@@ -931,10 +931,16 @@ impl AuthoritativeWorkspace {
         };
     }
 
-    pub(super) fn set_tile_column_share(&mut self, id: WindowId, share: u16) {
+    pub(super) fn set_tile_column_share(
+        &mut self,
+        windows: &mut Windows,
+        id: WindowId,
+        share: u16,
+    ) {
         if let Some(idx) = self.index_of(id) {
             let head = self.column_of(idx).start;
             self.set_share(head, i32::from(share));
+            self.sync_column_width(windows, head);
         }
     }
 

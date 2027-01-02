@@ -663,6 +663,9 @@ pub(super) fn discover_windows(
             if rule_effects.start_fake_fullscreen {
                 let _ = controller.model_mut().set_fake_fullscreen(win_id, true);
             }
+            if rule_effects.start_fullscreen && !already_fullscreen {
+                let _ = controller.model_mut().set_window_fullscreen(win_id, true);
+            }
             controller.set_window_motion_override(
                 win_id,
                 rule_effects.animation_style,

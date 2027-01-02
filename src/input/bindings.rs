@@ -20,6 +20,16 @@ impl ModeChange {
     fn unconditional(mode: Mode) -> Self {
         Self { epoch: None, mode }
     }
+
+    pub(super) fn epoch(&self) -> Option<u64> {
+        self.epoch
+    }
+
+    pub fn with_epoch_if_none(&mut self, epoch: u64) {
+        if self.epoch.is_none() {
+            self.epoch = Some(epoch);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -417,6 +427,10 @@ impl HotkeyRouter {
         if epoch_ok && mode_valid {
             self.change_mode(change.mode);
         }
+    }
+
+    pub fn mode_epoch(&self) -> u64 {
+        self.mode_epoch
     }
 
     pub fn mode_name(&self) -> Option<&str> {
@@ -1010,5 +1024,67 @@ mod tests {
         };
         router.finish_mode(back);
         assert_eq!(router.mode_name(), None);
+    }
+
+    #[test]
+    fn gesture_mode_change_stamped_with_mode_epoch_respects_escape_and_other_mode_changes() {
+        let cfg = MotionConfig::from_toml_str(
+            r#"
+            [modes.tools]
+            "j" = "cycle-stack next"
+            [modes.tabs]
+            "j" = "cycle-stack previous"
+        "#,
+        )
+        .unwrap();
+        let compiled = Bindings::compile(&cfg).unwrap();
+        let tools_idx = compiled
+            .names
+            .iter()
+            .position(|name| name == "tools")
+            .expect("tools mode index");
+        let make_gesture = || {
+            compiled
+                .compile_action("launch wt.exe; mode tabs", &cfg)
+                .expect("gesture launch + mode action compiles")
+        };
+        let finish_from = |input: KeyboardInput| -> ModeChange {
+            let actions: Vec<_> = input.dispatch_for_test(|_, _| true).collect();
+            assert_eq!(actions.len(), 1);
+            let InputAction::FinishMode(change) = actions[0] else {
+                panic!("expected trailing FinishMode, got {:?}", actions[0]);
+            };
+            change
+        };
+
+        // 1. Escape bumping mode_epoch prevents a delayed gesture from entering tabs.
+        let mut router = HotkeyRouter::default();
+        router.configure(&cfg).unwrap();
+        router.change_mode(Mode::Custom(Some(tools_idx)));
+        let mut gesture = make_gesture();
+        assert!(gesture.needs_mode_epoch());
+        let initial_epoch = router.mode_epoch();
+        gesture.stamp_mode_epoch_if_none(initial_epoch);
+        assert!(!gesture.needs_mode_epoch());
+        // Re-stamping must preserve the first captured epoch.
+        gesture.stamp_mode_epoch_if_none(initial_epoch.wrapping_add(99));
+        assert_eq!(key(&mut router, vk::ESCAPE, true), InputAction::Consume);
+        assert_eq!(router.mode_name(), None);
+        router.finish_mode(finish_from(gesture));
+        assert_eq!(router.mode_name(), None);
+
+        // 2. Another mode change bumping mode_epoch also rejects the stale gesture.
+        let mut gesture = make_gesture();
+        gesture.stamp_mode_epoch_if_none(router.mode_epoch());
+        router.change_mode(Mode::Resize);
+        assert_eq!(router.mode_name(), Some("resize"));
+        router.finish_mode(finish_from(gesture));
+        assert_eq!(router.mode_name(), Some("resize"));
+
+        // 3. When mode_epoch is unchanged, the stamped gesture enters tabs.
+        let mut gesture = make_gesture();
+        gesture.stamp_mode_epoch_if_none(router.mode_epoch());
+        router.finish_mode(finish_from(gesture));
+        assert_eq!(router.mode_name(), Some("tabs"));
     }
 }

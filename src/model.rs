@@ -395,15 +395,6 @@ impl AuthoritativeWorkspace {
         Some(out)
     }
 
-    fn insert_tiled(
-        &mut self,
-        id: WindowId,
-        usable: Rect,
-        inner_gap: i32,
-    ) -> Result<(), ModelError> {
-        self.insert_tiled_with_options(id, usable, inner_gap, ColumnWidth::default(), false)
-    }
-
     fn insert_tiled_with_width(
         &mut self,
         id: WindowId,
@@ -1313,7 +1304,7 @@ impl WorkspaceModel {
         let Some(ws) = mon.workspaces.get_mut(ws_idx) else {
             return;
         };
-        ws.set_tile_column_share(id, share);
+        ws.set_tile_column_share(&mut self.windows, id, share);
     }
 
     /// True if `id` is currently hidden because a child GUI window swallowed it.
@@ -1344,6 +1335,7 @@ impl WorkspaceModel {
         if !ws.tiling_contains(terminal) {
             return;
         }
+        ws.record_sole_tile_width(&mut self.windows, terminal);
         ws.replace_slot(terminal, child);
         if let Some(stack) = ws.stacks.iter_mut().find(|s| s.contains(&terminal)) {
             for member in stack.iter_mut() {
@@ -1428,6 +1420,16 @@ impl WorkspaceModel {
                 None,
             );
         }
+        if is_tag_mode {
+            if self.monitors[term_win.monitor].active_workspace != target_ws_idx
+                && let Some(mask) = TagMask::single(target_ws_num)
+            {
+                self.apply_tag_view(term_win.monitor, mask, target_ws_num, true)?;
+            }
+        } else {
+            self.activate_workspace(term_win.monitor, target_ws_idx);
+        }
+        self.leave_fullscreen(term_win.monitor, target_ws_idx)?;
         self.windows.insert(
             child,
             ManagedWindow {
@@ -1440,16 +1442,8 @@ impl WorkspaceModel {
                 tiled_width: ColumnWidth::default(),
             },
         );
+        self.scratchpad.special.focused = false;
         self.focused_monitor = term_win.monitor;
-        if is_tag_mode {
-            if self.monitors[term_win.monitor].active_workspace != target_ws_idx
-                && let Some(mask) = TagMask::single(target_ws_num)
-            {
-                let _ = self.apply_tag_view(term_win.monitor, mask, target_ws_num, true);
-            }
-        } else {
-            self.activate_workspace(term_win.monitor, target_ws_idx);
-        }
         let effective_term = ManagedWindow {
             workspace: target_ws_num,
             ..term_win
@@ -1496,6 +1490,7 @@ impl WorkspaceModel {
         {
             return Ok(());
         }
+        self.leave_fullscreen(term_win.monitor, term_ws_idx)?;
         // Remove child from wherever it was opened first, then put it directly into terminal's slot.
         let child_mon = child_win.monitor;
         let child_ws_idx = usize::from(child_win.workspace.saturating_sub(1));
@@ -1506,11 +1501,17 @@ impl WorkspaceModel {
             .get_mut(child_mon)
             .and_then(|m| m.workspaces.get_mut(child_ws_idx))
         {
+            ws.record_sole_tile_width(&mut self.windows, child);
             ws.remove_tiled(child);
             ws.floating.retain(|&w| w != child);
             ws.forget_fullscreen(child);
         }
 
+        if self.focused_monitor == term_win.monitor
+            && self.monitors[term_win.monitor].active_workspace == term_ws_idx
+        {
+            self.scratchpad.special.focused = false;
+        }
         self.replace_terminal_with_child(terminal, child, term_win);
         Ok(())
     }
@@ -1522,6 +1523,61 @@ impl WorkspaceModel {
         let term_win = self.windows.get(&terminal).copied()?;
         let old_mon = term_win.monitor;
         let child_win = self.windows.get(&child).copied();
+        let in_special = self.scratchpad.is_in_special(child);
+        if in_special {
+            let child_mon = child_win.map_or(old_mon, |w| w.monitor);
+            let child_ws = child_win.map_or(term_win.workspace, |w| w.workspace);
+            let target_mon = self
+                .scratchpad
+                .special
+                .open_on
+                .unwrap_or(child_mon)
+                .min(self.monitors.len().saturating_sub(1));
+            let final_ws = if self.scratchpad.special.open_on.is_some() {
+                (self.monitors[target_mon].active_workspace + 1) as u8
+            } else {
+                child_ws
+            };
+            if self.is_tag_mode(old_mon) {
+                self.remove_window_from_all_tags(old_mon, terminal);
+            }
+            let special_area = self.special_area(target_mon);
+            let gap = self.monitors[target_mon].inner_gap_px;
+            let ws = &mut self.scratchpad.special.workspace;
+            let replaced = if ws.tiling_contains(child) {
+                ws.replace_slot(child, terminal);
+                if let Some(stack) = ws.stacks.iter_mut().find(|s| s.contains(&child)) {
+                    for member in stack.iter_mut() {
+                        if *member == child {
+                            *member = terminal;
+                        }
+                    }
+                }
+                ws.set_focus(Some(terminal));
+                true
+            } else if let Some(stack) = ws.stacks.iter_mut().find(|s| s.contains(&child)) {
+                for member in stack.iter_mut() {
+                    if *member == child {
+                        *member = terminal;
+                    }
+                }
+                true
+            } else {
+                false
+            };
+            if !replaced {
+                let _ =
+                    ws.insert_tiled_with_width(terminal, special_area, gap, term_win.tiled_width);
+                ws.set_focus(Some(terminal));
+            }
+            if let Some(entry) = self.windows.get_mut(&terminal) {
+                entry.monitor = target_mon;
+                entry.workspace = final_ws;
+                entry.mode = WindowMode::Tiling;
+            }
+            self.sync_focus_mru();
+            return Some(terminal);
+        }
         let (target_mon, target_ws) = child_win
             .map(|w| (w.monitor, w.workspace))
             .unwrap_or((term_win.monitor, term_win.workspace));
@@ -1569,7 +1625,7 @@ impl WorkspaceModel {
             false
         };
         if !replaced && let Some(ws) = self.monitors[target_mon].workspaces.get_mut(ws_idx) {
-            let _ = ws.insert_tiled(terminal, usable, gap);
+            let _ = ws.insert_tiled_with_width(terminal, usable, gap, term_win.tiled_width);
             ws.set_focus(Some(terminal));
         }
         if let Some(entry) = self.windows.get_mut(&terminal) {
@@ -1602,6 +1658,42 @@ impl WorkspaceModel {
             };
             let old_mon = term_win.monitor;
             let child_win = self.windows.get(&child).copied();
+            if self.scratchpad.is_in_special(child) {
+                let child_mon = child_win.map_or(old_mon, |w| w.monitor);
+                let child_ws = child_win.map_or(term_win.workspace, |w| w.workspace);
+                let target_mon = self
+                    .scratchpad
+                    .special
+                    .open_on
+                    .unwrap_or(child_mon)
+                    .min(self.monitors.len().saturating_sub(1));
+                let final_ws = if self.scratchpad.special.open_on.is_some() {
+                    (self.monitors[target_mon].active_workspace + 1) as u8
+                } else {
+                    child_ws
+                };
+                if self.is_tag_mode(old_mon) {
+                    self.remove_window_from_all_tags(old_mon, terminal);
+                }
+                let special_area = self.special_area(target_mon);
+                let gap = self.monitors[target_mon].inner_gap_px;
+                let ws = &mut self.scratchpad.special.workspace;
+                if !ws.owns_slot(terminal) {
+                    let _ = ws.insert_tiled_with_width(
+                        terminal,
+                        special_area,
+                        gap,
+                        term_win.tiled_width,
+                    );
+                }
+                if let Some(entry) = self.windows.get_mut(&terminal) {
+                    entry.monitor = target_mon;
+                    entry.workspace = final_ws;
+                    entry.mode = WindowMode::Tiling;
+                }
+                restored.push(terminal);
+                continue;
+            }
             let (target_mon, target_ws) = child_win
                 .map(|w| (w.monitor, w.workspace))
                 .unwrap_or((term_win.monitor, term_win.workspace));
@@ -1625,7 +1717,7 @@ impl WorkspaceModel {
             if let Some(ws) = self.monitors[target_mon].workspaces.get_mut(ws_idx)
                 && !ws.owns_slot(terminal)
             {
-                let _ = ws.insert_tiled(terminal, usable, gap);
+                let _ = ws.insert_tiled_with_width(terminal, usable, gap, term_win.tiled_width);
             }
             if let Some(entry) = self.windows.get_mut(&terminal) {
                 entry.monitor = target_mon;

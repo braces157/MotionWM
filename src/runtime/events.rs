@@ -781,7 +781,16 @@ impl LiveSession {
                             }
                             self.sync_border_overlays();
                         }
-                        if rule_effects.start_fullscreen {
+                        let mut visible_now = Vec::new();
+                        self.controller
+                            .model()
+                            .collect_visible_placements(&mut visible_now);
+                        let is_visible_now = visible_now.iter().any(|p| p.window == win_id);
+                        if rule_effects.start_fullscreen
+                            && !(rule_effects.silent
+                                && is_visible_now
+                                && self.controller.model().focused_window() != Some(win_id))
+                        {
                             self.execute_and_animate(
                                 ManagerCommand::SetFullscreen {
                                     window: win_id,
@@ -791,11 +800,15 @@ impl LiveSession {
                             );
                         }
                         if rule_effects.silent {
-                            let mut visible_now = Vec::new();
-                            self.controller
-                                .model()
-                                .collect_visible_placements(&mut visible_now);
-                            let is_visible_now = visible_now.iter().any(|p| p.window == win_id);
+                            let is_visible_now = if rule_effects.start_fullscreen {
+                                visible_now.clear();
+                                self.controller
+                                    .model()
+                                    .collect_visible_placements(&mut visible_now);
+                                visible_now.iter().any(|p| p.window == win_id)
+                            } else {
+                                is_visible_now
+                            };
                             if (!is_visible_now
                                 || self.controller.model().focused_window() != Some(win_id))
                                 && self.controller.backend().foreground_hwnd() == Some(hwnd)
@@ -835,9 +848,13 @@ impl LiveSession {
         }
     }
 
-    fn prepare_scratchpad_toggle(&mut self, slot: u16, now_ms: u64) -> Option<ManagerCommand> {
+    fn prepare_scratchpad_toggle(
+        &mut self,
+        slot: u16,
+        now_ms: u64,
+    ) -> Result<Option<ManagerCommand>, String> {
         if self.controller.model().is_paused() {
-            return None;
+            return Ok(None);
         }
         if let Some(bound) = self.controller.model().scratchpad_window(slot) {
             if let Some(rule) = self.config.scratchpads.get(usize::from(slot)) {
@@ -854,11 +871,13 @@ impl LiveSession {
                     use windows::Win32::UI::WindowsAndMessaging::{SW_RESTORE, ShowWindowAsync};
                     let _ = unsafe { ShowWindowAsync(HWND(fp.hwnd as *mut _), SW_RESTORE) };
                 }
-                return None;
+                return Ok(None);
             }
-            return Some(ManagerCommand::ToggleScratchpad { slot: Some(slot) });
+            return Ok(Some(ManagerCommand::ToggleScratchpad { slot: Some(slot) }));
         }
-        let rule = self.config.scratchpads.get(usize::from(slot))?;
+        let Some(rule) = self.config.scratchpads.get(usize::from(slot)) else {
+            return Ok(None);
+        };
         let mut minimized_match = None;
         for meta in self.windows.by_hwnd.values() {
             if !rule.matches(&meta.identity()) {
@@ -875,11 +894,11 @@ impl LiveSession {
                 _ => {
                     self.pending_scratchpads
                         .retain(|(name, _)| !name.eq_ignore_ascii_case(&rule.name));
-                    return Some(ManagerCommand::BindScratchpad {
+                    return Ok(Some(ManagerCommand::BindScratchpad {
                         slot,
                         window: meta.window_id,
                         show: true,
-                    });
+                    }));
                 }
             }
         }
@@ -889,7 +908,7 @@ impl LiveSession {
                 use windows::Win32::UI::WindowsAndMessaging::{SW_RESTORE, ShowWindowAsync};
                 let _ = unsafe { ShowWindowAsync(HWND(fp.hwnd as *mut _), SW_RESTORE) };
             }
-            return None;
+            return Ok(None);
         }
         self.pending_scratchpads.retain(|(_, exp)| *exp > now_ms);
         if self
@@ -897,20 +916,18 @@ impl LiveSession {
             .iter()
             .any(|(name, _)| name.eq_ignore_ascii_case(&rule.name))
         {
-            return None;
+            return Ok(None);
         }
-        if let Some((program, args)) = rule.launch_parts() {
-            if let Err(err) = std::process::Command::new(&program).args(&args).spawn() {
-                eprintln!(
-                    "MotionWM could not launch scratchpad {:?}: {err}",
-                    rule.name
-                );
-            } else {
-                self.pending_scratchpads
-                    .push((rule.name.clone(), now_ms.saturating_add(10_000)));
-            }
+        if launch_scratchpad_with(&rule.name, rule.launch_parts(), |program, args| {
+            std::process::Command::new(program)
+                .args(args)
+                .spawn()
+                .map(|_| ())
+        })? {
+            self.pending_scratchpads
+                .push((rule.name.clone(), now_ms.saturating_add(10_000)));
         }
-        None
+        Ok(None)
     }
 }
 
@@ -1286,11 +1303,16 @@ impl LiveSession {
         let now_ms = now_ns / 1_000_000;
         let mut reload_requested = false;
         let mut inputs = input_rx.try_iter().peekable();
-        while let Some(input) = inputs.next() {
+        while let Some(mut input) = inputs.next() {
             let single = input.single_command().is_some();
             let switcher_epoch = input.switcher_epoch();
             let expected_switcher_step = input.has_switcher_step();
             let mut ran_switcher_step = false;
+            if input.needs_mode_epoch()
+                && let Some(epoch) = KeyboardHookGuard::mode_epoch()
+            {
+                input.stamp_mode_epoch_if_none(epoch);
+            }
             for action in input.into_actions() {
                 if !matches!(action, InputAction::PassThrough) {
                     self.activity.last_input = last_input_tick_ms();
@@ -1393,12 +1415,14 @@ impl LiveSession {
                         };
                         let cmd = if let ManagerCommand::ToggleScratchpad { slot: Some(slot) } = cmd
                         {
-                            let Some(resolved) =
-                                self.prepare_scratchpad_toggle(slot, now_ns / 1_000_000)
-                            else {
-                                continue;
-                            };
-                            resolved
+                            match self.prepare_scratchpad_toggle(slot, now_ns / 1_000_000) {
+                                Ok(Some(resolved)) => resolved,
+                                Ok(None) => continue,
+                                Err(err) => {
+                                    eprintln!("MotionWM {err}");
+                                    continue;
+                                }
+                            }
                         } else {
                             cmd
                         };
@@ -1470,7 +1494,12 @@ impl LiveSession {
                     InputAction::CancelJump => self.cancel_jump(),
                     InputAction::SwitcherStep { reverse, scope } => {
                         ran_switcher_step = true;
-                        self.switcher_step(reverse, scope, false, switcher_epoch);
+                        self.switcher_step(
+                            reverse,
+                            scope,
+                            switcher_epoch.is_none(),
+                            switcher_epoch,
+                        );
                     }
                     InputAction::SwitcherInstance { reverse } => {
                         self.switcher_step_instance(reverse);
@@ -1484,7 +1513,11 @@ impl LiveSession {
                         }
                     }
                     InputAction::ReloadConfig => reload_requested = true,
-                    InputAction::ReloadApp => request_tray_reload(),
+                    InputAction::ReloadApp => {
+                        if let Err(err) = request_tray_reload() {
+                            eprintln!("MotionWM reload-app failed: {err}");
+                        }
+                    }
                     InputAction::ExitManager => {
                         self.shutdown_flag.store(true, Ordering::Release);
                     }
@@ -1629,7 +1662,7 @@ impl LiveSession {
                 else {
                     return Err(format!("unknown scratchpad '{name}'"));
                 };
-                let Some(resolved) = self.prepare_scratchpad_toggle(slot, now_ns / 1_000_000)
+                let Some(resolved) = self.prepare_scratchpad_toggle(slot, now_ns / 1_000_000)?
                 else {
                     return Ok(None);
                 };
@@ -1649,7 +1682,7 @@ impl LiveSession {
                 return Ok(None);
             }
             CompatCommand::ReloadApp => {
-                request_tray_reload();
+                request_tray_reload()?;
                 return Ok(None);
             }
             CompatCommand::ToggleOverview => {
@@ -1695,7 +1728,14 @@ impl LiveSession {
                     .model()
                     .collect_visible_placements(&mut visible);
                 if !visible.iter().any(|p| p.window == id) {
-                    self.execute_and_animate(ManagerCommand::FocusWindow { window: id }, now_ns);
+                    self.execute_and_animate_checked(
+                        ManagerCommand::FocusWindow { window: id },
+                        now_ns,
+                    )?;
+                    self.controller.reveal_late_window(id, now_ns / 1_000_000);
+                    if self.controller.recovery().contains(fp) {
+                        return Err(format!("could not reveal window {} before closing", id.0));
+                    }
                 }
                 unsafe {
                     PostMessageW(
@@ -1797,6 +1837,8 @@ impl LiveSession {
                 Err(err) => {
                     if err.contains("taskbar") {
                         eprintln!("MotionWM taskbar toggle failed: {err}");
+                    } else {
+                        eprintln!("MotionWM bar command failed: {err}");
                     }
                     continue;
                 }
@@ -1871,21 +1913,36 @@ impl LiveSession {
     }
 }
 
-fn request_tray_reload() {
-    match crate::ipc::signal_tray_reload() {
-        Ok(crate::ipc::TraySignalOutcome::Signaled) => {}
+fn tray_reload_result(
+    outcome: Result<crate::ipc::TraySignalOutcome, crate::ipc::IpcError>,
+) -> Result<(), String> {
+    match outcome {
+        Ok(crate::ipc::TraySignalOutcome::Signaled) => Ok(()),
         Ok(crate::ipc::TraySignalOutcome::NotRunning) => {
-            eprintln!("MotionWM reload-app failed: no running MotionWM tray detected");
+            Err("no running MotionWM tray detected".to_owned())
         }
-        Ok(crate::ipc::TraySignalOutcome::AccessDenied) => {
-            eprintln!(
-                "MotionWM reload-app failed: MotionWM tray is running as administrator; use Reload app from the tray icon or run MotionWM as administrator"
-            );
-        }
-        Err(err) => {
-            eprintln!("MotionWM reload-app failed: {err}");
-        }
+        Ok(crate::ipc::TraySignalOutcome::AccessDenied) => Err(
+            "MotionWM tray is running as administrator; use Reload app from the tray icon or run MotionWM as administrator"
+                .to_owned(),
+        ),
+        Err(err) => Err(err.to_string()),
     }
+}
+
+fn request_tray_reload() -> Result<(), String> {
+    tray_reload_result(crate::ipc::signal_tray_reload())
+}
+
+fn launch_scratchpad_with(
+    name: &str,
+    launch_parts: Option<(String, Vec<String>)>,
+    spawn: impl FnOnce(&str, &[String]) -> std::io::Result<()>,
+) -> Result<bool, String> {
+    let Some((program, args)) = launch_parts else {
+        return Ok(false);
+    };
+    spawn(&program, &args).map_err(|err| format!("could not launch scratchpad {name:?}: {err}"))?;
+    Ok(true)
 }
 
 /// Checks whether `subject_id` (`win-<id>`, `ws-<mon>-<ws>`, or `mon-<mon>`) matches
@@ -2157,4 +2214,58 @@ pub(super) fn bar_events(
         extras[2] = Some("focus_changed");
     }
     (extras, event_name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{launch_scratchpad_with, tray_reload_result};
+    use crate::ipc::{IpcError, TraySignalOutcome};
+
+    #[test]
+    fn tray_reload_result_maps_all_outcomes() {
+        assert_eq!(tray_reload_result(Ok(TraySignalOutcome::Signaled)), Ok(()));
+        assert!(
+            tray_reload_result(Ok(TraySignalOutcome::NotRunning))
+                .unwrap_err()
+                .contains("no running MotionWM tray")
+        );
+        assert!(
+            tray_reload_result(Ok(TraySignalOutcome::AccessDenied))
+                .unwrap_err()
+                .contains("administrator")
+        );
+        assert!(
+            tray_reload_result(Err(IpcError::Io("boom".into())))
+                .unwrap_err()
+                .contains("boom")
+        );
+    }
+
+    #[test]
+    fn launch_scratchpad_with_propagates_spawn_failure_only() {
+        assert_eq!(
+            launch_scratchpad_with("term", None, |_, _| panic!("must not spawn")),
+            Ok(false)
+        );
+        assert_eq!(
+            launch_scratchpad_with(
+                "term",
+                Some(("wt.exe".into(), vec!["--new".into()])),
+                |program, args| {
+                    assert_eq!(program, "wt.exe");
+                    assert_eq!(args, ["--new"]);
+                    Ok(())
+                },
+            ),
+            Ok(true)
+        );
+        let err = launch_scratchpad_with("term", Some(("missing.exe".into(), vec![])), |_, _| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "not found",
+            ))
+        })
+        .unwrap_err();
+        assert!(err.contains("term") && err.contains("not found"), "{err}");
+    }
 }

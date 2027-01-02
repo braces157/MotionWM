@@ -54,12 +54,15 @@ namespace MotionWM.Desktop
             public Color Bg, ActiveBg, HoverBg, Text, ActiveText, Indicator;
             public int CornerRadius;
             public bool HasExplicitActiveText;
+            public bool HasExplicitIndicator;
 
             public bool Equals(BarStyle o)
             {
                 return Bg == o.Bg && ActiveBg == o.ActiveBg && HoverBg == o.HoverBg &&
-                    Text == o.Text && ActiveText == o.ActiveText && Indicator == o.Indicator &&
-                    CornerRadius == o.CornerRadius && HasExplicitActiveText == o.HasExplicitActiveText;
+                    Text == o.Text && ActiveText == o.ActiveText &&
+                    CornerRadius == o.CornerRadius && HasExplicitActiveText == o.HasExplicitActiveText &&
+                    HasExplicitIndicator == o.HasExplicitIndicator &&
+                    (!HasExplicitIndicator || Indicator.ToArgb() == o.Indicator.ToArgb());
             }
         }
         sealed class Snapshot { public Monitor[] monitors { get; set; } }
@@ -686,6 +689,21 @@ namespace MotionWM.Desktop
                                         {
                                             g.FillRectangle(indBrush, indicatorLeft, 1f, indicatorWidth, barH - 2f);
                                         }
+                                        if (style.HasExplicitIndicator)
+                                        {
+                                            float indH = Math.Max(1.5f, 2f * (float)scale);
+                                            float inset = Math.Min(indicatorWidth * 0.25f, Math.Max(4f, 8f * (float)scale));
+                                            float accentW = indicatorWidth - inset * 2f;
+                                            if (accentW > 0f)
+                                            {
+                                                var accentRect = new RectangleF(indicatorLeft + inset, barH - 1f - indH, accentW, indH);
+                                                using (var accentPath = CreateRoundedRect(accentRect, indH * 0.5f))
+                                                using (var accentBrush = new SolidBrush(WithAlpha(style.Indicator, 255)))
+                                                {
+                                                    g.FillPath(accentBrush, accentPath);
+                                                }
+                                            }
+                                        }
                                     }
 
                                     int count = items == null ? 0 : items.Length;
@@ -1223,6 +1241,7 @@ namespace MotionWM.Desktop
                             string borderHex = w.hasFocus
                                 ? (theme.stackedFocusedBorder ?? theme.focusedBorder)
                                 : (theme.stackedUnfocusedBorder ?? theme.unfocusedBorder);
+                            bool hasExplicitIndicator = !String.IsNullOrWhiteSpace(theme.stackBarIndicator);
                             Color indicator = ParseColor(theme.stackBarIndicator,
                                 ParseColor(borderHex, Color.FromArgb(206, 184, 248)));
                             var style = new BarStyle
@@ -1234,7 +1253,8 @@ namespace MotionWM.Desktop
                                 ActiveText = activeText,
                                 Indicator = indicator,
                                 CornerRadius = radius,
-                                HasExplicitActiveText = hasExplicitActiveText
+                                HasExplicitActiveText = hasExplicitActiveText,
+                                HasExplicitIndicator = hasExplicitIndicator
                             };
                             // Keep tabs in a deterministic, non-shuffling order across both stacks
                             // and 3+ card Deck/VerticalDeck layouts by sorting numerically by ID.

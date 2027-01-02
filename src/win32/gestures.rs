@@ -200,7 +200,10 @@ mod win_listener {
     };
     use windows::core::PCWSTR;
 
-    use super::{TouchContact, TouchpadBounds, TouchpadRecognizer};
+    use super::{
+        TouchContact, TouchpadBounds, TouchpadRecognizer, USAGE_CONFIDENCE, USAGE_TIP_SWITCH,
+        record_frame_contact,
+    };
     use crate::config::{GestureTrigger, GesturesSection};
 
     const USAGE_PAGE_GENERIC_DESKTOP: u16 = 0x01;
@@ -209,7 +212,6 @@ mod win_listener {
 
     const USAGE_PAGE_DIGITIZER: u16 = 0x0D;
     const USAGE_TOUCH_PAD: u16 = 0x05;
-    const USAGE_TIP_SWITCH: u16 = 0x42;
     const USAGE_CONTACT_ID: u16 = 0x51;
     const USAGE_CONTACT_COUNT: u16 = 0x54;
 
@@ -247,6 +249,7 @@ mod win_listener {
     struct ContactCollection {
         link_collection: u16,
         report_id: u8,
+        has_confidence: bool,
         bounds: TouchpadBounds,
         signed_x: bool,
         signed_y: bool,
@@ -266,6 +269,7 @@ mod win_listener {
         collections: Vec<ContactCollection>,
         default_bounds: TouchpadBounds,
         max_digitizer_usages: usize,
+        recognizer: TouchpadRecognizer,
         // Hybrid/parallel multi-packet frame accumulator.
         expected_contacts: usize,
         seen_in_frame: usize,
@@ -285,7 +289,7 @@ mod win_listener {
             self.frame_bounds = None;
         }
 
-        fn from_device(hdevice: HANDLE) -> Option<Self> {
+        fn from_device(hdevice: HANDLE, threshold_percent: u8, cooldown_ms: u64) -> Option<Self> {
             let mut size: u32 = 0;
             let probe = unsafe {
                 GetRawInputDeviceInfoW(Some(hdevice), RIDI_PREPARSEDDATA, None, &mut size)
@@ -410,9 +414,16 @@ mod win_listener {
                     } else {
                         (0, 1000)
                     };
+                    let has_confidence = button_caps.iter().any(|cap| {
+                        cap.UsagePage == USAGE_PAGE_DIGITIZER
+                            && cap.LinkCollection == link_collection
+                            && (cap.ReportID == 0 || cap.ReportID == report_id)
+                            && button_cap_contains(cap, USAGE_CONFIDENCE)
+                    });
                     collections.push(ContactCollection {
                         link_collection,
                         report_id,
+                        has_confidence,
                         bounds: TouchpadBounds {
                             min_x: bx_min,
                             max_x: bx_max,
@@ -442,6 +453,7 @@ mod win_listener {
                 collections,
                 default_bounds,
                 max_digitizer_usages,
+                recognizer: TouchpadRecognizer::new(threshold_percent, cooldown_ms),
                 expected_contacts: 0,
                 seen_in_frame: 0,
                 active_contacts: Vec::with_capacity(MAX_FRAME_CONTACTS),
@@ -480,14 +492,13 @@ mod win_listener {
             }
         }
 
-        /// Processes a single HID report packet and feeds completed frames into `recognizer`.
+        /// Processes a single HID report packet and feeds completed frames into this device's recognizer.
         fn process_packet(
             &mut self,
             packet: &[u8],
             packet_mut: &mut [u8],
             usage_buf: &mut Vec<u16>,
             now_ms: u64,
-            recognizer: &mut TouchpadRecognizer,
         ) -> Option<GestureTrigger> {
             if packet.is_empty() {
                 return None;
@@ -527,11 +538,12 @@ mod win_listener {
             }
 
             if header_count_zero {
-                recognizer.reset();
+                self.recognizer.reset();
                 return None;
             }
 
-            if self.contact_count.is_some() && self.expected_contacts == 0 {
+            let has_contact_count = self.contact_count.is_some();
+            if has_contact_count && self.expected_contacts == 0 {
                 return None;
             }
 
@@ -590,33 +602,40 @@ mod win_listener {
                         packet_mut,
                     )
                 };
-                let tip_count = (usage_len as usize).min(usage_buf.len());
-                let tip_on = tip_status == HIDP_STATUS_SUCCESS
-                    && usage_buf[..tip_count].contains(&USAGE_TIP_SWITCH);
+                let active_usages = if tip_status == HIDP_STATUS_SUCCESS {
+                    let tip_count = (usage_len as usize).min(usage_buf.len());
+                    &usage_buf[..tip_count]
+                } else {
+                    &[]
+                };
+                let tip_on = active_usages.contains(&USAGE_TIP_SWITCH);
 
                 saw_any = true;
-                if self.contact_count.is_some() {
-                    self.seen_in_frame += 1;
-                }
-                if tip_on && !self.active_contacts.iter().any(|c| c.id == cid) {
-                    self.active_contacts.push(TouchContact { id: cid, x, y });
-                    if self.frame_bounds.is_none() {
-                        self.frame_bounds = Some(col.bounds);
-                    }
+                if record_frame_contact(
+                    has_contact_count,
+                    &mut self.seen_in_frame,
+                    &mut self.active_contacts,
+                    col.has_confidence,
+                    tip_on,
+                    active_usages,
+                    TouchContact { id: cid, x, y },
+                ) && self.frame_bounds.is_none()
+                {
+                    self.frame_bounds = Some(col.bounds);
                 }
             }
 
-            if self.contact_count.is_some() {
+            if has_contact_count {
                 if self.expected_contacts > 0 && self.seen_in_frame >= self.expected_contacts {
                     let bounds = self.frame_bounds.unwrap_or(self.default_bounds);
-                    let trigger = recognizer.feed(now_ms, bounds, &self.active_contacts);
+                    let trigger = self.recognizer.feed(now_ms, bounds, &self.active_contacts);
                     self.reset_frame();
                     return trigger;
                 }
                 None
             } else if saw_any {
                 let bounds = self.frame_bounds.unwrap_or(self.default_bounds);
-                let trigger = recognizer.feed(now_ms, bounds, &self.active_contacts);
+                let trigger = self.recognizer.feed(now_ms, bounds, &self.active_contacts);
                 self.reset_frame();
                 trigger
             } else {
@@ -646,7 +665,8 @@ mod win_listener {
     }
 
     struct ListenerState {
-        recognizer: TouchpadRecognizer,
+        threshold_percent: u8,
+        cooldown_ms: u64,
         enabled_triggers: HashSet<GestureTrigger>,
         tx: Sender<GestureTrigger>,
         wake: Box<dyn Fn() + Send>,
@@ -659,14 +679,16 @@ mod win_listener {
 
     impl ListenerState {
         fn new(
-            recognizer: TouchpadRecognizer,
+            threshold_percent: u8,
+            cooldown_ms: u64,
             enabled_triggers: HashSet<GestureTrigger>,
             tx: Sender<GestureTrigger>,
             wake: Box<dyn Fn() + Send>,
             stop_flag: Arc<AtomicBool>,
         ) -> Self {
             Self {
-                recognizer,
+                threshold_percent,
+                cooldown_ms,
                 enabled_triggers,
                 tx,
                 wake,
@@ -753,7 +775,11 @@ mod win_listener {
                 if self.device_cache.len() >= MAX_CACHED_DEVICES {
                     self.device_cache.clear();
                 }
-                let layout = DeviceLayout::from_device(header.hDevice);
+                let layout = DeviceLayout::from_device(
+                    header.hDevice,
+                    self.threshold_percent,
+                    self.cooldown_ms,
+                );
                 self.device_cache.insert(device_key, layout);
             }
 
@@ -769,13 +795,9 @@ mod win_listener {
                 let packet_mut = &mut self.packet_buf[..dw_size_hid];
                 for packet in self.raw_buf[raw_data_offset..payload_end].chunks_exact(dw_size_hid) {
                     packet_mut.copy_from_slice(packet);
-                    if let Some(trigger) = layout.process_packet(
-                        packet,
-                        packet_mut,
-                        &mut self.usage_buf,
-                        now_ms,
-                        &mut self.recognizer,
-                    ) && self.enabled_triggers.contains(&trigger)
+                    if let Some(trigger) =
+                        layout.process_packet(packet, packet_mut, &mut self.usage_buf, now_ms)
+                        && self.enabled_triggers.contains(&trigger)
                     {
                         fired.push(trigger);
                     }
@@ -902,7 +924,8 @@ mod win_listener {
 
                     // Keep `state` pinned on the heap and drop `window` before `state`.
                     let mut state = Box::new(ListenerState::new(
-                        TouchpadRecognizer::new(threshold, cooldown_ms),
+                        threshold,
+                        cooldown_ms,
                         enabled_triggers,
                         tx,
                         Box::new(wake),
@@ -1045,6 +1068,44 @@ impl TouchpadGestureGuard {
             let mut inner = self.inner;
             inner.shutdown();
         }
+    }
+}
+
+#[cfg(any(windows, test))]
+const USAGE_TIP_SWITCH: u16 = 0x42;
+#[cfg(any(windows, test))]
+const USAGE_CONFIDENCE: u16 = 0x47;
+
+/// Returns whether a contact with the reported digitizer button usages passes palm rejection.
+/// Devices that omit the optional `Confidence` capability accept all tip-active contacts.
+#[cfg(any(windows, test))]
+fn contact_is_confident(has_confidence: bool, active_usages: &[u16]) -> bool {
+    !has_confidence || active_usages.contains(&USAGE_CONFIDENCE)
+}
+
+/// Advances the multi-packet frame contact counter before palm rejection so rejected contacts
+/// still count toward `ContactCount`, then records unique confident tip-active contacts.
+#[cfg(any(windows, test))]
+fn record_frame_contact(
+    has_contact_count: bool,
+    seen_in_frame: &mut usize,
+    active_contacts: &mut Vec<TouchContact>,
+    has_confidence: bool,
+    tip_on: bool,
+    active_usages: &[u16],
+    contact: TouchContact,
+) -> bool {
+    if has_contact_count {
+        *seen_in_frame += 1;
+    }
+    if tip_on
+        && contact_is_confident(has_confidence, active_usages)
+        && !active_contacts.iter().any(|c| c.id == contact.id)
+    {
+        active_contacts.push(contact);
+        true
+    } else {
+        false
     }
 }
 
@@ -1301,5 +1362,172 @@ mod tests {
         assert_eq!(sign_extend_hid_value(0xFFFF, 16), -1);
         assert_eq!(sign_extend_hid_value(0x8000, 16), -32768);
         assert_eq!(sign_extend_hid_value(0xFFFF_FFFE, 32), -2);
+    }
+
+    #[test]
+    fn confidence_usage_rejects_palm_and_advances_frame_count() {
+        assert!(!contact_is_confident(true, &[USAGE_TIP_SWITCH]));
+        assert!(contact_is_confident(
+            true,
+            &[USAGE_TIP_SWITCH, USAGE_CONFIDENCE]
+        ));
+        assert!(contact_is_confident(false, &[USAGE_TIP_SWITCH]));
+
+        let base = contacts_3(500, 500, 80);
+        let palm = TouchContact {
+            id: 9,
+            x: 950,
+            y: 950,
+        };
+
+        // Confidence-capable device: palm with Confidence=0 is ignored, yet seen_in_frame advances.
+        let mut seen = 0;
+        let mut accepted = Vec::new();
+        for c in base {
+            assert!(record_frame_contact(
+                true,
+                &mut seen,
+                &mut accepted,
+                true,
+                true,
+                &[USAGE_TIP_SWITCH, USAGE_CONFIDENCE],
+                c,
+            ));
+        }
+        let baseline_geom = contact_geometry(&accepted);
+        assert!(!record_frame_contact(
+            true,
+            &mut seen,
+            &mut accepted,
+            true,
+            true,
+            &[USAGE_TIP_SWITCH],
+            palm,
+        ));
+        assert_eq!(seen, 4);
+        assert_eq!(accepted.len(), 3);
+        assert_eq!(contact_geometry(&accepted), baseline_geom);
+
+        // Legacy device without Confidence capability: Tip=1 without Confidence bit is accepted.
+        let mut legacy_seen = 0;
+        let mut legacy_accepted = Vec::new();
+        assert!(record_frame_contact(
+            true,
+            &mut legacy_seen,
+            &mut legacy_accepted,
+            false,
+            true,
+            &[USAGE_TIP_SWITCH],
+            palm,
+        ));
+        assert_eq!(legacy_seen, 1);
+        assert_eq!(legacy_accepted, vec![palm]);
+
+        // Duplicate confident contact and lifted contact advance seen_in_frame without adding duplicates.
+        assert!(!record_frame_contact(
+            true,
+            &mut seen,
+            &mut accepted,
+            true,
+            true,
+            &[USAGE_TIP_SWITCH, USAGE_CONFIDENCE],
+            base[0],
+        ));
+        assert!(!record_frame_contact(
+            true,
+            &mut seen,
+            &mut accepted,
+            true,
+            false,
+            &[USAGE_CONFIDENCE],
+            palm,
+        ));
+        assert_eq!(seen, 6);
+        assert_eq!(accepted.len(), 3);
+    }
+
+    #[test]
+    fn palm_in_four_contact_frame_completes_as_three_finger_gesture() {
+        let mut rec = TouchpadRecognizer::new(18, 300);
+        let expected_contacts = 4;
+        let frames = [
+            (0_u64, contacts_3(300, 500, 80), (950, 950)),
+            (50_u64, contacts_3(520, 500, 80), (100, 100)),
+        ];
+        let mut triggers = Vec::new();
+
+        for (now_ms, fingers, (palm_x, palm_y)) in frames {
+            let mut seen_in_frame = 0;
+            let mut active_contacts = Vec::new();
+            for c in fingers {
+                assert!(record_frame_contact(
+                    true,
+                    &mut seen_in_frame,
+                    &mut active_contacts,
+                    true,
+                    true,
+                    &[USAGE_TIP_SWITCH, USAGE_CONFIDENCE],
+                    c,
+                ));
+            }
+            assert!(!record_frame_contact(
+                true,
+                &mut seen_in_frame,
+                &mut active_contacts,
+                true,
+                true,
+                &[USAGE_TIP_SWITCH],
+                TouchContact {
+                    id: 4,
+                    x: palm_x,
+                    y: palm_y,
+                },
+            ));
+            assert_eq!(seen_in_frame, expected_contacts);
+            assert_eq!(active_contacts.len(), 3);
+            triggers.push(rec.feed(now_ms, bounds(), &active_contacts));
+        }
+
+        assert_eq!(
+            triggers,
+            vec![
+                None,
+                Some(GestureTrigger {
+                    fingers: 3,
+                    kind: GestureKind::Right,
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn independent_device_recognizers_isolate_strokes_and_resets() {
+        let mut dev_a = TouchpadRecognizer::new(18, 300);
+        let mut dev_b = TouchpadRecognizer::new(18, 300);
+
+        // Device A anchors at x = 200; stationary contacts on device B at x = 800 must not fire.
+        assert_eq!(dev_a.feed(0, bounds(), &contacts_3(200, 500, 80)), None);
+        assert_eq!(dev_b.feed(10, bounds(), &contacts_3(800, 500, 80)), None);
+        assert_eq!(dev_b.feed(30, bounds(), &contacts_3(800, 500, 80)), None);
+
+        // Zero-contact reset on device B must not cancel device A's active stroke.
+        assert_eq!(dev_b.feed(40, bounds(), &[]), None);
+        assert_eq!(
+            dev_a.feed(50, bounds(), &contacts_3(420, 500, 80)),
+            Some(GestureTrigger {
+                fingers: 3,
+                kind: GestureKind::Right,
+            })
+        );
+
+        // Device A's cooldown must not suppress an independent swipe on device B.
+        assert_eq!(dev_b.feed(55, bounds(), &contacts_3(800, 500, 80)), None);
+        assert_eq!(
+            dev_b.feed(70, bounds(), &contacts_3(580, 500, 80)),
+            Some(GestureTrigger {
+                fingers: 3,
+                kind: GestureKind::Left,
+            })
+        );
     }
 }

@@ -499,8 +499,10 @@ impl WorkspaceModel {
         self.toggle_fullscreen_for_window(id, to_edges)
     }
 
-    /// Explicitly enters or exits managed fullscreen for a specific window (even when it is
-    /// routed onto a non-focused or background workspace without stealing focus).
+    /// Explicitly enters or exits managed fullscreen for a specific window on its workspace
+    /// without switching monitors or active workspaces. On that workspace, focus moves to the
+    /// fullscreen window to maintain visibility unless the previously focused window stays
+    /// visible above fullscreen (e.g., a pinned float).
     pub fn set_window_fullscreen(&mut self, id: WindowId, active: bool) -> Result<(), ModelError> {
         let managed = *self
             .windows
@@ -555,6 +557,7 @@ impl WorkspaceModel {
         let usable = self.monitors[managed.monitor].usable_rect;
         let gap = self.monitors[managed.monitor].inner_gap_px;
         let ws = &mut self.monitors[managed.monitor].workspaces[ws_idx];
+        let prev_focus = ws.focused_window;
 
         let new_mode = Self::apply_fullscreen_toggle(ws, managed, usable, gap, to_edges, false)?;
         if matches!(new_mode, WindowMode::Fullscreen { .. }) {
@@ -563,8 +566,14 @@ impl WorkspaceModel {
                     ws.above_fullscreen.push(pin);
                 }
             }
+            if prev_focus.is_some_and(|w| w != id && ws.above_fullscreen.contains(&w)) {
+                ws.set_focus(prev_focus);
+            } else {
+                ws.set_focus(Some(id));
+            }
+        } else {
+            ws.set_focus(Some(id));
         }
-        ws.set_focus(Some(id));
 
         if let Some(entry) = self.windows.get_mut(&id) {
             entry.mode = new_mode;

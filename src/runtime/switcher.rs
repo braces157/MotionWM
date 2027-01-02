@@ -194,9 +194,12 @@ impl LiveSession {
     }
 
     pub(super) fn abort_switcher_sequence(&mut self, epoch: Option<u64>) {
-        if !self.switcher.is_open() || self.switcher.epochs.active() != epoch {
-            self.switcher.epochs.mark_aborted_step(epoch);
-            KeyboardHookGuard::clear_switcher_active_if(epoch);
+        let Some(epoch) = epoch else {
+            return;
+        };
+        if !self.switcher.is_open() || self.switcher.epochs.active() != Some(epoch) {
+            self.switcher.epochs.mark_aborted_step(Some(epoch));
+            KeyboardHookGuard::clear_switcher_active_if(Some(epoch));
         }
     }
 

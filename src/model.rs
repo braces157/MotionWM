@@ -182,6 +182,8 @@ pub struct ManagedWindow {
     pub workspace: u8,
     pub mode: WindowMode,
     pub min_size: Option<(i32, i32)>,
+    /// Last tiled strip column width remembered across moves, stacking, and minimize/restore.
+    tiled_width: ColumnWidth,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
@@ -339,6 +341,16 @@ impl AuthoritativeWorkspace {
         usable: Rect,
         inner_gap: i32,
     ) -> Result<(), ModelError> {
+        self.insert_tiled_with_width(id, usable, inner_gap, ColumnWidth::default())
+    }
+
+    fn insert_tiled_with_width(
+        &mut self,
+        id: WindowId,
+        usable: Rect,
+        inner_gap: i32,
+        width: ColumnWidth,
+    ) -> Result<(), ModelError> {
         if self.tiling_contains(id) || self.stacks.iter().any(|s| s.contains(&id)) {
             return Err(ModelError::Layout(LayoutError::DuplicateWindow(id)));
         }
@@ -353,6 +365,7 @@ impl AuthoritativeWorkspace {
         let next = self.equal_tiles.get(insert_idx);
         let tile = EqualTile {
             below: next.is_some_and(|t| t.below),
+            width,
             ..EqualTile::new(id)
         };
         self.equal_tiles.insert(insert_idx, tile);
@@ -755,6 +768,12 @@ impl WorkspaceModel {
         self.windows.get(&id)
     }
 
+    fn saved_tiled_width(&self, id: WindowId) -> ColumnWidth {
+        self.windows
+            .get(&id)
+            .map_or(ColumnWidth::default(), |w| w.tiled_width)
+    }
+
     pub fn all_windows(&self) -> impl Iterator<Item = &ManagedWindow> {
         self.windows.values()
     }
@@ -1042,6 +1061,7 @@ impl WorkspaceModel {
                 workspace: (ws_idx + 1) as u8,
                 mode,
                 min_size: None,
+                tiled_width: ColumnWidth::default(),
             },
         );
         if self.is_tag_mode(target_mon) {

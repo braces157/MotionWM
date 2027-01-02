@@ -300,6 +300,7 @@ impl WorkspaceModel {
                 if let Some(mon) = self.monitors.get_mut(managed.monitor)
                     && let Some(ws) = mon.workspaces.get_mut(ws_idx)
                 {
+                    ws.record_sole_tile_width(&mut self.windows, id);
                     ws.remove_tiled(id);
                     ws.floating.retain(|&w| w != id);
                     ws.forget_fullscreen(id);
@@ -310,6 +311,7 @@ impl WorkspaceModel {
         }
         if self.scratchpad.is_in_special(id) {
             let ws = &mut self.scratchpad.special.workspace;
+            ws.record_sole_tile_width(&mut self.windows, id);
             ws.remove_tiled(id);
             ws.floating.retain(|&w| w != id);
             ws.forget_fullscreen(id);
@@ -867,6 +869,7 @@ impl WorkspaceModel {
         // Already inside special workspace -> move back out to active normal workspace.
         if self.scratchpad.is_in_special(id) {
             self.detach_from_workspace(id);
+            let saved_width = self.saved_tiled_width(id);
             let usable = self.monitors[target_mon].usable_rect;
             let gap = self.monitors[target_mon].inner_gap_px;
             if !matches!(managed.mode, WindowMode::Floating { .. }) {
@@ -879,7 +882,7 @@ impl WorkspaceModel {
                     ws.set_focus(Some(id));
                 }
                 _ => {
-                    ws.insert_tiled(id, usable, gap)?;
+                    ws.insert_tiled_with_width(id, usable, gap, saved_width)?;
                     if let Some(win) = self.windows.get_mut(&id) {
                         win.mode = WindowMode::Tiling;
                     }
@@ -908,6 +911,7 @@ impl WorkspaceModel {
 
         // Move from normal workspace (or unnamed scratchpad) into special workspace.
         self.detach_from_workspace(id);
+        let saved_width = self.saved_tiled_width(id);
         self.pinned_from_tiling.retain(|&w| w != id);
         self.scratchpad.unnamed_stash.retain(|&w| w != id);
         self.scratchpad.unnamed_shown.retain(|&w| w != id);
@@ -947,7 +951,7 @@ impl WorkspaceModel {
                 }
             }
             _ => {
-                special_ws.insert_tiled(id, special_area, gap)?;
+                special_ws.insert_tiled_with_width(id, special_area, gap, saved_width)?;
                 if let Some(win) = self.windows.get_mut(&id) {
                     win.mode = WindowMode::Tiling;
                 }

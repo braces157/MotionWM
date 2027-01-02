@@ -450,8 +450,17 @@ impl WorkspaceModel {
                 sorted.into_iter().map(|v| v as u16).collect()
             };
             let ws = &mut self.monitors[m_idx].workspaces[ws_idx];
+            let before = ws.focused_window.and_then(|id| ws.column_width_of(id));
             ws.cycle_column_width(&widths_u16, reverse, tolerance);
-            return self.enforce_min_size_rollback(m_idx, ws_idx, prev_ws, &previous);
+            let result = self.enforce_min_size_rollback(m_idx, ws_idx, prev_ws, &previous);
+            if result.is_ok() {
+                let ws = &self.monitors[m_idx].workspaces[ws_idx];
+                let after = ws.focused_window.and_then(|id| ws.column_width_of(id));
+                if after != before {
+                    ws.sync_focused_column_width(&mut self.windows);
+                }
+            }
+            return result;
         }
 
         let Some(target) = tiled_resize_target(ws, index, axis) else {
@@ -676,7 +685,12 @@ impl WorkspaceModel {
         let ws = &mut mon.workspaces[i];
         let (from, to) = area.span(ws.axis());
         let previous = ws.clone();
+        let before = ws.focused_window.and_then(|id| ws.column_width_of(id));
         if ws.resize_column(&self.windows, (to - from, gap), delta_bps) {
+            let after = ws.focused_window.and_then(|id| ws.column_width_of(id));
+            if after != before {
+                ws.sync_focused_column_width(&mut self.windows);
+            }
             return Ok(());
         }
         *ws = previous;

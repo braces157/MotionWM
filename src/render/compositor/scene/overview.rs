@@ -17,12 +17,14 @@ use crate::render::compositor::scheduler::win_sched::{Begin, Fade, FirstFrame};
 use crate::render::compositor::window_node::fill_1x1_surface;
 use crate::render::compositor::window_node::place::{Axis, Glide, Place};
 use crate::win32::order::WindowOrder;
-use crate::win32::overlay_paint::{Rgb, paint_jump_badge};
+use crate::win32::overlay_paint::{Rgb, paint_jump_badge, paint_workspace_label};
 use crate::win32::overview_window::OverviewWindow;
+use windows::Win32::Graphics::Direct2D::Common::D2D1_BORDER_MODE_HARD;
 use windows::Win32::Graphics::DirectComposition::{
     DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR,
     DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, DCOMPOSITION_OPACITY_MODE_LAYER,
-    IDCompositionRectangleClip, IDCompositionSurface,
+    IDCompositionDevice3, IDCompositionGaussianBlurEffect, IDCompositionRectangleClip,
+    IDCompositionSurface,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -120,18 +122,38 @@ fn smart_overview_badge_inset(
 }
 
 /// How large the workspaces are.
-const ZOOM: f32 = 0.5;
+pub(super) const ZOOM: f32 = 0.5;
 /// The space between two of them, in percent of the display.
 const GAP_PERCENT: i32 = 10;
-/// Their round corners, and the ring around the focused window. In logical pixels on screen.
+/// Their round corners, in logical pixels on screen.
 const CORNER: f32 = 10.0;
-const RING: f32 = 3.0;
+/// Space between the bottom of a workspace card frame and its name label, in screen logical px.
+pub(super) const WORKSPACE_LABEL_TOP_GAP_LOGICAL_PX: f32 = 8.0;
+/// Minimum vertical clearance between workspace card frames when any workspace has a visible name.
+const WORKSPACE_LABEL_MIN_CLEARANCE_LOGICAL_PX: f32 = 44.0;
 /// How much is left of the wallpaper behind the workspaces.
 const DIM: f32 = 0.3;
 /// The window goes at once, but its pictures have to stay until Windows has noticed.
 const LEAVE_NS: u64 = 60_000_000;
 /// How long a window takes to come in that has just opened.
 const APPEAR_NS: u64 = 120_000_000;
+
+/// Converts screen-logical workspace card padding into overview world pixels at `ZOOM`.
+pub(crate) fn overview_card_pad_world(dpi_x: u32, padding_logical_px: u8) -> i32 {
+    if padding_logical_px == 0 {
+        return 0;
+    }
+    let scale = dpi_x.max(96) as f32 / 96.0;
+    (f32::from(padding_logical_px) * scale / ZOOM)
+        .round()
+        .max(1.0) as i32
+}
+
+/// Converts the minimum vertical inter-card clearance for workspace name labels into world pixels.
+pub(crate) fn overview_label_gap_world(dpi_x: u32) -> i32 {
+    let scale = dpi_x.max(96) as f32 / 96.0;
+    (WORKSPACE_LABEL_MIN_CLEARANCE_LOGICAL_PX * scale / ZOOM).round() as i32
+}
 
 /// A window in the overview.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -164,6 +186,13 @@ pub struct Board {
     /// The one that the display shows.
     pub active: usize,
     pub workspaces: Vec<Vec<Pane>>,
+    /// Optional configured display names aligned with `workspaces` (`None` = unnamed/blank).
+    pub workspace_names: Vec<Option<String>>,
+    /// Inner padding around opened windows inside each workspace's visible screen area in world px.
+    pub card_pad_world: i32,
+    /// Minimum vertical inter-card clearance in world pixels when any workspace on this board
+    /// has a visible name.
+    pub label_gap_world: i32,
     pub focused: Option<WindowId>,
     /// It lies above all others, and on none of the workspaces. Every display has it, because
     /// it can lie across two of them.
@@ -187,14 +216,90 @@ pub struct Hit {
 type Seen = (usize, Pane, Rect);
 
 impl Board {
+    pub(super) fn has_any_name(&self) -> bool {
+        self.workspace_names
+            .iter()
+            .any(|name| name.as_deref().is_some_and(|s| !s.trim().is_empty()))
+    }
+
+    /// The visible screen area rect of a workspace card in local display coordinates.
+    pub(super) fn card_area(&self) -> Rect {
+        self.area
+    }
+
+    /// Per-axis inset scales `(sx, sy)` applied to windows inside a workspace card when zoomed out
+    /// so all four sides (left, right, top, bottom) get equal inner padding between the border and
+    /// opened windows.
+    pub(super) fn inset_scales(&self, is_near: bool) -> (f32, f32) {
+        let pad = self.card_pad_world.max(0);
+        if is_near || pad == 0 || self.area.width <= 0 || self.area.height <= 0 {
+            return (1.0, 1.0);
+        }
+        let p2 = (2 * pad) as f32;
+        let sx = ((self.area.width as f32 - p2) / self.area.width as f32).clamp(0.5, 1.0);
+        let sy = ((self.area.height as f32 - p2) / self.area.height as f32).clamp(0.5, 1.0);
+        (sx, sy)
+    }
+
+    /// Equal centering margin `(inset_x, inset_y)` in world pixels corresponding to
+    /// [`Self::inset_scales`].
+    pub(super) fn inset_offset(&self, is_near: bool) -> (f32, f32) {
+        let (sx, sy) = self.inset_scales(is_near);
+        (
+            self.area.width as f32 * (1.0 - sx) * 0.5,
+            self.area.height as f32 * (1.0 - sy) * 0.5,
+        )
+    }
+
+    /// Outward clearance shift in world pixels for panes strictly outside the visible screen area
+    /// along the strip axis (perpendicular to `self.axis`), so off-screen scrolling columns sit
+    /// cleanly outside the workspace border without colliding with neighboring workspace cards.
+    fn offscreen_shift(&self, place: Rect, is_near: bool) -> (f32, f32) {
+        let pad = self.card_pad_world.max(0);
+        if is_near || pad == 0 {
+            return (0.0, 0.0);
+        }
+        let (ix, iy) = self.inset_offset(false);
+        let gap = pad as f32;
+        match self.axis {
+            SplitAxis::Vertical => {
+                let dx = if place.right() <= self.area.x {
+                    -(ix + gap)
+                } else if place.x >= self.area.right() {
+                    ix + gap
+                } else {
+                    0.0
+                };
+                (dx, 0.0)
+            }
+            SplitAxis::Horizontal => {
+                let dy = if place.bottom() <= self.area.y {
+                    -(iy + gap)
+                } else if place.y >= self.area.bottom() {
+                    iy + gap
+                } else {
+                    0.0
+                };
+                (0.0, dy)
+            }
+        }
+    }
+
     /// From the beginning of one workspace to that of the next one.
-    fn pitch(&self) -> i32 {
+    pub(super) fn pitch(&self) -> i32 {
         let (from, to) = self.area.span(self.axis);
-        (to - from) * (100 + GAP_PERCENT) / 100
+        let span = to - from;
+        let base_gap = span * GAP_PERCENT / 100;
+        let min_gap = if self.axis == SplitAxis::Vertical && self.has_any_name() {
+            self.label_gap_world.max(0)
+        } else {
+            0
+        };
+        span + base_gap.max(min_gap)
     }
 
     /// Where a workspace begins. The first one begins at zero.
-    fn origin(&self, workspace: usize) -> (i32, i32) {
+    pub(super) fn origin(&self, workspace: usize) -> (i32, i32) {
         let along = self.pitch() * workspace as i32;
         match self.axis {
             SplitAxis::Horizontal => (along, 0),
@@ -204,7 +309,7 @@ impl Board {
 
     /// How the workspaces have to lie so that the active one fills the display, or lies smaller
     /// in the middle of it.
-    fn camera(&self, is_near: bool) -> Spot {
+    pub(super) fn camera(&self, is_near: bool) -> Spot {
         let zoom = if is_near { 1.0 } else { ZOOM };
         let (x, y) = self.origin(self.active);
         let at = |origin: i32, length: i32| {
@@ -219,20 +324,34 @@ impl Board {
         }
     }
 
-    /// Where a window of this `frame` lies among all workspaces.
-    fn spot(&self, workspace: usize, place: Rect, frame: Rect) -> Spot {
-        let (x, y) = self.origin(workspace);
-        let stretch = |to: i32, from: i32| to as f32 / from.max(1) as f32;
+    /// Where a window of this `frame` lies among all workspaces at the given zoom state.
+    pub(super) fn spot_for(
+        &self,
+        workspace: usize,
+        place: Rect,
+        frame: Rect,
+        is_near: bool,
+    ) -> Spot {
+        let (ox, oy) = self.origin(workspace);
+        let (sx, sy) = self.inset_scales(is_near);
+        let (ix, iy) = self.inset_offset(is_near);
+        let (dx, dy) = self.offscreen_shift(place, is_near);
         Spot {
-            x: (place.x - self.area.x + x) as f32,
-            y: (place.y - self.area.y + y) as f32,
-            across: stretch(place.width, frame.width),
-            down: stretch(place.height, frame.height),
+            x: ox as f32 + ix + (place.x - self.area.x) as f32 * sx + dx,
+            y: oy as f32 + iy + (place.y - self.area.y) as f32 * sy + dy,
+            across: place.width as f32 / frame.width.max(1) as f32 * sx,
+            down: place.height as f32 / frame.height.max(1) as f32 * sy,
         }
     }
 
-    /// The other way round: the place on the display of what lies there.
-    fn place_at(&self, workspace: usize, spot: Spot, frame: Rect) -> Rect {
+    /// Where a window of this `frame` lies among all workspaces when overview rests zoomed out.
+    #[cfg(test)]
+    pub(super) fn spot(&self, workspace: usize, place: Rect, frame: Rect) -> Spot {
+        self.spot_for(workspace, place, frame, false)
+    }
+
+    /// The other way round: the rendered workspace-local rect of what lies at `spot`.
+    pub(super) fn place_at(&self, workspace: usize, spot: Spot, frame: Rect) -> Rect {
         let (x, y) = self.origin(workspace);
         let whole = |px: f32| px.round() as i32;
         Rect {
@@ -243,9 +362,25 @@ impl Board {
         }
     }
 
-    /// Where one sees this place of a workspace on the desktop once everything rests.
+    /// Where one sees an on-screen desktop point `(x, y)` on a workspace once overview rests.
     #[cfg(test)]
     pub(crate) fn seen_at(&self, workspace: usize, (x, y): (i32, i32)) -> (i32, i32) {
+        let (camera, origin) = (self.camera(false), self.origin(workspace));
+        let (sx, sy) = self.inset_scales(false);
+        let (ix, iy) = self.inset_offset(false);
+        let at = |at: i32, area: i32, origin: i32, scale: f32, margin: f32, camera: f32| {
+            area + (((at - area) as f32 * scale + margin + origin as f32) * ZOOM + camera).round()
+                as i32
+        };
+        (
+            at(x, self.area.x, origin.0, sx, ix, camera.x),
+            at(y, self.area.y, origin.1, sy, iy, camera.y),
+        )
+    }
+
+    /// Where one sees an un-inset workspace-card coordinate `(x, y)` on screen once overview rests.
+    #[cfg(test)]
+    pub(super) fn seen_world_at(&self, workspace: usize, (x, y): (i32, i32)) -> (i32, i32) {
         let (camera, origin) = (self.camera(false), self.origin(workspace));
         let at = |at: i32, area: i32, origin: i32, camera: f32| {
             area + ((at - area + origin) as f32 * ZOOM + camera).round() as i32
@@ -258,18 +393,21 @@ impl Board {
 
     /// Where a window lies on the display itself while it follows the pointer.
     fn held_spot(&self, held: Held, frame: Rect) -> Spot {
+        let (sx, sy) = self.inset_scales(false);
+        let (scale_x, scale_y) = (ZOOM * sx, ZOOM * sy);
         let place = held.pane.place;
-        let corner = |at: i32, area: i32, grip: i32| (at - area) as f32 - grip as f32 * ZOOM;
+        let corner =
+            |at: i32, area: i32, grip: i32, scale: f32| (at - area) as f32 - grip as f32 * scale;
         Spot {
-            x: corner(held.at.0, self.area.x, held.grip.0).round(),
-            y: corner(held.at.1, self.area.y, held.grip.1).round(),
-            across: place.width as f32 / frame.width.max(1) as f32 * ZOOM,
-            down: place.height as f32 / frame.height.max(1) as f32 * ZOOM,
+            x: corner(held.at.0, self.area.x, held.grip.0, scale_x).round(),
+            y: corner(held.at.1, self.area.y, held.grip.1, scale_y).round(),
+            across: place.width as f32 / frame.width.max(1) as f32 * scale_x,
+            down: place.height as f32 / frame.height.max(1) as f32 * scale_y,
         }
     }
 
     /// What lies at a point, seen like this.
-    fn hit(&self, camera: Spot, at: (i32, i32), panes: &[Seen]) -> Hit {
+    pub(super) fn hit(&self, camera: Spot, at: (i32, i32), panes: &[Seen]) -> Hit {
         let world = |at: i32, start: f32, scale: f32| ((at as f32 - start) / scale).round() as i32;
         let x = world(at.0, camera.x, camera.across);
         let y = world(at.1, camera.y, camera.down);
@@ -279,18 +417,31 @@ impl Board {
         };
         let mut from_front = panes.iter().rev();
         let pane = from_front.find(|(i, _, seen)| seen.contains(local(*i)));
-        let below = (0..self.workspaces.len()).find(|&i| self.area.contains(local(i)));
+        let card = self.card_area();
+        let below = (0..self.workspaces.len()).find(|&i| card.contains(local(i)));
         let workspace = pane.map(|(i, ..)| *i).or(below);
-        let at = local(workspace.unwrap_or(self.active));
+        let raw_local = local(workspace.unwrap_or(self.active));
         let grip = pane.map_or((0, 0), |(_, pane, seen)| {
             let full = |px: i32, seen: i32, full: i32| {
                 (i64::from(px) * i64::from(full) / i64::from(seen.max(1))) as i32
             };
             (
-                full(at.0 - seen.x, seen.width, pane.place.width),
-                full(at.1 - seen.y, seen.height, pane.place.height),
+                full(raw_local.0 - seen.x, seen.width, pane.place.width),
+                full(raw_local.1 - seen.y, seen.height, pane.place.height),
             )
         });
+        let (sx, sy) = self.inset_scales(false);
+        let (ix, iy) = self.inset_offset(false);
+        let (dx, dy) = pane.map_or((0.0, 0.0), |(_, pane, _)| {
+            self.offscreen_shift(pane.place, false)
+        });
+        let uninset = |v: i32, start: i32, scale: f32, margin: f32, shift: f32| {
+            start + (((v - start) as f32 - margin - shift) / scale).round() as i32
+        };
+        let at = (
+            uninset(raw_local.0, self.area.x, sx, ix, dx),
+            uninset(raw_local.1, self.area.y, sy, iy, dy),
+        );
         Hit {
             area: self.area,
             at,
@@ -305,11 +456,11 @@ impl Board {
 
 /// Where a visual lies, and how much larger than itself it is.
 #[derive(Copy, Clone, PartialEq, Debug)]
-struct Spot {
-    x: f32,
-    y: f32,
-    across: f32,
-    down: f32,
+pub(super) struct Spot {
+    pub(super) x: f32,
+    pub(super) y: f32,
+    pub(super) across: f32,
+    pub(super) down: f32,
 }
 
 impl Spot {
@@ -507,10 +658,243 @@ fn round_clip(
     }
 }
 
-/// The desktop of one workspace.
+fn premul_bgra(bgra: [u8; 4]) -> [u8; 4] {
+    let a = bgra[3];
+    if a == 255 {
+        return bgra;
+    }
+    let a16 = u16::from(a);
+    [
+        ((u16::from(bgra[0]) * a16 + 127) / 255) as u8,
+        ((u16::from(bgra[1]) * a16 + 127) / 255) as u8,
+        ((u16::from(bgra[2]) * a16 + 127) / 255) as u8,
+        a,
+    ]
+}
+
+fn scale_premul_alpha(pixels: &mut [u8], straight_alpha: u8) {
+    if straight_alpha == u8::MAX {
+        return;
+    }
+    let a16 = u16::from(straight_alpha);
+    for px in pixels.as_chunks_mut::<4>().0 {
+        if px[3] == 0 {
+            continue;
+        }
+        let out_a = ((u16::from(px[3]) * a16 + 127) / 255) as u8;
+        px[0] = (((u16::from(px[0]) * a16 + 127) / 255) as u8).min(out_a);
+        px[1] = (((u16::from(px[1]) * a16 + 127) / 255) as u8).min(out_a);
+        px[2] = (((u16::from(px[2]) * a16 + 127) / 255) as u8).min(out_a);
+        px[3] = out_a;
+    }
+}
+
+fn solid_premul_1x1(dev: &SharedCompositorDevice, premul: [u8; 4]) -> Result<IDCompositionSurface> {
+    let surface = unsafe {
+        dev.dcomp.CreateSurface(
+            1,
+            1,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_ALPHA_MODE_PREMULTIPLIED,
+        )?
+    };
+    super::switcher::upload_bgra_surface(&dev.gpu, &surface, 1, 1, &premul)?;
+    Ok(surface)
+}
+
+fn stretched_surface_visual(
+    dev: &SharedCompositorDevice,
+    surface: &IDCompositionSurface,
+    (x, y): (i32, i32),
+    (w, h): (i32, i32),
+) -> Result<IDCompositionVisual2> {
+    unsafe {
+        let stretch = dev.dcomp.CreateScaleTransform()?;
+        stretch.SetScaleX2(w as f32)?;
+        stretch.SetScaleY2(h as f32)?;
+        let visual = dev.dcomp.CreateVisual()?;
+        visual.SetOffsetX2(x as f32)?;
+        visual.SetOffsetY2(y as f32)?;
+        visual.SetContent(surface)?;
+        visual.SetTransform(&stretch)?;
+        visual
+            .SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR)?;
+        Ok(visual)
+    }
+}
+
+/// Low-VRAM hollow rectangular border assembled from pixel-disjoint straight edge visuals
+/// sharing one `1x1` premultiplied surface, plus four clipped corners from one tiny SDF atlas
+/// when rounded. Avoids allocating full-window or full-screen CPU bitmaps.
+struct HollowBorder {
+    visual: IDCompositionVisual2,
+    _edge_surface: IDCompositionSurface,
+    _corner_surface: Option<IDCompositionSurface>,
+}
+
+impl HollowBorder {
+    fn new(
+        dev: &SharedCompositorDevice,
+        (w, h): (i32, i32),
+        thickness_px: i32,
+        radius_px: f32,
+        bgra: [u8; 4],
+    ) -> Result<Self> {
+        let visual = unsafe { dev.dcomp.CreateVisual()? };
+        // Composite all corner and edge children as one layer so translucent borders fade cleanly.
+        unsafe { visual.SetOpacityMode(DCOMPOSITION_OPACITY_MODE_LAYER)? };
+        let edge_surface = solid_premul_1x1(dev, premul_bgra(bgra))?;
+        if w <= 0 || h <= 0 || thickness_px <= 0 || bgra[3] == 0 {
+            return Ok(Self {
+                visual,
+                _edge_surface: edge_surface,
+                _corner_surface: None,
+            });
+        }
+        let add_edge = |x: i32, y: i32, ew: i32, eh: i32| -> Result<()> {
+            if ew <= 0 || eh <= 0 {
+                return Ok(());
+            }
+            let edge = stretched_surface_visual(dev, &edge_surface, (x, y), (ew, eh))?;
+            unsafe { visual.AddVisual(&edge, false, None) }
+        };
+
+        let effective_radius = radius_px.clamp(0.0, (w.min(h) as f32) * 0.5);
+        if effective_radius <= 0.01 || w < 2 || h < 2 {
+            let t_top = thickness_px.min(h);
+            let t_bot = thickness_px.min(h - t_top);
+            let mid_h = h - t_top - t_bot;
+            let t_left = thickness_px.min(w);
+            let t_right = thickness_px.min(w - t_left);
+            add_edge(0, 0, w, t_top)?;
+            add_edge(0, h - t_bot, w, t_bot)?;
+            add_edge(0, t_top, t_left, mid_h)?;
+            add_edge(w - t_right, t_top, t_right, mid_h)?;
+            return Ok(Self {
+                visual,
+                _edge_surface: edge_surface,
+                _corner_surface: None,
+            });
+        }
+
+        let t = thickness_px.min(w / 2).min(h / 2).max(1);
+        // Extend the corner clip 1 px past `ceil(r)` onto the flat 255-alpha straight run so
+        // corner-to-edge junctions have zero SDF seam.
+        let cap = (effective_radius.ceil() as i32 + 1)
+            .max(t)
+            .min(w / 2)
+            .min(h / 2)
+            .max(1);
+        let atlas = 2 * cap + 2;
+        let byte_len = (atlas as usize)
+            .checked_mul(atlas as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(E_FAIL)?;
+        let mut pixels = vec![0u8; byte_len];
+        crate::win32::border_overlay::render_border_ring(
+            &mut pixels,
+            atlas,
+            atlas,
+            t,
+            effective_radius,
+            [bgra[2], bgra[1], bgra[0]],
+        );
+        if bgra[3] < 255 {
+            scale_premul_alpha(&mut pixels, bgra[3]);
+        }
+        let corner_surface = unsafe {
+            dev.dcomp.CreateSurface(
+                atlas as u32,
+                atlas as u32,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                DXGI_ALPHA_MODE_PREMULTIPLIED,
+            )?
+        };
+        super::switcher::upload_bgra_surface(
+            &dev.gpu,
+            &corner_surface,
+            atlas as u32,
+            atlas as u32,
+            &pixels,
+        )?;
+
+        for (src_x, src_y, dst_x, dst_y) in [
+            (0, 0, 0, 0),
+            (atlas - cap, 0, w - cap, 0),
+            (0, atlas - cap, 0, h - cap),
+            (atlas - cap, atlas - cap, w - cap, h - cap),
+        ] {
+            let corner_visual = unsafe { dev.dcomp.CreateVisual()? };
+            let clip = unsafe {
+                let clip = dev.dcomp.CreateRectangleClip()?;
+                clip.SetLeft2(src_x as f32)?;
+                clip.SetTop2(src_y as f32)?;
+                clip.SetRight2((src_x + cap) as f32)?;
+                clip.SetBottom2((src_y + cap) as f32)?;
+                clip
+            };
+            unsafe {
+                corner_visual.SetContent(&corner_surface)?;
+                corner_visual
+                    .SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR)?;
+                corner_visual.SetClip(&clip)?;
+                corner_visual.SetOffsetX2((dst_x - src_x) as f32)?;
+                corner_visual.SetOffsetY2((dst_y - src_y) as f32)?;
+                visual.AddVisual(&corner_visual, false, None)?;
+            }
+        }
+
+        let mid_w = w - 2 * cap;
+        let mid_h = h - 2 * cap;
+        add_edge(cap, 0, mid_w, t)?;
+        add_edge(cap, h - t, mid_w, t)?;
+        add_edge(0, cap, t, mid_h)?;
+        add_edge(w - t, cap, t, mid_h)?;
+
+        Ok(Self {
+            visual,
+            _edge_surface: edge_surface,
+            _corner_surface: Some(corner_surface),
+        })
+    }
+}
+
+fn card_corner(config: &HybridCompositorConfig, scale: SnapshotScale) -> f32 {
+    if !config.rounded_corners || config.border_radius_logical_px == 0 {
+        return 0.0;
+    }
+    let dpi_scale = scale.dpi_x.max(96) as f32 / 96.0;
+    CORNER * dpi_scale / ZOOM
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+struct CardFrameKey {
+    border_width_px: i32,
+    border_bgra: [u8; 4],
+    corner_tenths: i32,
+    is_active: bool,
+}
+
+/// The full-bleed desktop wallpaper and crisp border of one workspace's visible screen area.
 struct Card {
     visual: IDCompositionVisual2,
+    desktop_visual: IDCompositionVisual2,
+    /// Hollow workspace border along the exact perimeter of `desktop_visual` (still below `panes_layer`).
+    border_visual: IDCompositionVisual2,
+    frame_border: Option<HollowBorder>,
+    frame_key: Option<CardFrameKey>,
     _wallpaper: Option<SharedThumbHandle>,
+}
+
+/// One crisp workspace name label positioned below a workspace card frame at 1:1 screen pixels.
+struct WorkspaceLabel {
+    name: String,
+    is_active: bool,
+    dpi: u32,
+    max_width_px: i32,
+    offset: (f32, f32),
+    visual: IDCompositionVisual2,
+    _surface: IDCompositionSurface,
 }
 
 /// A window with its picture.
@@ -527,12 +911,19 @@ struct Shown {
     badge: Option<OverviewBadge>,
 }
 
-/// Marks the window that has the focus.
-struct Ring {
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+struct RingKey {
     around: isize,
     size: (i32, i32),
     bgra: [u8; 4],
-    visual: IDCompositionVisual2,
+    width_px: i32,
+    radius_tenths: i32,
+}
+
+/// Marks the window that has the focus.
+struct Ring {
+    key: RingKey,
+    border: HollowBorder,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -549,6 +940,48 @@ enum Phase {
     },
 }
 
+/// Tracks an in-flight cubic smoothstep opacity fade (`win_sched::opacity_ease`) so mid-zoom
+/// reversals resume from the exact current alpha instead of snapping.
+#[derive(Copy, Clone, Debug)]
+struct OpacityTrack {
+    from: f32,
+    to: f32,
+    start_ns: u64,
+    duration_ns: u64,
+}
+
+impl OpacityTrack {
+    fn rest(value: f32) -> Self {
+        Self {
+            from: value,
+            to: value,
+            start_ns: 0,
+            duration_ns: 0,
+        }
+    }
+
+    fn now(&self, now_ns: u64) -> f32 {
+        if self.duration_ns == 0 {
+            return self.to;
+        }
+        let u =
+            (now_ns.saturating_sub(self.start_ns) as f32 / self.duration_ns as f32).clamp(0.0, 1.0);
+        let smooth = u * u * (3.0 - 2.0 * u);
+        (self.from + (self.to - self.from) * smooth).clamp(0.0, 1.0)
+    }
+
+    fn retarget(&mut self, now_ns: u64, duration_ns: u64, to: f32) -> (f32, f32) {
+        let from = self.now(now_ns);
+        *self = Self {
+            from,
+            to,
+            start_ns: now_ns,
+            duration_ns,
+        };
+        (from, to)
+    }
+}
+
 pub(super) struct View {
     board: Board,
     place: Rect,
@@ -560,12 +993,18 @@ pub(super) struct View {
     /// The first step of a motion is so long.
     ahead_ns: u64,
     camera: Way,
+    chrome_fade: OpacityTrack,
+    label_fade: OpacityTrack,
     cards: Vec<Card>,
+    labels: Vec<Option<WorkspaceLabel>>,
+    labels_config_key: Option<(bool, u32)>,
     panes: Vec<Shown>,
     ring: Option<Ring>,
+    backdrop_blur: Option<(IDCompositionGaussianBlurEffect, f32)>,
     world: IDCompositionVisual2,
     cards_layer: IDCompositionVisual2,
     panes_layer: IDCompositionVisual2,
+    labels_layer: IDCompositionVisual2,
     /// Above the workspaces, and does not move with them.
     held_layer: IDCompositionVisual2,
     root: IDCompositionVisual2,
@@ -592,19 +1031,25 @@ struct Tools<'a> {
 }
 
 impl View {
-    fn new(dev: &SharedCompositorDevice, board: &Board, stage: &MonitorStage) -> Result<Self> {
+    fn new(
+        dev: &SharedCompositorDevice,
+        board: &Board,
+        stage: &MonitorStage,
+        config: &HybridCompositorConfig,
+    ) -> Result<Self> {
         let place = stage.place;
         let window = OverviewWindow::new(place)?;
         let hwnd = HWND(window.raw_handle() as *mut _);
         let visual = || unsafe { dev.dcomp.CreateVisual() };
         let (root, world, held_layer) = (visual()?, visual()?, visual()?);
-        let (cards_layer, panes_layer) = (visual()?, visual()?);
+        let (cards_layer, panes_layer, labels_layer) = (visual()?, visual()?, visual()?);
         // Everything lies as if the window began where the room for windows does.
         let (x, y) = (board.area.x - place.x, board.area.y - place.y);
         let behind = visual()?;
         let floor = colored(dev, [0, 0, 0, 255], (place.width, place.height))?;
         let wallpaper = stage::desktop_window()
             .and_then(|source| MonitorStage::register_wallpaper(dev, hwnd, source, place));
+        let mut backdrop_blur = None;
         let target = unsafe {
             root.SetOpacityMode(DCOMPOSITION_OPACITY_MODE_LAYER)?;
             root.SetOffsetX2(x as f32)?;
@@ -613,16 +1058,40 @@ impl View {
             behind.SetOffsetY2(-y as f32)?;
             behind.AddVisual(&floor, false, None)?;
             if let Some((picture, _)) = &wallpaper {
+                let backdrop_dim_visual = visual()?;
+                let backdrop_blur_visual = visual()?;
+                if config.overview_background_blur && config.overview_background_blur_radius > 0 {
+                    let sigma = f32::from(config.overview_background_blur_radius)
+                        * (stage.scale.dpi_x.max(96) as f32 / 96.0);
+                    if let Ok(dcomp3) = dev.dcomp.cast::<IDCompositionDevice3>()
+                        && let Ok(blur) = dcomp3.CreateGaussianBlurEffect()
+                    {
+                        let setup = blur
+                            .SetBorderMode(D2D1_BORDER_MODE_HARD)
+                            .and_then(|()| blur.SetStandardDeviation2(0.0))
+                            .and_then(|()| backdrop_blur_visual.SetEffect(&blur));
+                        if setup.is_ok() {
+                            backdrop_blur = Some((blur, sigma));
+                        }
+                    }
+                }
                 let dim = dev.dcomp.CreateEffectGroup()?;
                 dim.SetOpacity2(DIM)?;
-                picture.SetEffect(&dim)?;
-                behind.AddVisual(picture, false, None)?;
+                backdrop_dim_visual.SetEffect(&dim)?;
+                backdrop_blur_visual.AddVisual(picture, false, None)?;
+                backdrop_dim_visual.AddVisual(&backdrop_blur_visual, false, None)?;
+                behind.AddVisual(&backdrop_dim_visual, false, None)?;
             }
+            labels_layer.SetOpacityMode(DCOMPOSITION_OPACITY_MODE_LAYER)?;
+            let hidden = dev.dcomp.CreateEffectGroup()?;
+            hidden.SetOpacity2(0.0)?;
+            labels_layer.SetEffect(&hidden)?;
             root.AddVisual(&behind, false, None)?;
             root.AddVisual(&world, false, None)?;
             root.AddVisual(&held_layer, false, None)?;
             world.AddVisual(&cards_layer, false, None)?;
             world.AddVisual(&panes_layer, false, None)?;
+            world.AddVisual(&labels_layer, false, None)?;
             let target = dev.dcomp.CreateTargetForHwnd(hwnd, true)?;
             target.SetRoot(&root)?;
             target
@@ -638,12 +1107,18 @@ impl View {
             is_near: true,
             ahead_ns: lead_ns(stage.refresh_hz) / 2,
             camera: Way::rest(dev, &world, board.camera(true))?,
+            chrome_fade: OpacityTrack::rest(0.0),
+            label_fade: OpacityTrack::rest(0.0),
             cards: Vec::new(),
+            labels: Vec::new(),
+            labels_config_key: None,
             panes: Vec::new(),
             ring: None,
+            backdrop_blur,
             world,
             cards_layer,
             panes_layer,
+            labels_layer,
             held_layer,
             root,
             _wallpaper: wallpaper.map(|(_, thumb)| thumb),
@@ -652,43 +1127,126 @@ impl View {
         })
     }
 
-    fn corner(&self, scale: SnapshotScale) -> f32 {
-        CORNER * scale.dpi_x as f32 / 96.0 / ZOOM
+    fn card_frame_key(
+        &self,
+        workspace: usize,
+        scale: SnapshotScale,
+        config: &HybridCompositorConfig,
+    ) -> CardFrameKey {
+        let dpi_scale = scale.dpi_x.max(96) as f32 / 96.0;
+        let is_active = workspace == self.board.active;
+        let base = config.overview_workspace_border_bgra;
+        let border_bgra = if is_active || base[3] == 0 {
+            base
+        } else {
+            let softened = ((u16::from(base[3]) * 60 + 50) / 100).max(1) as u8;
+            [base[0], base[1], base[2], softened]
+        };
+        let border_width_px = if config.overview_workspace_border_width > 0 && border_bgra[3] > 0 {
+            (f32::from(config.overview_workspace_border_width) * dpi_scale / ZOOM)
+                .round()
+                .max(1.0) as i32
+        } else {
+            0
+        };
+        let corner = card_corner(config, scale);
+        CardFrameKey {
+            border_width_px,
+            border_bgra,
+            corner_tenths: (corner * 10.0).round() as i32,
+            is_active,
+        }
     }
 
-    /// One desktop for each workspace.
-    fn deal(&mut self, dev: &SharedCompositorDevice, scale: SnapshotScale) -> Result<()> {
+    fn frames_match(&self, config: &HybridCompositorConfig, scale: SnapshotScale) -> bool {
+        self.cards.len() == self.board.workspaces.len()
+            && self
+                .cards
+                .iter()
+                .enumerate()
+                .all(|(i, card)| card.frame_key == Some(self.card_frame_key(i, scale, config)))
+    }
+
+    fn labels_match(&self, config: &HybridCompositorConfig, scale: SnapshotScale) -> bool {
+        self.labels_config_key == Some((config.overview_show_workspace_names, scale.dpi_x.max(96)))
+    }
+
+    /// One full-bleed desktop card and crisp visible-area border for each workspace.
+    fn deal(
+        &mut self,
+        dev: &SharedCompositorDevice,
+        scale: SnapshotScale,
+        config: &HybridCompositorConfig,
+    ) -> Result<()> {
         let (area, count) = (self.board.area, self.board.workspaces.len());
         for card in self.cards.drain(count.min(self.cards.len())..) {
             unsafe { self.cards_layer.RemoveVisual(&card.visual)? };
         }
         let hwnd = HWND(self.window.raw_handle() as *mut _);
-        let radius = if self.is_near {
-            0.0
-        } else {
-            self.corner(scale)
-        };
+        let corner = card_corner(config, scale);
+        let radius = if self.is_near { 0.0 } else { corner };
         while self.cards.len() < count {
             let visual = unsafe { dev.dcomp.CreateVisual()? };
+            let desktop_visual = unsafe { dev.dcomp.CreateVisual()? };
+            let border_visual = unsafe { dev.dcomp.CreateVisual()? };
             let floor = colored(dev, [0, 0, 0, 255], (area.width, area.height))?;
             let wallpaper = stage::desktop_window()
                 .and_then(|source| MonitorStage::register_wallpaper(dev, hwnd, source, area));
             let clip = round_clip(dev, (area.width, area.height), &Glide::rest(radius))?;
             unsafe {
-                visual.AddVisual(&floor, false, None)?;
-                if let Some((picture, _)) = &wallpaper {
-                    visual.AddVisual(picture, false, None)?;
+                border_visual.SetOpacityMode(DCOMPOSITION_OPACITY_MODE_LAYER)?;
+                if self.is_near {
+                    let hidden = dev.dcomp.CreateEffectGroup()?;
+                    hidden.SetOpacity2(0.0)?;
+                    border_visual.SetEffect(&hidden)?;
                 }
-                visual.SetClip(&clip)?;
+                desktop_visual.AddVisual(&floor, false, None)?;
+                if let Some((picture, _)) = &wallpaper {
+                    desktop_visual.AddVisual(picture, false, None)?;
+                }
+                desktop_visual.SetClip(&clip)?;
+                visual.AddVisual(&desktop_visual, false, None)?;
+                visual.AddVisual(&border_visual, false, None)?;
                 self.cards_layer.AddVisual(&visual, false, None)?;
             }
             self.cards.push(Card {
                 visual,
+                desktop_visual,
+                border_visual,
+                frame_border: None,
+                frame_key: None,
                 _wallpaper: wallpaper.map(|(_, thumb)| thumb),
             });
         }
-        for (i, card) in self.cards.iter().enumerate() {
-            let (x, y) = self.board.origin(i);
+        let frame_keys: Vec<_> = (0..count)
+            .map(|i| self.card_frame_key(i, scale, config))
+            .collect();
+        let origins: Vec<_> = (0..count).map(|i| self.board.origin(i)).collect();
+        for (i, card) in self.cards.iter_mut().enumerate() {
+            let (x, y) = origins[i];
+            let frame_key = frame_keys[i];
+            if card.frame_key != Some(frame_key) {
+                unsafe {
+                    card.border_visual.RemoveAllVisuals()?;
+                }
+                card.frame_border = None;
+                if frame_key.border_width_px > 0 && frame_key.border_bgra[3] > 0 {
+                    let border = HollowBorder::new(
+                        dev,
+                        (area.width, area.height),
+                        frame_key.border_width_px,
+                        corner,
+                        frame_key.border_bgra,
+                    )?;
+                    unsafe { card.border_visual.AddVisual(&border.visual, false, None)? };
+                    card.frame_border = Some(border);
+                }
+                if !self.is_near {
+                    let clip = round_clip(dev, (area.width, area.height), &Glide::rest(corner))?;
+                    unsafe { card.desktop_visual.SetClip(&clip)? };
+                }
+                card.frame_key = Some(frame_key);
+            }
             unsafe {
                 card.visual.SetOffsetX2(x as f32)?;
                 card.visual.SetOffsetY2(y as f32)?;
@@ -697,25 +1255,147 @@ impl View {
         Ok(())
     }
 
-    /// Makes the corners round while everything gets smaller, and the other way round.
+    /// Makes the desktop corners round while everything gets smaller, and the other way round.
     fn round_cards(
         &self,
         dev: &SharedCompositorDevice,
         scale: SnapshotScale,
+        config: &HybridCompositorConfig,
+        from_openness: f32,
         motion: Motion,
     ) -> Result<()> {
-        let full = self.corner(scale);
+        let full = card_corner(config, scale);
         let ends = if self.is_near {
-            (full, 0.0)
+            (full * from_openness, 0.0)
         } else {
-            (0.0, full)
+            (full * from_openness, full)
         };
         let radius = Glide::new(&dev.dcomp, Some((motion.timing, motion.begin)), ends)?;
         let area = self.board.area;
         for card in &self.cards {
             let clip = round_clip(dev, (area.width, area.height), &radius)?;
-            unsafe { card.visual.SetClip(&clip)? };
+            unsafe { card.desktop_visual.SetClip(&clip)? };
         }
+        Ok(())
+    }
+
+    /// Mounts, updates, or clears workspace name labels beneath each workspace card.
+    fn sync_labels(
+        &mut self,
+        dev: &SharedCompositorDevice,
+        scale: SnapshotScale,
+        config: &HybridCompositorConfig,
+    ) -> Result<()> {
+        let count = self.board.workspaces.len();
+        let dpi = scale.dpi_x.max(96);
+        let dpi_scale = dpi as f32 / 96.0;
+        let area = self.board.area;
+        let top_gap_world = (WORKSPACE_LABEL_TOP_GAP_LOGICAL_PX * dpi_scale / ZOOM).round() as i32;
+        let max_width_px = (area.width as f32 * ZOOM).round().max(1.0) as i32;
+        let inv_zoom = 1.0 / ZOOM;
+
+        for old in self.labels.drain(count.min(self.labels.len())..).flatten() {
+            let _ = unsafe { self.labels_layer.RemoveVisual(&old.visual) };
+        }
+        self.labels.resize_with(count, || None);
+
+        for i in 0..count {
+            let wanted_name = if config.overview_show_workspace_names {
+                self.board
+                    .workspace_names
+                    .get(i)
+                    .and_then(|n| n.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            };
+            let Some(name) = wanted_name else {
+                if let Some(old) = self.labels[i].take() {
+                    let _ = unsafe { self.labels_layer.RemoveVisual(&old.visual) };
+                }
+                continue;
+            };
+            let is_active = i == self.board.active;
+            let origin = self.board.origin(i);
+            let target_offset = (
+                origin.0 as f32,
+                (origin.1 + area.height + top_gap_world) as f32,
+            );
+            if let Some(existing) = self.labels[i].as_mut()
+                && existing.name == name
+                && existing.is_active == is_active
+                && existing.dpi == dpi
+                && existing.max_width_px == max_width_px
+            {
+                if (existing.offset.0 - target_offset.0).abs() > 0.01
+                    || (existing.offset.1 - target_offset.1).abs() > 0.01
+                {
+                    let place = Place::new(&dev.dcomp, &existing.visual)?;
+                    place.set(
+                        Axis::X,
+                        &Glide::rest(target_offset.0),
+                        &Glide::rest(inv_zoom),
+                    )?;
+                    place.set(
+                        Axis::Y,
+                        &Glide::rest(target_offset.1),
+                        &Glide::rest(inv_zoom),
+                    )?;
+                    existing.offset = target_offset;
+                }
+                continue;
+            }
+            if let Some(old) = self.labels[i].take() {
+                let _ = unsafe { self.labels_layer.RemoveVisual(&old.visual) };
+            }
+            let sprite = paint_workspace_label(name, max_width_px, dpi, is_active);
+            if sprite.width <= 0 || sprite.height <= 0 || sprite.bgra.is_empty() {
+                continue;
+            }
+            let surface = unsafe {
+                dev.dcomp.CreateSurface(
+                    sprite.width as u32,
+                    sprite.height as u32,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                    DXGI_ALPHA_MODE_PREMULTIPLIED,
+                )?
+            };
+            super::switcher::upload_bgra_surface(
+                &dev.gpu,
+                &surface,
+                sprite.width as u32,
+                sprite.height as u32,
+                &sprite.bgra,
+            )?;
+            let visual = unsafe { dev.dcomp.CreateVisual()? };
+            let place = Place::new(&dev.dcomp, &visual)?;
+            place.set(
+                Axis::X,
+                &Glide::rest(target_offset.0),
+                &Glide::rest(inv_zoom),
+            )?;
+            place.set(
+                Axis::Y,
+                &Glide::rest(target_offset.1),
+                &Glide::rest(inv_zoom),
+            )?;
+            unsafe {
+                visual.SetContent(&surface)?;
+                visual.SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR)?;
+                self.labels_layer.AddVisual(&visual, false, None)?;
+            }
+            self.labels[i] = Some(WorkspaceLabel {
+                name: name.to_owned(),
+                is_active,
+                dpi,
+                max_width_px,
+                offset: target_offset,
+                visual,
+                _surface: surface,
+            });
+        }
+        self.labels_config_key = Some((config.overview_show_workspace_names, dpi));
         Ok(())
     }
 
@@ -827,20 +1507,55 @@ impl View {
             && self.panes.iter().zip(wanted).all(is_same)
     }
 
-    fn ring_matches(&self, config: &HybridCompositorConfig, known: &EdgeFills) -> bool {
+    fn ring_key(
+        &self,
+        config: &HybridCompositorConfig,
+        known: &EdgeFills,
+        scale: SnapshotScale,
+    ) -> Option<RingKey> {
+        let width_logical = config.overview_focused_border_width;
+        if width_logical == 0 {
+            return None;
+        }
         let focused = self
             .panes
             .iter()
-            .find(|s| s.has_focus && Win32Backend::root_owner(s.pane.hwnd) == s.pane.hwnd);
-        let expected = focused.and_then(|s| {
-            let bgra = if known.is_stacked(s.pane.window) {
-                config.stacked_focused_border_bgra
-            } else {
-                config.focused_border_bgra
-            };
-            (bgra[3] > 0).then_some((s.pane.hwnd, bgra))
-        });
-        self.ring.as_ref().map(|r| (r.around, r.bgra)) == expected
+            .find(|s| s.has_focus && Win32Backend::root_owner(s.pane.hwnd) == s.pane.hwnd)?;
+        let bgra = if known.is_stacked(focused.pane.window) {
+            config.stacked_focused_border_bgra
+        } else {
+            config.focused_border_bgra
+        };
+        if bgra[3] == 0 {
+            return None;
+        }
+        let dpi_scale = scale.dpi_x.max(96) as f32 / 96.0;
+        let (sx, sy) = self.board.inset_scales(false);
+        let effective_zoom = ZOOM * (sx + sy) * 0.5;
+        let width_px = (f32::from(width_logical) * dpi_scale / effective_zoom)
+            .round()
+            .max(1.0) as i32;
+        let outer_radius = if config.rounded_corners && config.border_radius_logical_px > 0 {
+            f32::from(config.border_radius_logical_px) * dpi_scale + width_px as f32
+        } else {
+            0.0
+        };
+        Some(RingKey {
+            around: focused.pane.hwnd,
+            size: size(focused.frame),
+            bgra,
+            width_px,
+            radius_tenths: (outer_radius * 10.0).round() as i32,
+        })
+    }
+
+    fn ring_matches(
+        &self,
+        config: &HybridCompositorConfig,
+        known: &EdgeFills,
+        scale: SnapshotScale,
+    ) -> bool {
+        self.ring.as_ref().map(|r| r.key) == self.ring_key(config, known, scale)
     }
 
     fn ways(&mut self) -> impl Iterator<Item = &mut Way> {
@@ -850,6 +1565,11 @@ impl View {
 
     /// Sets the clocks of everything that was to begin at the `expected` time.
     fn have_begun(&mut self, expected_ns: u64, start_ns: u64) {
+        for track in [&mut self.chrome_fade, &mut self.label_fade] {
+            if track.duration_ns > 0 && track.start_ns == expected_ns {
+                track.start_ns = start_ns;
+            }
+        }
         let timings = self.ways().filter_map(|way| way.timing.as_mut());
         for timing in timings.filter(|timing| timing.start_ns == expected_ns) {
             timing.start_ns = start_ns;
@@ -868,9 +1588,9 @@ impl View {
         origin: Instant,
     ) -> Result<Vec<Shown>> {
         let before = std::mem::replace(&mut self.board, board.clone());
-        self.deal(tools.dev, tools.scale)?;
-        if (before.active, before.axis) != (board.active, board.axis) {
-            let to = board.camera(self.is_near);
+        self.deal(tools.dev, tools.scale, tools.config)?;
+        let to = board.camera(self.is_near);
+        if before.camera(self.is_near) != to {
             self.camera.send(tools.dev, &self.world, to, motion)?;
         }
         let mut known = std::mem::take(&mut self.panes);
@@ -895,6 +1615,7 @@ impl View {
             }
         }
         self.mark_focus(tools)?;
+        let _ = self.sync_labels(tools.dev, tools.scale, tools.config);
         let _ = self.sync_badges(tools.dev, tools.scale.dpi_x, badges, origin, Some(motion));
         Ok(known)
     }
@@ -915,7 +1636,9 @@ impl View {
         let held = self.board.held.filter(|h| h.pane.hwnd == pane.hwnd);
         let to = match held {
             Some(held) => self.board.held_spot(held, frame),
-            None => self.board.spot(workspace, pane.place, frame),
+            None => self
+                .board
+                .spot_for(workspace, pane.place, frame, self.is_near),
         };
         let (mut shown, is_new) = match shown {
             Some(shown) => (shown, false),
@@ -1015,72 +1738,46 @@ impl View {
         node.show_frame_around(&tools.dev.dcomp, 0)
     }
 
-    /// Puts the ring around the focused window.
+    /// Puts a hollow ring around the focused window.
     fn mark_focus(&mut self, tools: &Tools) -> Result<()> {
-        let focused = self
-            .panes
-            .iter()
-            .find(|s| s.has_focus && Win32Backend::root_owner(s.pane.hwnd) == s.pane.hwnd);
-        let wanted = focused.map(|s| {
-            let bgra = if tools.known.is_stacked(s.pane.window) {
-                tools.config.stacked_focused_border_bgra
-            } else {
-                tools.config.focused_border_bgra
-            };
-            (s.pane.hwnd, size(s.frame), bgra)
-        });
+        let wanted = self.ring_key(tools.config, tools.known, tools.scale);
+        let focused = wanted.and_then(|key| self.panes.iter().find(|s| s.pane.hwnd == key.around));
         if let Some(ring) = &self.ring {
-            if wanted.is_some_and(|(around, size, bgra)| {
-                bgra[3] > 0 && (around, size, bgra) == (ring.around, ring.size, ring.bgra)
-            }) && focused.is_some_and(|s| unsafe {
-                // Another picture of the window has taken it away.
-                s.holder.RemoveVisual(&ring.visual).is_ok()
-                    && s.holder.AddVisual(&ring.visual, true, None).is_ok()
-            }) {
+            if wanted == Some(ring.key)
+                && focused.is_some_and(|s| unsafe {
+                    // Another picture of the window has taken it away.
+                    s.holder.RemoveVisual(&ring.border.visual).is_ok()
+                        && s.holder.AddVisual(&ring.border.visual, true, None).is_ok()
+                })
+            {
                 return Ok(());
             }
-            let old = self.panes.iter().find(|s| s.pane.hwnd == ring.around);
+            let old = self.panes.iter().find(|s| s.pane.hwnd == ring.key.around);
             if let Some(old) = old {
-                let _ = unsafe { old.holder.RemoveVisual(&ring.visual) };
+                let _ = unsafe { old.holder.RemoveVisual(&ring.border.visual) };
             }
         }
         self.ring = None;
-        let (Some(focused), Some((around, size, ring_bgra))) = (focused, wanted) else {
+        let (Some(focused), Some(key)) = (focused, wanted) else {
             return Ok(());
         };
-        if ring_bgra[3] == 0 {
-            return Ok(());
-        }
         let dev = tools.dev;
-        let logical = tools.scale.dpi_x as f32 / 96.0 / ZOOM;
-        let width = (RING * logical).round() as i32;
-        let whole = (size.0 + 2 * width, size.1 + 2 * width);
-        let corner = if tools.config.rounded_corners {
-            8.0 * logical * ZOOM + width as f32
-        } else {
-            0.0
-        };
-        let visual = unsafe { dev.dcomp.CreateVisual()? };
-        let color = colored(dev, ring_bgra, whole)?;
-        let clip = round_clip(dev, whole, &Glide::rest(corner))?;
+        let ring_world = key.width_px;
+        let whole = (key.size.0 + 2 * ring_world, key.size.1 + 2 * ring_world);
+        let outer_radius = key.radius_tenths as f32 / 10.0;
+        // Tuck 1 world px under the window edge to close curved AA seams while keeping the interior hollow.
+        let border = HollowBorder::new(dev, whole, ring_world + 1, outer_radius, key.bgra)?;
         unsafe {
-            visual.SetOffsetX2(-width as f32)?;
-            visual.SetOffsetY2(-width as f32)?;
-            visual.AddVisual(&color, false, None)?;
-            visual.SetClip(&clip)?;
+            border.visual.SetOffsetX2(-ring_world as f32)?;
+            border.visual.SetOffsetY2(-ring_world as f32)?;
             if self.is_near {
                 let hidden = dev.dcomp.CreateEffectGroup()?;
                 hidden.SetOpacity2(0.0)?;
-                visual.SetEffect(&hidden)?;
+                border.visual.SetEffect(&hidden)?;
             }
-            focused.holder.AddVisual(&visual, true, None)?;
+            focused.holder.AddVisual(&border.visual, true, None)?;
         }
-        self.ring = Some(Ring {
-            around,
-            size,
-            bgra: ring_bgra,
-            visual,
-        });
+        self.ring = Some(Ring { key, border });
         Ok(())
     }
 
@@ -1125,18 +1822,11 @@ impl View {
                 shown.frame.height,
             );
 
-            // Compute this pane's resting screen rect at the active Overview camera so peeking
-            // workspaces above/left of the viewport automatically anchor to their visible edge.
-            let ws_origin = self.board.origin(shown.workspace);
+            // Compute this pane's resting screen rect at the active Overview camera from its target
+            // world spot (which already incorporates inner padding and off-screen column clearance).
             let pane_screen = Rect::new(
-                area.x
-                    + ((shown.pane.place.x - area.x + ws_origin.0) as f32 * rest_camera.across
-                        + rest_camera.x)
-                        .round() as i32,
-                area.y
-                    + ((shown.pane.place.y - area.y + ws_origin.1) as f32 * rest_camera.down
-                        + rest_camera.y)
-                        .round() as i32,
+                area.x + (shown.way.to.x * rest_camera.across + rest_camera.x).round() as i32,
+                area.y + (shown.way.to.y * rest_camera.down + rest_camera.y).round() as i32,
                 (shown.frame.width as f32 * sx).round().max(1.0) as i32,
                 (shown.frame.height as f32 * sy).round().max(1.0) as i32,
             );
@@ -1250,22 +1940,69 @@ impl View {
 
     /// Moves away from the workspaces, or back to the one that the display shows.
     fn zoom(&mut self, is_near: bool, tools: &Tools, motion: Motion) -> Result<()> {
+        let from_openness =
+            ((1.0 - self.camera.now(motion.timing.start_ns).across) / (1.0 - ZOOM)).clamp(0.0, 1.0);
+        let to_openness = if is_near { 0.0 } else { 1.0 };
         self.is_near = is_near;
         self.phase = if is_near { Phase::Zooms } else { Phase::Open };
         self.window.hear(!is_near);
         let to = self.board.camera(is_near);
         self.camera.send(tools.dev, &self.world, to, motion)?;
-        self.round_cards(tools.dev, tools.scale, motion)?;
+        for shown in &mut self.panes {
+            if shown.is_held {
+                continue;
+            }
+            let spot = self
+                .board
+                .spot_for(shown.workspace, shown.pane.place, shown.frame, is_near);
+            if shown.way.to != spot {
+                shown.way.send(tools.dev, &shown.holder, spot, motion)?;
+            }
+        }
+        self.round_cards(tools.dev, tools.scale, tools.config, from_openness, motion)?;
         let dcomp = &tools.dev.dcomp;
+        let full_fade = Fade {
+            begin: motion.begin,
+            wait_ns: 0,
+            duration_ns: motion.timing.duration_ns,
+        };
+        let chrome_ends = self.chrome_fade.retarget(
+            motion.timing.start_ns,
+            motion.timing.duration_ns,
+            to_openness,
+        );
+        for card in &self.cards {
+            let effect = win_sched::opacity_ease(dcomp, full_fade, chrome_ends)?;
+            unsafe { card.border_visual.SetEffect(&effect)? };
+        }
+        if let Some((blur, sigma)) = &self.backdrop_blur {
+            let blur_ends = (*sigma * from_openness, *sigma * to_openness);
+            let glide = Glide::new(dcomp, Some((motion.timing, motion.begin)), blur_ends)?;
+            unsafe {
+                match &glide.curve {
+                    Some(curve) => blur.SetStandardDeviation(curve)?,
+                    None => blur.SetStandardDeviation2(glide.end)?,
+                }
+            }
+        }
+        let label_dur_ns = if is_near {
+            (motion.timing.duration_ns / 2).max(1)
+        } else {
+            motion.timing.duration_ns
+        };
+        let label_fade = Fade {
+            begin: motion.begin,
+            wait_ns: 0,
+            duration_ns: label_dur_ns,
+        };
+        let label_ends =
+            self.label_fade
+                .retarget(motion.timing.start_ns, label_dur_ns, to_openness);
+        let label_effect = win_sched::opacity_ease(dcomp, label_fade, label_ends)?;
+        unsafe { self.labels_layer.SetEffect(&label_effect)? };
         if let Some(ring) = &self.ring {
-            let fade = Fade {
-                begin: motion.begin,
-                wait_ns: 0,
-                duration_ns: motion.timing.duration_ns,
-            };
-            let ends = if is_near { (1.0, 0.0) } else { (0.0, 1.0) };
-            let effect = win_sched::opacity_ease(dcomp, fade, ends)?;
-            unsafe { ring.visual.SetEffect(&effect)? };
+            let effect = win_sched::opacity_ease(dcomp, full_fade, chrome_ends)?;
+            unsafe { ring.border.visual.SetEffect(&effect)? };
         }
         if is_near {
             let fade = Fade {
@@ -1334,7 +2071,7 @@ impl HybridCompositor {
             let Some(stage) = self.stages.iter().find(|s| s.area == board.area) else {
                 continue;
             };
-            match View::new(&self.dev, board, stage) {
+            match View::new(&self.dev, board, stage, &self.config) {
                 Ok(view) => self.views.push(view),
                 Err(err) => eprintln!("MotionWM cannot show the workspaces: {err}"),
             }
@@ -1474,7 +2211,11 @@ impl HybridCompositor {
             let tiles: Vec<_> = board.workspaces.iter().flatten().map(|p| p.hwnd).collect();
             order.put_above(&tiles, view.window.raw_handle(), view.place);
             let wanted = view.wanted(board, &order, &own, scale.dpi_x);
-            if view.is_right(board, &wanted) && view.ring_matches(&self.config, &self.edge_fills) {
+            if view.is_right(board, &wanted)
+                && view.ring_matches(&self.config, &self.edge_fills, scale)
+                && view.frames_match(&self.config, scale)
+                && view.labels_match(&self.config, scale)
+            {
                 continue;
             }
             motion = motion.or_else(|| self.overview_motion(duration_ns));
@@ -1699,6 +2440,9 @@ mod tests {
             axis,
             active: 0,
             workspaces: vec![vec![left, right], vec![below], vec![]],
+            workspace_names: vec![None, None, None],
+            card_pad_world: 0,
+            label_gap_world: 0,
             focused: Some(WindowId(1)),
             held: None,
         }

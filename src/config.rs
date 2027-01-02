@@ -492,6 +492,93 @@ impl Default for AppearanceSection {
     }
 }
 
+const fn default_overview_workspace_padding() -> u8 {
+    6
+}
+
+const fn default_overview_workspace_border_width() -> u8 {
+    1
+}
+
+fn default_overview_workspace_border_hex() -> String {
+    "#ffffff".into()
+}
+
+const fn default_overview_workspace_border_opacity() -> u8 {
+    28
+}
+
+const fn default_overview_background_blur_radius() -> u8 {
+    20
+}
+
+/// Appearance and layout customization for the live workspace overview.
+#[derive(Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OverviewSection {
+    /// Optional focused window border thickness in overview in screen logical pixels (0..=12).
+    /// When omitted (`None`), follows `[appearance].border_width` (1 px when native `0`).
+    /// Set `0` to hide the extra focused border ring in overview.
+    pub focused_border_width: Option<u8>,
+    /// Visual padding around each workspace's visible screen area in screen logical pixels (0..=48).
+    pub workspace_padding: u8,
+    /// Border thickness around each workspace's visible screen area frame in screen logical pixels
+    /// (0..=8). Set `0` to hide the frame border.
+    pub workspace_border_width: u8,
+    /// Color of the workspace frame border (`#RRGGBB` or `"none"`).
+    pub workspace_border_hex: String,
+    /// Opacity percentage of the active workspace frame border (0..=100).
+    pub workspace_border_opacity: u8,
+    /// Blur the dimmed desktop wallpaper behind workspace cards.
+    pub background_blur: bool,
+    /// Gaussian blur standard deviation in logical pixels for the overview background (0..=64).
+    pub background_blur_radius: u8,
+    /// Show the configured workspace or tag name beneath each workspace card when set.
+    pub show_workspace_names: bool,
+}
+
+impl Default for OverviewSection {
+    fn default() -> Self {
+        Self {
+            focused_border_width: None,
+            workspace_padding: default_overview_workspace_padding(),
+            workspace_border_width: default_overview_workspace_border_width(),
+            workspace_border_hex: default_overview_workspace_border_hex(),
+            workspace_border_opacity: default_overview_workspace_border_opacity(),
+            background_blur: true,
+            background_blur_radius: default_overview_background_blur_radius(),
+            show_workspace_names: true,
+        }
+    }
+}
+
+impl OverviewSection {
+    /// Effective focused window border thickness in overview in screen logical pixels.
+    /// `0` disables the extra focused border ring in overview.
+    pub const fn effective_focused_border_width_logical_px(
+        &self,
+        appearance: &AppearanceSection,
+    ) -> u8 {
+        match self.focused_border_width {
+            Some(width) => width,
+            None if appearance.border_width == 0 => 1,
+            None => appearance.border_width,
+        }
+    }
+
+    /// Effective workspace frame border hex color, or `None` when disabled via `0` width,
+    /// `0` opacity, `"none"`, or empty string.
+    pub fn effective_workspace_border_hex(&self) -> Option<&str> {
+        if self.workspace_border_width == 0
+            || self.workspace_border_opacity == 0
+            || is_disabled_border_value(&self.workspace_border_hex)
+        {
+            return None;
+        }
+        Some(&self.workspace_border_hex)
+    }
+}
+
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Easing {
@@ -1436,6 +1523,8 @@ pub struct MotionConfig {
     #[serde(default)]
     pub appearance: AppearanceSection,
     #[serde(default)]
+    pub overview: OverviewSection,
+    #[serde(default)]
     pub motion: MotionSection,
     #[serde(default)]
     pub input: InputSection,
@@ -1653,6 +1742,41 @@ impl MotionConfig {
             return Err(ConfigError::Validation(
                 "appearance.border_radius must be in 0..=24".into(),
             ));
+        }
+        if self.overview.focused_border_width.is_some_and(|w| w > 12) {
+            return Err(ConfigError::Validation(
+                "overview.focused_border_width must be in 0..=12".into(),
+            ));
+        }
+        if self.overview.workspace_padding > 48 {
+            return Err(ConfigError::Validation(format!(
+                "overview.workspace_padding must be in 0..=48 (got {})",
+                self.overview.workspace_padding
+            )));
+        }
+        if self.overview.workspace_border_width > 8 {
+            return Err(ConfigError::Validation(format!(
+                "overview.workspace_border_width must be in 0..=8 (got {})",
+                self.overview.workspace_border_width
+            )));
+        }
+        if self.overview.workspace_border_opacity > 100 {
+            return Err(ConfigError::Validation(format!(
+                "overview.workspace_border_opacity must be in 0..=100 (got {})",
+                self.overview.workspace_border_opacity
+            )));
+        }
+        if !is_valid_border_hex_or_none(&self.overview.workspace_border_hex) {
+            return Err(ConfigError::Validation(format!(
+                "overview.workspace_border_hex must be #RRGGBB or \"none\" (got '{}')",
+                self.overview.workspace_border_hex
+            )));
+        }
+        if self.overview.background_blur_radius > 64 {
+            return Err(ConfigError::Validation(format!(
+                "overview.background_blur_radius must be in 0..=64 (got {})",
+                self.overview.background_blur_radius
+            )));
         }
         if !(18..=48).contains(&self.appearance.stack_bar_height) {
             return Err(ConfigError::Validation(format!(

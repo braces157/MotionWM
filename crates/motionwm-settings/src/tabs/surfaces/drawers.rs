@@ -5,11 +5,185 @@ use std::path::PathBuf;
 use gpui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, div, px};
 
 use crate::app::SettingsApp;
-use crate::form::{hex_color_row, slider_row, text_row, toggle_row};
+use crate::form::{config_hex_color_row, hex_color_row, slider_row, text_row, toggle_row};
 use crate::theme::Theme;
 use crate::widgets::{
     btn_danger, btn_ghost, more_drawer, quiet_list, sec_head, sec_note, text_input_box,
 };
+
+pub fn overview_drawer(
+    app: &mut SettingsApp,
+    t: &Theme,
+    window: &Window,
+    cx: &mut Context<SettingsApp>,
+) -> AnyElement {
+    let o = app.store.config.overview.clone();
+    let eff_fbw = o.effective_focused_border_width_logical_px(&app.store.config.appearance);
+    let frame_hex = config_hex_color_row(
+        app,
+        "ov-bhex",
+        "Workspace frame border color",
+        "Frame border color (#RRGGBB or none)",
+        o.workspace_border_hex,
+        "#ffffff",
+        t,
+        window,
+        cx,
+        |cfg, v| cfg.overview.workspace_border_hex = v,
+    );
+    let ent = cx.entity();
+
+    more_drawer(
+        "drawer-overview",
+        "Workspace overview",
+        "Focused border thickness, visible screen padding & frame, blur, and workspace names",
+        "8 options",
+        app.drawer_overview,
+        quiet_list(
+            vec![
+                toggle_row(
+                    app,
+                    "ov-fbw-on",
+                    "Custom focused border thickness",
+                    "Override desktop border thickness in overview (off follows appearance.border_width)",
+                    o.focused_border_width.is_some(),
+                    t,
+                    cx,
+                    |this, _| {
+                        this.store.config.overview.focused_border_width =
+                            if this.store.config.overview.focused_border_width.is_some() {
+                                None
+                            } else {
+                                Some(this.store.config.appearance.border_width.max(1))
+                            };
+                    },
+                ),
+                slider_row(
+                    app,
+                    "ov-fbw",
+                    "Overview focused border",
+                    "0 hides extra focus ring; 1–12 logical px (used when custom thickness is on)",
+                    eff_fbw as f64,
+                    0.0,
+                    12.0,
+                    1.0,
+                    "px",
+                    148.0,
+                    t,
+                    cx,
+                    |this, v, _| {
+                        this.store.config.overview.focused_border_width = Some(v.round() as u8);
+                    },
+                ),
+                slider_row(
+                    app,
+                    "ov-pad",
+                    "Visible screen area padding",
+                    "Padding around each workspace frame in logical px (0–48)",
+                    o.workspace_padding as f64,
+                    0.0,
+                    48.0,
+                    1.0,
+                    "px",
+                    148.0,
+                    t,
+                    cx,
+                    |this, v, _| {
+                        this.store.config.overview.workspace_padding = v.round() as u8;
+                    },
+                ),
+                slider_row(
+                    app,
+                    "ov-bw",
+                    "Workspace frame border width",
+                    "0 hides the frame outline; 1–8 logical px",
+                    o.workspace_border_width as f64,
+                    0.0,
+                    8.0,
+                    1.0,
+                    "px",
+                    148.0,
+                    t,
+                    cx,
+                    |this, v, _| {
+                        this.store.config.overview.workspace_border_width = v.round() as u8;
+                    },
+                ),
+                frame_hex,
+                slider_row(
+                    app,
+                    "ov-bop",
+                    "Workspace frame border opacity",
+                    "Opacity of the active workspace frame border (0–100%)",
+                    o.workspace_border_opacity as f64,
+                    0.0,
+                    100.0,
+                    1.0,
+                    "%",
+                    148.0,
+                    t,
+                    cx,
+                    |this, v, _| {
+                        this.store.config.overview.workspace_border_opacity = v.round() as u8;
+                    },
+                ),
+                toggle_row(
+                    app,
+                    "ov-blur",
+                    "Blur overview background",
+                    "Blur the dimmed desktop wallpaper behind workspace cards",
+                    o.background_blur,
+                    t,
+                    cx,
+                    |this, _| {
+                        this.store.config.overview.background_blur =
+                            !this.store.config.overview.background_blur;
+                    },
+                ),
+                slider_row(
+                    app,
+                    "ov-br",
+                    "Background blur radius",
+                    "Gaussian blur radius in logical px (0–64)",
+                    o.background_blur_radius as f64,
+                    0.0,
+                    64.0,
+                    1.0,
+                    "px",
+                    148.0,
+                    t,
+                    cx,
+                    |this, v, _| {
+                        this.store.config.overview.background_blur_radius = v.round() as u8;
+                    },
+                ),
+                toggle_row(
+                    app,
+                    "ov-names",
+                    "Show workspace names",
+                    "Display configured workspace or tag names beneath each workspace card",
+                    o.show_workspace_names,
+                    t,
+                    cx,
+                    |this, _| {
+                        this.store.config.overview.show_workspace_names =
+                            !this.store.config.overview.show_workspace_names;
+                    },
+                ),
+            ],
+            t,
+        )
+        .into_any_element(),
+        t,
+        move |_, cx| {
+            ent.update(cx, |this, cx| {
+                this.drawer_overview = !this.drawer_overview;
+                cx.notify();
+            });
+        },
+    )
+    .into_any_element()
+}
 
 pub fn shadows_drawer(
     app: &mut SettingsApp,

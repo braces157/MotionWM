@@ -99,13 +99,32 @@ mod active {
             Some(hex) => parse_hex_bgra(hex, unfocused_border_bgra),
             None => [0, 0, 0, 0],
         };
+        let overview_workspace_border_bgra = match config.overview.effective_workspace_border_hex()
+        {
+            Some(hex) => {
+                let [b, g, r, _] = parse_hex_bgra(hex, [0xFF, 0xFF, 0xFF, 0xFF]);
+                let alpha =
+                    ((u16::from(config.overview.workspace_border_opacity) * 255 + 50) / 100) as u8;
+                [b, g, r, alpha]
+            }
+            None => [0, 0, 0, 0],
+        };
         HybridCompositorConfig {
             gpu_surface_cache: config.motion.gpu_surface_cache,
             rounded_corners: config.appearance.rounded_corners,
+            border_radius_logical_px: config.appearance.effective_border_radius_logical_px(),
             focused_border_bgra,
             unfocused_border_bgra,
             stacked_focused_border_bgra,
             stacked_unfocused_border_bgra,
+            overview_focused_border_width: config
+                .overview
+                .effective_focused_border_width_logical_px(&config.appearance),
+            overview_workspace_border_width: config.overview.workspace_border_width,
+            overview_workspace_border_bgra,
+            overview_background_blur: config.overview.background_blur,
+            overview_background_blur_radius: config.overview.background_blur_radius,
+            overview_show_workspace_names: config.overview.show_workspace_names,
             focused_opacity: config.appearance.focused_opacity,
             unfocused_opacity: config.appearance.unfocused_opacity,
             adaptive_repaint_protection: config.motion.adaptive_repaint_protection,

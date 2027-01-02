@@ -181,11 +181,40 @@ impl LiveSession {
         };
         let boards = (0..model.monitor_count()).filter_map(|monitor| {
             let count = model.open_workspace_count(monitor) as u8;
+            let spec = model.monitor_spec(monitor)?;
+            let area = spec.work_rect;
+            let dpi_x = spec.dpi;
+            let show_names = self.config.overview.show_workspace_names;
+            let workspace_names = if show_names {
+                (1..=count)
+                    .map(|n| {
+                        model
+                            .workspace_name(monitor, n)
+                            .map(str::trim)
+                            .filter(|name| !name.is_empty())
+                            .map(str::to_owned)
+                    })
+                    .collect()
+            } else {
+                vec![None; usize::from(count)]
+            };
+            let card_pad_world = crate::render::compositor::scene::overview_card_pad_world(
+                dpi_x,
+                self.config.overview.workspace_padding,
+            );
+            let label_gap_world = if show_names {
+                crate::render::compositor::scene::overview_label_gap_world(dpi_x)
+            } else {
+                0
+            };
             Some(Board {
-                area: model.monitor_spec(monitor)?.work_rect,
+                area,
                 axis: model.overview_axis(monitor),
                 active: usize::from(model.active_workspace(monitor)?) - 1,
                 workspaces: (1..=count).map(|n| panes_of(monitor, n)).collect(),
+                workspace_names,
+                card_pad_world,
+                label_gap_world,
                 focused: match held {
                     Some(held) => Some(held.pane.window),
                     None => model

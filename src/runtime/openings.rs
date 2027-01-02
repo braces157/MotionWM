@@ -599,7 +599,7 @@ mod tests {
 
     #[test]
     fn a_new_window_gets_its_tile_and_an_overlay_before_it_shows() {
-        let mut session = session("tile");
+        let (_turn, mut session) = session("tile");
         let area = session.area();
         let own = Rect::new(area.x + 200, area.y + 100, 420, 260);
         let first = App::new(own);
@@ -778,7 +778,7 @@ mod tests {
 
     #[test]
     fn the_overlay_does_not_wait_forever_for_a_window() {
-        let mut session = session("tile");
+        let (_turn, mut session) = session("tile");
         let area = session.area();
         let hidden = App::new(Rect::new(area.x + 200, area.y + 100, 420, 260));
         session.window_created(hidden.id(), session.now());
@@ -827,7 +827,7 @@ mod tests {
 
     #[test]
     fn a_window_that_nobody_gets_to_see_goes_back() {
-        let mut session = session("tile");
+        let (_turn, mut session) = session("tile");
         let area = session.area();
         let place = Rect::new(area.x + 200, area.y + 100, 420, 260);
         let hidden = App::new(place);
@@ -861,7 +861,7 @@ mod tests {
 
     #[test]
     fn a_window_that_shows_up_during_a_pause_opens_where_its_app_wants() {
-        let mut session = session("tile");
+        let (_turn, mut session) = session("tile");
         let area = session.area();
         let place = Rect::new(area.x + 200, area.y + 100, 420, 260);
         let app = App::new(place);
@@ -878,7 +878,7 @@ mod tests {
 
     #[test]
     fn how_small_a_window_can_get_only_counts_on_the_display_where_it_was_asked() {
-        let mut session = session("tile");
+        let (_turn, mut session) = session("tile");
         let area = session.area();
         let app = App::new(Rect::new(area.x + 200, area.y + 100, 420, 260));
         session.window_created(app.id(), session.now());
@@ -906,7 +906,7 @@ mod tests {
             },
         ];
         for leaves in leaves {
-            let mut session = session("tile");
+            let (_turn, mut session) = session("tile");
             let area = session.area();
             let place = Rect::new(area.x + 200, area.y + 100, 420, 260);
             let apps = [App::new(place), App::new(place)];
@@ -935,7 +935,7 @@ mod tests {
 
     #[test]
     fn a_window_that_turns_out_to_be_no_tile_goes_back() {
-        let mut session = session("tile");
+        let (_turn, mut session) = session("tile");
         let area = session.area();
         let place = Rect::new(area.x + 200, area.y + 100, 420, 260);
         let first = App::new(place);
@@ -958,7 +958,7 @@ mod tests {
     #[test]
     fn a_dialog_that_gets_its_owner_late_opens_in_its_own_size() {
         for is_centered in [false, true] {
-            let mut session = session("tile");
+            let (_turn, mut session) = session("tile");
             let area = session.area();
             let place = Rect::new(area.x + 200, area.y + 100, 420, 260);
             let (main, dialog) = (App::new(area), App::new(place));
@@ -1005,7 +1005,7 @@ mod tests {
         assert!(is_deferred_opening_class("winuidesktopwin32windowclass"));
         assert!(!is_deferred_opening_class("Chrome_WidgetWin_1"));
 
-        let mut session = session("tile");
+        let (_turn, mut session) = session("tile");
         let area = session.area();
         let own = Rect::new(area.x + 200, area.y + 100, 420, 260);
         let first = App::new(own);
@@ -1074,7 +1074,7 @@ mod tests {
 
     #[test]
     fn switcher_cover_only_covers_displays_with_hidden_windows() {
-        let mut session = session("tile");
+        let (_turn, mut session) = session("tile");
         let area = session.area();
         let place = Rect::new(area.x + 200, area.y + 100, 420, 260);
         let first = App::new(place);

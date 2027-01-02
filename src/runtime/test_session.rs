@@ -312,9 +312,12 @@ pub(super) fn bare(
     }
 }
 
-/// One for a small part of the main display.
-pub(super) fn session(action: &str) -> LiveSession {
-    session_at(80, action, MotionConfig::default())
+/// One for a small part of the main display. Serialized across tests that share this desktop rect
+/// so parallel `App` windows and overlays cannot cover each other during `stand_by()`.
+pub(super) fn session(action: &str) -> (Turn, LiveSession) {
+    static FRONT: Mutex<()> = Mutex::new(());
+    let turn = FRONT.lock().unwrap_or_else(PoisonError::into_inner);
+    (turn, session_at(80, action, MotionConfig::default()))
 }
 
 /// One that puts every window straight to its place, where nobody sees it. Tests that run at
